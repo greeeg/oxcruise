@@ -14,12 +14,17 @@ use serde::Deserialize;
 use crate::pattern::{PathPatterns, Role};
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Convention {
     pub name: String,
     /// Package names; active when the manifest declares any of them. Empty: always active.
     pub when: Vec<String>,
-    /// Globs relative to the manifest's directory.
+    /// Production entry globs relative to the manifest's directory.
+    #[serde(default)]
     pub entries: Vec<String>,
+    /// Dev/support entry globs relative to the manifest's directory (skipped in `--production`).
+    #[serde(default)]
+    pub dev_entries: Vec<String>,
     /// Package-name globs counted as used while the convention is active.
     pub uses: Vec<String>,
 }
@@ -85,10 +90,26 @@ pub fn active<'a>(
     })
 }
 
-/// The entry globs of `conventions` below `manifest`'s directory.
+/// The production entry globs of `conventions` below `manifest`'s directory.
 pub fn entry_patterns(
     manifest: &DeclaredManifest,
     conventions: &[&Convention],
+) -> Result<PathPatterns, String> {
+    patterns(manifest, conventions, |c| &c.entries)
+}
+
+/// The dev/support entry globs of `conventions` below `manifest`'s directory.
+pub fn dev_entry_patterns(
+    manifest: &DeclaredManifest,
+    conventions: &[&Convention],
+) -> Result<PathPatterns, String> {
+    patterns(manifest, conventions, |c| &c.dev_entries)
+}
+
+fn patterns(
+    manifest: &DeclaredManifest,
+    conventions: &[&Convention],
+    pick: impl Fn(&Convention) -> &[String],
 ) -> Result<PathPatterns, String> {
     let prefix = if manifest.rel_dir.is_empty() {
         String::new()
@@ -97,7 +118,7 @@ pub fn entry_patterns(
     };
     let globs: Vec<String> = conventions
         .iter()
-        .flat_map(|c| c.entries.iter().map(|g| format!("{prefix}{g}")))
+        .flat_map(|c| pick(c).iter().map(|g| format!("{prefix}{g}")))
         .collect();
     PathPatterns::new(&globs, Role::Referencing)
 }
@@ -125,7 +146,7 @@ mod tests {
                 "{}: duplicate when",
                 c.name
             );
-            for g in c.entries.iter().chain(&c.uses) {
+            for g in c.entries.iter().chain(&c.dev_entries).chain(&c.uses) {
                 PathPatterns::new(std::slice::from_ref(g), Role::Referencing)
                     .unwrap_or_else(|e| panic!("{}: {e}", c.name));
             }
@@ -155,14 +176,20 @@ mod tests {
 
         let chosen: Vec<_> = active(&m, &filters).collect();
         let p = entry_patterns(&m, &chosen).unwrap();
+        let dp = dev_entry_patterns(&m, &chosen).unwrap();
         let none = Captures::default();
         assert!(p.is_match("web/app/page.tsx", &none));
         assert!(p.is_match("web/app/blog/[slug]/page.tsx", &none));
-        assert!(p.is_match("web/src/x.test.ts", &none));
-        assert!(p.is_match("web/next.config.ts", &none));
         assert!(p.is_match("web/src/middleware.ts", &none));
+        assert!(!p.is_match("web/src/x.test.ts", &none));
+        assert!(!p.is_match("web/next.config.ts", &none));
         assert!(!p.is_match("web/app/components/button.tsx", &none));
         assert!(!p.is_match("other/app/page.tsx", &none));
+
+        assert!(dp.is_match("web/src/x.test.ts", &none));
+        assert!(dp.is_match("web/next.config.ts", &none));
+        assert!(!dp.is_match("web/app/page.tsx", &none));
+        assert!(!dp.is_match("web/app/components/button.tsx", &none));
 
         let only = [ConventionFilter::Only(vec!["next".into()])];
         let names: Vec<_> = active(&m, &only).map(|c| c.name.as_str()).collect();

@@ -66,6 +66,7 @@ describe("loading", () => {
       rules: ["r"],
       reporters: ["rep"],
       entries: [],
+      devEntries: [],
       symbols: false,
     });
     expect(registry.rule("acme/r").rule.create).toBeTypeOf("function");
@@ -82,13 +83,18 @@ describe("loading", () => {
     expect(meta.name).toBe("pkg");
   });
 
-  test("a plugin can declare entry points", async () => {
-    write("e.mjs", plugin("ent", `, entries: ["**/*.stories.tsx", "app/routes/**"]`));
+  test("a plugin can declare entry points and dev entry points", async () => {
+    write("e.mjs", plugin("ent", `, entries: ["app/routes/**"], devEntries: ["**/*.stories.tsx"]`));
     const meta = await loadPlugin({ specifier: "./e.mjs", cwd: dir }, registry);
-    expect(meta.entries).toEqual(["**/*.stories.tsx", "app/routes/**"]);
+    expect(meta.entries).toEqual(["app/routes/**"]);
+    expect(meta.devEntries).toEqual(["**/*.stories.tsx"]);
     write("bad.mjs", plugin("bad", `, entries: "src/**"`));
     await expect(loadPlugin({ specifier: "./bad.mjs", cwd: dir }, registry)).rejects.toThrow(
       /`entries` must be an array of glob strings/,
+    );
+    write("bad-dev.mjs", plugin("baddev", `, devEntries: [123]`));
+    await expect(loadPlugin({ specifier: "./bad-dev.mjs", cwd: dir }, registry)).rejects.toThrow(
+      /`devEntries` must be an array of glob strings/,
     );
   });
 

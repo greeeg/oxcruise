@@ -26,7 +26,7 @@ The rule finds the entry points by itself:
 * `index`, `main` and `cli` files
 * the files that the tools in `package.json` load, such as tests, routes and configuration files of tools
 * the entry points of plugins
-* the modules that the `entries` option lists
+* the modules that the `entries` and `devEntries` options list
 
 The rule maps build output back to source files.
 It reports nothing when it finds no entry point.
@@ -34,10 +34,12 @@ To keep a module and the modules that it imports, mark it with `// oxcruise-igno
 
 ## Options
 
-* `production`: tests are not entry points, and the rule does not report them.
-  A module that only tests use is then a violation. `oxcruise --production` enables it.
+* `production`: tests and dev entries are not entry points, and the rule does not report them.
+  A module that only tests or dev entries use is then a violation. `oxcruise --production` enables it.
 * `test`: globs of test modules. These globs add to `*.test.*`, `*.spec.*` and test directories.
-* `entries`: globs of more entry points.
+* `entries`: globs of more production entry points.
+* `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
+  They are entry points in a normal run, and `production` mode skips them.
 * `ignore`: globs of modules to skip. These globs add to dotfiles, declaration files and `*.config.*`.
 * `conventions`: `false`, or a list of names, to use only some tool conventions.
 

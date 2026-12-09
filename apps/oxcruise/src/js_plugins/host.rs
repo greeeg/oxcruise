@@ -58,6 +58,7 @@ pub struct Callbacks {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LoadedPlugin {
     name: String,
     #[serde(default)]
@@ -67,6 +68,9 @@ struct LoadedPlugin {
     /// Globs of modules the plugin declares as entry points.
     #[serde(default)]
     entries: Vec<String>,
+    /// Globs of modules the plugin declares as dev entry points.
+    #[serde(default)]
+    dev_entries: Vec<String>,
     /// The plugin reads exports and used names (`needs: ["symbols"]`).
     #[serde(default)]
     symbols: bool,
@@ -135,6 +139,14 @@ impl ExternalRules for Host {
         plugins
             .iter()
             .flat_map(|p| p.entries.iter().cloned())
+            .collect()
+    }
+
+    fn dev_entries(&self) -> Vec<String> {
+        let plugins = self.plugins.lock().expect("poisoned");
+        plugins
+            .iter()
+            .flat_map(|p| p.dev_entries.iter().cloned())
             .collect()
     }
 

@@ -20,10 +20,14 @@ pub struct UnusedPackagesConfig {
     /// Whether packages that the tools you use load by name count as used (`@vitest/*` with
     /// `vitest`): `true` (all, the default), `false`, or the names of the conventions to use.
     pub conventions: ConventionFilter,
-    /// Production mode: `devDependencies` are not checked and tests do not use anything.
+    /// Production mode: `devDependencies` are not checked and tests and dev entries do not use
+    /// anything.
     pub production: bool,
     /// Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
     pub test: Vec<String>,
+    /// Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
+    /// mode, the rule ignores their dependencies.
+    pub dev_entries: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -58,6 +62,7 @@ impl Default for UnusedPackagesConfig {
             conventions: ConventionFilter::default(),
             production: false,
             test: vec![],
+            dev_entries: vec![],
         }
     }
 }
@@ -88,9 +93,11 @@ declare_rule! {
     ///
     /// ### Options
     ///
-    /// * `production`: do not check `devDependencies`, and ignore the imports of tests.
+    /// * `production`: do not check `devDependencies`, and ignore the dependencies of tests and dev entries.
     ///   `oxcruise --production` enables it.
     /// * `test`: globs of test modules. These globs add to `*.test.*`, `*.spec.*` and test directories.
+    /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
+    ///   In `production` mode, the rule ignores their dependencies.
     /// * `sections`: the `package.json` sections to check.
     ///   The default is `dependencies`, `peerDependencies` and `optionalDependencies`.
     ///   Most `devDependencies` are tools that no module imports.
@@ -113,8 +120,11 @@ pub struct UnusedPackages {
     sections: Vec<DepSection>,
     ignore: Option<PathPatterns>,
     conventions: ConventionFilter,
+    production: bool,
     /// Test modules, in production mode.
     test: Option<PathPatterns>,
+    /// Dev entry points, ignored in production mode.
+    dev_entries: Option<PathPatterns>,
 }
 
 /// The byte range to delete for each unused dependency so that its section stays valid JSON, and
@@ -175,6 +185,7 @@ impl Rule for UnusedPackages {
         c.conventions.validate()?;
         Ok(Self {
             conventions: c.conventions,
+            production: c.production,
             sections: c
                 .sections
                 .into_iter()
@@ -185,6 +196,7 @@ impl Rule for UnusedPackages {
                 .production
                 .then(|| PathPatterns::new(&c.test, Role::Referencing))
                 .transpose()?,
+            dev_entries: Some(PathPatterns::new(&c.dev_entries, Role::Referencing)?),
             ignore: Some(PathPatterns::new(&c.ignore, Role::Referencing)?),
         })
     }
@@ -194,7 +206,16 @@ impl Rule for UnusedPackages {
     }
 
     fn requirements(&self) -> Analyses {
-        Analyses::MANIFESTS | Analyses::DEP_PEERS
+        let base = Analyses::MANIFESTS | Analyses::DEP_PEERS;
+        if self.production {
+            base | Analyses::ENTRIES
+        } else {
+            base
+        }
+    }
+
+    fn conventions(&self) -> ConventionFilter {
+        self.conventions.clone()
     }
 
     fn check_graph(&self, cx: &RuleCtx<'_>) {
@@ -211,24 +232,36 @@ impl Rule for UnusedPackages {
                 owner[i as usize].get_or_insert(m);
             }
         }
-        for e in g.edges() {
-            let Some(i) = g.module(e.from).manifest else {
+        let none = Captures::default();
+        let dev_entries = self.dev_entries.as_ref().filter(|p| !p.is_empty());
+        let dev_declared = self.production.then(|| &cx.entries().dev_declared);
+        for m in g.module_ids() {
+            let module = g.module(m);
+            let Some(i) = module.manifest else {
                 continue;
             };
-            if let Some(test) = &self.test
-                && is_test_module(&g.module(e.from).path, test)
+            if self.production
+                && (dev_declared.is_some_and(|d| d.contains(m.idx()))
+                    || self
+                        .test
+                        .as_ref()
+                        .is_some_and(|t| is_test_module(&module.path, t))
+                    || dev_entries.is_some_and(|p| p.is_match(&module.path, &none)))
             {
                 continue;
             }
-            let bare = !e.specifier.starts_with(['.', '/']);
-            if e.kinds.contains(DepKinds::CORE) {
-                used[i as usize].insert("@types/node");
-            } else if e
-                .kinds
-                .intersects(DepKinds::NPM_ANY | DepKinds::ALIASED_WORKSPACE)
-                || (e.kinds.contains(DepKinds::UNKNOWN) && bare)
-            {
-                used[i as usize].insert(package_name(&e.specifier));
+            for id in g.out_edge_ids(m) {
+                let e = g.edge(id);
+                let bare = !e.specifier.starts_with(['.', '/']);
+                if e.kinds.contains(DepKinds::CORE) {
+                    used[i as usize].insert("@types/node");
+                } else if e
+                    .kinds
+                    .intersects(DepKinds::NPM_ANY | DepKinds::ALIASED_WORKSPACE)
+                    || (e.kinds.contains(DepKinds::UNKNOWN) && bare)
+                {
+                    used[i as usize].insert(package_name(&e.specifier));
+                }
             }
         }
 

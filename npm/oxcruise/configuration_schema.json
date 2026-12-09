@@ -696,6 +696,14 @@
                   "$ref": "#/$defs/ConventionFilter",
                   "description": "Which tool conventions count as entry points: `true` (all, the default), `false`, or names."
                 },
+                "devEntries": {
+                  "default": [],
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public\nmodules in a normal run, and `production` mode skips them.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "entries": {
                   "default": [],
                   "description": "Globs of modules whose exports are public API, on top of the entry points oxcruise finds:\nmodules nothing imports, and the files `package.json` points to.",
@@ -732,7 +740,7 @@
                 },
                 "production": {
                   "default": false,
-                  "description": "Production mode: tests neither are entry points nor use anything, so an export used only\nby tests is reported.",
+                  "description": "Production mode: tests and dev entries neither are entry points nor use anything, so an\nexport used only by them is reported.",
                   "type": "boolean"
                 },
                 "test": {
@@ -766,6 +774,14 @@
                   "$ref": "#/$defs/ConventionFilter",
                   "description": "Which tool conventions count as entry points: `true` (all, the default), `false`, or names."
                 },
+                "devEntries": {
+                  "default": [],
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry\npoints in a normal run, and `production` mode skips them.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "entries": {
                   "default": [],
                   "description": "Globs of entry points, on top of the ones oxcruise finds (`package.json` entry files, the\nconventions of the tools you use, `index`, `main` and `cli` files, plugins).",
@@ -787,7 +803,7 @@
                 },
                 "production": {
                   "default": false,
-                  "description": "Production mode: tests are not entry points and are not reported, so a module that only\ntests use is reported.",
+                  "description": "Production mode: tests and dev entries are not entry points and are not reported, so a\nmodule that only they use is reported.",
                   "type": "boolean"
                 },
                 "test": {
@@ -816,6 +832,14 @@
                   "$ref": "#/$defs/ConventionFilter",
                   "description": "Whether packages that the tools you use load by name count as used (`@vitest/*` with\n`vitest`): `true` (all, the default), `false`, or the names of the conventions to use."
                 },
+                "devEntries": {
+                  "default": [],
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their dependencies.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "ignore": {
                   "default": [],
                   "description": "Globs of package names that are never reported.",
@@ -829,7 +853,7 @@
                 },
                 "production": {
                   "default": false,
-                  "description": "Production mode: `devDependencies` are not checked and tests do not use anything.",
+                  "description": "Production mode: `devDependencies` are not checked and tests and dev entries do not use\nanything.",
                   "type": "boolean"
                 },
                 "sections": {

@@ -110,7 +110,7 @@ pub struct Cli {
     pub fix: bool,
 
     /// Production mode for `unused-exports`, `unused-packages` and `unused-modules`.
-    /// The rules ignore tests, and they do not check `devDependencies`
+    /// The rules ignore tests and dev entries, and they do not check `devDependencies`
     #[arg(long, help_heading = "Input Options")]
     pub production: bool,
 

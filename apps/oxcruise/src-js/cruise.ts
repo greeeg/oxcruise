@@ -36,8 +36,8 @@ export interface CruiseOptions {
   maxDepth?: number;
   threads?: number;
   /**
-   * Production mode for `unused-exports`, `unused-packages` and `unused-modules`: tests are left
-   * out, and `devDependencies` are not checked (the CLI's `--production`).
+   * Production mode for `unused-exports`, `unused-packages` and `unused-modules`: tests and dev
+   * entries are left out, and `devDependencies` are not checked (the CLI's `--production`).
    */
   production?: boolean;
   /**

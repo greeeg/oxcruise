@@ -146,11 +146,13 @@ A plugin can declare globs of modules that a tool loads without an import:
 ```ts
 export default definePlugin({
   meta: { name: "acme" },
-  entries: ["**/*.stories.tsx"],
+  entries: ["app/routes/**"],
+  devEntries: ["**/*.stories.tsx"],
 });
 ```
 
-`Export.used`, `unused-exports` and `unused-modules` treat these modules as entry points.
+`Export.used`, `unused-exports` and `unused-modules` treat both lists as entry points in a normal run.
+In `--production` mode, `unused-exports`, `unused-modules` and `unused-packages` skip `devEntries`.
 
 ### The plugin name
 

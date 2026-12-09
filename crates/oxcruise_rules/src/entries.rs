@@ -20,17 +20,26 @@ pub struct EntrySet {
     /// Source modules that no other module imports: nothing inside the project uses their
     /// exports, so they are the project's outermost layer.
     pub roots: BitSet,
-    /// Entries that were declared: by a manifest, a convention, a plugin.
+    /// Production entries declared by a manifest, a convention, a plugin, or `oxcruise-ignore-file`.
     pub declared: BitSet,
+    /// Dev/support entries declared by a convention or a plugin. Entry points in a normal run;
+    /// excluded in `--production` mode.
+    pub dev_declared: BitSet,
 }
 
 impl EntrySet {
-    /// Roots and declared entries.
+    /// Production and dev declared entries.
+    pub fn all_declared(&self) -> BitSet {
+        let mut all = self.declared.clone();
+        all.union_with(&self.dev_declared);
+        all
+    }
+
+    /// Roots, production declared entries, and dev declared entries.
     pub fn all(&self) -> BitSet {
         let mut all = self.roots.clone();
-        for m in self.declared.iter() {
-            all.insert(m);
-        }
+        all.union_with(&self.declared);
+        all.union_with(&self.dev_declared);
         all
     }
 }
@@ -41,14 +50,18 @@ pub struct EntryInputs<'a> {
     pub conventions: &'a [ConventionFilter],
     /// Globs from JS plugins, relative to the cruise root.
     pub plugin_entries: &'a [String],
+    /// Dev entry globs from JS plugins, relative to the cruise root.
+    pub plugin_dev_entries: &'a [String],
 }
 
 pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
     let n = graph.module_count();
     let mut roots = BitSet::new(n);
     let mut declared = BitSet::new(n);
+    let mut dev_declared = BitSet::new(n);
     let none = Captures::default();
     let plugins = PathPatterns::new(inputs.plugin_entries, Role::Referencing).ok();
+    let plugin_dev = PathPatterns::new(inputs.plugin_dev_entries, Role::Referencing).ok();
 
     for m in graph.module_ids() {
         let module = graph.module(m);
@@ -73,6 +86,12 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
                 .is_some_and(|p| p.is_match(&module.path, &none))
         {
             declared.insert(m.idx());
+        }
+        if plugin_dev
+            .as_ref()
+            .is_some_and(|p| p.is_match(&module.path, &none))
+        {
+            dev_declared.insert(m.idx());
         }
     }
 
@@ -134,6 +153,16 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
                 }
             }
         }
+        if let Ok(p) = conventions::dev_entry_patterns(manifest, &active)
+            && !p.is_empty()
+        {
+            for &m in owned {
+                let module = graph.module(m);
+                if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
+                    dev_declared.insert(m.idx());
+                }
+            }
+        }
         if let Ok(p) = PathPatterns::new(&[program], Role::Referencing) {
             for &m in owned {
                 let module = graph.module(m);
@@ -143,7 +172,11 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
             }
         }
     }
-    EntrySet { roots, declared }
+    EntrySet {
+        roots,
+        declared,
+        dev_declared,
+    }
 }
 
 /// Build output directories, tried when the tsconfig does not say where the build goes.

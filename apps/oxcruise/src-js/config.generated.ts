@@ -400,6 +400,11 @@ export interface Rules {
          */
         conventions?: boolean | string[];
         /**
+         * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public
+         * modules in a normal run, and `production` mode skips them.
+         */
+        devEntries?: string[];
+        /**
          * Globs of modules whose exports are public API, on top of the entry points oxcruise finds:
          * modules nothing imports, and the files `package.json` points to.
          */
@@ -422,8 +427,8 @@ export interface Rules {
          */
         members?: boolean;
         /**
-         * Production mode: tests neither are entry points nor use anything, so an export used only
-         * by tests is reported.
+         * Production mode: tests and dev entries neither are entry points nor use anything, so an
+         * export used only by them is reported.
          */
         production?: boolean;
         /**
@@ -446,6 +451,11 @@ export interface Rules {
          */
         conventions?: boolean | string[];
         /**
+         * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry
+         * points in a normal run, and `production` mode skips them.
+         */
+        devEntries?: string[];
+        /**
          * Globs of entry points, on top of the ones oxcruise finds (`package.json` entry files, the
          * conventions of the tools you use, `index`, `main` and `cli` files, plugins).
          */
@@ -457,8 +467,8 @@ export interface Rules {
         ignore?: string[];
         level?: Level;
         /**
-         * Production mode: tests are not entry points and are not reported, so a module that only
-         * tests use is reported.
+         * Production mode: tests and dev entries are not entry points and are not reported, so a
+         * module that only they use is reported.
          */
         production?: boolean;
         /**
@@ -478,12 +488,18 @@ export interface Rules {
          */
         conventions?: boolean | string[];
         /**
+         * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
+         * mode, the rule ignores their dependencies.
+         */
+        devEntries?: string[];
+        /**
          * Globs of package names that are never reported.
          */
         ignore?: string[];
         level?: Level;
         /**
-         * Production mode: `devDependencies` are not checked and tests do not use anything.
+         * Production mode: `devDependencies` are not checked and tests and dev entries do not use
+         * anything.
          */
         production?: boolean;
         /**
