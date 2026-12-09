@@ -40,6 +40,6 @@ expression: "run(\"module.cts\")"
   "file_suppressions": [],
   "exports": [],
   "imports": [],
-  "has_module_syntax": false,
+  "has_module_syntax": true,
   "parse_error": null
 }
