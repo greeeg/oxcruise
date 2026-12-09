@@ -36,3 +36,5 @@ When two fixes edit the same part of a file, Oxcruise applies one of them. The o
 
 Oxcruise refuses `--fix` together with `--init`, `--migrate`, `--rules`, `--print-config` and `--visualize`.
 Rules other than the two above have no automatic fix.
+In `.mdx` files, `unused-exports` skips local exports, because a declaration without `export` becomes Markdown text.
+It still fixes re-exports in `.mdx` files.

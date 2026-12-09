@@ -98,6 +98,7 @@ declare_rule! {
     /// ### Fix
     ///
     /// This rule is fixable. `oxcruise --fix` removes the `export` keyword, or removes the name from an export list.
+    /// In `.mdx` files, it fixes re-exports and skips local exports.
     UnusedExports, category = suspicious, version = "0.1.0", config = UnusedExportsConfig
 }
 

@@ -12,12 +12,13 @@ use oxc_span::{GetSpan, SourceType};
 use crate::comments;
 use crate::facts::FactsBuilder;
 
-/// Maximum number of blank lines an ESM block may span before giving up on EOF recovery.
-const MAX_BLANK_EXTENSIONS: usize = 32;
+/// Maximum number of fallback blank-line extensions when delimiters are already balanced.
+const MAX_BLANK_EXTENSIONS: usize = 4;
 
 pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBuilder<'_>) {
     let mut pos = skip_frontmatter(source);
     let mut fence: Option<(u8, usize)> = None;
+    let mut may_have_mdx_comment_close = true;
 
     while pos < source.len() {
         let (line, next_pos) = next_line(source, pos);
@@ -38,7 +39,15 @@ pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBu
         }
 
         if trimmed.starts_with("{/*") {
-            pos = scan_mdx_comment(source, pos, line, trimmed, next_pos, builder);
+            pos = scan_mdx_comment(
+                source,
+                pos,
+                line,
+                trimmed,
+                next_pos,
+                &mut may_have_mdx_comment_close,
+                builder,
+            );
             continue;
         }
 
@@ -133,11 +142,16 @@ fn scan_mdx_comment(
     line: &str,
     trimmed: &str,
     next_line_start: usize,
+    may_have_close: &mut bool,
     builder: &mut FactsBuilder<'_>,
 ) -> usize {
+    if !*may_have_close {
+        return next_line_start;
+    }
     let open_pos = line_start + (line.len() - trimmed.len());
     let body_start = open_pos + "{/*".len();
     let Some(rel_close) = source[body_start..].find("*/}") else {
+        *may_have_close = false;
         return next_line_start;
     };
     let body = &source[body_start..body_start + rel_close];
@@ -223,11 +237,21 @@ fn parse_esm_block(
         let is_eof_error = err_span.is_none_or(|(_, err_end)| err_end >= trimmed_len);
 
         if is_eof_error && end < source.len() && extensions < MAX_BLANK_EXTENSIONS {
-            let next = extend_past_blank_lines(source, end);
-            if next > end {
-                end = next;
-                extensions += 1;
-                continue;
+            match scan_balanced_end(source, block_start, end) {
+                BalancedScan::BalancedAt(next) if next > end => {
+                    end = next;
+                    extensions += 1;
+                    continue;
+                }
+                BalancedScan::AlreadyBalanced => {
+                    let next = extend_past_blank_lines(source, end);
+                    if next > end {
+                        end = next;
+                        extensions += 1;
+                        continue;
+                    }
+                }
+                BalancedScan::UnclosedAtEof | BalancedScan::BalancedAt(_) => {}
             }
         }
 
@@ -317,8 +341,9 @@ fn try_shrink_and_collect(
     }
 
     // Candidate (b): end of the line immediately before `err_pos` (handles ASI traps like
-    // `export const x = foo\n(markdown note)`).
-    if let Some(nl) = text[..err_pos.min(text.len())].rfind('\n') {
+    // `export const x = foo\n(markdown note)` and EOF errors on a trailing broken line).
+    let search_end = err_pos.min(text.trim_end().len());
+    if let Some(nl) = text[..search_end].rfind('\n') {
         let cut = nl + 1;
         if cut > 0 && cut < text.len() && !candidates[..count].contains(&Some(cut)) {
             candidates[count] = Some(cut);
@@ -415,6 +440,138 @@ fn first_error_span(ret: &ParserReturn<'_>) -> Option<(usize, usize)> {
     let label = d.labels.first()?;
     let start = label.offset() as usize;
     Some((start, start + label.len() as usize))
+}
+
+enum BalancedScan {
+    /// Delimiters are already balanced at `current_end` (e.g. `export const x =\n\n1`).
+    AlreadyBalanced,
+    /// Found a blank-line boundary past `current_end` where delimiters return to balanced.
+    BalancedAt(usize),
+    /// Reached EOF with unclosed delimiters, block comment, or template literal.
+    UnclosedAtEof,
+}
+
+/// Scans `source[start..]` once to find where unclosed `{}`/`()`/`[]`/template/comment
+/// delimiters return to depth 0 after `current_end`, avoiding quadratic blank-line re-parses.
+fn scan_balanced_end(source: &str, start: usize, current_end: usize) -> BalancedScan {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut depth: usize = 0;
+    let mut in_template = false;
+    let mut template_expr_depths: Vec<usize> = Vec::new();
+    let mut in_block_comment = false;
+    let mut string_quote: u8 = 0;
+    let mut checked_current_end = false;
+
+    while i < len {
+        if !checked_current_end && i >= current_end {
+            checked_current_end = true;
+            if depth == 0 && !in_template && !in_block_comment && string_quote == 0 {
+                return BalancedScan::AlreadyBalanced;
+            }
+        }
+
+        let b = bytes[i];
+
+        if in_block_comment {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                if checked_current_end && depth == 0 && !in_template {
+                    return BalancedScan::BalancedAt(scan_to_blank_line(source, i));
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if string_quote != 0 {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == string_quote || b == b'\n' {
+                string_quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_template {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                in_template = false;
+                i += 1;
+                if checked_current_end && depth == 0 {
+                    return BalancedScan::BalancedAt(scan_to_blank_line(source, i));
+                }
+                continue;
+            }
+            if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                template_expr_depths.push(depth);
+                depth += 1;
+                in_template = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                in_block_comment = true;
+                i += 2;
+            }
+            b'\'' | b'"' => {
+                string_quote = b;
+                i += 1;
+            }
+            b'`' => {
+                in_template = true;
+                i += 1;
+            }
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b')' | b']' => {
+                if b == b'}'
+                    && let Some(&saved) = template_expr_depths.last()
+                    && depth == saved + 1
+                {
+                    template_expr_depths.pop();
+                    depth = saved;
+                    in_template = true;
+                    i += 1;
+                    continue;
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if checked_current_end && depth == 0 && !in_template {
+                    return BalancedScan::BalancedAt(scan_to_blank_line(source, i));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    if !checked_current_end && depth == 0 && !in_template && !in_block_comment && string_quote == 0
+    {
+        return BalancedScan::AlreadyBalanced;
+    }
+    BalancedScan::UnclosedAtEof
 }
 
 #[cfg(test)]
@@ -661,5 +818,39 @@ import c from './c' // oxcruise-ignore-line no-restricted-imports
         assert_eq!(f.deps[1].suppressed, ["no-circular"]);
         assert_eq!(f.deps[2].specifier, "./c");
         assert_eq!(f.deps[2].suppressed, ["no-restricted-imports"]);
+    }
+
+    #[test]
+    fn handles_many_blank_lines_unclosed_blocks_and_unclosed_mdx_comments() {
+        // Export spanning 40 blank lines with trailing `as const` and template literal.
+        let mut long_export = String::from("export const meta = {\n  a: 1,\n");
+        for i in 0..40 {
+            long_export.push_str(&format!("\n  k{i}: {i},\n"));
+        }
+        long_export.push_str("} as const\n\nexport const x =\n\n1\n\nimport ok from './ok'\n");
+        let f = run(&long_export);
+        assert_eq!(f.parse_error, None);
+        assert_eq!(export_names(&f), ["meta", "x"]);
+        assert_eq!(specs(&f), ["./ok"]);
+
+        // Unclosed export followed by many paragraphs and a valid import.
+        let mut unclosed = String::from("import before from './before'\nexport const broken = {\n");
+        for i in 0..50 {
+            unclosed.push_str(&format!("\nParagraph {i}.\n"));
+        }
+        unclosed.push_str("\nimport after from './after'\n");
+        let f = run(&unclosed);
+        assert!(f.parse_error.is_some());
+        assert_eq!(specs(&f), ["./before", "./after"]);
+
+        // Many unclosed `{/*` lines do not degrade or skip following imports.
+        let mut comments = String::new();
+        for i in 0..200 {
+            comments.push_str(&format!("{{/* unclosed {i}\n"));
+        }
+        comments.push_str("import tail from './tail'\n");
+        let f = run(&comments);
+        assert_eq!(f.parse_error, None);
+        assert_eq!(specs(&f), ["./tail"]);
     }
 }
