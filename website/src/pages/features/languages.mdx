@@ -12,9 +12,13 @@ Oxcruise parses files with the oxc parser. You do not install `typescript` or a 
 * JavaScript: `.js`, `.mjs`, `.cjs`, `.jsx`
 * TypeScript: `.ts`, `.mts`, `.cts`, `.tsx`
 * Vue, Svelte and Astro single-file components
+* MDX: `.mdx`
 
 For `.vue`, `.svelte` and `.astro` files, Oxcruise reads each `<script>` block and the Astro frontmatter.
 It parses each block alone and maps the positions back to the file.
+
+For `.mdx` files, Oxcruise reads top-level `import` and `export` statements outside frontmatter and fenced code blocks.
+It parses them as TSX and maps the positions back to the file.
 
 ## Type-only imports
 

@@ -312,3 +312,69 @@ fn the_file_tree_respects_ignore_and_is_the_same_at_any_thread_count() {
         assert_eq!(one, run(n), "{n} threads");
     }
 }
+
+#[test]
+fn discovers_mdx_entries_resolves_extensionless_mdx_and_is_deterministic() {
+    let d = tempfile::tempdir().unwrap();
+    let files = [
+        ("package.json", r#"{"name": "mdx-app"}"#),
+        (
+            "src/components/FeatureTable.tsx",
+            "export function FeatureTable() { return null; }\n",
+        ),
+        (
+            "docs/articles/shared/note.mdx",
+            "export const Note = () => null\n\nA shared note.\n",
+        ),
+        (
+            "docs/articles/intro/article.mdx",
+            "---\ntitle: Intro\n---\n\nimport { FeatureTable } from '../../../src/components/FeatureTable'\nimport { Note } from '../shared/note'\nexport const meta = { title: 'Intro' }\n# Intro\n\n<FeatureTable />\n<Note />\n\n```ts\nimport { fake } from './does-not-exist'\n```\n",
+        ),
+    ];
+    for (p, c) in files {
+        let path = d.path().join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, c).unwrap();
+    }
+    let root = d.path().canonicalize().unwrap();
+    let run = |threads| {
+        let mut o = CruiseOptions::new(root.clone(), vec!["docs/articles/**/article.mdx".into()]);
+        o.threads = Some(threads);
+        o.extract.symbols = true;
+        cruise(&o).unwrap().graph
+    };
+
+    let g = run(1);
+    assert!(g.find("docs/articles/intro/article.mdx").is_some());
+    assert!(g.find("docs/articles/shared/note.mdx").is_some());
+    assert!(g.find("src/components/FeatureTable.tsx").is_some());
+    assert!(g.find("./does-not-exist").is_none());
+
+    for m in g.modules() {
+        assert_eq!(m.parse_error, None, "parse error in {}", m.path);
+    }
+
+    let note_edge = edge_to(&g, "docs/articles/intro/article.mdx", "../shared/note");
+    assert_eq!(g.module(note_edge.to).path, "docs/articles/shared/note.mdx");
+
+    let serialize = |graph: &Graph| -> Vec<(String, Vec<(String, String)>)> {
+        graph
+            .modules()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let id = oxcruise_core::ModuleId(i as u32);
+                let out = graph
+                    .out_edges(id)
+                    .iter()
+                    .map(|e| (e.specifier.clone(), graph.module(e.to).path.clone()))
+                    .collect();
+                (m.path.clone(), out)
+            })
+            .collect()
+    };
+    let expected = serialize(&g);
+    for n in [2, 8] {
+        assert_eq!(expected, serialize(&run(n)), "{n} threads");
+    }
+}

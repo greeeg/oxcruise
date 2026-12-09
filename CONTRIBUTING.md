@@ -91,7 +91,9 @@ Duplicates are merged on `(specifier, module system, type-only)`; their kinds ar
 wins the location. A rule stays suppressed on a merged dependency only if *every* occurrence suppresses it.
 
 `.vue`, `.svelte` and `.astro` files are split into their `<script>` blocks (and Astro frontmatter); every block
-is parsed separately and its offsets are mapped back to the file.
+is parsed separately and its offsets are mapped back to the file. `.mdx` files are scanned for top-level `import` and
+`export` statements (and `{/* oxcruise-ignore-* */}` comments) outside frontmatter and fenced code blocks, parsed as
+TSX with offsets mapped back to the file.
 
 #### Symbols
 
@@ -105,8 +107,9 @@ lists exports and names only then. Without it, nothing changes in speed or outpu
   namespaces, whether the file uses the binding itself, and the byte range to delete for `--fix`.
 * Each import is classified by the existing AST walk, with no scope analysis: a namespace import read only as `ns.a`
   or an enum only as `E.X` records the dotted names, any other use of the binding is opaque (`All`). Shadowing can
-  only make a binding look *more* used, so it never causes a false positive. Single-file components are never narrowed
-  (templates use bindings the script does not mention).
+  only make a binding look *more* used, so it never causes a false positive. Single-file components and `.mdx` files
+  are never narrowed (templates and MDX bodies use bindings the script/ESM blocks do not mention), and `.mdx` local
+  exports do not emit keyword-removal fixes (removing `export ` turns a declaration into Markdown prose).
 * `freeze()` turns that into `Edge.used` (`All`, or a list of names) and `Module.exports`; anything that is not a
   static ES `import`/`export` (`require`, `import()`, JSDoc, AMD, `new URL`) uses `All`. With `manifests` on it also
   reads the nearest `package.json` of every module (`Resolver::nearest_manifest`, the lookup that classifies `npm-*`)

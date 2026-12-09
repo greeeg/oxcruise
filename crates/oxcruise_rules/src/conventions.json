@@ -177,8 +177,26 @@
   {
     "name": "docusaurus",
     "when": ["@docusaurus/core"],
-    "entries": ["docusaurus.config.*", "sidebars.*", "src/pages/**", "src/theme/**"],
+    "entries": ["docusaurus.config.*", "sidebars.*", "docs/**", "blog/**", "src/pages/**", "src/theme/**"],
     "uses": ["@docusaurus/*"]
+  },
+  {
+    "name": "nextra",
+    "when": ["nextra"],
+    "entries": ["pages/**", "src/pages/**", "app/**", "content/**", "theme.config.*"],
+    "uses": ["nextra-*"]
+  },
+  {
+    "name": "fumadocs",
+    "when": ["fumadocs-core", "fumadocs-mdx"],
+    "entries": ["content/**", "source.config.*"],
+    "uses": ["fumadocs-*"]
+  },
+  {
+    "name": "vocs",
+    "when": ["vocs"],
+    "entries": ["docs/pages/**", "src/pages/**", "vocs.config.*"],
+    "uses": []
   },
   {
     "name": "vitepress",

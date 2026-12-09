@@ -48,6 +48,7 @@ snapshot_fixtures! {
     vue => "component.vue",
     svelte => "component.svelte",
     astro => "page.astro",
+    mdx => "doc.mdx",
     mts => "module.mts",
     cts => "module.cts",
     parse_error => "parse-error.ts",

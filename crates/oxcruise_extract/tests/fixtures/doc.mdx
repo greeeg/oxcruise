@@ -1,0 +1,24 @@
+---
+title: Features
+description: Overview of features
+---
+
+import { FeatureTable } from './FeatureTable'
+import type { Feature } from './types'
+{/* oxcruise-ignore-next-line no-restricted-imports */}
+export { formatFeature } from './format'
+# Features
+
+<FeatureTable />
+
+```ts
+import { fake } from './fenced-example'
+export const fakeExport = 1
+```
+
+{/* oxcruise-ignore-next-line unused-exports -- consumed by doc framework */}
+export const meta = {
+  title: 'Features',
+
+  order: 1,
+}

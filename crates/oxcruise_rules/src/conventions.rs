@@ -174,4 +174,50 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn mdx_documentation_conventions_match_mdx_entries() {
+        let filters = [ConventionFilter::default()];
+        let none = Captures::default();
+
+        for (dep, expected_name, matching, non_matching) in [
+            (
+                "@docusaurus/core",
+                "docusaurus",
+                "site/docs/intro.mdx",
+                "site/src/components/Card.tsx",
+            ),
+            (
+                "nextra",
+                "nextra",
+                "site/content/guide.mdx",
+                "site/components/Card.tsx",
+            ),
+            (
+                "fumadocs-mdx",
+                "fumadocs",
+                "site/content/docs/index.mdx",
+                "site/lib/helper.ts",
+            ),
+            (
+                "vocs",
+                "vocs",
+                "site/docs/pages/getting-started.mdx",
+                "site/src/components/Table.tsx",
+            ),
+        ] {
+            let m = manifest("site", &[dep]);
+            let chosen: Vec<_> = active(&m, &filters).collect();
+            assert!(
+                chosen.iter().any(|c| c.name == expected_name),
+                "expected {expected_name} active for {dep}"
+            );
+            let p = entry_patterns(&m, &chosen).unwrap();
+            assert!(p.is_match(matching, &none), "{expected_name}: {matching}");
+            assert!(
+                !p.is_match(non_matching, &none),
+                "{expected_name}: {non_matching}"
+            );
+        }
+    }
 }

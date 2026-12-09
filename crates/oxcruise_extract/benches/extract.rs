@@ -39,7 +39,68 @@ fn bench(c: &mut Criterion) {
             })
         });
     }
+    for (name, mdx_src) in [
+        ("mdx-20-imports", mdx_doc(20)),
+        ("mdx-prose-only", mdx_prose(20)),
+        ("mdx-mixed", mdx_mixed(20)),
+    ] {
+        group.throughput(Throughput::Bytes(mdx_src.len() as u64));
+        let mut alloc = Allocator::default();
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                alloc.reset();
+                black_box(extract(
+                    Path::new("doc.mdx"),
+                    black_box(&mdx_src),
+                    &opts,
+                    &alloc,
+                ))
+            })
+        });
+    }
     group.finish();
+}
+
+/// An MDX document with frontmatter, `n` imports, prose, and fenced code blocks.
+fn mdx_doc(n: usize) -> String {
+    let mut s = String::from("---\ntitle: Benchmark\ndescription: MDX extraction\n---\n\n");
+    for i in 0..n {
+        s.push_str(&format!("import {{ C{i} }} from \"./components/C{i}\"\n"));
+    }
+    s.push_str("\n# Heading\n\n");
+    for i in 0..n {
+        s.push_str(&format!(
+            "Paragraph {i} explaining <C{i} />.\n\n```ts\nimport {{ fake{i} }} from \"./fake{i}\"\nexport const x{i} = {i}\n```\n\n"
+        ));
+    }
+    s
+}
+
+/// A pure-Markdown MDX document with frontmatter, prose, and fenced code blocks (0 parser calls).
+fn mdx_prose(n: usize) -> String {
+    let mut s = String::from("---\ntitle: Guide\ndescription: Prose only\n---\n\n# Guide\n\n");
+    for i in 0..n {
+        s.push_str(&format!(
+            "Paragraph {i} describing a feature in plain Markdown.\n\n```ts\nimport {{ fake{i} }} from \"./fake{i}\"\nexport const x{i} = {i}\n```\n\n"
+        ));
+    }
+    s
+}
+
+/// An MDX document exercising no-blank-line JSX/Markdown boundaries and blank-line-spanning exports.
+fn mdx_mixed(n: usize) -> String {
+    let mut s = String::from("---\ntitle: Mixed\n---\n\n");
+    for i in 0..n {
+        s.push_str(&format!("import {{ C{i} }} from \"./components/C{i}\"\n"));
+    }
+    s.push_str("# Heading without blank line\n\n");
+    s.push_str("export const meta = {\n  title: 'Mixed',\n\n  sections: [\n\n    'a',\n\n    'b',\n  ],\n}\n<C0 />\n\n");
+    for i in 0..n {
+        s.push_str(&format!(
+            "Paragraph {i} explaining <C{i} />.\n\n```ts\nimport {{ fake{i} }} from \"./fake{i}\"\n```\n\n"
+        ));
+    }
+    s
 }
 
 criterion_group!(benches, bench);
