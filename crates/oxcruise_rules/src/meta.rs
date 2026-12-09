@@ -125,6 +125,7 @@ impl AnalysisCache {
                     manifests: entries.manifests,
                     conventions: &default,
                     plugin_entries: entries.plugin_entries,
+                    plugin_dev_entries: entries.plugin_dev_entries,
                 },
             )
         });

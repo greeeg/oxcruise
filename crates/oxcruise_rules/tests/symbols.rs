@@ -462,3 +462,223 @@ fn mdx_entries_keep_imported_modules_alive_and_overrides_silence_mdx_exports() {
     assert!(!report.contains("meta"), "{report}");
     assert!(!report.contains("FeatureTable is exported"), "{report}");
 }
+
+#[test]
+fn unused_modules_dev_entries_and_precedence() {
+    let dev = json!({
+        "devEntries": [
+            "scripts/**",
+            "ui/.storybook/**",
+            "spec/setupTests.ts",
+            "redocly-plugins/**"
+        ]
+    });
+    // Normal run: dev entries and modules they import pass; truly unreached module fails.
+    files(dev.clone()).with_manifest("", &[]).pass(&[
+        "src/index.ts -> src/app.ts",
+        "scripts/gen.ts -> src/legacy.ts",
+        "ui/.storybook/main.ts",
+        "spec/setupTests.ts",
+        "redocly-plugins/custom.mjs",
+    ]);
+    let normal_fail = files(dev).with_manifest("", &[]).fail(&[
+        "src/index.ts -> src/app.ts",
+        "scripts/gen.ts -> src/legacy.ts",
+        "src/dead.ts",
+    ]);
+    assert!(normal_fail.contains("src/dead.ts"), "{normal_fail}");
+    assert!(!normal_fail.contains("src/legacy.ts"), "{normal_fail}");
+    assert!(!normal_fail.contains("scripts/gen.ts"), "{normal_fail}");
+
+    // Production run: dev entries are not reported, while src/legacy.ts imported only by them is.
+    let prod = json!({
+        "production": true,
+        "devEntries": ["scripts/**", "ui/.storybook/**", "spec/setupTests.ts"]
+    });
+    let prod_fail = files(prod).with_manifest("", &[]).fail(&[
+        "src/index.ts -> src/app.ts",
+        "scripts/gen.ts -> src/legacy.ts",
+        "ui/.storybook/main.ts",
+        "spec/setupTests.ts",
+    ]);
+    assert!(prod_fail.contains("src/legacy.ts"), "{prod_fail}");
+    assert!(!prod_fail.contains("scripts/gen.ts"), "{prod_fail}");
+    assert!(!prod_fail.contains("ui/.storybook/main.ts"), "{prod_fail}");
+    assert!(!prod_fail.contains("spec/setupTests.ts"), "{prod_fail}");
+    assert!(!prod_fail.contains("src/app.ts"), "{prod_fail}");
+
+    // Precedence 1: devEntries overrides auto-discovered `index.ts`.
+    let e2e_fail = files(json!({
+        "production": true,
+        "devEntries": ["packages/e2e/**"]
+    }))
+    .with_manifest("", &[])
+    .with_manifest("packages/e2e", &[])
+    .fail(&[
+        "src/index.ts -> src/prod.ts",
+        "packages/e2e/src/index.ts -> src/e2e-helper.ts",
+    ]);
+    assert!(e2e_fail.contains("src/e2e-helper.ts"), "{e2e_fail}");
+    assert!(
+        !e2e_fail.contains("packages/e2e/src/index.ts"),
+        "{e2e_fail}"
+    );
+    assert!(!e2e_fail.contains("src/prod.ts"), "{e2e_fail}");
+
+    // Precedence 2: test / devEntries overrides broad `entries` in production mode.
+    let pages_fail = files(json!({
+        "production": true,
+        "entries": ["src/pages/**"],
+        "devEntries": ["src/pages/**/*.stories.ts"]
+    }))
+    .with_manifest("", &[])
+    .fail(&[
+        "src/pages/home.ts -> src/real.ts",
+        "src/pages/home.test.ts -> src/test-only.ts",
+        "src/pages/home.stories.ts -> src/story-only.ts",
+    ]);
+    assert!(pages_fail.contains("src/test-only.ts"), "{pages_fail}");
+    assert!(pages_fail.contains("src/story-only.ts"), "{pages_fail}");
+    assert!(!pages_fail.contains("src/real.ts"), "{pages_fail}");
+    assert!(!pages_fail.contains("home.test.ts"), "{pages_fail}");
+    assert!(!pages_fail.contains("home.stories.ts"), "{pages_fail}");
+}
+
+#[test]
+fn unused_exports_dev_entries() {
+    let lines = [
+        "src/index.ts -> src/lib.ts [names=prodUsed]",
+        "src/index.ts [exports=main]",
+        "scripts/gen.ts -> src/lib.ts [names=devUsed]",
+        "scripts/gen.ts [exports=runScript]",
+        "src/lib.ts [exports=prodUsed,devUsed]",
+    ];
+    // Normal run: dev entry's exports are public and exports it imports are used.
+    exports(json!({ "devEntries": ["scripts/**"] })).pass(&lines);
+
+    // Production run: dev entry's own exports are skipped, and its imports do not keep src/ exports alive.
+    let prod_fail = exports(json!({
+        "production": true,
+        "devEntries": ["scripts/**"]
+    }))
+    .fail(&lines);
+    assert!(prod_fail.contains("devUsed"), "{prod_fail}");
+    assert!(!prod_fail.contains("prodUsed"), "{prod_fail}");
+    assert!(!prod_fail.contains("runScript"), "{prod_fail}");
+}
+
+#[test]
+fn unused_packages_dev_entries_and_validation() {
+    let manifest = [
+        ("dependencies", "prod-pkg"),
+        ("dependencies", "dev-only-pkg"),
+    ];
+    let lines = [
+        "src/index.ts -> prod-pkg [npm]",
+        "scripts/gen.ts -> dev-only-pkg [npm]",
+    ];
+    // Normal run: package imported by dev entry counts as used.
+    deps(json!({ "devEntries": ["scripts/**"] }))
+        .with_manifest("", &manifest)
+        .pass(&lines);
+
+    // Production run: package imported only by dev entry is reported as unused.
+    let prod_fail = deps(json!({
+        "production": true,
+        "devEntries": ["scripts/**"]
+    }))
+    .with_manifest("", &manifest)
+    .fail(&lines);
+    assert!(prod_fail.contains("dev-only-pkg"), "{prod_fail}");
+    assert!(!prod_fail.contains("prod-pkg"), "{prod_fail}");
+
+    // Invalid `devEntries` option fails config validation even when production is false.
+    let cfg: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "rules": { "unused-packages": { "level": "error", "devEntries": "scripts/**" } }
+    }))
+    .unwrap();
+    assert!(oxcruise_rules::Engine::new(&cfg, None).is_err());
+}
+
+#[test]
+fn conventions_split_production_and_dev_entries() {
+    // Storybook: story keeps Button alive in normal run, but not in production mode.
+    let sb_manifest = [
+        ("devDependencies", "@storybook/react"),
+        ("dependencies", "story-only-dep"),
+        ("dependencies", "prod-dep"),
+    ];
+    let sb_modules = [
+        "src/index.ts -> src/App.tsx",
+        "src/Button.stories.tsx -> src/Button.tsx",
+    ];
+    files(Value::Null)
+        .with_manifest("", &sb_manifest)
+        .pass(&sb_modules);
+    let sb_prod_modules = files(json!({ "production": true }))
+        .with_manifest("", &sb_manifest)
+        .fail(&sb_modules);
+    assert!(
+        sb_prod_modules.contains("src/Button.tsx"),
+        "{sb_prod_modules}"
+    );
+    assert!(
+        !sb_prod_modules.contains("src/Button.stories.tsx"),
+        "{sb_prod_modules}"
+    );
+    assert!(
+        !sb_prod_modules.contains("src/App.tsx"),
+        "{sb_prod_modules}"
+    );
+
+    let sb_exports = [
+        "src/index.ts -> src/Button.tsx [names=Button]",
+        "src/Button.stories.tsx -> src/Button.tsx [names=StoryHelper]",
+        "src/Button.stories.tsx [exports=Default]",
+        "src/Button.tsx [exports=Button,StoryHelper]",
+    ];
+    exports(Value::Null)
+        .with_manifest("", &sb_manifest)
+        .pass(&sb_exports);
+    let sb_prod_exports = exports(json!({ "production": true }))
+        .with_manifest("", &sb_manifest)
+        .fail(&sb_exports);
+    assert!(sb_prod_exports.contains("StoryHelper"), "{sb_prod_exports}");
+    assert!(!sb_prod_exports.contains("Default"), "{sb_prod_exports}");
+
+    let sb_deps = [
+        "src/index.ts -> prod-dep [npm]",
+        ".storybook/main.ts -> story-only-dep [npm]",
+    ];
+    deps(Value::Null)
+        .with_manifest("", &sb_manifest)
+        .pass(&sb_deps);
+    let sb_prod_deps = deps(json!({ "production": true }))
+        .with_manifest("", &sb_manifest)
+        .fail(&sb_deps);
+    assert!(sb_prod_deps.contains("story-only-dep"), "{sb_prod_deps}");
+    assert!(!sb_prod_deps.contains("prod-dep"), "{sb_prod_deps}");
+
+    // Next.js + Storybook: pages/index.tsx stays a production entry; next.config.ts and
+    // pages/index.stories.tsx do not.
+    let next_manifest = [
+        ("dependencies", "next"),
+        ("devDependencies", "@storybook/react"),
+    ];
+    let next_prod = files(json!({ "production": true }))
+        .with_manifest("", &next_manifest)
+        .fail(&[
+            "pages/index.tsx -> src/home.ts",
+            "next.config.ts -> src/config-helper.ts",
+            "pages/index.stories.tsx -> src/story-helper.ts",
+        ]);
+    assert!(next_prod.contains("src/config-helper.ts"), "{next_prod}");
+    assert!(next_prod.contains("src/story-helper.ts"), "{next_prod}");
+    assert!(!next_prod.contains("src/home.ts"), "{next_prod}");
+    assert!(!next_prod.contains("pages/index.tsx"), "{next_prod}");
+    assert!(!next_prod.contains("next.config.ts"), "{next_prod}");
+    assert!(
+        !next_prod.contains("pages/index.stories.tsx"),
+        "{next_prod}"
+    );
+}

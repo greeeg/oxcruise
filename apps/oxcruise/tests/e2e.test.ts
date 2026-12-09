@@ -502,4 +502,56 @@ describe("misc", () => {
     const o = await runCli(pluginProject, ["-f", "text"]);
     expect(o.stdout).not.toContain(dirname(pluginProject));
   });
+
+  test("plugin devEntries keep modules, exports and deps alive in normal runs and skip them in --production", async () => {
+    const dir = project({
+      "package.json": JSON.stringify({
+        name: "dev-entries-e2e",
+        dependencies: { "story-pkg": "1.0.0", "prod-pkg": "1.0.0" },
+      }),
+      "node_modules/story-pkg/package.json": '{"name":"story-pkg","main":"index.js"}',
+      "node_modules/story-pkg/index.js": "export const s = 1;\n",
+      "node_modules/prod-pkg/package.json": '{"name":"prod-pkg","main":"index.js"}',
+      "node_modules/prod-pkg/index.js": "export const p = 1;\n",
+      "plugin.mjs": `export default { meta: { name: "stories" }, devEntries: ["src/stories/**"] };\n`,
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        jsPlugins: ["./plugin.mjs"],
+        categories: { correctness: "off", suspicious: "off" },
+        rules: {
+          "unused-modules": "error",
+          "unused-exports": "error",
+          "unused-packages": "error",
+        },
+      }),
+      "src/index.ts": `import { p } from "prod-pkg";\nexport const main = p;\n`,
+      "src/shared.ts": `export const helper = 1;\n`,
+      "src/stories/demo.ts": `import { helper } from "../shared";\nimport { s } from "story-pkg";\nexport const story = helper + s;\n`,
+    });
+
+    const normal = await runCli(dir, ["-f", "json"]);
+    expect(normal.code).toBe(0);
+    expect(JSON.parse(normal.stdout).violations).toEqual([]);
+
+    const prod = await runCli(dir, ["-f", "json", "--production"]);
+    expect(prod.code).toBe(1);
+    const prodViolations = JSON.parse(prod.stdout).violations as {
+      rule: string;
+      from: string;
+      message: string;
+    }[];
+    expect(
+      prodViolations.some((v) => v.rule === "unused-modules" && v.from === "src/shared.ts"),
+    ).toBe(true);
+    expect(
+      prodViolations.some((v) => v.rule === "unused-exports" && v.from === "src/shared.ts"),
+    ).toBe(true);
+    expect(
+      prodViolations.some((v) => v.rule === "unused-packages" && v.message.includes("story-pkg")),
+    ).toBe(true);
+    expect(prodViolations.some((v) => v.from === "src/stories/demo.ts")).toBe(false);
+
+    const apiProd = await cruise({ cwd: dir, production: true });
+    expect(apiProd.violations).toEqual(prodViolations);
+  });
 });

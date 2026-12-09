@@ -2,7 +2,8 @@
   {
     "name": "vitest",
     "when": ["vitest"],
-    "entries": [
+    "entries": [],
+    "devEntries": [
       "**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
       "**/__tests__/**",
       "vitest.config.*",
@@ -14,7 +15,8 @@
   {
     "name": "jest",
     "when": ["jest"],
-    "entries": [
+    "entries": [],
+    "devEntries": [
       "**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
       "**/__tests__/**",
       "**/__mocks__/**",
@@ -26,25 +28,29 @@
   {
     "name": "mocha",
     "when": ["mocha"],
-    "entries": ["test/**", "tests/**", "**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"],
+    "entries": [],
+    "devEntries": ["test/**", "tests/**", "**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"],
     "uses": ["@types/mocha"]
   },
   {
     "name": "ava",
     "when": ["ava"],
-    "entries": ["test/**", "tests/**", "**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}", "ava.config.*"],
+    "entries": [],
+    "devEntries": ["test/**", "tests/**", "**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}", "ava.config.*"],
     "uses": ["@ava/*"]
   },
   {
     "name": "node-test",
     "when": [],
-    "entries": ["**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"],
+    "entries": [],
+    "devEntries": ["**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"],
     "uses": []
   },
   {
     "name": "playwright",
     "when": ["@playwright/test", "playwright"],
-    "entries": [
+    "entries": [],
+    "devEntries": [
       "playwright.config.*",
       "e2e/**",
       "tests/**",
@@ -55,13 +61,15 @@
   {
     "name": "cypress",
     "when": ["cypress"],
-    "entries": ["cypress.config.*", "cypress/**"],
+    "entries": [],
+    "devEntries": ["cypress.config.*", "cypress/**"],
     "uses": ["@cypress/*"]
   },
   {
     "name": "storybook",
     "when": ["storybook", "@storybook/react", "@storybook/vue3", "@storybook/svelte", "@storybook/angular", "@storybook/nextjs", "@storybook/react-vite", "@storybook/web-components", "@storybook/html"],
-    "entries": ["**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue}", "**/*.mdx", ".storybook/**"],
+    "entries": [],
+    "devEntries": ["**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue}", "**/*.mdx", ".storybook/**"],
     "uses": ["@storybook/*", "storybook"]
   },
   {
@@ -73,141 +81,163 @@
       "pages/**",
       "src/pages/**",
       "{src/,}middleware.*",
-      "{src/,}instrumentation.*",
-      "next.config.*"
+      "{src/,}instrumentation.*"
     ],
+    "devEntries": ["next.config.*"],
     "uses": ["@next/*", "eslint-config-next"]
   },
   {
     "name": "remix",
     "when": ["@remix-run/dev", "@remix-run/react"],
-    "entries": ["app/routes/**", "app/root.*", "app/entry.client.*", "app/entry.server.*", "remix.config.*"],
+    "entries": ["app/routes/**", "app/root.*", "app/entry.client.*", "app/entry.server.*"],
+    "devEntries": ["remix.config.*"],
     "uses": ["@remix-run/*"]
   },
   {
     "name": "react-router",
     "when": ["@react-router/dev"],
-    "entries": ["app/routes/**", "app/routes.*", "app/root.*", "app/entry.client.*", "app/entry.server.*", "react-router.config.*"],
+    "entries": ["app/routes/**", "app/routes.*", "app/root.*", "app/entry.client.*", "app/entry.server.*"],
+    "devEntries": ["react-router.config.*"],
     "uses": ["@react-router/*"]
   },
   {
     "name": "astro",
     "when": ["astro"],
-    "entries": ["src/pages/**", "src/content/**", "src/content.config.*", "src/middleware.*", "src/actions/**", "astro.config.*"],
+    "entries": ["src/pages/**", "src/content/**", "src/content.config.*", "src/middleware.*", "src/actions/**"],
+    "devEntries": ["astro.config.*"],
     "uses": ["@astrojs/*"]
   },
   {
     "name": "sveltekit",
     "when": ["@sveltejs/kit"],
-    "entries": ["src/routes/**", "src/hooks.*", "src/hooks.*.*", "src/params/**", "svelte.config.*", "vite.config.*"],
+    "entries": ["src/routes/**", "src/hooks.*", "src/hooks.*.*", "src/params/**"],
+    "devEntries": ["svelte.config.*", "vite.config.*"],
     "uses": ["@sveltejs/*"]
   },
   {
     "name": "nuxt",
     "when": ["nuxt"],
-    "entries": ["pages/**", "layouts/**", "middleware/**", "plugins/**", "server/**", "components/**", "composables/**", "utils/**", "stores/**", "app.vue", "error.vue", "nuxt.config.*"],
+    "entries": ["pages/**", "layouts/**", "middleware/**", "plugins/**", "server/**", "components/**", "composables/**", "utils/**", "stores/**", "app.vue", "error.vue"],
+    "devEntries": ["nuxt.config.*"],
     "uses": ["@nuxt/*"]
   },
   {
     "name": "vite",
     "when": ["vite"],
-    "entries": ["vite.config.*"],
+    "entries": [],
+    "devEntries": ["vite.config.*"],
     "uses": ["@vitejs/*"]
   },
   {
     "name": "webpack",
     "when": ["webpack"],
-    "entries": ["webpack.config.*", "webpack.*.config.*"],
+    "entries": [],
+    "devEntries": ["webpack.config.*", "webpack.*.config.*"],
     "uses": ["*-loader", "webpack-cli", "webpack-dev-server"]
   },
   {
     "name": "rollup",
     "when": ["rollup"],
-    "entries": ["rollup.config.*"],
+    "entries": [],
+    "devEntries": ["rollup.config.*"],
     "uses": ["@rollup/*"]
   },
   {
     "name": "rolldown",
     "when": ["rolldown"],
-    "entries": ["rolldown.config.*"],
+    "entries": [],
+    "devEntries": ["rolldown.config.*"],
     "uses": []
   },
   {
     "name": "tsup",
     "when": ["tsup"],
-    "entries": ["tsup.config.*"],
+    "entries": [],
+    "devEntries": ["tsup.config.*"],
     "uses": []
   },
   {
     "name": "tsdown",
     "when": ["tsdown"],
-    "entries": ["tsdown.config.*"],
+    "entries": [],
+    "devEntries": ["tsdown.config.*"],
     "uses": []
   },
   {
     "name": "eslint",
     "when": ["eslint"],
-    "entries": ["eslint.config.*"],
+    "entries": [],
+    "devEntries": ["eslint.config.*"],
     "uses": ["@eslint/*", "@typescript-eslint/*", "typescript-eslint", "eslint-*"]
   },
   {
     "name": "prettier",
     "when": ["prettier"],
-    "entries": ["prettier.config.*"],
+    "entries": [],
+    "devEntries": ["prettier.config.*"],
     "uses": ["@prettier/*", "prettier-plugin-*"]
   },
   {
     "name": "oxlint",
     "when": ["oxlint"],
-    "entries": ["oxlint.config.*"],
+    "entries": [],
+    "devEntries": ["oxlint.config.*"],
     "uses": []
   },
   {
     "name": "postcss",
     "when": ["postcss", "tailwindcss"],
-    "entries": ["postcss.config.*", "tailwind.config.*"],
+    "entries": [],
+    "devEntries": ["postcss.config.*", "tailwind.config.*"],
     "uses": ["autoprefixer", "cssnano", "postcss-*", "@tailwindcss/*"]
   },
   {
     "name": "babel",
     "when": ["@babel/core"],
-    "entries": ["babel.config.*"],
+    "entries": [],
+    "devEntries": ["babel.config.*"],
     "uses": ["@babel/*", "babel-*"]
   },
   {
     "name": "docusaurus",
     "when": ["@docusaurus/core"],
-    "entries": ["docusaurus.config.*", "sidebars.*", "docs/**", "blog/**", "src/pages/**", "src/theme/**"],
+    "entries": ["sidebars.*", "docs/**", "blog/**", "src/pages/**", "src/theme/**"],
+    "devEntries": ["docusaurus.config.*"],
     "uses": ["@docusaurus/*"]
   },
   {
     "name": "nextra",
     "when": ["nextra"],
     "entries": ["pages/**", "src/pages/**", "app/**", "content/**", "theme.config.*"],
+    "devEntries": [],
     "uses": ["nextra-*"]
   },
   {
     "name": "fumadocs",
     "when": ["fumadocs-core", "fumadocs-mdx"],
     "entries": ["content/**", "source.config.*"],
+    "devEntries": [],
     "uses": ["fumadocs-*"]
   },
   {
     "name": "vocs",
     "when": ["vocs"],
     "entries": ["docs/pages/**", "src/pages/**", "vocs.config.*"],
+    "devEntries": [],
     "uses": []
   },
   {
     "name": "vitepress",
     "when": ["vitepress"],
-    "entries": [".vitepress/config.*", ".vitepress/theme/**", "docs/.vitepress/config.*", "docs/.vitepress/theme/**"],
+    "entries": [".vitepress/theme/**", "docs/.vitepress/theme/**"],
+    "devEntries": [".vitepress/config.*", "docs/.vitepress/config.*"],
     "uses": []
   },
   {
     "name": "expo",
     "when": ["expo"],
-    "entries": ["app/**", "app.config.*", "metro.config.*"],
+    "entries": ["app/**"],
+    "devEntries": ["app.config.*", "metro.config.*"],
     "uses": ["expo-*", "@expo/*"]
   }
 ]

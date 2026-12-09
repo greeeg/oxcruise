@@ -53,9 +53,10 @@ export interface Export {
   /**
    * Some module imports it, or it is part of an entry point's interface. Entry points are the
    * modules nothing imports, the files `package.json` publishes, the files the tools in
-   * `package.json` load by convention, and plugin `entries`. It is computed with the default
-   * options of `unused-exports` (it does not look at enum members, duplicate exports or a rule's
-   * `entries`, `production` and `conventions`), so the rule is the authoritative report.
+   * `package.json` load by convention, and plugin `entries` / `devEntries`. It is computed with
+   * the default options of `unused-exports` (it does not look at enum members, duplicate exports
+   * or a rule's `entries`, `devEntries`, `production` and `conventions`), so the rule is the
+   * authoritative report.
    */
   readonly used: boolean;
   /**
@@ -258,10 +259,16 @@ export interface PluginDefinition {
   reporters?: Record<string, ReporterFunction>;
   /**
    * Globs (relative to the cruise root) of modules the tools you use load without anyone importing
-   * them, e.g. `["**\/*.stories.tsx", "app/routes/**"]`. They are entry points for `unused-exports`,
-   * `unused-modules` and `Export.used`.
+   * them, e.g. `["app/routes/**"]`. They are entry points for `unused-exports`, `unused-modules`
+   * and `Export.used`.
    */
   entries?: string[];
+  /**
+   * Globs (relative to the cruise root) of dev entry points that tools load during development or
+   * CI, e.g. `["**\/*.stories.tsx", ".storybook/**"]`. They count as entry points in a normal run,
+   * and `--production` mode skips them.
+   */
+  devEntries?: string[];
   /**
    * What the plugin reads beyond the module graph. `"symbols"` extracts the exports of every module
    * and the names each import uses (`Module.exports`, `Dependency.names`, `Graph.importersOf`),

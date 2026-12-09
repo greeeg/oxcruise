@@ -32,6 +32,9 @@ fn unused_packages_needs_manifests_only() {
     let e = engine(json!({ "unused-packages": "error" }));
     assert!(!e.wants_symbols());
     assert!(e.wants_manifests());
+    let prod = engine(json!({ "unused-packages": { "level": "error", "production": true } }));
+    assert!(!prod.wants_symbols());
+    assert!(prod.wants_manifests());
 }
 
 #[test]

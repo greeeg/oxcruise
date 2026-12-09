@@ -103,13 +103,14 @@ A convention tells the \`unused-*\` rules what a tool loads by itself.
 A convention is active in a \`package.json\` that declares one of its packages.
 When a convention lists no packages, it is always active.
 
-* The entry points are globs relative to that \`package.json\`. They are files that the tool loads.
+* The entry points are globs relative to that \`package.json\`. They are production files that the tool loads.
+* The dev entry points are globs for tests, stories and tool configuration files. They are entry points in a normal run, and \`--production\` skips them.
 * The \`unused-packages\` rule counts the packages of a convention as used.
 * Use the \`conventions\` option of the rules to switch conventions off or to select some of them.
 
-| Convention | Active when it declares | Entry points | Packages used |
-|---|---|---|---|
-${conventions.map((c) => `| ${c.name} | ${cell(code(c.when))} | ${cell(code(c.entries))} | ${cell(code(c.uses))} |`).join("\n")}
+| Convention | Active when it declares | Entry points | Dev entry points | Packages used |
+|---|---|---|---|---|
+${conventions.map((c) => `| ${c.name} | ${cell(code(c.when))} | ${cell(code(c.entries ?? []))} | ${cell(code(c.devEntries ?? []))} | ${cell(code(c.uses))} |`).join("\n")}
 `;
 write(join(rulesDir, "index.mdx"), index);
 

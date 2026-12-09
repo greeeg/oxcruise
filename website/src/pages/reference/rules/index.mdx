@@ -73,40 +73,41 @@ A convention tells the `unused-*` rules what a tool loads by itself.
 A convention is active in a `package.json` that declares one of its packages.
 When a convention lists no packages, it is always active.
 
-* The entry points are globs relative to that `package.json`. They are files that the tool loads.
+* The entry points are globs relative to that `package.json`. They are production files that the tool loads.
+* The dev entry points are globs for tests, stories and tool configuration files. They are entry points in a normal run, and `--production` skips them.
 * The `unused-packages` rule counts the packages of a convention as used.
 * Use the `conventions` option of the rules to switch conventions off or to select some of them.
 
-| Convention | Active when it declares | Entry points | Packages used |
-|---|---|---|---|
-| vitest | `vitest` | `**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}`<br />`**/__tests__/**`<br />`vitest.config.*`<br />`vitest.workspace.*`<br />`vitest.setup.*` | `@vitest/*`<br />`jsdom`<br />`happy-dom` |
-| jest | `jest` | `**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}`<br />`**/__tests__/**`<br />`**/__mocks__/**`<br />`jest.config.*`<br />`jest.setup.*` | `@jest/*`<br />`@types/jest`<br />`babel-jest`<br />`ts-jest`<br />`jest-*` |
-| mocha | `mocha` | `test/**`<br />`tests/**`<br />`**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | `@types/mocha` |
-| ava | `ava` | `test/**`<br />`tests/**`<br />`**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}`<br />`ava.config.*` | `@ava/*` |
-| node-test | – | `**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | – |
-| playwright | `@playwright/test`<br />`playwright` | `playwright.config.*`<br />`e2e/**`<br />`tests/**`<br />`**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | `@playwright/*` |
-| cypress | `cypress` | `cypress.config.*`<br />`cypress/**` | `@cypress/*` |
-| storybook | `storybook`<br />`@storybook/react`<br />`@storybook/vue3`<br />`@storybook/svelte`<br />`@storybook/angular`<br />`@storybook/nextjs`<br />`@storybook/react-vite`<br />`@storybook/web-components`<br />`@storybook/html` | `**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue}`<br />`**/*.mdx`<br />`.storybook/**` | `@storybook/*`<br />`storybook` |
-| next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}instrumentation.*`<br />`next.config.*` | `@next/*`<br />`eslint-config-next` |
-| remix | `@remix-run/dev`<br />`@remix-run/react` | `app/routes/**`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*`<br />`remix.config.*` | `@remix-run/*` |
-| react-router | `@react-router/dev` | `app/routes/**`<br />`app/routes.*`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*`<br />`react-router.config.*` | `@react-router/*` |
-| astro | `astro` | `src/pages/**`<br />`src/content/**`<br />`src/content.config.*`<br />`src/middleware.*`<br />`src/actions/**`<br />`astro.config.*` | `@astrojs/*` |
-| sveltekit | `@sveltejs/kit` | `src/routes/**`<br />`src/hooks.*`<br />`src/hooks.*.*`<br />`src/params/**`<br />`svelte.config.*`<br />`vite.config.*` | `@sveltejs/*` |
-| nuxt | `nuxt` | `pages/**`<br />`layouts/**`<br />`middleware/**`<br />`plugins/**`<br />`server/**`<br />`components/**`<br />`composables/**`<br />`utils/**`<br />`stores/**`<br />`app.vue`<br />`error.vue`<br />`nuxt.config.*` | `@nuxt/*` |
-| vite | `vite` | `vite.config.*` | `@vitejs/*` |
-| webpack | `webpack` | `webpack.config.*`<br />`webpack.*.config.*` | `*-loader`<br />`webpack-cli`<br />`webpack-dev-server` |
-| rollup | `rollup` | `rollup.config.*` | `@rollup/*` |
-| rolldown | `rolldown` | `rolldown.config.*` | – |
-| tsup | `tsup` | `tsup.config.*` | – |
-| tsdown | `tsdown` | `tsdown.config.*` | – |
-| eslint | `eslint` | `eslint.config.*` | `@eslint/*`<br />`@typescript-eslint/*`<br />`typescript-eslint`<br />`eslint-*` |
-| prettier | `prettier` | `prettier.config.*` | `@prettier/*`<br />`prettier-plugin-*` |
-| oxlint | `oxlint` | `oxlint.config.*` | – |
-| postcss | `postcss`<br />`tailwindcss` | `postcss.config.*`<br />`tailwind.config.*` | `autoprefixer`<br />`cssnano`<br />`postcss-*`<br />`@tailwindcss/*` |
-| babel | `@babel/core` | `babel.config.*` | `@babel/*`<br />`babel-*` |
-| docusaurus | `@docusaurus/core` | `docusaurus.config.*`<br />`sidebars.*`<br />`docs/**`<br />`blog/**`<br />`src/pages/**`<br />`src/theme/**` | `@docusaurus/*` |
-| nextra | `nextra` | `pages/**`<br />`src/pages/**`<br />`app/**`<br />`content/**`<br />`theme.config.*` | `nextra-*` |
-| fumadocs | `fumadocs-core`<br />`fumadocs-mdx` | `content/**`<br />`source.config.*` | `fumadocs-*` |
-| vocs | `vocs` | `docs/pages/**`<br />`src/pages/**`<br />`vocs.config.*` | – |
-| vitepress | `vitepress` | `.vitepress/config.*`<br />`.vitepress/theme/**`<br />`docs/.vitepress/config.*`<br />`docs/.vitepress/theme/**` | – |
-| expo | `expo` | `app/**`<br />`app.config.*`<br />`metro.config.*` | `expo-*`<br />`@expo/*` |
+| Convention | Active when it declares | Entry points | Dev entry points | Packages used |
+|---|---|---|---|---|
+| vitest | `vitest` | – | `**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}`<br />`**/__tests__/**`<br />`vitest.config.*`<br />`vitest.workspace.*`<br />`vitest.setup.*` | `@vitest/*`<br />`jsdom`<br />`happy-dom` |
+| jest | `jest` | – | `**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}`<br />`**/__tests__/**`<br />`**/__mocks__/**`<br />`jest.config.*`<br />`jest.setup.*` | `@jest/*`<br />`@types/jest`<br />`babel-jest`<br />`ts-jest`<br />`jest-*` |
+| mocha | `mocha` | – | `test/**`<br />`tests/**`<br />`**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | `@types/mocha` |
+| ava | `ava` | – | `test/**`<br />`tests/**`<br />`**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}`<br />`ava.config.*` | `@ava/*` |
+| node-test | – | – | `**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | – |
+| playwright | `@playwright/test`<br />`playwright` | – | `playwright.config.*`<br />`e2e/**`<br />`tests/**`<br />`**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | `@playwright/*` |
+| cypress | `cypress` | – | `cypress.config.*`<br />`cypress/**` | `@cypress/*` |
+| storybook | `storybook`<br />`@storybook/react`<br />`@storybook/vue3`<br />`@storybook/svelte`<br />`@storybook/angular`<br />`@storybook/nextjs`<br />`@storybook/react-vite`<br />`@storybook/web-components`<br />`@storybook/html` | – | `**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue}`<br />`**/*.mdx`<br />`.storybook/**` | `@storybook/*`<br />`storybook` |
+| next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}instrumentation.*` | `next.config.*` | `@next/*`<br />`eslint-config-next` |
+| remix | `@remix-run/dev`<br />`@remix-run/react` | `app/routes/**`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `remix.config.*` | `@remix-run/*` |
+| react-router | `@react-router/dev` | `app/routes/**`<br />`app/routes.*`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `react-router.config.*` | `@react-router/*` |
+| astro | `astro` | `src/pages/**`<br />`src/content/**`<br />`src/content.config.*`<br />`src/middleware.*`<br />`src/actions/**` | `astro.config.*` | `@astrojs/*` |
+| sveltekit | `@sveltejs/kit` | `src/routes/**`<br />`src/hooks.*`<br />`src/hooks.*.*`<br />`src/params/**` | `svelte.config.*`<br />`vite.config.*` | `@sveltejs/*` |
+| nuxt | `nuxt` | `pages/**`<br />`layouts/**`<br />`middleware/**`<br />`plugins/**`<br />`server/**`<br />`components/**`<br />`composables/**`<br />`utils/**`<br />`stores/**`<br />`app.vue`<br />`error.vue` | `nuxt.config.*` | `@nuxt/*` |
+| vite | `vite` | – | `vite.config.*` | `@vitejs/*` |
+| webpack | `webpack` | – | `webpack.config.*`<br />`webpack.*.config.*` | `*-loader`<br />`webpack-cli`<br />`webpack-dev-server` |
+| rollup | `rollup` | – | `rollup.config.*` | `@rollup/*` |
+| rolldown | `rolldown` | – | `rolldown.config.*` | – |
+| tsup | `tsup` | – | `tsup.config.*` | – |
+| tsdown | `tsdown` | – | `tsdown.config.*` | – |
+| eslint | `eslint` | – | `eslint.config.*` | `@eslint/*`<br />`@typescript-eslint/*`<br />`typescript-eslint`<br />`eslint-*` |
+| prettier | `prettier` | – | `prettier.config.*` | `@prettier/*`<br />`prettier-plugin-*` |
+| oxlint | `oxlint` | – | `oxlint.config.*` | – |
+| postcss | `postcss`<br />`tailwindcss` | – | `postcss.config.*`<br />`tailwind.config.*` | `autoprefixer`<br />`cssnano`<br />`postcss-*`<br />`@tailwindcss/*` |
+| babel | `@babel/core` | – | `babel.config.*` | `@babel/*`<br />`babel-*` |
+| docusaurus | `@docusaurus/core` | `sidebars.*`<br />`docs/**`<br />`blog/**`<br />`src/pages/**`<br />`src/theme/**` | `docusaurus.config.*` | `@docusaurus/*` |
+| nextra | `nextra` | `pages/**`<br />`src/pages/**`<br />`app/**`<br />`content/**`<br />`theme.config.*` | – | `nextra-*` |
+| fumadocs | `fumadocs-core`<br />`fumadocs-mdx` | `content/**`<br />`source.config.*` | – | `fumadocs-*` |
+| vocs | `vocs` | `docs/pages/**`<br />`src/pages/**`<br />`vocs.config.*` | – | – |
+| vitepress | `vitepress` | `.vitepress/theme/**`<br />`docs/.vitepress/theme/**` | `.vitepress/config.*`<br />`docs/.vitepress/config.*` | – |
+| expo | `expo` | `app/**` | `app.config.*`<br />`metro.config.*` | `expo-*`<br />`@expo/*` |

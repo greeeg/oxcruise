@@ -123,8 +123,8 @@ lists exports and names only then. Without it, nothing changes in speed or outpu
   source with the tsconfig `outDir`/`rootDir`, following relative `extends`; an `extends` that names a package is not
   followed), `index`/`main`/`cli` files, the **conventions** of the tools the
   package declares (`conventions.json`: tests, routes, configs, and the packages those tools load by name; the table is
-  in the [rules reference](website/src/pages/reference/rules/index.mdx#conventions)), plugin `entries`, and modules marked `oxcruise-ignore-file`.
-* Production mode (`--production`, or `production: true`) leaves tests out as entries and as importers, and skips
+  in the [rules reference](website/src/pages/reference/rules/index.mdx#conventions)), plugin `entries` and `devEntries`, and modules marked `oxcruise-ignore-file`.
+* Production mode (`--production`, or `production: true`) leaves tests and dev entries out as entries and as importers, and skips
   `devDependencies`. `--fix` applies the repairs the rules attach (drop `export`, drop a list entry, drop a
   `package.json` member); edits that overlap wait for the next run.
 

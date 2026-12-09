@@ -55,6 +55,12 @@ pub trait ExternalRules: Send + Sync {
         vec![]
     }
 
+    /// Globs of modules the loaded plugins declare as dev entry points
+    /// (`definePlugin({ devEntries })`), relative to the cruise root.
+    fn dev_entries(&self) -> Vec<String> {
+        vec![]
+    }
+
     /// Whether a loaded plugin reads exports and used names (`definePlugin({ needs: ["symbols"] })`).
     fn needs_symbols(&self) -> bool {
         false

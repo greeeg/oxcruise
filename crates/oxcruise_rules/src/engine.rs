@@ -424,6 +424,7 @@ impl Engine {
             .map(|r| r.rule.conventions())
             .collect();
         let plugin_entries = self.external.as_ref().map_or(vec![], |x| x.entries());
+        let plugin_dev_entries = self.external.as_ref().map_or(vec![], |x| x.dev_entries());
         let mut analyses = AnalysisCache::compute(
             graph,
             wanted,
@@ -431,6 +432,7 @@ impl Engine {
                 manifests,
                 conventions: &conventions,
                 plugin_entries: &plugin_entries,
+                plugin_dev_entries: &plugin_dev_entries,
             },
             symbols,
         );

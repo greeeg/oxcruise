@@ -704,6 +704,7 @@ mod fixtures {
                 manifests: &out.manifests,
                 conventions: &[oxcruise_rules::ConventionFilter::default()],
                 plugin_entries: &[],
+                plugin_dev_entries: &[],
             },
         );
         let usage = oxcruise_graph::analyses::export_usage(&out.graph, &entries.all(), &|_| false);

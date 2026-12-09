@@ -34,9 +34,11 @@ The rule skips a `package.json` that governs no module of the graph.
 
 ## Options
 
-* `production`: do not check `devDependencies`, and ignore the imports of tests.
+* `production`: do not check `devDependencies`, and ignore the dependencies of tests and dev entries.
   `oxcruise --production` enables it.
 * `test`: globs of test modules. These globs add to `*.test.*`, `*.spec.*` and test directories.
+* `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
+  In `production` mode, the rule ignores their dependencies.
 * `sections`: the `package.json` sections to check.
   The default is `dependencies`, `peerDependencies` and `optionalDependencies`.
   Most `devDependencies` are tools that no module imports.
