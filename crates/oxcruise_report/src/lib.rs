@@ -1,5 +1,5 @@
-//! Output formats. Every reporter renders one owned [`CruiseResult`], which is also
-//! what the native `json` format serialises.
+//! Output formats. Every reporter renders one owned [`CruiseResult`] or streams directly
+//! from a [`Graph`](oxcruise_core::Graph) via [`render_graph`].
 
 mod format;
 mod model;
@@ -7,7 +7,7 @@ mod reporters;
 
 pub use format::{OutputFormat, ParseFormatError};
 pub use model::{
-    CruiseResult, CycleHop, DepOut, ExportOut, ExportUsed, ModuleOut, NamesOut, RESULT_VERSION,
-    RuleRef, Summary, Totals, ViolationKind, ViolationOut, violation_outs,
+    CruiseResult, CycleHop, DepOut, ExportOut, ExportUsed, GraphReport, ModuleOut, NamesOut,
+    RESULT_VERSION, RuleRef, Summary, Totals, ViolationKind, ViolationOut, violation_outs,
 };
-pub use reporters::{ExternalReporters, ReporterOptions, render};
+pub use reporters::{ExternalReporters, ReporterOptions, render, render_graph};

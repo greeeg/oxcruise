@@ -1,5 +1,9 @@
 //! The oxcruise command line, as a library so the napi build can reuse the same runner.
 
+#[cfg(feature = "allocator")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod args;
 mod config_io;
 mod fix;

@@ -1,9 +1,10 @@
 use std::io::{self, Write};
+use std::path::Path;
 
-use oxcruise_core::ViolationLevel;
+use oxcruise_core::{Graph, ModuleKind, ViolationLevel};
 
 use super::ReporterOptions;
-use crate::{CruiseResult, ViolationKind, ViolationOut};
+use crate::{CruiseResult, Summary, ViolationKind, ViolationOut};
 
 struct Paint(bool);
 
@@ -35,22 +36,76 @@ pub fn render(
     long: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    let parse_errors = result
+        .modules
+        .iter()
+        .filter_map(|m| m.parse_error.as_deref().map(|err| (m.path.as_str(), err)));
+    render_parts(
+        &result.root,
+        parse_errors,
+        &result.warnings,
+        &result.violations,
+        &result.summary,
+        opts,
+        long,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_from_graph(
+    root: &Path,
+    graph: &Graph,
+    warnings: &[String],
+    violations: &[ViolationOut],
+    summary: &Summary,
+    opts: &ReporterOptions,
+    long: bool,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let parse_errors = graph
+        .modules()
+        .iter()
+        .filter(|m| m.kind != ModuleKind::Unresolved)
+        .filter_map(|m| m.parse_error.as_deref().map(|err| (m.path.as_str(), err)));
+    render_parts(
+        root,
+        parse_errors,
+        warnings,
+        violations,
+        summary,
+        opts,
+        long,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_parts<'a>(
+    root: &Path,
+    parse_errors: impl Iterator<Item = (&'a str, &'a str)>,
+    warnings: &[String],
+    violations: &[ViolationOut],
+    summary: &Summary,
+    opts: &ReporterOptions,
+    long: bool,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let p = Paint(opts.color);
 
-    for m in result.modules.iter().filter(|m| m.parse_error.is_some()) {
+    for (path, err) in parse_errors {
         writeln!(
             out,
-            "{} could not parse {}: {}",
+            "{} could not parse {path}: {err}",
             p.level(ViolationLevel::Warn, "warning:"),
-            m.path,
-            m.parse_error.as_deref().unwrap_or("")
         )?;
     }
-    for w in &result.warnings {
+    for w in warnings {
         writeln!(out, "{} {w}", p.level(ViolationLevel::Warn, "warning:"))?;
     }
 
-    for v in &result.violations {
+    let mut file_cache: Option<(String, Option<String>)> = None;
+    for v in violations {
         writeln!(
             out,
             "{}{}: {}",
@@ -62,7 +117,7 @@ pub fn render(
             (Some(l), Some(c)) => writeln!(out, "  {} {}:{l}:{c}", p.dim("-->"), v.from)?,
             _ => writeln!(out, "  {} {}", p.dim("-->"), v.from)?,
         }
-        snippet(result, v, &p, out)?;
+        snippet(root, v, &p, &mut file_cache, out)?;
         if let Some(to) = &v.to
             && v.kind == ViolationKind::Dependency
         {
@@ -74,7 +129,7 @@ pub fn render(
 
     if long {
         let mut seen: Vec<&str> = vec![];
-        for v in &result.violations {
+        for v in violations {
             if seen.contains(&v.rule.as_str()) {
                 continue;
             }
@@ -89,7 +144,7 @@ pub fn render(
         }
     }
 
-    let s = &result.summary;
+    let s = summary;
     let total = s.error + s.warn;
     if total == 0 {
         writeln!(
@@ -120,15 +175,24 @@ pub fn render(
 }
 
 fn snippet(
-    result: &CruiseResult,
+    root: &Path,
     v: &ViolationOut,
     p: &Paint,
+    file_cache: &mut Option<(String, Option<String>)>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let (Some(line), Some(col)) = (v.line, v.col) else {
         return Ok(());
     };
-    let Ok(text) = std::fs::read_to_string(result.root.join(&v.from)) else {
+    let text = match file_cache {
+        Some((cached_path, contents)) if cached_path == &v.from => contents.as_deref(),
+        _ => {
+            let contents = std::fs::read_to_string(root.join(&v.from)).ok();
+            *file_cache = Some((v.from.clone(), contents));
+            file_cache.as_ref().and_then(|(_, c)| c.as_deref())
+        }
+    };
+    let Some(text) = text else {
         return Ok(());
     };
     let Some(src) = text.lines().nth(line as usize - 1) else {

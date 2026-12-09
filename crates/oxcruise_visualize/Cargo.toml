@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 oxcruise_core = { workspace = true }
 oxcruise_report = { workspace = true }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

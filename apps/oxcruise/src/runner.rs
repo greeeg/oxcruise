@@ -6,10 +6,11 @@ use std::time::Instant;
 use clap::Parser;
 use oxcruise_config::{Category, JsConfigLoader, NodeSubprocessLoader};
 use oxcruise_core::ViolationLevel;
-use oxcruise_graph::analyses::ExportUsage;
+use oxcruise_graph::analyses::{ExportUsage, Scc};
 use oxcruise_graph::cruise;
 use oxcruise_report::{
-    CruiseResult, ExternalReporters, OutputFormat, ReporterOptions, Totals, render,
+    CruiseResult, ExternalReporters, GraphReport, OutputFormat, ReporterOptions, Totals,
+    render_graph,
 };
 use oxcruise_rules::{Engine, ExternalRules, PluginRef, builtin_rules};
 
@@ -27,6 +28,8 @@ pub struct Analysis {
     pub suppressed: usize,
     /// Which exports are used, when symbols were extracted.
     pub usage: Option<ExportUsage>,
+    /// All-edges strongly connected components, when already computed during the run.
+    pub scc_all: Option<Scc>,
     pub errors: usize,
     pub warnings: usize,
 }
@@ -80,7 +83,7 @@ impl CliRunner {
     pub fn run_stdio(mut self) -> CliRunResult {
         self.stdout_is_tty = std::io::stdout().is_terminal();
         let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
-        let mut out = std::io::BufWriter::new(stdout.lock());
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
         let result = self.run(&mut out, &mut stderr.lock());
         let _ = out.flush();
         result
@@ -224,6 +227,7 @@ impl CliRunner {
             violations,
             suppressed,
             usage,
+            scc_all,
             errors,
             warnings,
         } = analysis;
@@ -260,28 +264,43 @@ impl CliRunner {
         } else {
             violations
         };
-        let result = result_of(
-            &cwd,
-            &graph,
-            &workspace,
-            &violations,
+        let used = usage
+            .as_ref()
+            .map(|u| move |m, name: &str| u.is_used(m, name));
+        let report = GraphReport {
+            graph: &graph,
+            workspace: &workspace,
+            root: &cwd,
+            violations: &violations,
             // `--quiet` hides warnings, it does not make them go away
-            Totals {
+            totals: Totals {
                 error: errors,
                 warn: warnings,
                 suppressed,
             },
-            usage.as_ref(),
-        );
+            warnings: &[],
+            scc_all: scc_all.as_ref(),
+            symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
+        };
 
         let reporter_opts = ReporterOptions {
             color: self.color(),
-            rule_docs: builtin_rules()
-                .into_iter()
-                .map(|r| (r.name.to_string(), r.docs.to_string()))
-                .collect(),
+            rule_docs: if format == OutputFormat::Long {
+                builtin_rules()
+                    .into_iter()
+                    .map(|r| (r.name.to_string(), r.docs.to_string()))
+                    .collect()
+            } else {
+                vec![]
+            },
         };
-        if let Err(e) = self.write_report(&format, &result, &reporter_opts, out) {
+        if let Err(e) = render_graph(
+            &format,
+            &report,
+            &reporter_opts,
+            self.external_reporters.as_deref(),
+            out,
+        ) {
             return fail(err, e);
         }
         if format == OutputFormat::Human || format == OutputFormat::Long {
@@ -331,6 +350,7 @@ impl CliRunner {
                 warn: analysis.warnings,
                 suppressed: analysis.suppressed,
             },
+            analysis.scc_all.as_ref(),
             analysis.usage.as_ref(),
         );
         let dir = match args.visualize.as_ref().and_then(|d| d.as_deref()) {
@@ -455,20 +475,10 @@ impl CliRunner {
             violations: run.violations,
             suppressed: run.suppressed,
             usage,
+            scc_all: run.scc_all,
             errors,
             warnings,
         })
-    }
-
-    fn write_report(
-        &self,
-        format: &OutputFormat,
-        result: &CruiseResult,
-        opts: &ReporterOptions,
-        out: &mut dyn Write,
-    ) -> Result<(), String> {
-        let ext = self.external_reporters.as_deref();
-        render(format, result, opts, ext, out).map_err(|e| e.to_string())
     }
 }
 
@@ -479,16 +489,18 @@ fn result_of(
     workspace: &[oxcruise_resolve::WorkspacePackage],
     violations: &[oxcruise_core::Violation],
     totals: Totals,
+    scc_all: Option<&Scc>,
     usage: Option<&ExportUsage>,
 ) -> CruiseResult {
     let used = usage.map(|u| move |m, name: &str| u.is_used(m, name));
-    CruiseResult::build(
+    CruiseResult::build_with_scc(
         graph,
         workspace,
         cwd.to_path_buf(),
         violations,
         totals,
         vec![],
+        scc_all,
         used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
     )
 }

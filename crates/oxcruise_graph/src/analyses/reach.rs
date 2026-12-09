@@ -67,11 +67,7 @@ impl Reach {
     /// Search again into the same buffers. Only what the previous search touched is cleared, so
     /// many searches from different starts cost what they visit, not the size of the graph.
     pub fn run(&mut self, g: &Graph, starts: &[ModuleId], keep: &dyn Fn(&Edge) -> bool) {
-        assert_eq!(self.pred.len(), g.module_count(), "graph size changed");
-        for m in self.visited.drain(..) {
-            self.pred[m.idx()] = None;
-        }
-        self.reached.clear();
+        self.reset_state(g.module_count());
         for &s in starts {
             if self.reached.insert(s.idx()) {
                 self.visited.push(s);
@@ -90,6 +86,43 @@ impl Reach {
             }
         }
     }
+
+    /// Like [`Reach::run`], following all edges using the compact CSR `out_targets` array.
+    pub fn run_all(&mut self, g: &Graph, starts: &[ModuleId]) {
+        self.reset_state(g.module_count());
+        for &s in starts {
+            if self.reached.insert(s.idx()) {
+                self.visited.push(s);
+            }
+        }
+        let mut head = 0;
+        while let Some(&m) = self.visited.get(head) {
+            head += 1;
+            let range = g.out_edge_range(m);
+            let targets = g.out_targets(m);
+            for (offset, &to) in targets.iter().enumerate() {
+                if self.reached.insert(to.idx()) {
+                    self.pred[to.idx()] = Some(EdgeId((range.start + offset) as u32));
+                    self.visited.push(to);
+                }
+            }
+        }
+    }
+
+    fn reset_state(&mut self, n: usize) {
+        assert_eq!(self.pred.len(), n, "graph size changed");
+        if self.visited.len() < n / 64 {
+            for m in self.visited.drain(..) {
+                self.pred[m.idx()] = None;
+                self.reached.remove(m.idx());
+            }
+        } else {
+            for m in self.visited.drain(..) {
+                self.pred[m.idx()] = None;
+            }
+            self.reached.clear();
+        }
+    }
 }
 
 /// The modules with a path of at least one edge to some module of `targets`.
@@ -97,8 +130,7 @@ pub fn can_reach(g: &Graph, targets: &BitSet) -> BitSet {
     let mut found = BitSet::new(g.module_count());
     let mut queue: Vec<ModuleId> = vec![];
     let visit_dependents = |m: ModuleId, found: &mut BitSet, queue: &mut Vec<ModuleId>| {
-        for &id in g.in_edge_ids(m) {
-            let from = g.edge(id).from;
+        for &from in g.in_sources(m) {
             if found.insert(from.idx()) {
                 queue.push(from);
             }

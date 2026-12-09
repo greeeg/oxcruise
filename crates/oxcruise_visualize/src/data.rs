@@ -1,9 +1,10 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxcruise_core::{DepKinds, ModuleKind, ViolationLevel};
 use oxcruise_report::{CruiseResult, ExportOut, Summary, ViolationKind, ViolationOut};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 /// Bumped when the viewer cannot read older data.
@@ -108,12 +109,23 @@ pub struct Violation {
 }
 
 impl VizData {
-    /// Build the payload, reading file sizes from disk below `result.root`.
+    /// Build the payload, reading file sizes from disk below `result.root` in parallel.
     pub fn from_result(result: &CruiseResult) -> VizData {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        Self::build(result, &|path| file_size(&result.root, path), now)
+        let sizes: Vec<u32> = result
+            .modules
+            .par_iter()
+            .map(|m| {
+                if m.kind != ModuleKind::Local {
+                    0
+                } else {
+                    file_size(&result.root, &m.path)
+                }
+            })
+            .collect();
+        Self::build_with_sizes(result, &sizes, now)
     }
 
     /// Build the payload with a chosen way to get sizes and time (the tests make both stable).
@@ -122,17 +134,41 @@ impl VizData {
         size_of: &dyn Fn(&str) -> u32,
         generated_at: u64,
     ) -> VizData {
+        let sizes: Vec<u32> = result
+            .modules
+            .iter()
+            .map(|m| {
+                if m.kind != ModuleKind::Local {
+                    0
+                } else {
+                    size_of(&m.path)
+                }
+            })
+            .collect();
+        Self::build_with_sizes(result, &sizes, generated_at)
+    }
+
+    fn build_with_sizes(result: &CruiseResult, sizes: &[u32], generated_at: u64) -> VizData {
         let mut dirs = Dirs {
             parent: vec![0],
             name: vec![String::new()],
         };
-        let mut dir_index: HashMap<(u32, String), u32> = HashMap::new();
-        let mut modules = Modules::default();
+        let mut dir_index: FxHashMap<(u32, &str), u32> = FxHashMap::default();
+        let n_mod = result.modules.len();
+        let mut modules = Modules {
+            dir: Vec::with_capacity(n_mod),
+            name: Vec::with_capacity(n_mod),
+            kind: Vec::with_capacity(n_mod),
+            size: Vec::with_capacity(n_mod),
+            flags: Vec::with_capacity(n_mod),
+            package: Vec::with_capacity(n_mod),
+        };
         let mut packages: Vec<String> = vec![];
-        let mut package_index: HashMap<&str, i32> = HashMap::new();
-        let mut index_of: HashMap<&str, u32> = HashMap::with_capacity(result.modules.len());
+        let mut package_index: FxHashMap<&str, i32> = FxHashMap::default();
+        let mut index_of: FxHashMap<&str, u32> =
+            FxHashMap::with_capacity_and_hasher(n_mod, Default::default());
 
-        for m in &result.modules {
+        for (i, m) in result.modules.iter().enumerate() {
             let external = m.kind != ModuleKind::Local;
             let mut parent = 0u32;
             // `node_modules/react/index.js` is `(external)/react/index.js`
@@ -147,13 +183,11 @@ impl VizData {
                 .into_iter()
                 .chain(parts.iter().copied());
             for part in folders {
-                parent = *dir_index
-                    .entry((parent, part.to_string()))
-                    .or_insert_with(|| {
-                        dirs.parent.push(parent);
-                        dirs.name.push(part.to_string());
-                        dirs.parent.len() as u32 - 1
-                    });
+                parent = *dir_index.entry((parent, part)).or_insert_with(|| {
+                    dirs.parent.push(parent);
+                    dirs.name.push(part.to_string());
+                    dirs.parent.len() as u32 - 1
+                });
             }
             // `m.package` is the workspace package owning a file; an installed package has none, so
             // its name comes from the path (`react`, `@scope/name`)
@@ -185,9 +219,7 @@ impl VizData {
                 ModuleKind::Builtin => KIND_BUILTIN,
                 _ => KIND_LOCAL,
             });
-            modules
-                .size
-                .push(if external { 0 } else { size_of(&m.path) });
+            modules.size.push(sizes[i]);
             modules.flags.push(flags);
             modules.package.push(package);
         }
@@ -220,7 +252,7 @@ impl VizData {
         }
 
         let mut rules: Vec<String> = vec![];
-        let mut rule_index: HashMap<&str, u32> = HashMap::new();
+        let mut rule_index: FxHashMap<&str, u32> = FxHashMap::default();
         let violations = result
             .violations
             .iter()
@@ -293,7 +325,7 @@ fn export(x: &ExportOut) -> (String, bool, bool) {
     (x.name.clone(), x.used, x.is_type)
 }
 
-fn violation(v: &ViolationOut, rule: u32, index_of: &HashMap<&str, u32>) -> Violation {
+fn violation(v: &ViolationOut, rule: u32, index_of: &FxHashMap<&str, u32>) -> Violation {
     let module = |p: &String| index_of.get(p.as_str()).copied();
     let from = module(&v.from);
     Violation {

@@ -13,7 +13,7 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
-use oxcruise_core::{LineIndex, Span};
+use oxcruise_core::Span;
 
 pub use facts::{
     ExportFact, ExportKind, ExtractOptions, FileFacts, ImportFact, RawDependency, Suppression,
@@ -40,8 +40,7 @@ pub fn extract(
     opts: &ExtractOptions,
     allocator: &Allocator,
 ) -> FileFacts {
-    let line_index = LineIndex::new(source);
-    let mut builder = facts::FactsBuilder::new(&line_index, opts);
+    let mut builder = facts::FactsBuilder::new(source, opts);
 
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if matches!(ext, "vue" | "svelte" | "astro") {

@@ -7,7 +7,7 @@ use oxcruise_core::{
     DeclaredManifest, FileTree, Graph, Loc, ModuleId, Subject, Violation, ViolationLevel,
 };
 use oxcruise_graph::PathMatcher;
-use oxcruise_graph::analyses::{BitSet, ExportUsage};
+use oxcruise_graph::analyses::{BitSet, ExportUsage, Scc};
 use oxcruise_resolve::WorkspacePackage;
 use rayon::prelude::*;
 
@@ -67,6 +67,8 @@ pub struct RunResult {
     /// Which exports are used (entries, conventions and plugins decide what is public), when the
     /// graph carries symbols. Independent of any rule's options.
     pub usage: Option<ExportUsage>,
+    /// All-edges strongly connected components, when already computed during the run.
+    pub scc_all: Option<Scc>,
 }
 
 impl RunResult {
@@ -499,6 +501,7 @@ impl Engine {
             }
         }
 
+        let scc_all = analyses.scc_all.take();
         // Suppressions, then one violation per cycle, then ordering.
         let (cycle_violations, mut violations): (Vec<_>, Vec<_>) =
             violations.into_iter().partition(is_cycle_violation);
@@ -523,6 +526,7 @@ impl Engine {
             warnings,
             fatal,
             usage,
+            scc_all,
         }
     }
 

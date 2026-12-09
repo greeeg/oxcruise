@@ -32,10 +32,8 @@ pub struct LineIndex {
 impl LineIndex {
     pub fn new(source: &str) -> Self {
         let mut line_starts = vec![0u32];
-        for (i, b) in source.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i as u32 + 1);
-            }
+        for i in memchr::memchr_iter(b'\n', source.as_bytes()) {
+            line_starts.push(i as u32 + 1);
         }
         Self {
             line_starts,

@@ -1,9 +1,9 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use oxc_resolver::{ResolveError, TsConfig};
 use oxcruise_core::DepKinds;
 
-use crate::Resolver;
+use crate::{Manifest, Resolver};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -65,11 +65,16 @@ pub(crate) fn unresolved(err: &ResolveError) -> Resolved {
     }
 }
 
-pub(crate) fn resolved(r: &Resolver, from_file: &Path, spec: &str, path: &Path) -> Resolved {
-    let from_dir = from_file.parent().unwrap_or(from_file);
-
-    if let Some(package) = package_from_path(path) {
-        return npm(r, from_dir, spec, path, package);
+pub(crate) fn resolved(
+    r: &Resolver,
+    from_file: &Path,
+    from_manifest: Option<Option<&Manifest>>,
+    spec: &str,
+    path: &Path,
+) -> Resolved {
+    if let Some((package, pkg_dir)) = npm_package_and_dir(path) {
+        let from_dir = from_file.parent().unwrap_or(from_file);
+        return npm(r, from_dir, from_manifest, spec, path, package, &pkg_dir);
     }
 
     let mut kinds = DepKinds::LOCAL;
@@ -82,35 +87,51 @@ pub(crate) fn resolved(r: &Resolver, from_file: &Path, spec: &str, path: &Path) 
     }
 }
 
-fn npm(r: &Resolver, from_dir: &Path, spec: &str, path: &Path, package: String) -> Resolved {
+fn npm(
+    r: &Resolver,
+    from_dir: &Path,
+    from_manifest: Option<Option<&Manifest>>,
+    spec: &str,
+    path: &Path,
+    package: String,
+    pkg_dir: &Path,
+) -> Resolved {
     // The name written in the import is what the project declared; fall back to the package
     // the file lives in, and only then to the `@types/*` counterpart (types-only installs).
     let written = bare_package_name(spec);
     let mut kinds = DepKinds::empty();
-    if let Some(m) = r.manifest_for(from_dir) {
-        let declared = |names: &[&str]| {
-            names
-                .iter()
-                .fold(DepKinds::empty(), |k, n| k | m.sections_for(n))
-        };
-        let primary: Vec<&str> = written.iter().map(String::as_str).collect();
-        kinds = declared(&primary);
-        if kinds.is_empty() {
-            kinds = declared(&[package.as_str()]);
+    let owned_manifest;
+    let manifest = match from_manifest {
+        Some(m) => m,
+        None => {
+            owned_manifest = r.manifest_for(from_dir);
+            owned_manifest.as_deref()
+        }
+    };
+    if let Some(m) = manifest {
+        if let Some(w) = written.as_deref() {
+            kinds |= m.sections_for(w);
         }
         if kinds.is_empty() {
-            let types: Vec<String> = [written.as_deref(), Some(package.as_str())]
-                .into_iter()
-                .flatten()
-                .map(types_counterpart)
-                .collect();
-            kinds = declared(&types.iter().map(String::as_str).collect::<Vec<_>>());
+            kinds |= m.sections_for(&package);
+        }
+        if kinds.is_empty() {
+            if let Some(w) = written.as_deref() {
+                kinds |= m.sections_for(&types_counterpart(w));
+            }
+            if written.as_deref() != Some(package.as_str()) {
+                kinds |= m.sections_for(&types_counterpart(&package));
+            }
         }
     }
     if kinds.is_empty() {
         kinds = DepKinds::NPM_NO_PKG;
     }
-    if package_deprecated(r, path, &package) {
+    if r.manifests.at(pkg_dir).is_some_and(|m| {
+        m.deprecated
+            .as_ref()
+            .is_some_and(|d| !d.is_null() && *d != false)
+    }) {
         kinds |= DepKinds::DEPRECATED;
     }
     Resolved {
@@ -136,37 +157,33 @@ fn types_counterpart(name: &str) -> String {
     }
 }
 
-fn package_deprecated(r: &Resolver, path: &Path, package: &str) -> bool {
-    // <...>/node_modules/<package>/package.json
-    let comps: Vec<_> = path.components().collect();
-    let Some(idx) = comps
-        .iter()
-        .rposition(|c| matches!(c, Component::Normal(n) if *n == "node_modules"))
-    else {
-        return false;
-    };
-    let mut dir: PathBuf = comps[..=idx].iter().collect();
-    dir.push(package);
-    r.manifests.at(&dir).is_some_and(|m| {
-        m.deprecated
-            .as_ref()
-            .is_some_and(|d| !d.is_null() && *d != false)
-    })
+/// `a/b/node_modules/@scope/pkg/x.js` -> `("@scope/pkg", "a/b/node_modules/@scope/pkg")`
+/// (last `node_modules` wins, which handles pnpm stores). Zero allocations for local paths.
+fn npm_package_and_dir(path: &Path) -> Option<(String, PathBuf)> {
+    let mut prev1: Option<&str> = None;
+    let mut prev2: Option<&str> = None;
+    let mut cur = path;
+    loop {
+        let name = cur.file_name().and_then(|s| s.to_str());
+        if name == Some("node_modules") {
+            let first = prev1?;
+            return if first.starts_with('@') {
+                let second = prev2?;
+                Some((format!("{first}/{second}"), cur.join(first).join(second)))
+            } else {
+                Some((first.to_string(), cur.join(first)))
+            };
+        }
+        prev2 = prev1;
+        prev1 = name;
+        cur = cur.parent()?;
+    }
 }
 
 /// `a/b/node_modules/@scope/pkg/x.js` -> `@scope/pkg` (last `node_modules` wins, which handles pnpm stores).
+#[cfg(test)]
 pub(crate) fn package_from_path(path: &Path) -> Option<String> {
-    let comps: Vec<_> = path.components().collect();
-    let idx = comps
-        .iter()
-        .rposition(|c| matches!(c, Component::Normal(n) if *n == "node_modules"))?;
-    let first = comps.get(idx + 1)?.as_os_str().to_str()?;
-    if first.starts_with('@') {
-        let second = comps.get(idx + 2)?.as_os_str().to_str()?;
-        Some(format!("{first}/{second}"))
-    } else {
-        Some(first.to_string())
-    }
+    npm_package_and_dir(path).map(|(pkg, _)| pkg)
 }
 
 /// `lodash/fp` -> `lodash`, `@a/b/c` -> `@a/b`; `None` for relative or `#` specifiers.

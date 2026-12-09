@@ -6,7 +6,7 @@ use oxcruise_core::{
     ModuleSystem, UsedNames,
 };
 use oxcruise_graph::analyses::{
-    BitSet, export_usage, reach_from, shortest_cycle, strongly_connected,
+    BitSet, Reach, export_usage, shortest_cycle, strongly_connected_all,
 };
 use rayon::prelude::*;
 
@@ -116,10 +116,10 @@ fn bench(c: &mut Criterion) {
 
     let g = Graph::build(modules, edges);
     group.bench_function("tarjan scc", |b| {
-        b.iter(|| black_box(strongly_connected(&g, &|_| true)))
+        b.iter(|| black_box(strongly_connected_all(&g)))
     });
 
-    let scc = strongly_connected(&g, &|_| true);
+    let scc = strongly_connected_all(&g);
     group.bench_function("shortest cycle for every cyclic edge (parallel)", |b| {
         b.iter(|| {
             let found = (0..g.edge_count() as u32)
@@ -132,7 +132,11 @@ fn bench(c: &mut Criterion) {
     });
 
     group.bench_function("reach from one module", |b| {
-        b.iter(|| black_box(reach_from(&g, &[ModuleId(0)], &|_| true)))
+        b.iter(|| {
+            let mut r = Reach::new(g.module_count());
+            r.run_all(&g, &[ModuleId(0)]);
+            black_box(r)
+        })
     });
     group.finish();
 

@@ -288,9 +288,17 @@ class DependencyFacade implements Dependency {
     if (this.kindsCache === null) {
       const [lo, hi] = this.g.buf.edgeKinds(this.index);
       const out: DepKind[] = [];
-      for (let i = 0; i < DEP_KINDS.length; i++) {
-        const word = i < 32 ? lo : hi;
-        if ((word >>> (i % 32)) & 1) out.push(DEP_KINDS[i]!);
+      let w = lo >>> 0;
+      while (w !== 0) {
+        const bit = 31 - Math.clz32(w & -w);
+        if (bit < DEP_KINDS.length) out.push(DEP_KINDS[bit]!);
+        w = (w & (w - 1)) >>> 0;
+      }
+      w = hi >>> 0;
+      while (w !== 0) {
+        const bit = 32 + (31 - Math.clz32(w & -w));
+        if (bit < DEP_KINDS.length) out.push(DEP_KINDS[bit]!);
+        w = (w & (w - 1)) >>> 0;
       }
       this.kindsCache = out;
     }

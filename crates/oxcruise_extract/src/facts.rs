@@ -12,6 +12,9 @@ pub struct ExtractOptions {
     /// Also collect what is exported and which names of each import are used (for the
     /// `unused-*` rules). Costs an extra walk over identifier references, so it is opt-in.
     pub symbols: bool,
+    /// Skip building `FileFacts::imports` and `FileFacts::exports` when `symbols` is false.
+    /// Used by graph discovery, which discards those lists unless `symbols` is enabled.
+    pub skip_bindings: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -154,7 +157,8 @@ pub(crate) enum SuppressionKind {
 }
 
 pub(crate) struct FactsBuilder<'s> {
-    pub line_index: &'s LineIndex,
+    pub source: &'s str,
+    line_index: std::cell::OnceCell<LineIndex>,
     pub opts: &'s ExtractOptions,
     pub deps: Vec<PendingDep>,
     pub suppressions: Vec<PendingSuppression>,
@@ -167,9 +171,10 @@ pub(crate) struct FactsBuilder<'s> {
 }
 
 impl<'s> FactsBuilder<'s> {
-    pub fn new(line_index: &'s LineIndex, opts: &'s ExtractOptions) -> Self {
+    pub fn new(source: &'s str, opts: &'s ExtractOptions) -> Self {
         Self {
-            line_index,
+            source,
+            line_index: std::cell::OnceCell::new(),
             opts,
             deps: vec![],
             suppressions: vec![],
@@ -179,6 +184,10 @@ impl<'s> FactsBuilder<'s> {
             has_module_syntax: false,
             parse_error: None,
         }
+    }
+
+    pub fn line_index(&self) -> &LineIndex {
+        self.line_index.get_or_init(|| LineIndex::new(self.source))
     }
 
     pub fn push_dep(
@@ -202,64 +211,125 @@ impl<'s> FactsBuilder<'s> {
     }
 
     pub fn finish(mut self) -> FileFacts {
-        let li = self.line_index;
         let mut file_suppressions = vec![];
-        for s in self
-            .suppressions
-            .iter()
-            .filter(|s| s.kind == SuppressionKind::File)
-        {
-            file_suppressions.push(Suppression {
-                rules: s.rules.clone(),
-                loc: li.loc(s.start),
-            });
+        if !self.suppressions.is_empty() {
+            let li = self.line_index();
+            for s in self
+                .suppressions
+                .iter()
+                .filter(|s| s.kind == SuppressionKind::File)
+            {
+                file_suppressions.push(Suppression {
+                    rules: s.rules.clone(),
+                    loc: li.loc(s.start),
+                });
+            }
         }
 
         // Dedupe on (specifier, module system, type-only): kinds merge and the
         // first occurrence wins the location. A rule stays suppressed only if
         // every occurrence suppresses it, so one unsuppressed `import` of the
         // same module is never hidden by a suppressed sibling.
-        let mut index: FxHashMap<(String, ModuleSystem, bool), usize> = FxHashMap::default();
-        let mut deps: Vec<RawDependency> = vec![];
-        let mut occurrences: Vec<Vec<Vec<String>>> = vec![];
         let mut pending = std::mem::take(&mut self.deps);
-        pending.sort_by_key(|d| d.span.start);
-        for d in pending {
-            let suppressed = self.suppressions_at(d.span.start, d.stmt_start);
-            let key = (
-                d.specifier.clone(),
-                d.module_system,
-                d.kinds.contains(DepKinds::TYPE_ONLY),
-            );
-            match index.get(&key) {
-                Some(&i) => {
-                    deps[i].kinds |= d.kinds;
-                    occurrences[i].push(suppressed);
+        let mut deps: Vec<RawDependency> = Vec::with_capacity(pending.len());
+        if !pending.is_empty() {
+            if pending.len() > 1 {
+                pending.sort_by_key(|d| d.span.start);
+            }
+            let has_suppressions = !self.suppressions.is_empty();
+            let li = self.line_index();
+            if !has_suppressions && pending.len() <= 8 {
+                for d in pending {
+                    let is_type = d.kinds.contains(DepKinds::TYPE_ONLY);
+                    if let Some(existing) = deps.iter_mut().find(|e| {
+                        e.module_system == d.module_system
+                            && e.is_type_only() == is_type
+                            && e.specifier == d.specifier
+                    }) {
+                        existing.kinds |= d.kinds;
+                    } else {
+                        deps.push(RawDependency {
+                            loc: li.loc(d.span.start),
+                            specifier: d.specifier,
+                            kinds: d.kinds,
+                            module_system: d.module_system,
+                            span: d.span,
+                            suppressed: vec![],
+                        });
+                    }
                 }
-                None => {
-                    index.insert(key, deps.len());
-                    occurrences.push(vec![suppressed]);
-                    deps.push(RawDependency {
-                        loc: li.loc(d.span.start),
-                        specifier: d.specifier,
-                        kinds: d.kinds,
-                        module_system: d.module_system,
-                        span: d.span,
-                        suppressed: vec![],
-                    });
+            } else if !has_suppressions {
+                let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
+                    FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
+                for d in pending {
+                    let key = (
+                        d.specifier.clone(),
+                        d.module_system,
+                        d.kinds.contains(DepKinds::TYPE_ONLY),
+                    );
+                    match index.get(&key) {
+                        Some(&i) => {
+                            deps[i].kinds |= d.kinds;
+                        }
+                        None => {
+                            index.insert(key, deps.len());
+                            deps.push(RawDependency {
+                                loc: li.loc(d.span.start),
+                                specifier: d.specifier,
+                                kinds: d.kinds,
+                                module_system: d.module_system,
+                                span: d.span,
+                                suppressed: vec![],
+                            });
+                        }
+                    }
+                }
+            } else {
+                let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
+                    FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
+                let mut occurrences: Vec<Vec<Vec<String>>> = Vec::with_capacity(pending.len());
+                for d in pending {
+                    let suppressed = self.suppressions_at(d.span.start, d.stmt_start);
+                    let key = (
+                        d.specifier.clone(),
+                        d.module_system,
+                        d.kinds.contains(DepKinds::TYPE_ONLY),
+                    );
+                    match index.get(&key) {
+                        Some(&i) => {
+                            deps[i].kinds |= d.kinds;
+                            occurrences[i].push(suppressed);
+                        }
+                        None => {
+                            index.insert(key, deps.len());
+                            occurrences.push(vec![suppressed]);
+                            deps.push(RawDependency {
+                                loc: li.loc(d.span.start),
+                                specifier: d.specifier,
+                                kinds: d.kinds,
+                                module_system: d.module_system,
+                                span: d.span,
+                                suppressed: vec![],
+                            });
+                        }
+                    }
+                }
+                for (dep, occ) in deps.iter_mut().zip(occurrences) {
+                    dep.suppressed = intersect_suppressions(&occ);
                 }
             }
         }
-        for (dep, occ) in deps.iter_mut().zip(occurrences) {
-            dep.suppressed = intersect_suppressions(&occ);
-        }
 
         let mut exports = std::mem::take(&mut self.exports);
-        if self.opts.symbols {
+        if self.opts.symbols && !exports.is_empty() {
+            let li = self.line_index();
+            let has_suppressions = !self.suppressions.is_empty();
             let mut first_of: FxHashMap<String, String> = FxHashMap::default();
             for (e, &(at, stmt)) in exports.iter_mut().zip(&self.export_pos) {
                 e.loc = Some(li.loc(at));
-                e.suppressed = self.suppressions_at(at, stmt);
+                if has_suppressions {
+                    e.suppressed = self.suppressions_at(at, stmt);
+                }
                 if let Some(local) = e.local.clone().filter(|l| !l.starts_with('*')) {
                     match first_of.get(&local) {
                         Some(first) => e.duplicate_of = Some(first.clone()),
@@ -283,7 +353,7 @@ impl<'s> FactsBuilder<'s> {
 
     /// Rules silenced for the thing starting at `at` inside the statement starting at `stmt_start`.
     fn suppressions_at(&self, at: u32, stmt_start: u32) -> Vec<String> {
-        let li = self.line_index;
+        let li = self.line_index();
         let dep_line = li.loc(at).line;
         let stmt_line = li.loc(stmt_start).line;
         let mut out = vec![];

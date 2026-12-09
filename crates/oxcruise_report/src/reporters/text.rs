@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use oxcruise_core::ModuleKind;
+use oxcruise_core::{DepKinds, Graph, ModuleKind};
 
 use crate::CruiseResult;
 
@@ -12,17 +12,32 @@ pub fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
         .filter(|m| m.kind == ModuleKind::Local)
     {
         for d in &m.dependencies {
-            let flags: Vec<&str> = d
-                .kinds
-                .names()
-                .filter(|n| matches!(*n, "type-only" | "dynamic-import"))
-                .collect();
-            if flags.is_empty() {
-                writeln!(out, "{} -> {}", m.path, d.to)?;
-            } else {
-                writeln!(out, "{} -> {} [{}]", m.path, d.to, flags.join(" "))?;
-            }
+            write_line(&m.path, &d.to, d.kinds, out)?;
         }
     }
     Ok(())
+}
+
+pub fn render_graph(graph: &Graph, out: &mut dyn Write) -> io::Result<()> {
+    for m in graph.module_ids() {
+        let module = graph.module(m);
+        if module.kind != ModuleKind::Local {
+            continue;
+        }
+        for e in graph.out_edges(m) {
+            write_line(&module.path, &graph.module(e.to).path, e.kinds, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_line(from: &str, to: &str, kinds: DepKinds, out: &mut dyn Write) -> io::Result<()> {
+    let type_only = kinds.contains(DepKinds::TYPE_ONLY);
+    let dynamic = kinds.contains(DepKinds::DYNAMIC_IMPORT);
+    match (type_only, dynamic) {
+        (false, false) => writeln!(out, "{from} -> {to}"),
+        (true, false) => writeln!(out, "{from} -> {to} [type-only]"),
+        (false, true) => writeln!(out, "{from} -> {to} [dynamic-import]"),
+        (true, true) => writeln!(out, "{from} -> {to} [type-only dynamic-import]"),
+    }
 }

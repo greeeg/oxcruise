@@ -2,8 +2,41 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use oxcruise_core::{DeclaredDep, DeclaredManifest, DepKinds, DepSection, LineIndex, strip_jsonc};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
+
+/// Dependency names from a `package.json` map section, ignoring version values during parsing.
+#[derive(Debug, Default, Clone)]
+pub struct DepNameSet(FxHashSet<String>);
+
+impl DepNameSet {
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+}
+
+impl<'de> Deserialize<'de> for DepNameSet {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = DepNameSet;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a dependency map")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut set = FxHashSet::default();
+                while let Some((k, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                    set.insert(k);
+                }
+                Ok(DepNameSet(set))
+            }
+        }
+        d.deserialize_map(Visitor)
+    }
+}
 
 /// The slice of `package.json` that classification needs.
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -13,13 +46,13 @@ pub struct Manifest {
     pub dir: PathBuf,
     pub name: Option<String>,
     #[serde(default)]
-    pub dependencies: FxHashMap<String, serde_json::Value>,
+    pub dependencies: DepNameSet,
     #[serde(default)]
-    pub dev_dependencies: FxHashMap<String, serde_json::Value>,
+    pub dev_dependencies: DepNameSet,
     #[serde(default)]
-    pub peer_dependencies: FxHashMap<String, serde_json::Value>,
+    pub peer_dependencies: DepNameSet,
     #[serde(default)]
-    pub optional_dependencies: FxHashMap<String, serde_json::Value>,
+    pub optional_dependencies: DepNameSet,
     #[serde(default, alias = "bundleDependencies")]
     pub bundled_dependencies: Option<serde_json::Value>,
     #[serde(default)]
@@ -84,16 +117,16 @@ impl Manifest {
     /// Declared under several sections yields several kinds.
     pub fn sections_for(&self, name: &str) -> DepKinds {
         let mut k = DepKinds::empty();
-        if self.dependencies.contains_key(name) {
+        if self.dependencies.contains(name) {
             k |= DepKinds::NPM;
         }
-        if self.dev_dependencies.contains_key(name) {
+        if self.dev_dependencies.contains(name) {
             k |= DepKinds::NPM_DEV;
         }
-        if self.peer_dependencies.contains_key(name) {
+        if self.peer_dependencies.contains(name) {
             k |= DepKinds::NPM_PEER;
         }
-        if self.optional_dependencies.contains_key(name) {
+        if self.optional_dependencies.contains(name) {
             k |= DepKinds::NPM_OPTIONAL;
         }
         if self.bundled(name) {

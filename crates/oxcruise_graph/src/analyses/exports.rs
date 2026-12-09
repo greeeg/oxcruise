@@ -81,6 +81,8 @@ enum Mark {
 struct Walk<'g> {
     g: &'g Graph,
     out: ExportUsage,
+    has_reexports: BitSet,
+    has_star: BitSet,
     names: Interner,
     seen: FxHashSet<(u32, u32)>,
     queue: Vec<Mark>,
@@ -88,18 +90,18 @@ struct Walk<'g> {
 
 impl Walk<'_> {
     fn all(&mut self, m: ModuleId) {
-        if self.g.module(m).kind == ModuleKind::Local && self.out.all.insert(m.idx()) {
+        if self.g.module(m).kind == ModuleKind::Local
+            && self.out.all.insert(m.idx())
+            && self.has_reexports.contains(m.idx())
+        {
             self.queue.push(Mark::All(m));
         }
     }
 
     /// Mark `name` (`export` or `export.member`) of `m` as used.
     fn name(&mut self, m: ModuleId, name: &str) {
-        if self.g.module(m).kind != ModuleKind::Local || self.out.all.contains(m.idx()) {
-            return;
-        }
-        let id = self.names.id(name);
-        if !self.seen.insert((m.0, id)) {
+        let module = self.g.module(m);
+        if module.kind != ModuleKind::Local || self.out.all.contains(m.idx()) {
             return;
         }
         let (head, rest) = name.split_once('.').unwrap_or((name, ""));
@@ -107,23 +109,50 @@ impl Walk<'_> {
         // the key is allocated the first time an export is used in this module
         if rest.is_empty() {
             match slot.get_mut(head) {
+                Some(Use::Whole) => return,
                 Some(used) => *used = Use::Whole,
                 None => {
                     slot.insert(head.into(), Use::Whole);
                 }
             }
         } else {
-            let member = rest.split('.').next().unwrap_or(rest);
-            if !slot.contains_key(head) {
-                slot.insert(head.into(), Use::Members(FxHashSet::default()));
-            }
-            if let Some(Use::Members(set)) = slot.get_mut(head)
-                && !set.contains(member)
-            {
-                set.insert(member.into());
+            let (member, has_nested) = match rest.split_once('.') {
+                Some((m, _)) => (m, true),
+                None => (rest, false),
+            };
+            match slot.get_mut(head) {
+                Some(Use::Whole) => return,
+                Some(Use::Members(set)) => {
+                    if !set.contains(member) {
+                        set.insert(member.into());
+                    } else if !has_nested {
+                        return;
+                    }
+                }
+                None => {
+                    let mut set = FxHashSet::default();
+                    set.insert(member.into());
+                    slot.insert(head.into(), Use::Members(set));
+                }
             }
         }
-        self.queue.push(Mark::Name(m, id));
+        // Only propagate (intern + seen + queue) if `m` can actually forward this name.
+        if !self.has_reexports.contains(m.idx()) {
+            return;
+        }
+        let declared = module.exports_named(head);
+        let propagates = if declared.is_empty() {
+            head != "default" && self.has_star.contains(m.idx())
+        } else {
+            declared.iter().any(|x| x.from.is_some())
+        };
+        if !propagates {
+            return;
+        }
+        let id = self.names.id(name);
+        if self.seen.insert((m.0, id)) {
+            self.queue.push(Mark::Name(m, id));
+        }
     }
 
     fn step(&mut self, mark: Mark) {
@@ -188,12 +217,29 @@ pub fn export_usage(
     ignore_importer: &dyn Fn(ModuleId) -> bool,
 ) -> ExportUsage {
     let n = g.module_count();
+    let mut has_reexports = BitSet::new(n);
+    let mut has_star = BitSet::new(n);
+    for (i, m) in g.modules().iter().enumerate() {
+        if m.kind != ModuleKind::Local {
+            continue;
+        }
+        for x in &m.exports {
+            if x.from.is_some() {
+                has_reexports.insert(i);
+                if x.kind == ExportKind::Star {
+                    has_star.insert(i);
+                }
+            }
+        }
+    }
     let mut w = Walk {
         g,
         out: ExportUsage {
             all: BitSet::new(n),
             used: vec![FxHashMap::default(); n],
         },
+        has_reexports,
+        has_star,
         names: Interner::default(),
         seen: FxHashSet::default(),
         queue: vec![],
