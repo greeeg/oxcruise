@@ -111,6 +111,20 @@ When a convention lists no packages, it is always active.
 | Convention | Active when it declares | Entry points | Dev entry points | Packages used |
 |---|---|---|---|---|
 ${conventions.map((c) => `| ${c.name} | ${cell(code(c.when))} | ${cell(code(c.entries ?? []))} | ${cell(code(c.devEntries ?? []))} | ${cell(code(c.uses))} |`).join("\n")}
+
+### Tool configuration files
+
+Oxcruise also reads the configuration files of these tools statically without running JavaScript.
+The \`conventions\` option controls this discovery together with the table above.
+
+| Convention | Files read | Entry points | Packages used |
+|---|---|---|---|
+| vite | \`vite.config.*\`<br />\`index.html\` | \`build.rollupOptions.input\`, \`build.rolldownOptions.input\`, \`build.lib.entry\`, HTML \`<script src>\` | Static imports in \`vite.config.*\` |
+| jest | \`jest.config.*\`<br />\`package.json#jest\` | Relative and \`<rootDir>\` paths in setup, transform, environment, reporters, serializers, \`moduleNameMapper\`, \`projects\` | Bare package names in those fields, \`testEnvironment: "jsdom"\` |
+| vitest | \`vitest.config.*\`<br />\`vitest.workspace.*\`<br />\`vite.config.*#test\` | Relative paths in \`setupFiles\`, \`globalSetup\`, \`environment\`, \`reporters\`, \`runner\`, \`sequence.sequencer\`, \`snapshotSerializers\`, \`coverage.customProviderModule\` | Bare package names in those fields, \`environment\`, \`coverage.provider\`, \`browser.provider\` |
+| playwright | \`playwright.config.*\` | \`globalSetup\`, \`globalTeardown\`, \`testDir\`, \`projects[].testDir\` | Custom \`reporter\` packages |
+| storybook | \`.storybook/main.*\` | \`stories\`, relative \`addons\` and \`framework\` paths | \`addons\`, \`framework\`, \`core.builder\` |
+| babel | \`babel.config.*\`<br />\`.babelrc*\`<br />\`package.json#babel\` | Relative \`presets\`, \`plugins\` and \`extends\` paths (including \`env\` and \`overrides\`) | \`presets\`, \`plugins\` (with Babel shorthand resolution) and \`extends\` |
 `;
 write(join(rulesDir, "index.mdx"), index);
 

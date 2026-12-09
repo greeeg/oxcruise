@@ -26,7 +26,8 @@ pub struct UnusedModulesConfig {
     /// Globs of modules that are never reported, on top of the defaults
     /// (`**/.*`, `**/*.d.ts`, `**/*.config.*`).
     pub ignore: Vec<String>,
-    /// Which tool conventions count as entry points: `true` (all, the default), `false`, or names.
+    /// Which tool conventions and tool configuration files count as entry points: `true` (all, the
+    /// default), `false`, or names.
     pub conventions: ConventionFilter,
     /// Production mode: tests and dev entries are not entry points and are not reported, so a
     /// module that only they use is reported.
@@ -51,7 +52,7 @@ declare_rule! {
     ///
     /// * the files that `package.json` publishes (`main`, `module`, `types`, `bin` and `exports`)
     /// * `index`, `main` and `cli` files
-    /// * the files that the tools in `package.json` load, such as tests, routes and configuration files of tools
+    /// * the files that the tools in `package.json` load by convention or through supported tool configuration files
     /// * the entry points of plugins
     /// * the modules that the `entries` and `devEntries` options list
     ///
@@ -68,7 +69,7 @@ declare_rule! {
     /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
     ///   They are entry points in a normal run, and `production` mode skips them.
     /// * `ignore`: globs of modules to skip. These globs add to dotfiles, declaration files and `*.config.*`.
-    /// * `conventions`: `false`, or a list of names, to use only some tool conventions.
+    /// * `conventions`: `false`, or a list of names, to use only some tool conventions and tool configuration files.
     UnusedModules, category = suspicious, version = "0.1.0", config = UnusedModulesConfig
 }
 

@@ -16,7 +16,7 @@ suspicious (default: warn)
   orphan-modules                       Reports modules that no other module imports and that import no module.
   unused-exports                       Reports exports that no other module imports.
   unused-modules                       Reports source modules that no path from an entry point reaches.
-  unused-packages                      Reports a package that a `package.json` declares and that none of its modules imports.
+  unused-packages                      Reports a package that a `package.json` declares and that nothing uses.
 
 style (default: off)
   folder-structure                     Checks the shape of the file tree: the files that a folder must have, the names that it can have, and the case of its names.

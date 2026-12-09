@@ -14,6 +14,7 @@ pub use jsonc::strip_jsonc;
 pub use kinds::{DepKinds, ModuleSystem, kinds_typescript};
 pub use loc::{LineIndex, Loc, Span};
 pub use symbols::{
-    DeclaredDep, DeclaredManifest, DepSection, Export, ExportKind, ExportMember, UsedNames,
+    DeclaredDep, DeclaredManifest, DepSection, Export, ExportKind, ExportMember, ToolConfigFact,
+    UsedNames,
 };
 pub use violation::{CycleStep, Fix, Subject, Violation, ViolationLevel};

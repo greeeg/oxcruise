@@ -13,7 +13,8 @@
 use oxcruise_config::OxcruiseConfig;
 use oxcruise_core::{
     DeclaredDep, DeclaredManifest, DepKinds, DepSection, Edge, Export, ExportKind, ExportMember,
-    FileTree, Graph, Loc, Module, ModuleId, ModuleKind, ModuleSystem, Subject, UsedNames,
+    FileTree, Graph, Loc, Module, ModuleId, ModuleKind, ModuleSystem, Subject, ToolConfigFact,
+    UsedNames,
 };
 use oxcruise_resolve::WorkspacePackage;
 use rustc_hash::FxHashMap;
@@ -134,6 +135,8 @@ impl Tester {
                     },
                     range: (0, 0),
                     peers: peer.map(str::to_string).into_iter().collect(),
+                    bins: vec![],
+                    installed: false,
                 }),
             }
         }
@@ -153,6 +156,64 @@ impl Tester {
             entry_files: vec![],
             out_dir: None,
             root_dir: None,
+            script_bins: vec![],
+            script_packages: vec![],
+            tool_configs: vec![],
+        });
+        self
+    }
+
+    /// Mark `dep_name` in `rel_dir`'s manifest as installed with the given `bin` command names.
+    pub fn with_bins(mut self, rel_dir: &str, dep_name: &str, bins: &[&str]) -> Self {
+        let m = self
+            .manifests
+            .iter_mut()
+            .find(|m| m.rel_dir == rel_dir)
+            .expect("manifest added first");
+        let d = m
+            .deps
+            .iter_mut()
+            .find(|d| d.name == dep_name)
+            .expect("dep declared in manifest");
+        d.bins = bins.iter().map(|s| s.to_string()).collect();
+        d.installed = true;
+        self
+    }
+
+    /// Attach `package.json` `"scripts"` to `rel_dir`'s manifest (parsed with `extract_script_uses`).
+    pub fn with_scripts(mut self, rel_dir: &str, scripts: &[(&str, &str)]) -> Self {
+        let m = self
+            .manifests
+            .iter_mut()
+            .find(|m| m.rel_dir == rel_dir)
+            .expect("manifest added first");
+        let pairs: Vec<(String, String)> = scripts
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let uses = oxcruise_resolve::extract_script_uses(&pairs);
+        m.script_bins = uses.bins;
+        m.script_packages = uses.packages;
+        self
+    }
+
+    /// Attach a statically discovered tool config fact to `rel_dir`'s manifest.
+    pub fn with_tool_config(
+        mut self,
+        rel_dir: &str,
+        convention: &str,
+        entries: &[&str],
+        packages: &[&str],
+    ) -> Self {
+        let m = self
+            .manifests
+            .iter_mut()
+            .find(|m| m.rel_dir == rel_dir)
+            .expect("manifest added first");
+        m.tool_configs.push(ToolConfigFact {
+            convention: convention.to_string(),
+            entries: entries.iter().map(|s| s.to_string()).collect(),
+            packages: packages.iter().map(|s| s.to_string()).collect(),
         });
         self
     }

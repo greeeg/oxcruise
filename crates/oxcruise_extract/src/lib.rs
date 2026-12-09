@@ -7,6 +7,7 @@ mod comments;
 mod facts;
 mod mdx;
 mod sfc;
+pub mod tool_config;
 mod visitor;
 
 use std::path::Path;

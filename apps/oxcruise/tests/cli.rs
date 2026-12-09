@@ -1020,3 +1020,151 @@ fn mdx_entries_keep_components_alive_and_overrides_silence_mdx_exports() {
         "{summary:?}"
     );
 }
+
+#[test]
+fn scripts_and_tool_configs_prevent_false_positives_and_are_deterministic() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+                "name": "app",
+                "scripts": {
+                    "build": "cross-env NODE_ENV=production tsc --noEmit && vite build",
+                    "start": "node -r dotenv/config src/main.ts"
+                },
+                "dependencies": {
+                    "dotenv": "16.0.0"
+                },
+                "devDependencies": {
+                    "cross-env": "7.0.0",
+                    "typescript": "5.0.0",
+                    "vite": "6.0.0",
+                    "@vitejs/plugin-react": "4.0.0",
+                    "jest-environment-jsdom": "29.0.0",
+                    "ts-jest": "29.0.0",
+                    "allure-playwright": "3.0.0",
+                    "@storybook/addon-essentials": "8.0.0",
+                    "@storybook/react-vite": "8.0.0",
+                    "@babel/preset-env": "7.0.0",
+                    "unused-dev-pkg": "1.0.0"
+                }
+            }"#,
+        ),
+        (
+            "node_modules/typescript/package.json",
+            r#"{ "name": "typescript", "bin": { "tsc": "./bin/tsc" } }"#,
+        ),
+        (
+            "node_modules/cross-env/package.json",
+            r#"{ "name": "cross-env", "bin": "./src/bin/cross-env.js" }"#,
+        ),
+        (
+            "node_modules/vite/package.json",
+            r#"{ "name": "vite", "bin": "./bin/vite.js" }"#,
+        ),
+        (
+            "node_modules/unused-dev-pkg/package.json",
+            r#"{ "name": "unused-dev-pkg" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+                "categories": { "correctness": "off", "suspicious": "off" },
+                "entries": ["src", "e2e"],
+                "rules": {
+                    "unused-packages": {
+                        "level": "error",
+                        "sections": ["dependencies", "devDependencies"]
+                    },
+                    "unused-modules": "error",
+                    "unused-exports": "error"
+                }
+            }"#,
+        ),
+        (
+            "index.html",
+            r#"<!doctype html><html><body><script type="module" src="/src/app.tsx"></script></body></html>"#,
+        ),
+        (
+            "vite.config.ts",
+            r#"import { defineConfig } from 'vite';
+               import react from '@vitejs/plugin-react';
+               export default defineConfig({ plugins: [react()] });"#,
+        ),
+        (
+            "jest.config.ts",
+            r#"export default {
+                   testEnvironment: 'jsdom',
+                   setupFilesAfterEnv: ['<rootDir>/src/setupTests'],
+                   transform: { '^.+\\.tsx?$': 'ts-jest' }
+               };"#,
+        ),
+        (
+            "playwright.config.ts",
+            r#"export default {
+                   testDir: './e2e',
+                   globalSetup: './e2e/global-setup.ts',
+                   reporter: [['html'], ['allure-playwright']]
+               };"#,
+        ),
+        (
+            ".storybook/main.ts",
+            r#"export default {
+                   stories: ['../src/**/*.stories.@(ts|tsx)'],
+                   addons: ['@storybook/addon-essentials'],
+                   framework: '@storybook/react-vite'
+               };"#,
+        ),
+        (
+            "babel.config.js",
+            r#"module.exports = { presets: ['@babel/env'] };"#,
+        ),
+        (
+            "src/app.tsx",
+            "import { helper } from './helper';\nexport const App = () => helper();\n",
+        ),
+        ("src/helper.ts", "export const helper = () => 42;\n"),
+        ("src/setupTests.ts", "export const setupDone = true;\n"),
+        (
+            "src/Button.stories.tsx",
+            "export const Primary = () => null;\n",
+        ),
+        (
+            "e2e/global-setup.ts",
+            "export default function setup() {}\n",
+        ),
+        ("e2e/home.spec.ts", "export const testCase = 1;\n"),
+        ("src/dead.ts", "export const dead = 1;\n"),
+    ]);
+
+    let run1 = run_in(d.path(), &["-f", "json", "--threads", "1"]);
+    let run2 = run_in(d.path(), &["-f", "json", "--threads", "2"]);
+    let run8 = run_in(d.path(), &["-f", "json", "--threads", "8"]);
+    assert_eq!(run1.result.code(), 1, "{}", run1.stdout);
+    assert_eq!(run1.stdout, run2.stdout, "1 vs 2 threads differed");
+    assert_eq!(run1.stdout, run8.stdout, "1 vs 8 threads differed");
+
+    let json: serde_json::Value = serde_json::from_str(&run1.stdout).unwrap();
+    let violations: Vec<(&str, &str)> = json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (v["rule"].as_str().unwrap(), v["message"].as_str().unwrap()))
+        .collect();
+
+    // Only `unused-dev-pkg` and `src/dead.ts` should be reported!
+    assert_eq!(
+        violations,
+        [
+            (
+                "unused-packages",
+                "`unused-dev-pkg` is in `devDependencies` but nothing uses it"
+            ),
+            (
+                "unused-modules",
+                "this module cannot be reached from any entry point"
+            ),
+        ],
+        "unexpected violations: {violations:?}"
+    );
+}

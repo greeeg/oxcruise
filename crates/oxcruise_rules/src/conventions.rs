@@ -164,6 +164,9 @@ mod tests {
             entry_files: vec![],
             out_dir: None,
             root_dir: None,
+            script_bins: vec![],
+            script_packages: vec![],
+            tool_configs: vec![],
         }
     }
 

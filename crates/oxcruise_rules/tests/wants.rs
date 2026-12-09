@@ -42,6 +42,7 @@ fn no_rules_need_nothing() {
     let none = engine(json!({}));
     assert!(!none.wants_symbols());
     assert!(!none.wants_manifests());
+    assert!(!none.wants_peers());
 }
 
 #[test]

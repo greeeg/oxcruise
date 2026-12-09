@@ -694,7 +694,7 @@
               "properties": {
                 "conventions": {
                   "$ref": "#/$defs/ConventionFilter",
-                  "description": "Which tool conventions count as entry points: `true` (all, the default), `false`, or names."
+                  "description": "Which tool conventions and tool configuration files count as entry points: `true` (all, the\ndefault), `false`, or names."
                 },
                 "devEntries": {
                   "default": [],
@@ -772,7 +772,7 @@
               "properties": {
                 "conventions": {
                   "$ref": "#/$defs/ConventionFilter",
-                  "description": "Which tool conventions count as entry points: `true` (all, the default), `false`, or names."
+                  "description": "Which tool conventions and tool configuration files count as entry points: `true` (all, the\ndefault), `false`, or names."
                 },
                 "devEntries": {
                   "default": [],
@@ -830,7 +830,7 @@
               "properties": {
                 "conventions": {
                   "$ref": "#/$defs/ConventionFilter",
-                  "description": "Whether packages that the tools you use load by name count as used (`@vitest/*` with\n`vitest`): `true` (all, the default), `false`, or the names of the conventions to use."
+                  "description": "Whether packages loaded by tool conventions or tool configuration files count as used:\n`true` (all, the default), `false`, or the names of the conventions to use."
                 },
                 "devEntries": {
                   "default": [],
@@ -875,7 +875,7 @@
               "type": "object"
             }
           ],
-          "description": "Reports a package that a `package.json` declares and that none of its modules imports."
+          "description": "Reports a package that a `package.json` declares and that nothing uses."
         },
         "visibility": {
           "anyOf": [
