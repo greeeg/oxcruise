@@ -437,6 +437,7 @@ impl CliRunner {
         // what is used depends on the manifests (entry points), whichever rules are on
         opts.manifests = engine.wants_manifests() || opts.extract.symbols;
         opts.manifest_peers = engine.wants_peers();
+        opts.manifest_tool_configs = engine.wants_tool_configs() || opts.extract.symbols;
         opts.file_tree = engine.wants_file_tree();
         let symbols = opts.extract.symbols;
         let output = match cruise(&opts) {

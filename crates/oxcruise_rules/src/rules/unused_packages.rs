@@ -198,13 +198,13 @@ fn ancestor_manifests(manifests: &[oxcruise_core::DeclaredManifest], i: usize) -
 }
 
 fn mark_package_in_ancestors<'a>(
-    manifests: &'a [oxcruise_core::DeclaredManifest],
+    declared_sets: &[FxHashSet<&str>],
     ancestors: &[usize],
     pkg: &'a str,
     used: &mut [FxHashSet<&'a str>],
 ) {
     for &anc in ancestors {
-        if manifests[anc].declared.iter().any(|d| d == pkg) {
+        if declared_sets[anc].contains(pkg) {
             used[anc].insert(pkg);
             break;
         }
@@ -302,6 +302,10 @@ impl Rule for UnusedPackages {
         // Mark packages used by `package.json` scripts and supported tool configuration files
         // (walking up to the nearest ancestor manifest when a workspace package relies on a
         // hoisted dependency).
+        let declared_sets: Vec<FxHashSet<&str>> = manifests
+            .iter()
+            .map(|m| m.declared.iter().map(String::as_str).collect())
+            .collect();
         for (i, manifest) in manifests.iter().enumerate() {
             let ancestors = ancestor_manifests(manifests, i);
             for bin in &manifest.script_bins {
@@ -321,14 +325,16 @@ impl Rule for UnusedPackages {
                 }
             }
             for pkg in &manifest.script_packages {
-                mark_package_in_ancestors(manifests, &ancestors, pkg, &mut used);
+                mark_package_in_ancestors(&declared_sets, &ancestors, pkg, &mut used);
             }
-            for tc in &manifest.tool_configs {
-                if !self.conventions.allows(&tc.convention) {
-                    continue;
-                }
-                for pkg in &tc.packages {
-                    mark_package_in_ancestors(manifests, &ancestors, pkg, &mut used);
+            if !self.production {
+                for tc in &manifest.tool_configs {
+                    if !self.conventions.allows(&tc.convention) {
+                        continue;
+                    }
+                    for pkg in &tc.packages {
+                        mark_package_in_ancestors(&declared_sets, &ancestors, pkg, &mut used);
+                    }
                 }
             }
         }

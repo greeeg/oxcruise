@@ -15,6 +15,7 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use oxcruise_core::ToolConfigFact;
+pub use oxcruise_core::bare_package_name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Value};
 
@@ -1361,29 +1362,6 @@ fn has_source_ext(s: &str) -> bool {
         s.rsplit('.').next(),
         Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "html")
     )
-}
-
-/// Extract bare npm package name (`@scope/pkg/sub` -> `@scope/pkg`, `pkg/sub` -> `pkg`).
-pub fn bare_package_name(spec: &str) -> Option<String> {
-    let spec = spec.trim();
-    if spec.is_empty()
-        || spec.starts_with(['.', '/', '~', '$', '#', '-'])
-        || spec.contains(':')
-        || spec.contains('\\')
-    {
-        return None;
-    }
-    if let Some(rest) = spec.strip_prefix('@') {
-        let (scope, after) = rest.split_once('/')?;
-        let pkg = after.split('/').next().unwrap_or(after);
-        if scope.is_empty() || pkg.is_empty() {
-            return None;
-        }
-        Some(format!("@{scope}/{pkg}"))
-    } else {
-        let pkg = spec.split('/').next().unwrap_or(spec);
-        (!pkg.is_empty()).then(|| pkg.to_string())
-    }
 }
 
 /// Normalize a relative path: convert `\`, resolve `.` and `..`, strip leading `./` or `/`.

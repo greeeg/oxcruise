@@ -882,3 +882,40 @@ fn tool_config_entries_feed_unused_modules_and_unused_exports() {
     let exp_off = setup(exports(json!({ "conventions": false }))).fail(&exp_lines);
     assert!(exp_off.contains("publicApi"), "{exp_off}");
 }
+
+#[test]
+fn tool_config_entries_and_packages_respect_production_mode() {
+    // Vite entries are production entries; Jest/Storybook/etc. entries are dev entries skipped
+    // in `--production`.
+    let graph_lines = [
+        "src/app.ts -> src/prod-helper.ts",
+        "src/setupTests.ts -> src/test-only-helper.ts",
+        "src/Button.stories.tsx -> src/story-only-helper.ts",
+    ];
+    let with_configs = |tester: Tester| {
+        tester
+            .with_manifest("", &[("dependencies", "allure-playwright")])
+            .with_tool_config("", "vite", &["src/app.ts"], &[])
+            .with_tool_config("", "jest", &["src/setupTests.ts"], &[])
+            .with_tool_config("", "storybook", &["src/**/*.stories.tsx"], &[])
+            .with_tool_config("", "playwright", &[], &["allure-playwright"])
+    };
+
+    // Normal mode: everything is reachable from vite + jest + storybook entries.
+    with_configs(files(Value::Null)).pass(&graph_lines);
+
+    // Production mode: vite entry + prod-helper stay alive; test-only-helper and
+    // story-only-helper are reported as unused modules (while dev entries themselves are skipped).
+    let prod_mod = with_configs(files(json!({ "production": true }))).fail(&graph_lines);
+    assert!(prod_mod.contains("src/test-only-helper.ts"), "{prod_mod}");
+    assert!(prod_mod.contains("src/story-only-helper.ts"), "{prod_mod}");
+    assert!(!prod_mod.contains("src/app.ts"), "{prod_mod}");
+    assert!(!prod_mod.contains("src/prod-helper.ts"), "{prod_mod}");
+    assert!(!prod_mod.contains("src/setupTests.ts"), "{prod_mod}");
+    assert!(!prod_mod.contains("src/Button.stories.tsx"), "{prod_mod}");
+
+    // Production mode in unused-packages: a dev-tool config package listed in `dependencies` is
+    // reported as unused in production.
+    let prod_pkg = with_configs(deps(json!({ "production": true }))).fail(&["src/app.ts"]);
+    assert!(prod_pkg.contains("allure-playwright"), "{prod_pkg}");
+}

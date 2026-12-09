@@ -1,6 +1,7 @@
 //! Discover and statically inspect known tool configuration files beside each `package.json`.
 //!
-//! Runs once per manifest directory inside `attach_manifests` (only when `opts.manifests` is set).
+//! Runs once per manifest directory inside `attach_manifests` (only when
+//! `opts.manifest_tool_configs` is set).
 
 use std::path::Path;
 

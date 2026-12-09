@@ -444,7 +444,7 @@ impl Ctx<'_> {
                 "-r" | "--require" | "--import" | "--loader" | "--experimental-loader"
             ) {
                 if let Some(val) = args.get(i + 1)
-                    && let Some(pkg) = extract_bare_package(val)
+                    && let Some(pkg) = oxcruise_core::bare_package_name(val)
                 {
                     self.packages.insert(pkg);
                 }
@@ -459,7 +459,7 @@ impl Ctx<'_> {
                 "--experimental-loader=",
             ] {
                 if let Some(val) = a.strip_prefix(prefix)
-                    && let Some(pkg) = extract_bare_package(val)
+                    && let Some(pkg) = oxcruise_core::bare_package_name(val)
                 {
                     self.packages.insert(pkg);
                 }
@@ -945,26 +945,6 @@ fn extract_pkg_from_exec_flag(spec: &str) -> Option<String> {
         pkg.to_string()
     };
     Some(name)
-}
-
-/// Extract bare npm package name from a module specifier (`dotenv/config` -> `dotenv`,
-/// `@swc-node/register/esm` -> `@swc-node/register`).
-fn extract_bare_package(spec: &str) -> Option<String> {
-    let spec = spec.trim();
-    if spec.is_empty() || spec.starts_with(['.', '/', '~', '$', '-']) || spec.contains(':') {
-        return None;
-    }
-    if let Some(rest) = spec.strip_prefix('@') {
-        let (scope, after) = rest.split_once('/')?;
-        let pkg = after.split('/').next().unwrap_or(after);
-        if scope.is_empty() || pkg.is_empty() {
-            return None;
-        }
-        Some(format!("@{scope}/{pkg}"))
-    } else {
-        let pkg = spec.split('/').next().unwrap_or(spec);
-        (!pkg.is_empty()).then(|| pkg.to_string())
-    }
 }
 
 fn is_pnpm_subcommand(sub: &str) -> bool {

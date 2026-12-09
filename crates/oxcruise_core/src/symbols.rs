@@ -150,3 +150,26 @@ pub struct DeclaredManifest {
     #[serde(default)]
     pub tool_configs: Vec<ToolConfigFact>,
 }
+
+/// Extract bare npm package name (`@scope/pkg/sub` -> `@scope/pkg`, `pkg/sub` -> `pkg`).
+pub fn bare_package_name(spec: &str) -> Option<String> {
+    let spec = spec.trim();
+    if spec.is_empty()
+        || spec.starts_with(['.', '/', '~', '$', '#', '-'])
+        || spec.contains(':')
+        || spec.contains('\\')
+    {
+        return None;
+    }
+    if let Some(rest) = spec.strip_prefix('@') {
+        let (scope, after) = rest.split_once('/')?;
+        let pkg = after.split('/').next().unwrap_or(after);
+        if scope.is_empty() || pkg.is_empty() {
+            return None;
+        }
+        Some(format!("@{scope}/{pkg}"))
+    } else {
+        let pkg = spec.split('/').next().unwrap_or(spec);
+        (!pkg.is_empty()).then(|| pkg.to_string())
+    }
+}

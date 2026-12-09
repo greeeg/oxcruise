@@ -76,9 +76,10 @@ impl Manifest {
     }
 
     /// What this manifest declares, with the position of each entry in the file.
-    /// With `peers`, the peer dependencies and `bin` commands of each dependency are read from
-    /// the installed packages in `node_modules` (nearest ancestor first); it costs a lookup per
-    /// dependency.
+    /// With `peers`, installed package metadata (`peerDependencies`, `bin`, `installed`) and
+    /// `package.json` `scripts` are also populated (reading `node_modules` without a workspace or
+    /// cross-manifest cache; prefer [`crate::Resolver::declared_manifest`] when a resolver is
+    /// available).
     pub fn declared(&self, root: &Path, peers: bool) -> DeclaredManifest {
         self.declared_inner(root, peers, None, None).0
     }
@@ -120,11 +121,14 @@ impl Manifest {
         declared.sort();
         declared.dedup();
         let (out_dir, root_dir) = tsconfig_dirs(&self.dir);
-        let script_uses = doc
-            .as_ref()
-            .map(scripts_from_doc)
-            .map(|s| crate::scripts::extract_script_uses(&s))
-            .unwrap_or_default();
+        let script_uses = if peers {
+            doc.as_ref()
+                .map(scripts_from_doc)
+                .map(|s| crate::scripts::extract_script_uses(&s))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         let entry_files = doc.as_ref().map(entry_files_from_doc).unwrap_or_default();
         let manifest = DeclaredManifest {
             rel_path: crate::relative_to(root, &path),
@@ -179,7 +183,8 @@ pub(crate) struct ManifestCache {
     /// `nearest` answers, so a repeated lookup is one read lock instead of one per ancestor.
     nearest: RwLock<FxHashMap<PathBuf, Option<Arc<Manifest>>>>,
     /// Installed package metadata (`peerDependencies` + `bin`) keyed by resolved `package.json`.
-    installed: RwLock<FxHashMap<PathBuf, InstalledMeta>>,
+    /// `None` negative-caches missing files so repeated ancestor walks do not re-stat them.
+    installed: RwLock<FxHashMap<PathBuf, Option<Arc<InstalledMeta>>>>,
 }
 
 impl ManifestCache {
@@ -354,7 +359,7 @@ fn installed_package_info(
             .join(name)
             .join("package.json");
         if let Some(meta) = read_installed_meta(&pkg_json, name, cache) {
-            return meta;
+            return (*meta).clone();
         }
     }
     if let Some(ws) = workspace
@@ -362,7 +367,7 @@ fn installed_package_info(
     {
         let pkg_json = ws.packages[idx].dir.join("package.json");
         if let Some(meta) = read_installed_meta(&pkg_json, name, cache) {
-            return meta;
+            return (*meta).clone();
         }
     }
     InstalledMeta::default()
@@ -372,14 +377,15 @@ fn read_installed_meta(
     pkg_json: &Path,
     name: &str,
     cache: Option<&ManifestCache>,
-) -> Option<InstalledMeta> {
+) -> Option<Arc<InstalledMeta>> {
     if let Some(cache) = cache
         && let Some(hit) = cache.installed.read().expect("poisoned").get(pkg_json)
     {
-        return Some(hit.clone());
+        return hit.clone();
     }
-    let text = std::fs::read_to_string(pkg_json).ok()?;
-    let meta = parse_installed_meta(&text, name);
+    let meta = std::fs::read_to_string(pkg_json)
+        .ok()
+        .map(|text| Arc::new(parse_installed_meta(&text, name)));
     if let Some(cache) = cache {
         cache
             .installed
@@ -387,7 +393,7 @@ fn read_installed_meta(
             .expect("poisoned")
             .insert(pkg_json.to_path_buf(), meta.clone());
     }
-    Some(meta)
+    meta
 }
 
 fn parse_installed_meta(text: &str, name: &str) -> InstalledMeta {
@@ -763,5 +769,22 @@ mod tests {
         let cached = installed_package_info(d.path(), "typescript", Some(&ws), Some(&cache));
         assert_eq!(cached.bins, ["tsc", "tsserver"]);
         assert!(cached.found);
+
+        // Negative-caching: creating a previously missing package.json still returns the cached miss.
+        let missing_dir = d.path().join("node_modules/uninstalled-pkg");
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        std::fs::write(
+            missing_dir.join("package.json"),
+            r#"{ "name": "uninstalled-pkg", "bin": "./cli.js" }"#,
+        )
+        .unwrap();
+        let cached_miss =
+            installed_package_info(d.path(), "uninstalled-pkg", Some(&ws), Some(&cache));
+        assert!(!cached_miss.found);
+
+        // With `peers = false`, script parsing is skipped.
+        let (no_peers, _) = m.declared_inner(d.path(), false, Some(&ws), Some(&cache));
+        assert!(no_peers.script_bins.is_empty());
+        assert!(no_peers.script_packages.is_empty());
     }
 }

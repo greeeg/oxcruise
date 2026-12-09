@@ -115,13 +115,16 @@ When a convention lists no packages, it is always active.
 ### Tool configuration files
 
 Oxcruise also reads the configuration files of these tools statically without running JavaScript.
+This discovery runs whenever a supported file exists beside a `package.json`, even if a workspace root declares the tool.
+In JS and TS configuration files, static `import`, `export` and `require` statements also mark packages as used.
 The `conventions` option controls this discovery together with the table above.
+Only Vite entries are production entry points; the others are dev entry points that `--production` skips.
 
 | Convention | Files read | Entry points | Packages used |
 |---|---|---|---|
-| vite | `vite.config.*`<br />`index.html` | `build.rollupOptions.input`, `build.rolldownOptions.input`, `build.lib.entry`, HTML `<script src>` | Static imports in `vite.config.*` |
-| jest | `jest.config.*`<br />`package.json#jest` | Relative and `<rootDir>` paths in setup, transform, environment, reporters, serializers, `moduleNameMapper`, `projects` | Bare package names in those fields, `testEnvironment: "jsdom"` |
-| vitest | `vitest.config.*`<br />`vitest.workspace.*`<br />`vite.config.*#test` | Relative paths in `setupFiles`, `globalSetup`, `environment`, `reporters`, `runner`, `sequence.sequencer`, `snapshotSerializers`, `coverage.customProviderModule` | Bare package names in those fields, `environment`, `coverage.provider`, `browser.provider` |
-| playwright | `playwright.config.*` | `globalSetup`, `globalTeardown`, `testDir`, `projects[].testDir` | Custom `reporter` packages |
-| storybook | `.storybook/main.*` | `stories`, relative `addons` and `framework` paths | `addons`, `framework`, `core.builder` |
+| vite | `vite.config.*`<br />`index.html` and custom HTML inputs | `build.rollupOptions.input`, `build.rolldownOptions.input`, `build.lib.entry`, HTML `<script src>` | Packages loaded by `vite.config.*` |
+| jest | `jest.config.*`<br />`package.json#jest` | Relative and `<rootDir>` paths in setup, transform, environment, reporters, serializers, `moduleNameMapper` (including inline `projects` objects) | Bare package names in those fields, `testEnvironment: "jsdom"` |
+| vitest | `vitest.config.*`<br />`vitest.workspace.*`<br />`vite.config.*#test` | Relative paths in `setupFiles`, `globalSetup`, `environment`, `reporters`, `runner`, `sequence.sequencer`, `snapshotSerializers`, `coverage.customProviderModule` (including inline `projects`/`workspace` objects) | Bare package names in those fields, `environment`, `coverage.provider`, `browser.provider` |
+| playwright | `playwright.config.*` | `globalSetup`, `globalTeardown`, `testDir`, `projects[].testDir`, relative `reporter` paths | Custom `reporter` packages |
+| storybook | `.storybook/main.*` | `stories`, relative `addons`, `framework` and `core.builder` paths | `addons`, `framework`, `core.builder` |
 | babel | `babel.config.*`<br />`.babelrc*`<br />`package.json#babel` | Relative `presets`, `plugins` and `extends` paths (including `env` and `overrides`) | `presets`, `plugins` (with Babel shorthand resolution) and `extends` |

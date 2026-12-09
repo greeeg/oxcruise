@@ -50,7 +50,8 @@ bitflags! {
         const SYMBOLS = 1 << 4;
         /// The `package.json` declarations (`RuleCtx::manifests`).
         const MANIFESTS = 1 << 5;
-        /// The peer dependencies of each declared package (`DeclaredDep::peers`). Implies `MANIFESTS`.
+        /// Installed package metadata (`DeclaredDep::peers`, `bins`, `installed`) and
+        /// `package.json` `scripts`. Implies `MANIFESTS`.
         const DEP_PEERS = 1 << 6;
         /// Every file of the project and its folders (`RuleCtx::file_tree`).
         const FILE_TREE = 1 << 7;

@@ -21,9 +21,13 @@ pub struct CruiseOptions {
     pub extract: ExtractOptions,
     /// Read the `package.json` of every module (`CruiseOutput::manifests`).
     pub manifests: bool,
-    /// Also read the peer dependencies of each declared package from `node_modules`
-    /// (`DeclaredDep::peers`); only `unused-packages` uses them. Needs `manifests`.
+    /// Also read installed package metadata (`DeclaredDep::peers`, `DeclaredDep::bins`,
+    /// `DeclaredDep::installed`) and parse `package.json` `scripts`; only `unused-packages` uses
+    /// them. Needs `manifests`.
     pub manifest_peers: bool,
+    /// Also discover entry points and packages from supported tool configuration files beside
+    /// each `package.json` (`DeclaredManifest::tool_configs`). Needs `manifests`.
+    pub manifest_tool_configs: bool,
     /// Also record every file below the entry folders, source or not, and the folders above them
     /// one level deep (`CruiseOutput::file_tree`).
     pub file_tree: bool,
@@ -45,6 +49,7 @@ impl CruiseOptions {
             extract: ExtractOptions::default(),
             manifests: false,
             manifest_peers: false,
+            manifest_tool_configs: false,
             file_tree: false,
             threads: None,
         }
