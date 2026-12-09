@@ -39,7 +39,7 @@ impl ResolveConfig {
 /// `index.js` over `index.d.ts` when a package has no `main`.
 const DEFAULT_EXTENSIONS: &[&str] = &[
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".node", ".vue",
-    ".svelte", ".astro", ".d.ts", ".d.mts", ".d.cts",
+    ".svelte", ".astro", ".mdx", ".d.ts", ".d.mts", ".d.cts",
 ];
 
 /// Which export condition decides between dual ESM/CJS packages, as in Node:

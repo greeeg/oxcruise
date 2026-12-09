@@ -27,7 +27,7 @@ pub(crate) fn collect(program: &Program<'_>, text: &str, offset: u32, b: &mut Fa
     }
 }
 
-fn parse_suppression(body: &str, start: u32, end: u32) -> Option<PendingSuppression> {
+pub(crate) fn parse_suppression(body: &str, start: u32, end: u32) -> Option<PendingSuppression> {
     let body = body.trim().trim_start_matches('*').trim();
     let (kind, rest) = if let Some(r) = body.strip_prefix("oxcruise-ignore-next-line") {
         (SuppressionKind::NextLine, r)

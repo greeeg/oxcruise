@@ -426,3 +426,39 @@ fn set_option_overrides_the_config() {
     engine.set_option("unused-packages", "production", json!(true));
     assert!(engine.wants_symbols());
 }
+
+#[test]
+fn mdx_entries_keep_imported_modules_alive_and_overrides_silence_mdx_exports() {
+    // `.mdx` entry in `unused-modules.entries` keeps imported local modules alive.
+    files(json!({ "entries": ["docs/**/*.mdx"] }))
+        .with_manifest("", &[])
+        .pass(&["docs/intro.mdx -> src/components/FeatureTable.tsx"]);
+
+    let report = files(json!({ "entries": ["docs/**/*.mdx"] }))
+        .with_manifest("", &[])
+        .fail(&[
+            "docs/intro.mdx -> src/components/FeatureTable.tsx",
+            "src/components/Unused.tsx",
+        ]);
+    assert!(report.contains("src/components/Unused.tsx"), "{report}");
+    assert!(!report.contains("FeatureTable.tsx"), "{report}");
+
+    // `overrides` on `**/*.mdx` disables `unused-exports` for `.mdx` files while still
+    // checking exports of local modules that the `.mdx` file imports.
+    let t = Tester::config(json!({
+        "rules": {
+            "unused-exports": { "level": "error", "includeEntryExports": true }
+        },
+        "overrides": [
+            { "files": "**/*.mdx", "rules": { "unused-exports": "off" } }
+        ]
+    }));
+    let report = t.fail(&[
+        "docs/intro.mdx -> src/components/FeatureTable.tsx [names=FeatureTable]",
+        "docs/intro.mdx [exports=meta^]",
+        "src/components/FeatureTable.tsx [exports=FeatureTable,UnusedHelper]",
+    ]);
+    assert!(report.contains("UnusedHelper"), "{report}");
+    assert!(!report.contains("meta"), "{report}");
+    assert!(!report.contains("FeatureTable is exported"), "{report}");
+}

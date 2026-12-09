@@ -5,6 +5,7 @@
 
 mod comments;
 mod facts;
+mod mdx;
 mod sfc;
 mod visitor;
 
@@ -22,7 +23,7 @@ pub use facts::{
 
 /// Extensions oxcruise will parse as source.
 pub const SOURCE_EXTENSIONS: &[&str] = &[
-    "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro",
+    "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro", "mdx",
 ];
 
 pub fn is_source_path(path: &Path) -> bool {
@@ -53,19 +54,26 @@ pub fn extract(
                 &mut builder,
             );
         }
+    } else if ext == "mdx" {
+        mdx::extract(allocator, source, &mut builder);
     } else {
         match SourceType::from_path(path) {
             Ok(st) => parse_block(allocator, source, 0, st, &mut builder),
             Err(e) => builder.parse_error = Some(e.to_string()),
         }
     }
-    if builder.opts.symbols && matches!(ext, "vue" | "svelte" | "astro") {
-        // Templates use bindings the script blocks never mention, so nothing can be narrowed.
+    if builder.opts.symbols && matches!(ext, "vue" | "svelte" | "astro" | "mdx") {
+        // Templates and MDX bodies use bindings the script/ESM blocks never mention,
+        // so nothing can be narrowed.
         for i in &mut builder.imports {
             i.refs = UsedRefs::Opaque;
         }
         for e in &mut builder.exports {
             e.used_in_file = true;
+            if ext == "mdx" && e.kind == ExportKind::Local {
+                // Removing `export ` from `export const x = 1` in MDX turns it into Markdown prose.
+                e.fix = None;
+            }
         }
     }
     builder.finish()
@@ -87,6 +95,15 @@ fn parse_block(
         builder.parse_error.get_or_insert(msg);
         return;
     }
+    collect_parsed(&ret, text, offset, builder);
+}
+
+pub(crate) fn collect_parsed(
+    ret: &oxc_parser::ParserReturn<'_>,
+    text: &str,
+    offset: u32,
+    builder: &mut facts::FactsBuilder<'_>,
+) {
     let first = visitor::BlockStart {
         imports: builder.imports.len(),
         exports: builder.exports.len(),

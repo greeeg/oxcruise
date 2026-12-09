@@ -112,7 +112,7 @@ Two of the rules are `off` by default: `optional-dependencies` and `peer-depende
 * **Output formats.** They are `default`, `long`, `json`, `github`, `text` and plugin reporters. The `--visualize` mode replaces `dot`, `mermaid` and `archi`: it writes an interactive site (see [Visualize the graph](/features/visualize)). The `json` format of Oxcruise has a different shape from the `json` format of dependency-cruiser. A tool that reads the old output must read the new format. See [Output formats](/features/output-formats).
 * **Dual packages.** Oxcruise resolves them by import syntax, as Node.js does. See [Conformance with dependency-cruiser](#conformance-with-dependency-cruiser).
 * **Merged syntax kinds.** A file that both imports and re-exports one module has both kinds on that dependency.
-* **No TypeScript install.** Oxcruise parses TS, TSX, MTS, CTS, JSX, Vue, Svelte and Astro itself.
+* **No TypeScript install.** Oxcruise parses TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro and MDX itself.
 * **Always extracted.** They are JSDoc imports, triple-slash directives, and `new URL("./x", import.meta.url)` and `new Worker(new URL(...))`.
 * **`calls` replaces `exoticRequireStrings`.** The first string argument of the function is a dependency. It resolves as an ES import, unless the name of the function starts with `require`.
 * **AMD.** Ids without a leading `./` resolve like package specifiers. Oxcruise does not read the requirejs `baseUrl` and `paths` config.

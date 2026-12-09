@@ -39,7 +39,36 @@ fn bench(c: &mut Criterion) {
             })
         });
     }
+    let mdx_src = mdx_doc(20);
+    group.throughput(Throughput::Bytes(mdx_src.len() as u64));
+    let mut alloc = Allocator::default();
+    group.bench_function("mdx-20-imports", |b| {
+        b.iter(|| {
+            alloc.reset();
+            black_box(extract(
+                Path::new("doc.mdx"),
+                black_box(&mdx_src),
+                &opts,
+                &alloc,
+            ))
+        })
+    });
     group.finish();
+}
+
+/// An MDX document with frontmatter, `n` imports, prose, and fenced code blocks.
+fn mdx_doc(n: usize) -> String {
+    let mut s = String::from("---\ntitle: Benchmark\ndescription: MDX extraction\n---\n\n");
+    for i in 0..n {
+        s.push_str(&format!("import {{ C{i} }} from \"./components/C{i}\"\n"));
+    }
+    s.push_str("\n# Heading\n\n");
+    for i in 0..n {
+        s.push_str(&format!(
+            "Paragraph {i} explaining <C{i} />.\n\n```ts\nimport {{ fake{i} }} from \"./fake{i}\"\nexport const x{i} = {i}\n```\n\n"
+        ));
+    }
+    s
 }
 
 criterion_group!(benches, bench);

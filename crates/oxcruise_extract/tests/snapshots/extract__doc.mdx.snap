@@ -1,0 +1,90 @@
+---
+source: crates/oxcruise_extract/tests/extract.rs
+expression: "run(\"doc.mdx\")"
+---
+{
+  "deps": [
+    {
+      "specifier": "./FeatureTable",
+      "kinds": [
+        "import"
+      ],
+      "module_system": "es6",
+      "span": {
+        "start": 88,
+        "end": 104
+      },
+      "loc": {
+        "line": 6,
+        "col": 30
+      },
+      "suppressed": []
+    },
+    {
+      "specifier": "./types",
+      "kinds": [
+        "type-only",
+        "import"
+      ],
+      "module_system": "es6",
+      "span": {
+        "start": 134,
+        "end": 143
+      },
+      "loc": {
+        "line": 7,
+        "col": 30
+      },
+      "suppressed": []
+    },
+    {
+      "specifier": "./format",
+      "kinds": [
+        "export"
+      ],
+      "module_system": "es6",
+      "span": {
+        "start": 230,
+        "end": 240
+      },
+      "loc": {
+        "line": 9,
+        "col": 31
+      },
+      "suppressed": [
+        "no-restricted-imports"
+      ]
+    }
+  ],
+  "file_suppressions": [],
+  "exports": [
+    {
+      "name": "formatFeature",
+      "kind": "reexport",
+      "from": "./format",
+      "is_type": false
+    },
+    {
+      "name": "meta",
+      "kind": "local",
+      "from": null,
+      "is_type": false
+    }
+  ],
+  "imports": [
+    {
+      "specifier": "./FeatureTable",
+      "imported": "FeatureTable",
+      "local": "FeatureTable",
+      "is_type": false
+    },
+    {
+      "specifier": "./types",
+      "imported": "Feature",
+      "local": "Feature",
+      "is_type": true
+    }
+  ],
+  "has_module_syntax": true,
+  "parse_error": null
+}

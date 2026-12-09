@@ -202,7 +202,19 @@ impl Tester {
         let is_source = |p: &str| {
             matches!(
                 p.rsplit('.').next(),
-                Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue")
+                Some(
+                    "js" | "jsx"
+                        | "ts"
+                        | "tsx"
+                        | "mjs"
+                        | "cjs"
+                        | "mts"
+                        | "cts"
+                        | "vue"
+                        | "svelte"
+                        | "astro"
+                        | "mdx"
+                )
             )
         };
         let mut module_id = |path: &str, kind: ModuleKind, modules: &mut Vec<Module>| -> u32 {

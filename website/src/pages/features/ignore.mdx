@@ -74,6 +74,7 @@ A comment in the source code can suppress violations. The summary of a run count
 | `// oxcruise-ignore-file [rules] -- reason` | Suppresses the violations of the whole file. |
 
 The comment can be a line comment or a block comment.
+In `.mdx` files, Oxcruise also reads `{/* oxcruise-ignore-* */}` comments at the top level.
 `rules` is a list of rule names, separated by commas or spaces. Without rule names, the comment applies to all rules.
 Text after `--` is a reason. Oxcruise ignores it, but your colleagues can read it.
 

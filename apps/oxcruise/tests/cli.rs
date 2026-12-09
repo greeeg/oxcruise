@@ -952,3 +952,71 @@ fn an_override_that_switches_visibility_off_keeps_folder_structure() {
     assert!(rules.contains(&"folder-structure"), "{rules:?}");
     assert!(rules.contains(&"circular-dependencies"), "{rules:?}");
 }
+
+#[test]
+fn mdx_entries_keep_components_alive_and_overrides_silence_mdx_exports() {
+    let d = project(&[
+        ("package.json", r#"{"name": "docs-site"}"#),
+        (
+            ".oxcruiserc.json",
+            r#"{
+                "entries": ["src", "docs/articles/**/article.mdx"],
+                "rules": {
+                    "unused-modules": {
+                        "level": "error",
+                        "entries": ["docs/articles/**/article.mdx"]
+                    },
+                    "unused-exports": "error"
+                },
+                "overrides": [
+                    {
+                        "files": "**/*.mdx",
+                        "rules": { "unused-exports": "off" }
+                    }
+                ]
+            }"#,
+        ),
+        (
+            "src/components/FeatureTable.tsx",
+            "export function FeatureTable() { return null; }\n",
+        ),
+        (
+            "src/components/Unused.tsx",
+            "export function Unused() { return null; }\n",
+        ),
+        (
+            "docs/articles/intro/article.mdx",
+            "---\ntitle: Intro\n---\n\nimport { FeatureTable } from '../../../src/components/FeatureTable'\nexport const meta = { title: 'Intro' }\n# Intro\n\n<FeatureTable />\n",
+        ),
+    ]);
+
+    let o = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(o.result.code(), 1, "{}", o.stdout);
+    assert!(
+        !o.stderr.contains("could not parse"),
+        "unexpected parse warning: {}",
+        o.stderr
+    );
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let violations = v["violations"].as_array().unwrap();
+    let summary: Vec<(&str, &str)> = violations
+        .iter()
+        .map(|x| (x["rule"].as_str().unwrap(), x["from"].as_str().unwrap()))
+        .collect();
+    assert!(
+        summary.contains(&("unused-modules", "src/components/Unused.tsx")),
+        "{summary:?}"
+    );
+    assert!(
+        !summary
+            .iter()
+            .any(|(_, from)| *from == "src/components/FeatureTable.tsx"),
+        "{summary:?}"
+    );
+    assert!(
+        !summary
+            .iter()
+            .any(|(_, from)| *from == "docs/articles/intro/article.mdx"),
+        "{summary:?}"
+    );
+}

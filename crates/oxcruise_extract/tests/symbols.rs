@@ -285,3 +285,59 @@ fn imports_of_a_second_script_block_do_not_borrow_from_the_first() {
     assert_eq!(f.imports.len(), 2);
     assert!(f.exports.iter().all(|e| e.fix.is_some()));
 }
+
+#[test]
+fn mdx_keeps_imports_opaque_and_omits_local_export_fixes() {
+    let src = "\
+---
+title: Demo
+---
+
+import { FeatureTable, Badge } from './components'
+import * as Icons from './icons'
+import { Status } from './status'
+
+{/* oxcruise-ignore-next-line unused-exports */}
+export const meta = { title: 'Demo' }
+export { a, b as c } from './re'
+export * as ns from './ns'
+
+# Demo
+
+<FeatureTable icon={Icons.Star} status={Status.Ready} />
+";
+    let f = facts("doc.mdx", src);
+    assert_eq!(f.parse_error, None);
+
+    // Named imports record exact imported names, and every import stays opaque.
+    let imported: Vec<(&str, &str)> = f
+        .imports
+        .iter()
+        .map(|i| (i.specifier.as_str(), i.imported.as_str()))
+        .collect();
+    assert_eq!(
+        imported,
+        [
+            ("./components", "FeatureTable"),
+            ("./components", "Badge"),
+            ("./icons", "*"),
+            ("./status", "Status"),
+        ]
+    );
+    assert_eq!(refs(&f, "Icons"), UsedRefs::Opaque);
+    assert_eq!(refs(&f, "Status"), UsedRefs::Opaque);
+    assert_eq!(refs(&f, "FeatureTable"), UsedRefs::Opaque);
+
+    // Local exports are used_in_file and have no fix; suppression attaches via MDX comment.
+    let meta = export(&f, "meta");
+    assert_eq!(meta.kind, ExportKind::Local);
+    assert!(meta.used_in_file);
+    assert_eq!(meta.fix, None);
+    assert_eq!(meta.suppressed, ["unused-exports"]);
+
+    // Re-exports keep valid byte-offset fix ranges pointing into the original MDX file.
+    let (s, e) = export(&f, "c").fix.expect("re-export fix");
+    assert_eq!(&src[s as usize..e as usize], ", b as c");
+    let (s, e) = export(&f, "ns").fix.expect("namespace re-export fix");
+    assert_eq!(&src[s as usize..e as usize], "export * as ns from './ns'");
+}

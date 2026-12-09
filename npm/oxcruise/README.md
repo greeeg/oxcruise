@@ -29,7 +29,7 @@ dependencies, and orphan modules. When you need more, you add layers, `forbid` r
 
 - **Fast.** Reading, parsing, extracting and resolving run in parallel on every core, and cycles are found with one pass
   over the whole graph. See the [benchmarks](https://github.com/greeeg/oxcruise/blob/master/tasks/benchmark/README.md).
-- **One parser, no peer dependencies.** TS, TSX, MTS, CTS, JSX, Vue, Svelte and Astro, with exact `type-only` information.
+- **One parser, no peer dependencies.** TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro and MDX, with exact `type-only` information.
   You do not install `typescript`.
 - **Monorepo-aware.** The nearest `tsconfig.json` per file, workspace packages and `#imports`.
 - **Good defaults, few knobs.** Like oxlint, rules come in categories (`correctness` is on as `error`, `suspicious` as
