@@ -9,7 +9,7 @@ mod symbols;
 mod violation;
 
 pub use file_tree::{FileTree, FolderId, base_name, parent_path};
-pub use graph::{Edge, EdgeId, Graph, Module, ModuleId, ModuleKind};
+pub use graph::{EDGE_FLAG_TYPE_ONLY, Edge, EdgeId, Graph, Module, ModuleId, ModuleKind};
 pub use jsonc::strip_jsonc;
 pub use kinds::{DepKinds, ModuleSystem, kinds_typescript};
 pub use loc::{LineIndex, Loc, Span};

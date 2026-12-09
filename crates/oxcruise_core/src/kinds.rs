@@ -134,10 +134,15 @@ impl DepKinds {
 
     /// Names of all set flags, in table order.
     pub fn names(self) -> impl Iterator<Item = &'static str> {
-        KIND_NAMES
-            .iter()
-            .filter(move |(k, _)| self.contains(*k))
-            .map(|(_, n)| *n)
+        let mut bits = self.bits();
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(KIND_NAMES[idx].1)
+        })
     }
 
     /// The depcruise `npm*` family.

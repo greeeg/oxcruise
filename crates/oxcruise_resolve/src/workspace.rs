@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
+use rustc_hash::FxHashMap;
 
 use crate::Manifest;
 
@@ -18,6 +19,7 @@ pub struct WorkspacePackage {
 #[derive(Debug, Clone, Default)]
 pub struct Workspace {
     pub packages: Vec<WorkspacePackage>,
+    by_name: FxHashMap<String, usize>,
 }
 
 impl Workspace {
@@ -65,11 +67,15 @@ impl Workspace {
             }
         }
         packages.sort_by(|a, b| a.rel_dir.cmp(&b.rel_dir));
-        Workspace { packages }
+        let mut by_name = FxHashMap::default();
+        for (i, p) in packages.iter().enumerate() {
+            by_name.entry(p.name.clone()).or_insert(i);
+        }
+        Workspace { packages, by_name }
     }
 
     pub fn by_name(&self, name: &str) -> Option<usize> {
-        self.packages.iter().position(|p| p.name == name)
+        self.by_name.get(name).copied()
     }
 
     /// Index of the package that owns `path` (deepest directory wins).

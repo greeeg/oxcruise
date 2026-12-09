@@ -36,8 +36,8 @@
 //! bit 5 parse error. Edge flags: bit 0 type-only, bit 1 on a cycle, bit 2 unresolved target,
 //! bit 3 uses any name (`Dependency.names === "*"`; the edge's name list is then empty).
 
-use oxcruise_core::{Edge, ExportKind, Graph, ModuleId, ModuleKind, UsedNames};
-use oxcruise_graph::analyses::{ExportUsage, Use, distinct_dependents, strongly_connected};
+use oxcruise_core::{ExportKind, Graph, ModuleId, ModuleKind, UsedNames};
+use oxcruise_graph::analyses::{ExportUsage, Use, distinct_dependents, strongly_connected_all};
 use oxcruise_resolve::WorkspacePackage;
 use oxcruise_rules::AnalysisCache;
 use string_table::StringTable;
@@ -50,23 +50,23 @@ pub const NO_STRING: u32 = u32::MAX;
 const HEADER_WORDS: usize = 26;
 
 mod string_table {
-    use std::collections::HashMap;
+    use rustc_hash::FxHashMap;
 
-    /// Deduplicating string table.
+    /// Deduplicating string table borrowing directly from the graph and workspace.
     #[derive(Default)]
-    pub struct StringTable {
-        index: HashMap<String, u32>,
-        pub strings: Vec<String>,
+    pub struct StringTable<'a> {
+        index: FxHashMap<&'a str, u32>,
+        pub strings: Vec<&'a str>,
     }
 
-    impl StringTable {
-        pub fn intern(&mut self, s: &str) -> u32 {
+    impl<'a> StringTable<'a> {
+        pub fn intern(&mut self, s: &'a str) -> u32 {
             if let Some(&i) = self.index.get(s) {
                 return i;
             }
             let i = self.strings.len() as u32;
-            self.index.insert(s.to_string(), i);
-            self.strings.push(s.to_string());
+            self.index.insert(s, i);
+            self.strings.push(s);
             i
         }
     }
@@ -92,7 +92,7 @@ pub fn encode_with(
     let scc = match &analyses.scc_all {
         Some(scc) => scc,
         None => {
-            own_scc = strongly_connected(graph, &|_: &Edge| true);
+            own_scc = strongly_connected_all(graph);
             &own_scc
         }
     };
@@ -390,7 +390,7 @@ pub(crate) mod decode {
 mod tests {
     use super::decode::Decoded;
     use super::*;
-    use oxcruise_core::{DepKinds, Loc, Module, ModuleId, ModuleSystem};
+    use oxcruise_core::{DepKinds, Edge, Loc, Module, ModuleId, ModuleSystem};
 
     fn sample() -> Graph {
         let mut a = Module::new("src/ä.ts", ModuleKind::Local); // non-ASCII path
@@ -647,7 +647,7 @@ mod fixtures {
         workspace: &[WorkspacePackage],
         usage: &ExportUsage,
     ) -> serde_json::Value {
-        let scc = strongly_connected(g, &|_: &Edge| true);
+        let scc = strongly_connected_all(g);
         serde_json::json!({
             "packages": workspace.iter().map(|p| &p.name).collect::<Vec<_>>(),
             "modules": g.modules().iter().enumerate().map(|(i, m)| serde_json::json!({

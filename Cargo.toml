@@ -35,6 +35,7 @@ bitflags = "2"
 globset = "0.4"
 ignore = "0.4"
 insta = { version = "1", features = ["json", "yaml"] }
+memchr = "2"
 proptest = "1"
 rayon = "1"
 napi = { version = "3", default-features = false, features = ["napi9", "async", "tokio_rt", "serde-json"] }

@@ -8,7 +8,8 @@ use oxcruise_core::{
     Subject, Violation, ViolationLevel,
 };
 use oxcruise_graph::analyses::{
-    ExportUsage, Scc, distinct_dependents, export_usage, strongly_connected,
+    ExportUsage, Scc, distinct_dependents, export_usage, strongly_connected_all,
+    strongly_connected_runtime,
 };
 use oxcruise_resolve::WorkspacePackage;
 use rayon::prelude::*;
@@ -94,14 +95,14 @@ impl AnalysisCache {
             || {
                 wanted
                     .contains(Analyses::CYCLES)
-                    .then(|| strongly_connected(graph, &|_| true))
+                    .then(|| strongly_connected_all(graph))
             },
             || {
                 rayon::join(
                     || {
                         wanted
                             .contains(Analyses::CYCLES_RUNTIME)
-                            .then(|| strongly_connected(graph, &|e: &Edge| !e.is_type_only()))
+                            .then(|| strongly_connected_runtime(graph))
                     },
                     || {
                         wanted.contains(Analyses::DEPENDENTS).then(|| {

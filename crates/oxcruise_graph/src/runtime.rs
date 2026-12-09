@@ -127,11 +127,17 @@ fn process(resolver: &Resolver, opts: &CruiseOptions, path: &Path) -> Processed 
             };
         }
     };
+    let mut extract_opts = opts.extract.clone();
+    if !extract_opts.symbols {
+        extract_opts.skip_bindings = true;
+    }
     let facts = ALLOC.with(|a| {
         let mut a = a.borrow_mut();
         a.reset();
-        extract(path, &source, &opts.extract, &a)
+        extract(path, &source, &extract_opts, &a)
     });
+    let mut file_manifest: Option<Option<Arc<Manifest>>> = None;
+    let from_dir = path.parent().unwrap_or(path);
     let deps = facts
         .deps
         .into_iter()
@@ -142,7 +148,16 @@ fn process(resolver: &Resolver, opts: &CruiseOptions, path: &Path) -> Processed 
             } else {
                 ResolveMode::Esm
             };
-            let r = resolver.resolve(path, &d.specifier, mode);
+            let manifest = if !d.specifier.starts_with(['.', '/']) {
+                Some(
+                    file_manifest
+                        .get_or_insert_with(|| resolver.nearest_manifest(from_dir))
+                        .as_deref(),
+                )
+            } else {
+                None
+            };
+            let r = resolver.resolve_with_manifest(path, &d.specifier, mode, manifest);
             (d, r)
         })
         .collect();
@@ -228,23 +243,53 @@ fn discover(
     let mut g = Discoverer {
         opts,
         resolver,
-        nodes: vec![],
+        nodes: Vec::with_capacity(entries.len()),
         index: FxHashMap::default(),
         paths: FxHashMap::default(),
         pending: 0,
     };
+
+    let mut queue: Vec<Work> = Vec::with_capacity(entries.len());
+    let mut initial: Vec<usize> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let rel = resolver.relative(&e);
+        let not_followed = opts.do_not_follow.is_match(&rel);
+        let idx = g.node(NodeKey::Path(e.clone()), ModuleKind::Local, rel);
+        g.paths.insert(e, Some(idx));
+        // doNotFollow also holds for entries: they are kept, but not explored.
+        g.nodes[idx].not_followed = not_followed;
+        if g.nodes[idx].depth > 0 {
+            g.nodes[idx].depth = 0;
+            if g.wants_exploring(idx, 0) && !g.nodes[idx].spawned {
+                g.nodes[idx].spawned = true;
+                initial.push(idx);
+            }
+        }
+    }
+
+    // Process the entire initial entry batch with rayon work-stealing (no per-file channel traffic).
+    if !initial.is_empty() {
+        let nodes_ref = &g.nodes;
+        let results: Vec<(usize, Processed)> = pool.install(|| {
+            initial
+                .par_iter()
+                .map(|&idx| {
+                    let NodeKey::Path(path) = &nodes_ref[idx].key else {
+                        unreachable!("initial entries are paths");
+                    };
+                    (idx, process(resolver, opts, path))
+                })
+                .collect()
+        });
+        for (idx, processed) in results {
+            g.nodes[idx].processed = Some(processed);
+            queue.push(Work::Expand(idx));
+        }
+    }
+
     let (tx, rx) = mpsc::channel::<(usize, std::thread::Result<Processed>)>();
 
     let g = pool.in_place_scope(move |scope| {
-        let mut queue: Vec<Work> = vec![];
-        for e in entries {
-            let rel = resolver.relative(&e);
-            let not_followed = opts.do_not_follow.is_match(&rel);
-            let idx = g.node(NodeKey::Path(e), ModuleKind::Local, rel);
-            // doNotFollow also holds for entries: they are kept, but not explored.
-            g.nodes[idx].not_followed = not_followed;
-            g.reach(idx, 0, &mut queue);
-        }
         let drain = |g: &mut Discoverer, q: &mut Vec<Work>| {
             while let Some(w) = q.pop() {
                 match w {
@@ -424,10 +469,11 @@ impl Discoverer<'_> {
 
 fn freeze(opts: &CruiseOptions, resolver: &Resolver, mut d: Discovered) -> CruiseOutput {
     let ws = resolver.workspace();
-    let mut modules: Vec<Module> = vec![];
+    let mut modules: Vec<Module> = Vec::with_capacity(d.nodes.len());
     let mut spec_nodes: FxHashMap<String, u32> = FxHashMap::default();
     // `package_of` scans every workspace package, and a folder's files share the answer
     let mut package_of_dir: FxHashMap<&Path, Option<u32>> = FxHashMap::default();
+    let mut edge_cap = 0usize;
     for n in &mut d.nodes {
         let mut m = Module::new(std::mem::take(&mut n.rel), n.kind);
         if let NodeKey::Path(p) = &n.key {
@@ -440,7 +486,8 @@ fn freeze(opts: &CruiseOptions, resolver: &Resolver, mut d: Discovered) -> Cruis
         }
         m.not_followed = n.not_followed || (n.kind == ModuleKind::Local && n.processed.is_none());
         if let Some(p) = &mut n.processed {
-            m.parse_error = p.parse_error.clone();
+            edge_cap += p.deps.len();
+            m.parse_error = p.parse_error.take();
             m.suppressed = std::mem::take(&mut p.file_suppressions);
         }
         modules.push(m);
@@ -452,15 +499,15 @@ fn freeze(opts: &CruiseOptions, resolver: &Resolver, mut d: Discovered) -> Cruis
         vec![]
     };
 
-    let mut edges: Vec<Edge> = vec![];
+    let mut edges: Vec<Edge> = Vec::with_capacity(edge_cap);
     for (from, n) in d.nodes.iter_mut().enumerate() {
-        let (Some(p), Some(out)) = (&mut n.processed, &n.out) else {
+        let (Some(p), Some(out)) = (n.processed.take(), n.out.take()) else {
             continue;
         };
+        let has_exports = !p.exports.is_empty();
         // where each specifier of this file leads, for its re-exports
-        let mut leads_to: FxHashMap<&str, u32> = FxHashMap::default();
-        for (i, target) in out {
-            let (dep, res) = &p.deps[*i];
+        let mut leads_to: FxHashMap<String, u32> = FxHashMap::default();
+        for ((dep, res), (_, target)) in p.deps.into_iter().zip(out) {
             let to = match (&res.target, target) {
                 (Target::Unresolved(_), _) => {
                     // Unresolved specifiers become leaf modules named after the specifier.
@@ -472,15 +519,17 @@ fn freeze(opts: &CruiseOptions, resolver: &Resolver, mut d: Discovered) -> Cruis
                         (modules.len() - 1) as u32
                     })
                 }
-                (_, Some(t)) => *t as u32,
+                (_, Some(t)) => t as u32,
                 (_, None) => continue,
             };
             let mut kinds = dep.kinds | res.kinds;
             if matches!(res.target, Target::Unresolved(_)) {
                 kinds |= DepKinds::UNKNOWN;
             }
-            note_target(&mut leads_to, dep, to);
-            let used = if !opts.extract.symbols || !is_static_es(dep) {
+            if has_exports {
+                note_target(&mut leads_to, &dep, to);
+            }
+            let used = if !opts.extract.symbols || !is_static_es(&dep) {
                 UsedNames::All
             } else {
                 p.used
@@ -491,25 +540,28 @@ fn freeze(opts: &CruiseOptions, resolver: &Resolver, mut d: Discovered) -> Cruis
             edges.push(Edge {
                 from: ModuleId(from as u32),
                 to: ModuleId(to),
-                specifier: dep.specifier.clone(),
+                specifier: dep.specifier,
                 kinds,
                 module_system: dep.module_system,
                 loc: Some(dep.loc),
-                suppressed: dep.suppressed.clone(),
+                suppressed: dep.suppressed,
                 used,
             });
         }
-        modules[from].exports = std::mem::take(&mut p.exports)
-            .into_iter()
-            .map(|e| {
-                let from = e
-                    .from
-                    .as_deref()
-                    .and_then(|s| leads_to.get(s))
-                    .map(|&t| ModuleId(t));
-                export_of(e, from)
-            })
-            .collect();
+        if has_exports {
+            modules[from].exports = p
+                .exports
+                .into_iter()
+                .map(|e| {
+                    let from = e
+                        .from
+                        .as_deref()
+                        .and_then(|s| leads_to.get(s))
+                        .map(|&t| ModuleId(t));
+                    export_of(e, from)
+                })
+                .collect();
+        }
     }
 
     CruiseOutput {
@@ -524,11 +576,11 @@ fn freeze(opts: &CruiseOptions, resolver: &Resolver, mut d: Discovered) -> Cruis
 /// Remember where `dep` leads, for the re-exports that read from its specifier. An ES
 /// `export … from` decides: another dependency on the same specifier (a `require`) may resolve to
 /// another file when the package's `exports` differ by condition.
-fn note_target<'a>(leads_to: &mut FxHashMap<&'a str, u32>, dep: &'a RawDependency, to: u32) {
+fn note_target(leads_to: &mut FxHashMap<String, u32>, dep: &RawDependency, to: u32) {
     if dep.kinds.contains(DepKinds::EXPORT) && dep.module_system == ModuleSystem::Es6 {
-        leads_to.insert(&dep.specifier, to);
+        leads_to.insert(dep.specifier.clone(), to);
     } else {
-        leads_to.entry(&dep.specifier).or_insert(to);
+        leads_to.entry(dep.specifier.clone()).or_insert(to);
     }
 }
 

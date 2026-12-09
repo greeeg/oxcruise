@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use oxcruise_config::Paths;
-use oxcruise_core::{EdgeId, ModuleKind};
+use oxcruise_core::{EdgeId, Graph, ModuleKind};
+use oxcruise_graph::analyses::BitSet;
 use oxcruise_macros::declare_rule;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -48,16 +50,32 @@ declare_rule! {
 #[derive(Debug, Default)]
 pub struct Layers {
     layers: Vec<(String, PathPatterns)>,
-    allow: BTreeMap<String, Vec<String>>,
+    /// Per layer index: `Some(allowed)` bitset of target layer indices, or `None` if unrestricted.
+    allow: Vec<Option<BitSet>>,
+    /// Precomputed layer index per module (`None` if not in any layer), built once per run.
+    module_layers: OnceLock<Vec<Option<u16>>>,
 }
 
 impl Layers {
-    fn layer_of(&self, path: &str) -> Option<&str> {
+    fn layer_of_path(&self, path: &str) -> Option<u16> {
         let none = Captures::default();
         self.layers
             .iter()
-            .find(|(_, p)| p.is_match(path, &none))
-            .map(|(n, _)| n.as_str())
+            .position(|(_, p)| p.is_match(path, &none))
+            .map(|i| i as u16)
+    }
+
+    fn module_layers(&self, g: &Graph) -> &[Option<u16>] {
+        self.module_layers.get_or_init(|| {
+            g.modules()
+                .iter()
+                .map(|m| {
+                    (m.kind == ModuleKind::Local)
+                        .then(|| self.layer_of_path(&m.path))
+                        .flatten()
+                })
+                .collect()
+        })
     }
 }
 
@@ -75,38 +93,54 @@ impl Rule for Layers {
                 }
             }
         }
-        let mut layers = vec![];
-        for (name, specs) in &c.layers {
+        let mut layers = Vec::with_capacity(c.layers.len());
+        let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
+        for (idx, (name, specs)) in c.layers.iter().enumerate() {
+            ids.insert(name.as_str(), idx);
             layers.push((
                 name.clone(),
                 PathPatterns::new(&specs.to_vec(), Role::Referencing)?,
             ));
         }
+        let n_layers = layers.len();
+        let mut allow = vec![None; n_layers];
+        for (from, tos) in &c.allow {
+            let mut set = BitSet::new(n_layers);
+            for to in tos {
+                set.insert(ids[to.as_str()]);
+            }
+            allow[ids[from.as_str()]] = Some(set);
+        }
         Ok(Self {
             layers,
-            allow: c.allow,
+            allow,
+            module_layers: OnceLock::new(),
         })
     }
 
     fn check_edge(&self, e: EdgeId, cx: &RuleCtx<'_>) {
-        let edge = cx.edge(e);
-        let (from, to) = (cx.module(edge.from), cx.module(edge.to));
-        if to.kind != ModuleKind::Local {
+        if self.layers.is_empty() {
             return;
         }
-        let (Some(a), Some(b)) = (self.layer_of(&from.path), self.layer_of(&to.path)) else {
+        let edge = cx.edge(e);
+        let layers = self.module_layers(cx.graph());
+        let (Some(a), Some(b)) = (layers[edge.from.idx()], layers[edge.to.idx()]) else {
             return;
         };
         if a == b {
             return;
         }
-        let Some(allowed) = self.allow.get(a) else {
+        let Some(allowed) = &self.allow[a as usize] else {
             return;
         };
-        if !allowed.iter().any(|x| x == b) {
+        if !allowed.contains(b as usize) {
+            let to = cx.module(edge.to);
             cx.report_edge(
                 e,
-                format!("layer `{a}` must not import layer `{b}` (`{}`)", to.path),
+                format!(
+                    "layer `{}` must not import layer `{}` (`{}`)",
+                    self.layers[a as usize].0, self.layers[b as usize].0, to.path
+                ),
             );
         }
     }

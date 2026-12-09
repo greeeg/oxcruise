@@ -1,11 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use oxcruise_core::{
-    DepKinds, ExportKind, Graph, ModuleId, ModuleKind, ModuleSystem, Subject, UsedNames, Violation,
-    ViolationLevel,
+    DepKinds, Export, ExportKind, Graph, ModuleId, ModuleKind, ModuleSystem, Subject, UsedNames,
+    Violation, ViolationLevel,
 };
-use oxcruise_graph::analyses::strongly_connected;
+use oxcruise_graph::analyses::{Scc, strongly_connected_all};
 use oxcruise_resolve::WorkspacePackage;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 /// 2: field names are camelCase; violations on exports and files have their own `kind`;
@@ -211,6 +212,53 @@ impl Totals {
     }
 }
 
+/// Borrowed inputs for rendering a report directly from a [`Graph`] without materialising
+/// an owned [`CruiseResult`].
+pub struct GraphReport<'a> {
+    pub graph: &'a Graph,
+    pub workspace: &'a [WorkspacePackage],
+    pub root: &'a Path,
+    pub violations: &'a [Violation],
+    pub totals: Totals,
+    pub warnings: &'a [String],
+    pub scc_all: Option<&'a Scc>,
+    pub symbols: Option<&'a ExportUsed<'a>>,
+}
+
+struct EdgeAnnotations {
+    rules: FxHashMap<u32, Vec<RuleRef>>,
+    cycles: FxHashMap<u32, Vec<CycleHop>>,
+}
+
+fn edge_annotations(graph: &Graph, violations: &[Violation]) -> EdgeAnnotations {
+    let mut rules: FxHashMap<u32, Vec<RuleRef>> = FxHashMap::default();
+    let mut cycles: FxHashMap<u32, Vec<CycleHop>> = FxHashMap::default();
+    for v in violations {
+        let r = RuleRef {
+            name: v.rule.clone(),
+            level: v.level,
+        };
+        match v.edge {
+            Some(_) if !v.path.is_empty() => {
+                // A cycle is reported once, but every edge on it is part of it.
+                let all = hops(graph, &v.path);
+                for (i, step) in v.path.iter().enumerate() {
+                    let Some(e) = step.edge else { continue };
+                    rules.entry(e.0).or_default().push(r.clone());
+                    cycles.entry(e.0).or_insert_with(|| {
+                        let mut rotated = all.clone();
+                        rotated.rotate_left(i);
+                        rotated
+                    });
+                }
+            }
+            Some(e) => rules.entry(e.0).or_default().push(r),
+            None => {}
+        }
+    }
+    EdgeAnnotations { rules, cycles }
+}
+
 impl CruiseResult {
     /// Assemble the result of a run. `violations` must already be sorted and suppression-filtered;
     /// they may be fewer than `totals` counts (see [`Totals`]).
@@ -224,109 +272,107 @@ impl CruiseResult {
         // `Some` when symbols were extracted: whether `(module, export name)` is used
         symbols: Option<&ExportUsed<'_>>,
     ) -> CruiseResult {
+        Self::build_with_scc(
+            graph, workspace, root, violations, totals, warnings, None, symbols,
+        )
+    }
+
+    /// Like [`CruiseResult::build`], reusing an already-computed all-edges [`Scc`] when available.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_scc(
+        graph: &Graph,
+        workspace: &[WorkspacePackage],
+        root: PathBuf,
+        violations: &[Violation],
+        totals: Totals,
+        warnings: Vec<String>,
+        scc_all: Option<&Scc>,
+        symbols: Option<&ExportUsed<'_>>,
+    ) -> CruiseResult {
         let name = |m| graph.module(m).path.clone();
 
-        // Rules that hit each edge, and the cycles that pass through each.
-        let mut edge_rules: Vec<Vec<RuleRef>> = vec![vec![]; graph.edge_count()];
-        let mut edge_cycles: Vec<Option<Vec<CycleHop>>> = vec![None; graph.edge_count()];
-        let scc = strongly_connected(graph, &|_| true);
-        for v in violations {
-            let r = RuleRef {
-                name: v.rule.clone(),
-                level: v.level,
-            };
-            match v.edge {
-                Some(_) if !v.path.is_empty() => {
-                    // A cycle is reported once, but every edge on it is part of it.
-                    let all = hops(graph, &v.path);
-                    for (i, step) in v.path.iter().enumerate() {
-                        let Some(e) = step.edge else { continue };
-                        edge_rules[e.idx()].push(r.clone());
-                        edge_cycles[e.idx()].get_or_insert_with(|| {
-                            let mut rotated = all.clone();
-                            rotated.rotate_left(i);
-                            rotated
-                        });
-                    }
-                }
-                Some(e) => edge_rules[e.idx()].push(r),
-                None => {}
+        let mut ann = edge_annotations(graph, violations);
+        let own_scc;
+        let scc = match scc_all {
+            Some(s) => s,
+            None => {
+                own_scc = strongly_connected_all(graph);
+                &own_scc
             }
-        }
+        };
 
-        let modules = graph
-            .module_ids()
-            .filter(|&m| graph.module(m).kind != ModuleKind::Unresolved)
-            .map(|m| {
-                let module = graph.module(m);
-                let mut dependents: Vec<String> = graph
-                    .in_edge_ids(m)
-                    .iter()
-                    .map(|&e| graph.edge(e).from)
-                    // a module that imports itself is not its own dependent
-                    .filter(|&from| from != m)
-                    .map(name)
-                    .collect();
-                dependents.dedup();
-                let dependencies = graph
-                    .out_edge_ids(m)
-                    .map(|id| {
-                        let e = graph.edge(id);
-                        let cycle = edge_cycles[id.idx()].take().unwrap_or_default();
-                        DepOut {
-                            to: name(e.to),
-                            to_kind: graph.module(e.to).kind,
-                            specifier: e.specifier.clone(),
-                            kinds: e.kinds,
-                            module_system: e.module_system,
-                            line: e.loc.map(|l| l.line),
-                            col: e.loc.map(|l| l.col),
-                            circular: scc.is_cyclic_edge(graph, id),
-                            cycle,
-                            rules: std::mem::take(&mut edge_rules[id.idx()]),
-                            names: symbols.map(|_| match &e.used {
-                                UsedNames::All => NamesOut::Any,
-                                UsedNames::Names(n) => {
-                                    NamesOut::Some(n.iter().map(|s| s.to_string()).collect())
-                                }
-                            }),
-                        }
-                    })
-                    .collect();
-                ModuleOut {
-                    path: module.path.clone(),
-                    kind: module.kind,
-                    package: module
-                        .package
-                        .and_then(|i| workspace.get(i as usize))
-                        .map(|p| p.name.clone()),
-                    not_followed: module.not_followed,
-                    orphan: module.kind == ModuleKind::Local
-                        && graph.in_degree(m) == 0
-                        && graph.out_degree(m) == 0,
-                    dependencies,
-                    dependents,
-                    parse_error: module.parse_error.clone(),
-                    exports: symbols.map_or(vec![], |used| {
-                        module
-                            .exports
-                            .iter()
-                            .map(|x| ExportOut {
-                                name: x.name.clone(),
-                                kind: x.kind,
-                                is_type: x.is_type,
-                                // line 0 is "unknown"
-                                line: (x.loc.line != 0).then_some(x.loc.line),
-                                col: (x.loc.line != 0).then_some(x.loc.col),
-                                from: x.from.map(name),
-                                imported: x.imported.clone(),
-                                used: used(m, &x.name),
-                            })
-                            .collect()
-                    }),
+        let mut modules = Vec::with_capacity(graph.module_count());
+        for m in graph.module_ids() {
+            let module = graph.module(m);
+            if module.kind == ModuleKind::Unresolved {
+                continue;
+            }
+            let mut dependents: Vec<String> = Vec::new();
+            let mut last_from: Option<ModuleId> = None;
+            for &from in graph.in_sources(m) {
+                if from != m && last_from != Some(from) {
+                    last_from = Some(from);
+                    dependents.push(name(from));
                 }
-            })
-            .collect();
+            }
+            let out_ids = graph.out_edge_ids(m);
+            let mut dependencies = Vec::with_capacity(out_ids.len());
+            for id in out_ids {
+                let e = graph.edge(id);
+                let cycle = ann.cycles.remove(&id.0).unwrap_or_default();
+                let rules = ann.rules.remove(&id.0).unwrap_or_default();
+                dependencies.push(DepOut {
+                    to: name(e.to),
+                    to_kind: graph.module(e.to).kind,
+                    specifier: e.specifier.clone(),
+                    kinds: e.kinds,
+                    module_system: e.module_system,
+                    line: e.loc.map(|l| l.line),
+                    col: e.loc.map(|l| l.col),
+                    circular: scc.is_cyclic_edge(graph, id),
+                    cycle,
+                    rules,
+                    names: symbols.map(|_| match &e.used {
+                        UsedNames::All => NamesOut::Any,
+                        UsedNames::Names(n) => {
+                            NamesOut::Some(n.iter().map(|s| s.to_string()).collect())
+                        }
+                    }),
+                });
+            }
+            modules.push(ModuleOut {
+                path: module.path.clone(),
+                kind: module.kind,
+                package: module
+                    .package
+                    .and_then(|i| workspace.get(i as usize))
+                    .map(|p| p.name.clone()),
+                not_followed: module.not_followed,
+                orphan: module.kind == ModuleKind::Local
+                    && graph.in_degree(m) == 0
+                    && graph.out_degree(m) == 0,
+                dependencies,
+                dependents,
+                parse_error: module.parse_error.clone(),
+                exports: symbols.map_or(vec![], |used| {
+                    module
+                        .exports
+                        .iter()
+                        .map(|x| ExportOut {
+                            name: x.name.clone(),
+                            kind: x.kind,
+                            is_type: x.is_type,
+                            // line 0 is "unknown"
+                            line: (x.loc.line != 0).then_some(x.loc.line),
+                            col: (x.loc.line != 0).then_some(x.loc.col),
+                            from: x.from.map(name),
+                            imported: x.imported.clone(),
+                            used: used(m, &x.name),
+                        })
+                        .collect()
+                }),
+            });
+        }
 
         let out = violation_outs(graph, violations);
 
@@ -338,6 +384,301 @@ impl CruiseResult {
             violations: out,
             warnings,
         }
+    }
+}
+
+/// Zero-copy JSON serializer matching [`CruiseResult`]'s exact wire format.
+pub(crate) struct StreamedResult<'a> {
+    report: &'a GraphReport<'a>,
+    scc: &'a Scc,
+    ann: EdgeAnnotations,
+    violations: Vec<ViolationOut>,
+    summary: Summary,
+}
+
+impl<'a> StreamedResult<'a> {
+    pub(crate) fn new(report: &'a GraphReport<'a>, scc: &'a Scc) -> Self {
+        Self {
+            ann: edge_annotations(report.graph, report.violations),
+            violations: violation_outs(report.graph, report.violations),
+            summary: Summary::new(report.graph, report.totals),
+            report,
+            scc,
+        }
+    }
+}
+
+impl Serialize for StreamedResult<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("CruiseResult", 5)?;
+        st.serialize_field("version", &RESULT_VERSION)?;
+        st.serialize_field(
+            "modules",
+            &ModulesSeq {
+                report: self.report,
+                scc: self.scc,
+                ann: &self.ann,
+            },
+        )?;
+        st.serialize_field("violations", &self.violations)?;
+        st.serialize_field("summary", &self.summary)?;
+        st.serialize_field("warnings", self.report.warnings)?;
+        st.end()
+    }
+}
+
+struct ModulesSeq<'a> {
+    report: &'a GraphReport<'a>,
+    scc: &'a Scc,
+    ann: &'a EdgeAnnotations,
+}
+
+impl Serialize for ModulesSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let g = self.report.graph;
+        let mut seq = s.serialize_seq(None)?;
+        for m in g.module_ids() {
+            if g.module(m).kind == ModuleKind::Unresolved {
+                continue;
+            }
+            seq.serialize_element(&ModuleRef {
+                m,
+                report: self.report,
+                scc: self.scc,
+                ann: self.ann,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct ModuleRef<'a> {
+    m: ModuleId,
+    report: &'a GraphReport<'a>,
+    scc: &'a Scc,
+    ann: &'a EdgeAnnotations,
+}
+
+impl Serialize for ModuleRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let g = self.report.graph;
+        let module = g.module(self.m);
+        let package = module
+            .package
+            .and_then(|i| self.report.workspace.get(i as usize))
+            .map(|p| p.name.as_str());
+        let orphan = module.kind == ModuleKind::Local
+            && g.in_degree(self.m) == 0
+            && g.out_degree(self.m) == 0;
+        let has_exports = self.report.symbols.is_some() && !module.exports.is_empty();
+        let len = 6
+            + usize::from(package.is_some())
+            + usize::from(module.parse_error.is_some())
+            + usize::from(has_exports);
+        let mut st = s.serialize_struct("ModuleOut", len)?;
+        st.serialize_field("path", &module.path)?;
+        st.serialize_field("kind", &module.kind)?;
+        if let Some(pkg) = package {
+            st.serialize_field("package", pkg)?;
+        }
+        st.serialize_field("notFollowed", &module.not_followed)?;
+        st.serialize_field("orphan", &orphan)?;
+        st.serialize_field(
+            "dependencies",
+            &DepsSeq {
+                m: self.m,
+                report: self.report,
+                scc: self.scc,
+                ann: self.ann,
+            },
+        )?;
+        st.serialize_field("dependents", &DependentsSeq { g, m: self.m })?;
+        if let Some(err) = &module.parse_error {
+            st.serialize_field("parseError", err)?;
+        }
+        if let Some(used) = self.report.symbols
+            && !module.exports.is_empty()
+        {
+            st.serialize_field(
+                "exports",
+                &ExportsSeq {
+                    g,
+                    m: self.m,
+                    exports: &module.exports,
+                    used,
+                },
+            )?;
+        }
+        st.end()
+    }
+}
+
+struct DependentsSeq<'a> {
+    g: &'a Graph,
+    m: ModuleId,
+}
+
+impl Serialize for DependentsSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(None)?;
+        let mut last: Option<ModuleId> = None;
+        for &from in self.g.in_sources(self.m) {
+            if from != self.m && last != Some(from) {
+                last = Some(from);
+                seq.serialize_element(&self.g.module(from).path)?;
+            }
+        }
+        seq.end()
+    }
+}
+
+struct DepsSeq<'a> {
+    m: ModuleId,
+    report: &'a GraphReport<'a>,
+    scc: &'a Scc,
+    ann: &'a EdgeAnnotations,
+}
+
+impl Serialize for DepsSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let ids = self.report.graph.out_edge_ids(self.m);
+        let mut seq = s.serialize_seq(Some(ids.len()))?;
+        for id in ids {
+            seq.serialize_element(&DepRef {
+                id,
+                report: self.report,
+                scc: self.scc,
+                ann: self.ann,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct DepRef<'a> {
+    id: oxcruise_core::EdgeId,
+    report: &'a GraphReport<'a>,
+    scc: &'a Scc,
+    ann: &'a EdgeAnnotations,
+}
+
+struct NamesRef<'a>(&'a UsedNames);
+
+impl Serialize for NamesRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            UsedNames::All => s.serialize_str("*"),
+            UsedNames::Names(n) => n.serialize(s),
+        }
+    }
+}
+
+impl Serialize for DepRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let g = self.report.graph;
+        let e = g.edge(self.id);
+        let to = g.module(e.to);
+        let cycle = self.ann.cycles.get(&self.id.0).map(Vec::as_slice);
+        let rules = self.ann.rules.get(&self.id.0).map(Vec::as_slice);
+        let circular = self.scc.is_cyclic_edge(g, self.id);
+        let len = 6
+            + usize::from(e.loc.is_some()) * 2
+            + usize::from(cycle.is_some_and(|c| !c.is_empty()))
+            + usize::from(rules.is_some_and(|r| !r.is_empty()))
+            + usize::from(self.report.symbols.is_some());
+        let mut st = s.serialize_struct("DepOut", len)?;
+        st.serialize_field("to", &to.path)?;
+        st.serialize_field("toKind", &to.kind)?;
+        st.serialize_field("specifier", &e.specifier)?;
+        st.serialize_field("kinds", &e.kinds)?;
+        st.serialize_field("moduleSystem", &e.module_system)?;
+        if let Some(l) = e.loc {
+            st.serialize_field("line", &l.line)?;
+            st.serialize_field("col", &l.col)?;
+        }
+        st.serialize_field("circular", &circular)?;
+        if let Some(c) = cycle
+            && !c.is_empty()
+        {
+            st.serialize_field("cycle", c)?;
+        }
+        if let Some(r) = rules
+            && !r.is_empty()
+        {
+            st.serialize_field("rules", r)?;
+        }
+        if self.report.symbols.is_some() {
+            st.serialize_field("names", &NamesRef(&e.used))?;
+        }
+        st.end()
+    }
+}
+
+struct ExportsSeq<'a> {
+    g: &'a Graph,
+    m: ModuleId,
+    exports: &'a [Export],
+    used: &'a ExportUsed<'a>,
+}
+
+impl Serialize for ExportsSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.exports.len()))?;
+        for x in self.exports {
+            seq.serialize_element(&ExportRef {
+                g: self.g,
+                m: self.m,
+                x,
+                used: self.used,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct ExportRef<'a> {
+    g: &'a Graph,
+    m: ModuleId,
+    x: &'a Export,
+    used: &'a ExportUsed<'a>,
+}
+
+impl Serialize for ExportRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let x = self.x;
+        let has_loc = x.loc.line != 0;
+        let len = 3
+            + usize::from(x.is_type)
+            + usize::from(has_loc) * 2
+            + usize::from(x.from.is_some())
+            + usize::from(x.imported.is_some());
+        let mut st = s.serialize_struct("ExportOut", len)?;
+        st.serialize_field("name", &x.name)?;
+        st.serialize_field("kind", &x.kind)?;
+        if x.is_type {
+            st.serialize_field("isType", &true)?;
+        }
+        if has_loc {
+            st.serialize_field("line", &x.loc.line)?;
+            st.serialize_field("col", &x.loc.col)?;
+        }
+        if let Some(from) = x.from {
+            st.serialize_field("from", &self.g.module(from).path)?;
+        }
+        if let Some(imp) = &x.imported {
+            st.serialize_field("imported", imp)?;
+        }
+        let used = (self.used)(self.m, &x.name);
+        st.serialize_field("used", &used)?;
+        st.end()
     }
 }
 

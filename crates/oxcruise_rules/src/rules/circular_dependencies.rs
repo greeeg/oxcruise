@@ -5,6 +5,7 @@ use oxcruise_config::Paths;
 use oxcruise_core::{CycleStep, Edge, EdgeId, Graph, ModuleId, ModuleKind, Violation, parent_path};
 use oxcruise_graph::analyses::{BitSet, Scc, components_csr, shortest_cycle, strongly_connected};
 use oxcruise_macros::declare_rule;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -93,9 +94,9 @@ struct Plan {
     /// Own components, only when `ignore` removes modules before the search.
     pruned: Option<(Scc, BitSet)>,
     /// Edges whose shortest cycle is searched (self-edges are always in).
-    searched: BitSet,
+    searched: Vec<EdgeId>,
     /// First module of each cut-short component -> (component size, dependencies left out).
-    omitted: FxHashMap<ModuleId, (u32, u32)>,
+    omitted: Vec<(ModuleId, u32, u32)>,
 }
 
 #[derive(Debug, Default)]
@@ -133,29 +134,36 @@ impl CircularDependencies {
                 Some((scc, removed)) => (scc, Some(removed)),
                 None => (cx.analyses().scc(!self.include_type_only), None),
             };
-            let mut searched = BitSet::new(g.edge_count());
-            let mut taken: FxHashMap<u32, u32> = FxHashMap::default();
-            let mut left_out: FxHashMap<u32, u32> = FxHashMap::default();
+            let mut searched = Vec::new();
+            let comp_count = scc.component_count();
+            let mut taken = vec![0u32; comp_count];
+            let mut left_out = vec![0u32; comp_count];
+            let mut any_left_out = false;
             for id in (0..g.edge_count() as u32).map(EdgeId) {
                 let e = g.edge(id);
                 if !self.keeps(e, removed) || !scc.is_cyclic_edge(g, id) {
                     continue;
                 }
-                let n = taken.entry(scc.component(e.from)).or_default();
-                if e.from == e.to || self.max_per_component == 0 || *n < self.max_per_component {
-                    searched.insert(id.idx());
-                    *n += 1;
+                let c = scc.component(e.from) as usize;
+                if e.from == e.to
+                    || self.max_per_component == 0
+                    || taken[c] < self.max_per_component
+                {
+                    searched.push(id);
+                    taken[c] += 1;
                 } else {
-                    *left_out.entry(scc.component(e.from)).or_default() += 1;
+                    left_out[c] += 1;
+                    any_left_out = true;
                 }
             }
-            let mut omitted = FxHashMap::default();
-            if !left_out.is_empty() {
+            let mut omitted = Vec::new();
+            if any_left_out {
                 // module ids follow path order, so the first one met is the first by path
                 for m in g.module_ids() {
-                    if let Some(&n) = left_out.get(&scc.component(m)) {
-                        omitted.entry(m).or_insert((scc.component_size(m), n));
-                        left_out.remove(&scc.component(m));
+                    let c = scc.component(m) as usize;
+                    if left_out[c] > 0 {
+                        omitted.push((m, scc.component_size(m), left_out[c]));
+                        left_out[c] = 0;
                     }
                 }
             }
@@ -169,7 +177,7 @@ impl CircularDependencies {
 }
 
 impl Rule for CircularDependencies {
-    const HOOKS: Hooks = Hooks::MODULE.union(Hooks::EDGE).union(Hooks::GRAPH);
+    const HOOKS: Hooks = Hooks::GRAPH;
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: CircularDependenciesConfig = parse_options(Self::NAME, value)?;
@@ -210,8 +218,10 @@ impl Rule for CircularDependencies {
         }
     }
 
-    fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {
-        if let Some(&(size, n)) = self.plan(cx).omitted.get(&m) {
+    fn check_graph(&self, cx: &RuleCtx<'_>) {
+        let g = cx.graph();
+        let plan = self.plan(cx);
+        for &(m, size, n) in &plan.omitted {
             cx.report_module(
                 m,
                 format!(
@@ -222,39 +232,37 @@ impl Rule for CircularDependencies {
                 ),
             );
         }
-    }
-
-    fn check_edge(&self, e: EdgeId, cx: &RuleCtx<'_>) {
-        let g = cx.graph();
-        let plan = self.plan(cx);
-        if !plan.searched.contains(e.idx()) {
-            return;
+        if !plan.searched.is_empty() {
+            let (scc, removed) = match &plan.pruned {
+                Some((scc, removed)) => (scc, Some(removed)),
+                None => (cx.analyses().scc(!self.include_type_only), None),
+            };
+            let found: Vec<(EdgeId, String, Vec<CycleStep>)> = plan
+                .searched
+                .par_iter()
+                .filter_map(|&e| {
+                    let keep = |edge: &Edge| self.keeps(edge, removed);
+                    let cycle = shortest_cycle(g, scc, e, &keep)?;
+                    let mut names: Vec<&str> = cycle
+                        .iter()
+                        .map(|s| g.module(s.module).path.as_str())
+                        .collect();
+                    names.push(names[0]);
+                    Some((
+                        e,
+                        format!("circular dependency: {}", names.join(" → ")),
+                        cycle,
+                    ))
+                })
+                .collect();
+            for (e, msg, cycle) in found {
+                cx.report_edge_with_path(e, msg, cycle);
+            }
         }
-        let (scc, removed) = match &plan.pruned {
-            Some((scc, removed)) => (scc, Some(removed)),
-            None => (cx.analyses().scc(!self.include_type_only), None),
-        };
-        let keep = |edge: &Edge| self.keeps(edge, removed);
-        let Some(cycle) = shortest_cycle(g, scc, e, &keep) else {
-            return;
-        };
-        let mut names: Vec<&str> = cycle
-            .iter()
-            .map(|s| cx.module(s.module).path.as_str())
-            .collect();
-        names.push(names[0]);
-        cx.report_edge_with_path(
-            e,
-            format!("circular dependency: {}", names.join(" → ")),
-            cycle,
-        );
-    }
-
-    fn check_graph(&self, cx: &RuleCtx<'_>) {
         if self.folders.is_empty() {
             return;
         }
-        let removed = self.plan(cx).pruned.as_ref().map(|(_, removed)| removed);
+        let removed = plan.pruned.as_ref().map(|(_, removed)| removed);
         for folder in &self.folders {
             self.folder_cycles(cx, folder, removed);
         }

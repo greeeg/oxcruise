@@ -158,25 +158,33 @@ impl CompiledRule {
         let from = cx.module(edge.from);
         let t = &self.spec.to;
 
+        let cheap_matches = || {
+            t.dynamic
+                .is_none_or(|b| edge.kinds.contains(DepKinds::DYNAMIC_IMPORT) == b)
+                && t.type_only.is_none_or(|b| edge.is_type_only() == b)
+                && t.kinds
+                    .as_ref()
+                    .is_none_or(|kinds| kinds.contains(&to.kind))
+                && t.relation
+                    .as_ref()
+                    .is_none_or(|any| any.iter().any(|r| relation_holds(*r, from, to)))
+        };
+
+        // Once `to.path` has matched at least once (dead-rule check satisfied), test O(1)
+        // predicates first so filtered-out edges never enter the regex engine.
         if let Some(p) = &t.path {
-            if !p.is_match(&to.path, caps) {
-                return false;
+            if self.to_path_hits.load(Ordering::Relaxed) {
+                cheap_matches() && p.is_match(&to.path, caps)
+            } else {
+                if !p.is_match(&to.path, caps) {
+                    return false;
+                }
+                Self::hit(&self.to_path_hits);
+                cheap_matches()
             }
-            Self::hit(&self.to_path_hits);
+        } else {
+            cheap_matches()
         }
-        if let Some(kinds) = &t.kinds
-            && !kinds.contains(&to.kind)
-        {
-            return false;
-        }
-        if let Some(any) = &t.relation
-            && !any.iter().any(|r| relation_holds(*r, from, to))
-        {
-            return false;
-        }
-        t.dynamic
-            .is_none_or(|b| edge.kinds.contains(DepKinds::DYNAMIC_IMPORT) == b)
-            && t.type_only.is_none_or(|b| edge.is_type_only() == b)
     }
 
     // ---- entry points used by the engine ---------------------------------------------------
@@ -264,7 +272,7 @@ impl CompiledRule {
                 Some(r) if r.reached.len() == g.module_count() => r,
                 _ => slot.insert(Reach::new(g.module_count())),
             };
-            reach.run(g, &[m], &|_| true);
+            reach.run_all(g, &[m]);
             for t in reach
                 .reached
                 .iter()

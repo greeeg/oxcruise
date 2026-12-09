@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::Mutex;
 
 use globset::Glob;
 use ignore::{WalkBuilder, WalkState};
@@ -70,10 +70,12 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     }
     out.sources.sort();
     out.sources.dedup();
-    out.sources.retain(|p| {
-        let rel = oxcruise_resolve::relative_to(&opts.root, p);
-        !opts.ignore.is_match(&rel)
-    });
+    if !opts.ignore.is_empty() {
+        out.sources.retain(|p| {
+            let rel = oxcruise_resolve::relative_to(&opts.root, p);
+            !opts.ignore.is_match(&rel)
+        });
+    }
     if opts.file_tree && !whole_root && !walked_root {
         list_above(&entry_dirs, &entry_files, opts, &mut out);
     }
@@ -139,6 +141,9 @@ fn walk_builder(dir: &Path, opts: &CruiseOptions) -> WalkBuilder {
             if name == "node_modules" || name == ".git" {
                 return false;
             }
+            if ignore.is_empty() {
+                return true;
+            }
             let rel = oxcruise_resolve::relative_to(&root, e.path());
             !ignore.is_match(&rel)
         });
@@ -150,30 +155,49 @@ fn walk_dir(dir: &Path, opts: &CruiseOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let tree = opts.file_tree;
     let walker = walk_builder(dir, opts).build_parallel();
 
-    let (tx, rx) = mpsc::channel();
+    struct LocalCollector<'a> {
+        tree: bool,
+        sources: Vec<PathBuf>,
+        files: Vec<PathBuf>,
+        shared: &'a Mutex<(Vec<PathBuf>, Vec<PathBuf>)>,
+    }
+
+    impl Drop for LocalCollector<'_> {
+        fn drop(&mut self) {
+            if self.sources.is_empty() && self.files.is_empty() {
+                return;
+            }
+            let mut guard = self.shared.lock().expect("poisoned");
+            guard.0.append(&mut self.sources);
+            guard.1.append(&mut self.files);
+        }
+    }
+
+    let shared = Mutex::new((Vec::new(), Vec::new()));
     walker.run(|| {
-        let tx = tx.clone();
+        let mut local = LocalCollector {
+            tree,
+            sources: Vec::new(),
+            files: Vec::new(),
+            shared: &shared,
+        };
         Box::new(move |entry| {
             if let Ok(e) = entry
                 && e.file_type().is_some_and(|t| t.is_file())
             {
                 let source = oxcruise_extract::is_source_path(e.path());
-                if source || tree {
-                    let _ = tx.send((e.into_path(), source));
+                if source && local.tree {
+                    let p = e.into_path();
+                    local.files.push(p.clone());
+                    local.sources.push(p);
+                } else if source {
+                    local.sources.push(e.into_path());
+                } else if local.tree {
+                    local.files.push(e.into_path());
                 }
             }
             WalkState::Continue
         })
     });
-    drop(tx);
-    let (mut sources, mut files) = (vec![], vec![]);
-    for (path, source) in rx {
-        if tree {
-            files.push(path.clone());
-        }
-        if source {
-            sources.push(path);
-        }
-    }
-    (sources, files)
+    shared.into_inner().expect("poisoned")
 }

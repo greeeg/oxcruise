@@ -1,4 +1,4 @@
-use oxcruise_core::{CycleStep, Edge, EdgeId, Graph, ModuleId};
+use oxcruise_core::{CycleStep, EDGE_FLAG_TYPE_ONLY, Edge, EdgeId, Graph, ModuleId};
 
 /// Strongly connected components, computed once for the whole graph.
 #[derive(Debug, Clone)]
@@ -125,6 +125,125 @@ pub fn components_csr(offsets: &[u32], targets: &[u32]) -> Components {
         |v| &targets[offsets[v] as usize..offsets[v + 1] as usize],
         |&t| Some(t as usize),
     )
+}
+
+/// Tarjan over all edges of `g`, scanning the compact 4-byte `out_targets` CSR array.
+pub fn strongly_connected_all(g: &Graph) -> Scc {
+    let n = g.module_count();
+    let Components { comp, sizes } = tarjan(
+        n,
+        |v| g.out_targets(ModuleId(v as u32)),
+        |&to| Some(to.idx()),
+    );
+    let mut self_loops = vec![false; sizes.len()];
+    for m in 0..n as u32 {
+        let mid = ModuleId(m);
+        if g.out_targets(mid).contains(&mid) {
+            self_loops[comp[m as usize] as usize] = true;
+        }
+    }
+    Scc {
+        comp,
+        sizes,
+        self_loops,
+    }
+}
+
+/// Tarjan over non-type-only (runtime) edges of `g`, scanning compact CSR arrays.
+pub fn strongly_connected_runtime(g: &Graph) -> Scc {
+    let n = g.module_count();
+    let Components { comp, sizes } = tarjan_runtime(g);
+    let mut self_loops = vec![false; sizes.len()];
+    for m in 0..n as u32 {
+        let mid = ModuleId(m);
+        let targets = g.out_targets(mid);
+        let flags = g.out_flags(mid);
+        for (&to, &flag) in targets.iter().zip(flags) {
+            if to == mid && (flag & EDGE_FLAG_TYPE_ONLY) == 0 {
+                self_loops[comp[m as usize] as usize] = true;
+                break;
+            }
+        }
+    }
+    Scc {
+        comp,
+        sizes,
+        self_loops,
+    }
+}
+
+fn tarjan_runtime(g: &Graph) -> Components {
+    let n = g.module_count();
+    const UNVISITED: u32 = u32::MAX;
+    let mut index = vec![UNVISITED; n];
+    let mut low = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut comp = vec![UNVISITED; n];
+    let mut sizes: Vec<u32> = vec![];
+    let mut stack: Vec<u32> = vec![];
+    let mut next_index = 0u32;
+    let mut call: Vec<(u32, usize)> = vec![];
+
+    for root in 0..n as u32 {
+        if index[root as usize] != UNVISITED {
+            continue;
+        }
+        call.push((root, 0));
+        while let Some(&(v, pos)) = call.last() {
+            let vi = v as usize;
+            if pos == 0 && index[vi] == UNVISITED {
+                index[vi] = next_index;
+                low[vi] = next_index;
+                next_index += 1;
+                stack.push(v);
+                on_stack[vi] = true;
+            }
+            let mid = ModuleId(v);
+            let targets = g.out_targets(mid);
+            let flags = g.out_flags(mid);
+            let mut advanced = false;
+            let mut p = pos;
+            while p < targets.len() {
+                let flag = flags[p];
+                let w = targets[p].idx();
+                p += 1;
+                if (flag & EDGE_FLAG_TYPE_ONLY) != 0 {
+                    continue;
+                }
+                if index[w] == UNVISITED {
+                    call.last_mut().unwrap().1 = p;
+                    call.push((w as u32, 0));
+                    advanced = true;
+                    break;
+                } else if on_stack[w] {
+                    low[vi] = low[vi].min(index[w]);
+                }
+            }
+            if advanced {
+                continue;
+            }
+            call.pop();
+            if let Some(&(parent, _)) = call.last() {
+                let pi = parent as usize;
+                low[pi] = low[pi].min(low[vi]);
+            }
+            if low[vi] == index[vi] {
+                let id = sizes.len() as u32;
+                let mut size = 0;
+                loop {
+                    let w = stack.pop().expect("tarjan stack");
+                    on_stack[w as usize] = false;
+                    comp[w as usize] = id;
+                    size += 1;
+                    if w == v {
+                        break;
+                    }
+                }
+                sizes.push(size);
+            }
+        }
+    }
+    Components { comp, sizes }
 }
 
 /// Tarjan over the edges accepted by `keep`.

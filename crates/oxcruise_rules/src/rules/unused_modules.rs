@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use oxcruise_core::{ModuleId, ModuleKind};
-use oxcruise_graph::analyses::{BitSet, reach_from};
+use oxcruise_graph::analyses::{BitSet, Reach};
 use oxcruise_macros::declare_rule;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -108,7 +108,9 @@ impl UnusedModules {
                     );
                     return None;
                 }
-                Some(reach_from(g, &starts, &|_| true).reached)
+                let mut reach = Reach::new(g.module_count());
+                reach.run_all(g, &starts);
+                Some(reach.reached)
             })
             .as_ref()
     }

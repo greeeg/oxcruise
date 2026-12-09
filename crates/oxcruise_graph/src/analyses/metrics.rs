@@ -31,8 +31,7 @@ pub fn module_metrics(g: &Graph, m: ModuleId) -> Metrics {
 pub fn distinct_dependents(g: &Graph, m: ModuleId) -> u32 {
     let mut last = None;
     let mut n = 0;
-    for &id in g.in_edge_ids(m) {
-        let from = g.edge(id).from;
+    for &from in g.in_sources(m) {
         if from != m && last != Some(from) {
             n += 1;
             last = Some(from);
@@ -44,10 +43,10 @@ pub fn distinct_dependents(g: &Graph, m: ModuleId) -> u32 {
 pub fn distinct_dependencies(g: &Graph, m: ModuleId) -> u32 {
     let mut last = None;
     let mut n = 0;
-    for e in g.out_edges(m) {
-        if e.to != m && last != Some(e.to) {
+    for &to in g.out_targets(m) {
+        if to != m && last != Some(to) {
             n += 1;
-            last = Some(e.to);
+            last = Some(to);
         }
     }
     n

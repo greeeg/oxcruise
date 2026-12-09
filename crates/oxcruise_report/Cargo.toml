@@ -12,6 +12,7 @@ workspace = true
 oxcruise_core = { workspace = true }
 oxcruise_graph = { workspace = true }
 oxcruise_resolve = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

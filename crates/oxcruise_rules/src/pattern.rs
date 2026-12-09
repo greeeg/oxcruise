@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use rustc_hash::FxHashMap;
 
 pub type Captures = FxHashMap<String, String>;
@@ -27,6 +27,10 @@ pub enum Role {
 pub struct PathPatterns {
     positive: Vec<Item>,
     negative: Vec<Item>,
+    /// Combined automaton when `positive` has 2+ non-capturing static regexes.
+    positive_set: Option<RegexSet>,
+    /// Combined automaton when `negative` has 2+ static regexes.
+    negative_set: Option<RegexSet>,
     /// The text that every path matching a positive glob starts with.
     prefix: String,
 }
@@ -105,9 +109,26 @@ impl PathPatterns {
                 }
             }
         }
+        let build_set = |items: &[Item]| -> Option<RegexSet> {
+            if items.len() < 2 {
+                return None;
+            }
+            let mut srcs = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Item::Static(re) if re.captures_len() == 1 => srcs.push(re.as_str()),
+                    _ => return None,
+                }
+            }
+            RegexSet::new(srcs).ok()
+        };
+        let positive_set = build_set(&positive);
+        let negative_set = build_set(&negative);
         Ok(Self {
             positive,
             negative,
+            positive_set,
+            negative_set,
             prefix: prefix.unwrap_or_default().to_string(),
         })
     }
@@ -116,6 +137,8 @@ impl PathPatterns {
         Self {
             positive: vec![],
             negative: vec![],
+            positive_set: None,
+            negative_set: None,
             prefix: String::new(),
         }
     }
@@ -139,15 +162,35 @@ impl PathPatterns {
             .any(|i| matches!(i, Item::Template(_) | Item::Literal { .. }))
     }
 
+    /// Fast check whether `path` can possibly match `self.prefix`.
+    /// A glob like `src/**` has `prefix = "src/"` yet also matches `"src"` itself.
+    fn matches_prefix(&self, path: &str) -> bool {
+        self.prefix.is_empty()
+            || path.starts_with(&self.prefix)
+            || self.prefix.strip_suffix('/').is_some_and(|dir| path == dir)
+    }
+
     /// Does the list match `path`? Patterns that refer to captures that `caps` lacks never
     /// match, so a negated one then excludes nothing. An empty list matches nothing.
     pub fn is_match(&self, path: &str, caps: &Captures) -> bool {
-        if self.is_empty() {
+        if self.is_empty() || !self.matches_prefix(path) {
             return false;
         }
-        let included =
-            self.positive.is_empty() || self.positive.iter().any(|i| i.is_match(path, caps));
-        included && !self.negative.iter().any(|i| i.is_match(path, caps))
+        let included = if self.positive.is_empty() {
+            true
+        } else if let Some(set) = &self.positive_set {
+            set.is_match(path)
+        } else {
+            self.positive.iter().any(|i| i.is_match(path, caps))
+        };
+        if !included {
+            return false;
+        }
+        if let Some(set) = &self.negative_set {
+            !set.is_match(path)
+        } else {
+            !self.negative.iter().any(|i| i.is_match(path, caps))
+        }
     }
 
     /// Captures of the first matching positive glob, or `None` if the list does not match.
@@ -156,26 +199,40 @@ impl PathPatterns {
         if self.is_empty() {
             return Some(Captures::default());
         }
+        if !self.matches_prefix(path) {
+            return None;
+        }
         let mut caps = Captures::default();
         if !self.positive.is_empty() {
-            caps = self.positive.iter().find_map(|i| match i {
-                // no groups: nothing to extract, and `is_match` is cheaper than `captures`
-                Item::Static(re) if re.captures_len() == 1 => {
-                    re.is_match(path).then(Captures::default)
+            if let Some(set) = &self.positive_set {
+                if !set.is_match(path) {
+                    return None;
                 }
-                Item::Static(re) => re.captures(path).map(|c| {
-                    let mut caps = Captures::default();
-                    for (idx, name) in re.capture_names().enumerate().skip(1) {
-                        if let (Some(m), Some(n)) = (c.get(idx), name) {
-                            caps.insert(n.to_string(), m.as_str().to_string());
-                        }
+            } else {
+                caps = self.positive.iter().find_map(|i| match i {
+                    // no groups: nothing to extract, and `is_match` is cheaper than `captures`
+                    Item::Static(re) if re.captures_len() == 1 => {
+                        re.is_match(path).then(Captures::default)
                     }
-                    caps
-                }),
-                Item::Template(_) | Item::Literal { .. } => None,
-            })?;
+                    Item::Static(re) => re.captures(path).map(|c| {
+                        let mut caps = Captures::default();
+                        for (idx, name) in re.capture_names().enumerate().skip(1) {
+                            if let (Some(m), Some(n)) = (c.get(idx), name) {
+                                caps.insert(n.to_string(), m.as_str().to_string());
+                            }
+                        }
+                        caps
+                    }),
+                    Item::Template(_) | Item::Literal { .. } => None,
+                })?;
+            }
         }
-        (!self.negative.iter().any(|i| i.is_match(path, &caps))).then_some(caps)
+        let excluded = if let Some(set) = &self.negative_set {
+            set.is_match(path)
+        } else {
+            self.negative.iter().any(|i| i.is_match(path, &caps))
+        };
+        (!excluded).then_some(caps)
     }
 }
 

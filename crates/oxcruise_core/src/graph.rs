@@ -98,6 +98,9 @@ impl Edge {
     }
 }
 
+/// Hot flag bit on [`Graph::out_flags`]: the edge is type-only.
+pub const EDGE_FLAG_TYPE_ONLY: u8 = 1;
+
 /// Immutable module graph with forward and reverse CSR adjacency.
 ///
 /// Modules are sorted by path and edges by `(from, to, specifier)`, so the
@@ -108,45 +111,58 @@ pub struct Graph {
     edges: Vec<Edge>,
     /// `out_off[m]..out_off[m+1]` is the range of `edges` leaving `m`.
     out_off: Vec<u32>,
+    /// Hot target ids parallel to `edges` (4 bytes/edge vs full `Edge` metadata).
+    out_to: Vec<ModuleId>,
+    /// Hot per-edge flags parallel to `edges` (bit 0: `EDGE_FLAG_TYPE_ONLY`).
+    out_flags: Vec<u8>,
     in_off: Vec<u32>,
     in_edges: Vec<EdgeId>,
+    /// Hot source ids parallel to `in_edges`, avoiding random chases into `edges`.
+    in_from: Vec<ModuleId>,
+}
+
+/// Reorder `data` in place so that the new `data[i]` is the old `data[perm[i]]`.
+fn permute_in_place<T>(data: &mut [T], perm: &mut [u32]) {
+    for i in 0..data.len() {
+        let mut current = i;
+        while perm[current] as usize != i {
+            let next = perm[current] as usize;
+            data.swap(current, next);
+            perm[current] = current as u32;
+            current = next;
+        }
+        perm[current] = current as u32;
+    }
 }
 
 impl Graph {
     /// Build a graph from unordered parts. `edges` reference `modules` by the
     /// index they have in the input; this function sorts both and remaps.
-    pub fn build(modules: Vec<Module>, edges: Vec<Edge>) -> Graph {
+    pub fn build(mut modules: Vec<Module>, mut edges: Vec<Edge>) -> Graph {
         let n = modules.len();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| modules[a].path.cmp(&modules[b].path));
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.sort_by(|&a, &b| modules[a as usize].path.cmp(&modules[b as usize].path));
         let mut remap = vec![0u32; n];
         for (new, &old) in order.iter().enumerate() {
-            remap[old] = new as u32;
+            remap[old as usize] = new as u32;
         }
-        let mut slots: Vec<Option<Module>> = modules.into_iter().map(Some).collect();
-        let modules: Vec<Module> = order
-            .iter()
-            .map(|&old| slots[old].take().expect("unique"))
-            .collect();
+        permute_in_place(&mut modules, &mut order);
 
-        let mut modules = modules;
         for m in &mut modules {
             for x in &mut m.exports {
                 x.from = x.from.map(|f| ModuleId(remap[f.idx()]));
             }
             // stable, so exports of one name keep their source order
-            m.exports.sort_by(|a, b| a.name.cmp(&b.name));
+            if m.exports.len() > 1 {
+                m.exports.sort_by(|a, b| a.name.cmp(&b.name));
+            }
         }
-        let mut edges = edges;
-        for e in &mut edges {
-            e.from = ModuleId(remap[e.from.idx()]);
-            e.to = ModuleId(remap[e.to.idx()]);
-        }
-        edges.sort_by(|a, b| (a.from, a.to, &a.specifier).cmp(&(b.from, b.to, &b.specifier)));
 
         let mut out_off = vec![0u32; n + 1];
         let mut in_count = vec![0u32; n + 1];
-        for e in &edges {
+        for e in &mut edges {
+            e.from = ModuleId(remap[e.from.idx()]);
+            e.to = ModuleId(remap[e.to.idx()]);
             out_off[e.from.idx() + 1] += 1;
             in_count[e.to.idx() + 1] += 1;
         }
@@ -154,20 +170,47 @@ impl Graph {
             out_off[i + 1] += out_off[i];
             in_count[i + 1] += in_count[i];
         }
+
+        // O(E) counting-sort scatter into CSR buckets by `from`, then sort each module's tiny slice
+        let mut out_cursor = out_off.clone();
+        let mut edge_perm = vec![0u32; edges.len()];
+        for (old_i, e) in edges.iter().enumerate() {
+            let slot = &mut out_cursor[e.from.idx()];
+            edge_perm[*slot as usize] = old_i as u32;
+            *slot += 1;
+        }
+        permute_in_place(&mut edges, &mut edge_perm);
+        for m in 0..n {
+            let (s, e) = (out_off[m] as usize, out_off[m + 1] as usize);
+            if e - s > 1 {
+                edges[s..e].sort_by(|a, b| (a.to, &a.specifier).cmp(&(b.to, &b.specifier)));
+            }
+        }
+
         let in_off = in_count.clone();
         let mut cursor = in_count;
         let mut in_edges = vec![EdgeId(0); edges.len()];
+        let mut in_from = vec![ModuleId(0); edges.len()];
+        let mut out_to = Vec::with_capacity(edges.len());
+        let mut out_flags = Vec::with_capacity(edges.len());
         for (i, e) in edges.iter().enumerate() {
+            out_to.push(e.to);
+            out_flags.push(u8::from(e.is_type_only()));
             let slot = &mut cursor[e.to.idx()];
-            in_edges[*slot as usize] = EdgeId(i as u32);
+            let pos = *slot as usize;
+            in_edges[pos] = EdgeId(i as u32);
+            in_from[pos] = e.from;
             *slot += 1;
         }
         Graph {
             modules,
             edges,
             out_off,
+            out_to,
+            out_flags,
             in_off,
             in_edges,
+            in_from,
         }
     }
 
@@ -208,8 +251,24 @@ impl Graph {
     pub fn out_edges(&self, m: ModuleId) -> &[Edge] {
         &self.edges[self.out_off[m.idx()] as usize..self.out_off[m.idx() + 1] as usize]
     }
+    /// Compact target ids of edges leaving `m` (same order as [`Graph::out_edges`]).
+    pub fn out_targets(&self, m: ModuleId) -> &[ModuleId] {
+        &self.out_to[self.out_off[m.idx()] as usize..self.out_off[m.idx() + 1] as usize]
+    }
+    /// Compact flags of edges leaving `m` (bit 0 = [`EDGE_FLAG_TYPE_ONLY`]).
+    pub fn out_flags(&self, m: ModuleId) -> &[u8] {
+        &self.out_flags[self.out_off[m.idx()] as usize..self.out_off[m.idx() + 1] as usize]
+    }
+    /// Raw edge index range leaving `m` (`start..end` indexes `edges`, `out_to`, `out_flags`).
+    pub fn out_edge_range(&self, m: ModuleId) -> std::ops::Range<usize> {
+        self.out_off[m.idx()] as usize..self.out_off[m.idx() + 1] as usize
+    }
     pub fn in_edge_ids(&self, m: ModuleId) -> &[EdgeId] {
         &self.in_edges[self.in_off[m.idx()] as usize..self.in_off[m.idx() + 1] as usize]
+    }
+    /// Compact source ids of edges entering `m` (same order as [`Graph::in_edge_ids`]).
+    pub fn in_sources(&self, m: ModuleId) -> &[ModuleId] {
+        &self.in_from[self.in_off[m.idx()] as usize..self.in_off[m.idx() + 1] as usize]
     }
     pub fn out_degree(&self, m: ModuleId) -> usize {
         (self.out_off[m.idx() + 1] - self.out_off[m.idx()]) as usize
