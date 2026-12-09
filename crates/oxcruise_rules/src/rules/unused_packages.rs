@@ -26,7 +26,7 @@ pub struct UnusedPackagesConfig {
     /// Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
     pub test: Vec<String>,
     /// Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
-    /// mode, the rule ignores their imports.
+    /// mode, the rule ignores their dependencies.
     pub dev_entries: Vec<String>,
 }
 
@@ -125,18 +125,6 @@ pub struct UnusedPackages {
     test: Option<PathPatterns>,
     /// Dev entry points, ignored in production mode.
     dev_entries: Option<PathPatterns>,
-}
-
-impl UnusedPackages {
-    fn is_non_prod(&self, m: ModuleId, path: &str, cx: &RuleCtx<'_>) -> bool {
-        self.production
-            && (self.test.as_ref().is_some_and(|t| is_test_module(path, t))
-                || cx.entries().dev_declared.contains(m.idx())
-                || self
-                    .dev_entries
-                    .as_ref()
-                    .is_some_and(|p| p.is_match(path, &Captures::default())))
-    }
 }
 
 /// The byte range to delete for each unused dependency so that its section stays valid JSON, and
@@ -244,22 +232,36 @@ impl Rule for UnusedPackages {
                 owner[i as usize].get_or_insert(m);
             }
         }
-        for e in g.edges() {
-            let Some(i) = g.module(e.from).manifest else {
+        let none = Captures::default();
+        let dev_entries = self.dev_entries.as_ref().filter(|p| !p.is_empty());
+        let dev_declared = self.production.then(|| &cx.entries().dev_declared);
+        for m in g.module_ids() {
+            let module = g.module(m);
+            let Some(i) = module.manifest else {
                 continue;
             };
-            if self.is_non_prod(e.from, &g.module(e.from).path, cx) {
+            if self.production
+                && (dev_declared.is_some_and(|d| d.contains(m.idx()))
+                    || self
+                        .test
+                        .as_ref()
+                        .is_some_and(|t| is_test_module(&module.path, t))
+                    || dev_entries.is_some_and(|p| p.is_match(&module.path, &none)))
+            {
                 continue;
             }
-            let bare = !e.specifier.starts_with(['.', '/']);
-            if e.kinds.contains(DepKinds::CORE) {
-                used[i as usize].insert("@types/node");
-            } else if e
-                .kinds
-                .intersects(DepKinds::NPM_ANY | DepKinds::ALIASED_WORKSPACE)
-                || (e.kinds.contains(DepKinds::UNKNOWN) && bare)
-            {
-                used[i as usize].insert(package_name(&e.specifier));
+            for id in g.out_edge_ids(m) {
+                let e = g.edge(id);
+                let bare = !e.specifier.starts_with(['.', '/']);
+                if e.kinds.contains(DepKinds::CORE) {
+                    used[i as usize].insert("@types/node");
+                } else if e
+                    .kinds
+                    .intersects(DepKinds::NPM_ANY | DepKinds::ALIASED_WORKSPACE)
+                    || (e.kinds.contains(DepKinds::UNKNOWN) && bare)
+                {
+                    used[i as usize].insert(package_name(&e.specifier));
+                }
             }
         }
 

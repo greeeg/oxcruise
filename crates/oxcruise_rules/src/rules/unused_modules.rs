@@ -83,6 +83,8 @@ pub struct UnusedModules {
     test: Option<PathPatterns>,
     /// The modules that can be reached, from the first module checked.
     reached: OnceLock<Option<BitSet>>,
+    /// Modules excluded in production mode (tests, convention/plugin dev entries, `devEntries`).
+    non_prod: OnceLock<BitSet>,
 }
 
 impl UnusedModules {
@@ -90,14 +92,23 @@ impl UnusedModules {
         self.test.as_ref().is_some_and(|t| is_test_module(path, t))
     }
 
-    fn is_non_prod(&self, m: ModuleId, path: &str, cx: &RuleCtx<'_>) -> bool {
-        self.production
-            && (self.is_test(path)
-                || cx.entries().dev_declared.contains(m.idx())
-                || self
-                    .dev_entries
-                    .as_ref()
-                    .is_some_and(|p| p.is_match(path, &Captures::default())))
+    fn non_prod(&self, cx: &RuleCtx<'_>) -> &BitSet {
+        self.non_prod.get_or_init(|| {
+            let g = cx.graph();
+            let none = Captures::default();
+            let dev_entries = self.dev_entries.as_ref().filter(|p| !p.is_empty());
+            let mut set = cx.entries().dev_declared.clone();
+            for m in g.module_ids() {
+                if set.contains(m.idx()) {
+                    continue;
+                }
+                let path = &g.module(m).path;
+                if self.is_test(path) || dev_entries.is_some_and(|p| p.is_match(path, &none)) {
+                    set.insert(m.idx());
+                }
+            }
+            set
+        })
     }
 
     fn reached(&self, cx: &RuleCtx<'_>) -> Option<&BitSet> {
@@ -118,7 +129,9 @@ impl UnusedModules {
                         .map(|m| ModuleId(m as u32))
                         .collect()
                 };
-                if let Some(extra) = &self.entries {
+                if let Some(extra) = &self.entries
+                    && !extra.is_empty()
+                {
                     starts.extend(g.module_ids().filter(|&m| {
                         let module = g.module(m);
                         module.kind == ModuleKind::Local && extra.is_match(&module.path, &none)
@@ -126,27 +139,27 @@ impl UnusedModules {
                 }
                 if !self.production
                     && let Some(extra_dev) = &self.dev_entries
+                    && !extra_dev.is_empty()
                 {
                     starts.extend(g.module_ids().filter(|&m| {
                         let module = g.module(m);
                         module.kind == ModuleKind::Local && extra_dev.is_match(&module.path, &none)
                     }));
                 }
-                if self.production {
-                    starts.retain(|&m| !self.is_non_prod(m, &g.module(m).path, cx));
+                let non_prod = self.production.then(|| self.non_prod(cx));
+                if let Some(non_prod) = non_prod {
+                    starts.retain(|&m| !non_prod.contains(m.idx()));
                 }
                 if starts.is_empty() {
                     cx.warn(
                         "unused-modules: no entry point found (package.json entries, conventions, \
-                         `entries` option); nothing is reported",
+                         `entries`/`devEntries` options); nothing is reported",
                     );
                     return None;
                 }
                 let mut reach = Reach::new(g.module_count());
-                if self.production {
-                    reach.run(g, &starts, &|e| {
-                        !self.is_non_prod(e.from, &g.module(e.from).path, cx)
-                    });
+                if let Some(non_prod) = non_prod {
+                    reach.run(g, &starts, &|e| !non_prod.contains(e.from.idx()));
                 } else {
                     reach.run_all(g, &starts);
                 }
@@ -178,6 +191,7 @@ impl Rule for UnusedModules {
                 .then(|| PathPatterns::new(&c.test, Role::Referencing))
                 .transpose()?,
             reached: OnceLock::new(),
+            non_prod: OnceLock::new(),
         })
     }
 
@@ -201,7 +215,7 @@ impl Rule for UnusedModules {
         let Some(reached) = self.reached(cx) else {
             return;
         };
-        if reached.contains(m.idx()) || self.is_non_prod(m, &module.path, cx) {
+        if reached.contains(m.idx()) || (self.production && self.non_prod(cx).contains(m.idx())) {
             return;
         }
         if let Some(ignore) = &self.ignore

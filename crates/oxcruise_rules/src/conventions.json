@@ -69,7 +69,7 @@
     "name": "storybook",
     "when": ["storybook", "@storybook/react", "@storybook/vue3", "@storybook/svelte", "@storybook/angular", "@storybook/nextjs", "@storybook/react-vite", "@storybook/web-components", "@storybook/html"],
     "entries": [],
-    "devEntries": ["**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue}", "**/*.mdx", ".storybook/**"],
+    "devEntries": ["**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue,mdx}", ".storybook/**"],
     "uses": ["@storybook/*", "storybook"]
   },
   {
@@ -222,8 +222,8 @@
   {
     "name": "vocs",
     "when": ["vocs"],
-    "entries": ["docs/pages/**", "src/pages/**", "vocs.config.*"],
-    "devEntries": [],
+    "entries": ["docs/pages/**", "src/pages/**"],
+    "devEntries": ["vocs.config.*"],
     "uses": []
   },
   {

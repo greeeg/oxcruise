@@ -681,4 +681,34 @@ fn conventions_split_production_and_dev_entries() {
         !next_prod.contains("pages/index.stories.tsx"),
         "{next_prod}"
     );
+
+    // Docusaurus + Storybook: docs/intro.mdx stays a production entry in `--production`, while
+    // `*.stories.mdx` and `docusaurus.config.ts` are dev entries.
+    let docs_manifest = [
+        ("dependencies", "@docusaurus/core"),
+        ("devDependencies", "@storybook/react"),
+    ];
+    let docs_prod = files(json!({ "production": true }))
+        .with_manifest("", &docs_manifest)
+        .fail(&[
+            "docs/intro.mdx -> src/DocCard.tsx",
+            "src/Button.stories.mdx -> src/StoryOnly.tsx",
+            "docusaurus.config.ts -> src/ConfigOnly.ts",
+        ]);
+    assert!(!docs_prod.contains("src/DocCard.tsx"), "{docs_prod}");
+    assert!(docs_prod.contains("src/StoryOnly.tsx"), "{docs_prod}");
+    assert!(docs_prod.contains("src/ConfigOnly.ts"), "{docs_prod}");
+    assert!(!docs_prod.contains("Button.stories.mdx"), "{docs_prod}");
+
+    // Vocs: docs/pages/** is a production entry, vocs.config.* is a dev entry.
+    let vocs_manifest = [("dependencies", "vocs")];
+    let vocs_prod = files(json!({ "production": true }))
+        .with_manifest("", &vocs_manifest)
+        .fail(&[
+            "docs/pages/index.mdx -> src/PageComp.tsx",
+            "vocs.config.ts -> src/VocsHelper.ts",
+        ]);
+    assert!(!vocs_prod.contains("src/PageComp.tsx"), "{vocs_prod}");
+    assert!(vocs_prod.contains("src/VocsHelper.ts"), "{vocs_prod}");
+    assert!(!vocs_prod.contains("vocs.config.ts"), "{vocs_prod}");
 }

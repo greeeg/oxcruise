@@ -698,7 +698,7 @@
                 },
                 "devEntries": {
                   "default": [],
-                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public\nmodules in a normal run, and `production` mode ignores them.",
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public\nmodules in a normal run, and `production` mode skips them.",
                   "items": {
                     "type": "string"
                   },
@@ -834,7 +834,7 @@
                 },
                 "devEntries": {
                   "default": [],
-                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their imports.",
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their dependencies.",
                   "items": {
                     "type": "string"
                   },

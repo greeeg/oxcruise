@@ -401,7 +401,7 @@ export interface Rules {
         conventions?: boolean | string[];
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public
-         * modules in a normal run, and `production` mode ignores them.
+         * modules in a normal run, and `production` mode skips them.
          */
         devEntries?: string[];
         /**
@@ -489,7 +489,7 @@ export interface Rules {
         conventions?: boolean | string[];
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
-         * mode, the rule ignores their imports.
+         * mode, the rule ignores their dependencies.
          */
         devEntries?: string[];
         /**

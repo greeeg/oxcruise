@@ -43,7 +43,7 @@ The rule does not report the exports of entry points, because they are public AP
 * `test`: globs of test modules. These globs add to `*.test.*`, `*.spec.*` and test directories.
 * `entries`: globs of more public modules.
 * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
-  They are public in a normal run, and `production` mode ignores them.
+  They are public in a normal run, and `production` mode skips them.
 * `conventions`: `false`, or a list of names, to use only some tool conventions.
 * `includeEntryExports`: also check the exports of entry points.
 * `ignoreExportsUsedInFile`: skip an export that its own file uses.

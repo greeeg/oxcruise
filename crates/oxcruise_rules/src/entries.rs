@@ -31,21 +31,15 @@ impl EntrySet {
     /// Production and dev declared entries.
     pub fn all_declared(&self) -> BitSet {
         let mut all = self.declared.clone();
-        for m in self.dev_declared.iter() {
-            all.insert(m);
-        }
+        all.union_with(&self.dev_declared);
         all
     }
 
     /// Roots, production declared entries, and dev declared entries.
     pub fn all(&self) -> BitSet {
         let mut all = self.roots.clone();
-        for m in self.declared.iter() {
-            all.insert(m);
-        }
-        for m in self.dev_declared.iter() {
-            all.insert(m);
-        }
+        all.union_with(&self.declared);
+        all.union_with(&self.dev_declared);
         all
     }
 }

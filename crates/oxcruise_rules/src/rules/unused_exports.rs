@@ -18,7 +18,7 @@ pub struct UnusedExportsConfig {
     /// modules nothing imports, and the files `package.json` points to.
     pub entries: Vec<String>,
     /// Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public
-    /// modules in a normal run, and `production` mode ignores them.
+    /// modules in a normal run, and `production` mode skips them.
     pub dev_entries: Vec<String>,
     /// Also report unused exports of entry points, checking them against their importers only.
     pub include_entry_exports: bool,
@@ -91,7 +91,7 @@ declare_rule! {
     /// * `test`: globs of test modules. These globs add to `*.test.*`, `*.spec.*` and test directories.
     /// * `entries`: globs of more public modules.
     /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
-    ///   They are public in a normal run, and `production` mode ignores them.
+    ///   They are public in a normal run, and `production` mode skips them.
     /// * `conventions`: `false`, or a list of names, to use only some tool conventions.
     /// * `includeEntryExports`: also check the exports of entry points.
     /// * `ignoreExportsUsedInFile`: skip an export that its own file uses.
@@ -117,6 +117,8 @@ pub struct UnusedExports {
     test: Option<PathPatterns>,
     /// Computed by the first module checked when the options change what is used.
     usage: OnceLock<ExportUsage>,
+    /// Modules excluded in production mode (tests, convention/plugin dev entries, `devEntries`).
+    non_prod: OnceLock<BitSet>,
 }
 
 impl UnusedExports {
@@ -124,14 +126,23 @@ impl UnusedExports {
         self.test.as_ref().is_some_and(|t| is_test_module(path, t))
     }
 
-    fn is_non_prod(&self, m: ModuleId, path: &str, cx: &RuleCtx<'_>) -> bool {
-        self.config.production
-            && (self.is_test(path)
-                || cx.entries().dev_declared.contains(m.idx())
-                || self
-                    .dev_entries
-                    .as_ref()
-                    .is_some_and(|p| p.is_match(path, &Captures::default())))
+    fn non_prod(&self, cx: &RuleCtx<'_>) -> &BitSet {
+        self.non_prod.get_or_init(|| {
+            let g = cx.graph();
+            let none = Captures::default();
+            let dev_entries = self.dev_entries.as_ref().filter(|p| !p.is_empty());
+            let mut set = cx.entries().dev_declared.clone();
+            for m in g.module_ids() {
+                if set.contains(m.idx()) {
+                    continue;
+                }
+                let path = &g.module(m).path;
+                if self.is_test(path) || dev_entries.is_some_and(|p| p.is_match(path, &none)) {
+                    set.insert(m.idx());
+                }
+            }
+            set
+        })
     }
 
     /// The options that decide who is public and who counts as a user are the defaults: what
@@ -161,7 +172,9 @@ impl UnusedExports {
             } else {
                 cx.entries().all()
             };
-            if let Some(extra) = &self.entries {
+            if let Some(extra) = &self.entries
+                && !extra.is_empty()
+            {
                 for m in g.module_ids() {
                     let module = g.module(m);
                     if module.kind == ModuleKind::Local && extra.is_match(&module.path, &none) {
@@ -171,6 +184,7 @@ impl UnusedExports {
             }
             if !self.config.production
                 && let Some(extra_dev) = &self.dev_entries
+                && !extra_dev.is_empty()
             {
                 for m in g.module_ids() {
                     let module = g.module(m);
@@ -179,12 +193,10 @@ impl UnusedExports {
                     }
                 }
             }
-            if self.config.production {
-                for m in g
-                    .module_ids()
-                    .filter(|&m| self.is_non_prod(m, &g.module(m).path, cx))
-                {
-                    entries.remove(m.idx());
+            let non_prod = self.config.production.then(|| self.non_prod(cx));
+            if let Some(non_prod) = non_prod {
+                for m in non_prod.iter() {
+                    entries.remove(m);
                 }
             }
             let seeds = if self.config.include_entry_exports {
@@ -192,8 +204,8 @@ impl UnusedExports {
             } else {
                 entries
             };
-            if self.config.production {
-                export_usage(g, &seeds, &|m| self.is_non_prod(m, &g.module(m).path, cx))
+            if let Some(non_prod) = non_prod {
+                export_usage(g, &seeds, &|m| non_prod.contains(m.idx()))
             } else {
                 export_usage(g, &seeds, &|_| false)
             }
@@ -214,6 +226,7 @@ impl Rule for UnusedExports {
             test: Some(PathPatterns::new(&config.test, Role::Referencing)?),
             config,
             usage: OnceLock::new(),
+            non_prod: OnceLock::new(),
         })
     }
 
@@ -239,7 +252,7 @@ impl Rule for UnusedExports {
         {
             return;
         }
-        if self.is_non_prod(m, &module.path, cx) {
+        if self.config.production && self.non_prod(cx).contains(m.idx()) {
             return;
         }
         let usage = self.usage(cx);

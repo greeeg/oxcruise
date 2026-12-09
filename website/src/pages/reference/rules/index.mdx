@@ -87,7 +87,7 @@ When a convention lists no packages, it is always active.
 | node-test | – | – | `**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | – |
 | playwright | `@playwright/test`<br />`playwright` | – | `playwright.config.*`<br />`e2e/**`<br />`tests/**`<br />`**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | `@playwright/*` |
 | cypress | `cypress` | – | `cypress.config.*`<br />`cypress/**` | `@cypress/*` |
-| storybook | `storybook`<br />`@storybook/react`<br />`@storybook/vue3`<br />`@storybook/svelte`<br />`@storybook/angular`<br />`@storybook/nextjs`<br />`@storybook/react-vite`<br />`@storybook/web-components`<br />`@storybook/html` | – | `**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue}`<br />`**/*.mdx`<br />`.storybook/**` | `@storybook/*`<br />`storybook` |
+| storybook | `storybook`<br />`@storybook/react`<br />`@storybook/vue3`<br />`@storybook/svelte`<br />`@storybook/angular`<br />`@storybook/nextjs`<br />`@storybook/react-vite`<br />`@storybook/web-components`<br />`@storybook/html` | – | `**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue,mdx}`<br />`.storybook/**` | `@storybook/*`<br />`storybook` |
 | next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}instrumentation.*` | `next.config.*` | `@next/*`<br />`eslint-config-next` |
 | remix | `@remix-run/dev`<br />`@remix-run/react` | `app/routes/**`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `remix.config.*` | `@remix-run/*` |
 | react-router | `@react-router/dev` | `app/routes/**`<br />`app/routes.*`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `react-router.config.*` | `@react-router/*` |
@@ -108,6 +108,6 @@ When a convention lists no packages, it is always active.
 | docusaurus | `@docusaurus/core` | `sidebars.*`<br />`docs/**`<br />`blog/**`<br />`src/pages/**`<br />`src/theme/**` | `docusaurus.config.*` | `@docusaurus/*` |
 | nextra | `nextra` | `pages/**`<br />`src/pages/**`<br />`app/**`<br />`content/**`<br />`theme.config.*` | – | `nextra-*` |
 | fumadocs | `fumadocs-core`<br />`fumadocs-mdx` | `content/**`<br />`source.config.*` | – | `fumadocs-*` |
-| vocs | `vocs` | `docs/pages/**`<br />`src/pages/**`<br />`vocs.config.*` | – | – |
+| vocs | `vocs` | `docs/pages/**`<br />`src/pages/**` | `vocs.config.*` | – |
 | vitepress | `vitepress` | `.vitepress/theme/**`<br />`docs/.vitepress/theme/**` | `.vitepress/config.*`<br />`docs/.vitepress/config.*` | – |
 | expo | `expo` | `app/**` | `app.config.*`<br />`metro.config.*` | `expo-*`<br />`@expo/*` |

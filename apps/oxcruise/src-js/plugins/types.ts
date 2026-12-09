@@ -265,8 +265,9 @@ export interface PluginDefinition {
   entries?: string[];
   /**
    * Globs (relative to the cruise root) of dev entry points that tools load during development or
-   * CI, e.g. `["**\/*.stories.tsx", ".storybook/**"]`. They count as entry points in a normal run,
-   * and `--production` mode skips them.
+   * CI, e.g. `["**\/*.stories.tsx", ".storybook/**"]`. `Export.used`, `unused-exports` and
+   * `unused-modules` treat them as entry points in a normal run; in `production` mode
+   * (`--production`), `unused-exports`, `unused-modules` and `unused-packages` skip them.
    */
   devEntries?: string[];
   /**
