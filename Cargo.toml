@@ -20,13 +20,13 @@ oxcruise_rules = { path = "crates/oxcruise_rules" }
 oxcruise_report = { path = "crates/oxcruise_report" }
 oxcruise_visualize = { path = "crates/oxcruise_visualize" }
 
-oxc_allocator = "0.157"
-oxc_ast = "0.157"
-oxc_ast_visit = "0.157"
-oxc_parser = "0.157"
-oxc_span = "0.157"
-oxc_syntax = "0.157"
-oxc_resolver = "11.24"
+oxc_allocator = "0.162"
+oxc_ast = "0.162"
+oxc_ast_visit = "0.162"
+oxc_parser = "0.162"
+oxc_span = "0.162"
+oxc_syntax = "0.162"
+oxc_resolver = "11.25"
 
 anyhow = "1"
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }

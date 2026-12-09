@@ -67,6 +67,8 @@ pub(crate) fn collect_module_record(
             ImportImportName::Name(n) => n.name.to_string(),
             ImportImportName::NamespaceObject => "*".to_string(),
             ImportImportName::Default(_) => "default".to_string(),
+            // `import source x from "mod"` imports the module source itself, not an export binding
+            ImportImportName::Source(_) => continue,
         };
         b.imports.push(ImportFact {
             specifier: e.module_request.name.to_string(),

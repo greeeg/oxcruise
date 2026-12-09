@@ -17,10 +17,10 @@ const compiled = await compile(schema, "OxcruiseConfig", {
   style: { singleQuote: false },
 });
 // The properties of the built-in rules are optional, so the index signature that types the
-// plugin rules must accept `undefined` too.
+// plugin rules must accept `undefined` too (and doesn't need every built-in rule repeated).
 const ts = compiled.replace(
-  /(export interface Rules \{[\s\S]*?)\[k: string\]: RuleEntry;/,
-  "$1[k: string]: RuleEntry | undefined;",
+  /(export interface Rules \{[\s\S]*?\n)  \[k: string\]:[\s\S]*?;\n\}/,
+  "$1  [k: string]: RuleEntry | undefined;\n}",
 );
 if (ts === compiled) throw new Error("the `Rules` interface has no RuleEntry index signature");
 writeFileSync(join(here, "../src-js/config.generated.ts"), ts);
