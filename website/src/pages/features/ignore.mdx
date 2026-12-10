@@ -1,12 +1,12 @@
 ---
 title: "Ignore code"
-description: "Leave modules out of the graph, and suppress violations with comments."
+description: "Leave modules out of the graph, suppress violations with comments, and freeze existing violations in a baseline."
 ---
 
 # Ignore code
 
-Oxcruise has two kinds of ignore. Config options and flags control which modules are in the graph.
-Comments in the source code suppress violations.
+Oxcruise has three ways to ignore violations. Config options and flags control which modules are in the graph.
+Comments in the source code suppress one violation. A baseline file freezes existing violations so CI fails only on new ones.
 
 ## Ignore modules
 
@@ -117,3 +117,59 @@ A rule stays suppressed on a merged dependency only when every import suppresses
 ### Plugin rules
 
 The comments also apply to the rules of plugins. Use the full rule name, for example `acme/max-fan-out`.
+
+## Baseline
+
+A baseline file lists known violations in JSON.
+Use a baseline when you enable rules on an existing project without adding comments to many files or ignoring whole folders.
+Oxcruise hides every violation in the baseline and reports only new ones.
+
+### Create and check a baseline
+
+1. Write the baseline from the current violations:
+
+```sh
+npx oxcruise --write-baseline oxcruise-baseline.json
+```
+
+2. Commit `oxcruise-baseline.json` and pass `--baseline` in CI:
+
+```sh
+npx oxcruise --baseline oxcruise-baseline.json
+```
+
+3. Add `--fail-on-stale-baseline` to fail CI when you fix a baselined violation:
+
+```sh
+npx oxcruise --baseline oxcruise-baseline.json --fail-on-stale-baseline
+```
+
+When a baseline entry becomes stale, run `--write-baseline oxcruise-baseline.json` again to remove it.
+
+### Baseline file format
+
+The baseline file stores a sorted list of stable keys with no line or column numbers.
+Code edits that shift line numbers do not break baseline matches.
+
+```json
+{
+  "version": 1,
+  "violations": [
+    "circular-dependencies:src/a.ts->src/b.ts->src/a.ts",
+    "no-ui-to-db:src/ui/page.ts->src/db/client.ts",
+    "unused-exports:src/utils.ts:formatDate",
+    "unused-exports:src/types.ts:Status.Pending",
+    "unused-modules:src/legacy/old.ts",
+    "unused-packages:package.json:lodash"
+  ]
+}
+```
+
+Keys cover all built-in rules, `forbid` rules and plugin rules.
+Keys omit the rule level, so raising a rule from `warn` to `error` keeps baselined violations hidden and fails on new ones.
+
+### Interaction with `--fix` and inline comments
+
+* Inline ignore comments run before the baseline. A suppressed violation does not enter a baseline.
+* With `--baseline --fix`, Oxcruise fixes only new violations and leaves baselined code untouched.
+* With `--write-baseline FILE --fix`, Oxcruise applies automatic fixes first and writes only the remaining violations to `FILE`.

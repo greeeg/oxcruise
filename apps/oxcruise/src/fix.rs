@@ -48,6 +48,7 @@ pub fn apply(root: &Path, violations: Vec<Violation>) -> Result<Applied, String>
 
     let mut files: Vec<_> = accepted.into_iter().collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut skipped_files: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
     for (file, mut edits) in files {
         let path = root.join(&file);
         let mut bytes = std::fs::read(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
@@ -60,7 +61,32 @@ pub fn apply(root: &Path, violations: Vec<Violation>) -> Result<Applied, String>
             }
             bytes.splice(s..e, replacement.into_bytes());
         }
+        // When `--baseline --fix` filters out a subset of `unused-packages` edits in a section
+        // where every dependency was unused, applying only a subset can leave a stray/missing
+        // comma. Verify the edited `package.json` still parses before writing it.
+        if Path::new(&file)
+            .file_name()
+            .is_some_and(|n| n == "package.json")
+            && serde_json::from_slice::<serde_json::Value>(&bytes).is_err()
+        {
+            skipped_files.insert(file);
+            continue;
+        }
         std::fs::write(&path, bytes).map_err(|e| format!("cannot write {file}: {e}"))?;
+    }
+    if !skipped_files.is_empty() {
+        let mut kept_fixed = Vec::with_capacity(fixed.len());
+        for v in fixed {
+            if v.fix
+                .as_ref()
+                .is_some_and(|f| skipped_files.contains(&f.file))
+            {
+                remaining.push(v);
+            } else {
+                kept_fixed.push(v);
+            }
+        }
+        fixed = kept_fixed;
     }
     Ok(Applied { remaining, fixed })
 }

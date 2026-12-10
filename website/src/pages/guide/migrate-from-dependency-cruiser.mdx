@@ -69,7 +69,8 @@ The conversion is conservative:
 | `extends: ".../recommended-warn-only"` | `categories: { correctness: "warn" }` | |
 | `extends: "./other.json"` | Oxcruise converts the other file too and merges it into the output. | |
 | `webpackConfig`, `babelConfig` | Dropped. | `resolve.alias` |
-| `knownViolations`, `cache`, `combinedDependencies`, `moduleSystems` | Dropped. | |
+| `knownViolations`, `--ignore-known` | Dropped. | The `--baseline`, `--write-baseline` and `--fail-on-stale-baseline` flags. See [Baseline](/features/ignore#baseline). |
+| `cache`, `combinedDependencies`, `moduleSystems` | Dropped. | |
 
 ### Regex to glob
 

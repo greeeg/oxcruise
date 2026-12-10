@@ -22,7 +22,7 @@ The exit code is:
 | Code | Meaning |
 |---|---|
 | `0` | The run has no errors. Warnings do not change the code. |
-| `1` | The run has errors. The code is also `1` when `--deny-warnings` finds a warning, or when `--max-warnings` finds too many. |
+| `1` | The run has errors. The code is also `1` when `--deny-warnings` finds a warning, when `--max-warnings` finds too many, or when `--fail-on-stale-baseline` finds stale entries. |
 | `2` | The invocation or the config is not valid. |
 
 ## Arguments
@@ -78,6 +78,14 @@ The exit code is:
 |---|---|
 | `--max-warnings <N>` | Exit with an error when there are more than N warnings |
 | `--deny-warnings` | Exit with an error when there are any warnings |
+
+## Baseline
+
+| Flag | Description |
+|---|---|
+| `--baseline <FILE>` | Ignore violations listed in FILE. Oxcruise reports only violations that are not in the baseline |
+| `--write-baseline <FILE>` | Write all current violations to FILE as a baseline, and overwrite FILE if it exists |
+| `--fail-on-stale-baseline` | Exit with an error when the baseline contains entries that no longer match a violation. Requires `--baseline` |
 
 ## Runtime
 

@@ -254,13 +254,13 @@ impl Entry {
     }
 
     /// The violations for the folder `folder` (the checks of this entry only), as
-    /// `(path, message)`.
+    /// `(path, kind, message)`.
     fn check(
         &self,
         tree: &FileTree,
         folder: FolderId,
         caps: &Captures,
-        out: &mut Vec<(String, String)>,
+        out: &mut Vec<(String, &'static str, String)>,
     ) {
         let dir = tree.folder(folder);
         let message = |generic: String| self.message.clone().unwrap_or(generic);
@@ -275,6 +275,7 @@ impl Entry {
                     if !tree.contains(&full) {
                         out.push((
                             full,
+                            "require",
                             message(format!("`{}` must contain `{name}`", label(dir))),
                         ));
                     }
@@ -303,6 +304,7 @@ impl Entry {
                         let wanted = fill_captures(text, caps);
                         out.push((
                             join(dir, &wanted),
+                            "require",
                             message(format!("`{}` must contain `{wanted}`", label(dir))),
                         ));
                     }
@@ -319,6 +321,7 @@ impl Entry {
             {
                 out.push((
                     path.to_string(),
+                    "allow",
                     message(format!("`{name}` is not allowed in `{}`", label(dir))),
                 ));
             }
@@ -328,6 +331,7 @@ impl Entry {
                 if !stem.is_empty() && !case.accepts(stem) {
                     out.push((
                         path.to_string(),
+                        "case",
                         message(format!(
                             "`{name}` in `{}` must be in {}",
                             label(dir),
@@ -424,7 +428,7 @@ impl Rule for FolderStructure {
         targets.sort_by_key(|(i, folder, _)| (*i, *folder));
         targets.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
 
-        let mut found: Vec<(String, String)> = targets
+        let mut found: Vec<(String, &'static str, String)> = targets
             .par_iter()
             .fold(Vec::new, |mut out, (i, folder, caps)| {
                 self.entries[*i].check(tree, *folder, caps, &mut out);
@@ -434,11 +438,11 @@ impl Rule for FolderStructure {
                 a.append(&mut b);
                 a
             });
-        // one finding for a path and a message, however many entries and files led to it
+        // one finding for a path, kind and message, however many entries and files led to it
         found.sort_unstable();
         found.dedup();
-        for (path, message) in found {
-            cx.report_path(&path, message);
+        for (path, kind, message) in found {
+            cx.report_path(&path, Some(kind.to_string()), message);
         }
     }
 }

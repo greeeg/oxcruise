@@ -271,6 +271,7 @@ impl<'a> RuleCtx<'a> {
             loc: edge.loc,
             path,
             subject: Subject::Module,
+            detail: None,
             fix: None,
         });
     }
@@ -282,12 +283,14 @@ impl<'a> RuleCtx<'a> {
         export: usize,
         loc: Option<Loc>,
         message: impl Into<String>,
+        detail: Option<String>,
         fixable: bool,
     ) {
         let module = self.module(m);
         let mut v = Violation::module(self.rule, self.level, m, message.into());
         v.loc = loc.or(Some(module.exports[export].loc));
         v.subject = Subject::Export(export as u32);
+        v.detail = detail;
         v.fix = module.exports[export]
             .fix
             .filter(|_| fixable)
@@ -305,12 +308,14 @@ impl<'a> RuleCtx<'a> {
         file: &str,
         loc: Loc,
         message: impl Into<String>,
+        detail: Option<String>,
         fix: Option<Fix>,
     ) {
         let mut v = Violation::module(self.rule, self.level, from, message.into());
         v.fix = fix;
         v.loc = Some(loc);
         v.subject = Subject::File(file.to_string());
+        v.detail = detail;
         self.out.borrow_mut().push(v);
     }
 
@@ -318,7 +323,7 @@ impl<'a> RuleCtx<'a> {
     /// is relative to the root. It is anchored to the first module at or after `path` in path
     /// order, which only orders it, and `overrides[].files` scope it by `path`. Nothing is
     /// reported when the graph has no module to anchor it to.
-    pub fn report_path(&self, path: &str, message: impl Into<String>) {
+    pub fn report_path(&self, path: &str, detail: Option<String>, message: impl Into<String>) {
         let g = self.graph();
         let n = g.module_count();
         if n == 0 {
@@ -346,6 +351,7 @@ impl<'a> RuleCtx<'a> {
             message.into(),
         );
         v.subject = Subject::Path(path.to_string());
+        v.detail = detail;
         self.out.borrow_mut().push(v);
     }
 

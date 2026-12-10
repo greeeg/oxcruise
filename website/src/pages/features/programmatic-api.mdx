@@ -21,6 +21,7 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 | `cwd` | The folder to run in. The default is the current folder. |
 | `paths` | The entries. The default is `entries` from the config file, or `.`. |
 | `config` | The config file. The default is the file in `cwd`. |
+| `baseline` | Path to a baseline file, as for `--baseline`. Violations in the baseline are left out of `violations` and `summary`. |
 | `ignorePatterns` | Globs of modules to leave out, in addition to the config file. |
 | `maxDepth` | Follow dependencies at most this many hops from the entries. |
 | `threads` | The number of worker threads. |

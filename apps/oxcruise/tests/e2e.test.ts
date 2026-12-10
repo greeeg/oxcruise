@@ -590,4 +590,73 @@ describe("misc", () => {
       }),
     ).rejects.toThrow(/empty rule override for `no-such-rule`/);
   });
+
+  test("baselines work with JS plugin rules (module, edge, export) and cruise({ baseline })", async () => {
+    const dir = project({
+      "src/a.ts": 'import { b } from "./b";\nexport const a = b;\nexport const badExport = 1;\n',
+      "src/b.ts": "export const b = 2;\n",
+      "plugin.mjs": `export default {
+        meta: { name: "p" },
+        needs: ["symbols"],
+        rules: {
+          "no-bad": {
+            create(ctx) {
+              return {
+                module(m) {
+                  if (m.path === "src/a.ts") {
+                    ctx.report({ module: m, message: "bad module" });
+                    for (const x of m.exports) {
+                      if (x.name === "badExport") ctx.report({ export: x, message: "bad export" });
+                    }
+                  }
+                },
+                dependency(d) {
+                  if (d.from.path === "src/a.ts" && d.to.path === "src/b.ts") {
+                    ctx.report({ dependency: d, message: "bad edge" });
+                  }
+                },
+              };
+            },
+          },
+        },
+      };\n`,
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./plugin.mjs"],
+        rules: { "p/no-bad": "error" },
+      }),
+    });
+
+    const wb = await runCli(dir, ["--write-baseline", "oxcruise-baseline.json"]);
+    expect(wb.code).toBe(0);
+    const written = JSON.parse(readFileSync(join(dir, "oxcruise-baseline.json"), "utf8")) as {
+      version: number;
+      violations: string[];
+    };
+    expect(written).toEqual({
+      version: 1,
+      violations: [
+        "p/no-bad:src/a.ts",
+        "p/no-bad:src/a.ts->src/b.ts",
+        "p/no-bad:src/a.ts:badExport",
+      ],
+    });
+
+    const checked = await runCli(dir, [
+      "--baseline",
+      "oxcruise-baseline.json",
+      "--fail-on-stale-baseline",
+    ]);
+    expect(checked.code).toBe(0);
+
+    // Programmatic cruise({ baseline }) filters baselined violations and updates summary
+    const raw = await cruise({ cwd: dir });
+    expect(raw.violations).toHaveLength(3);
+    expect(raw.summary.error).toBe(3);
+
+    const filtered = await cruise({ cwd: dir, baseline: "oxcruise-baseline.json" });
+    expect(filtered.violations).toEqual([]);
+    expect(filtered.summary.error).toBe(0);
+  });
 });

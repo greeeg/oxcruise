@@ -394,6 +394,7 @@ impl Rule for UnusedPackages {
                         d.name,
                         d.section.as_str()
                     ),
+                    Some(d.name.clone()),
                     fix,
                 );
             }
