@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser};
+use oxcruise_config::Level;
+use oxcruise_rules::RuleOverride;
 
 /// Flags that only make sense for a check; the other modes refuse them.
 const CHECK_ONLY: &[&str] = &[
@@ -8,6 +10,7 @@ const CHECK_ONLY: &[&str] = &[
     "paths",
     "quiet",
     "ignore_pattern",
+    "rule",
     "production",
     "symbols",
     "fix",
@@ -25,6 +28,7 @@ const CHECK_ONLY_BESIDES_FORMAT: &[&str] = &[
     "paths",
     "quiet",
     "ignore_pattern",
+    "rule",
     "production",
     "symbols",
     "fix",
@@ -82,6 +86,9 @@ pub struct Cli {
     /// The config file to read. With `--init` or `--migrate`, the file to write
     #[arg(short, long, value_name = "FILE", help_heading = "Config Options")]
     pub config: Option<PathBuf>,
+    /// Change a rule level (`<rule>=<level>`) or option (`<rule>:<option>=<value>`). Repeat the flag for more rules
+    #[arg(long, value_name = "SPEC", help_heading = "Config Options")]
+    pub rule: Vec<String>,
 
     /// Leave out modules that match these globs, in addition to `ignorePatterns`. Repeat the flag for more globs
     #[arg(long, value_name = "GLOB", help_heading = "Input Options")]
@@ -162,13 +169,173 @@ impl Cli {
     }
 }
 
+/// Parse repeatable `--rule` specs (`<rule>=<level>` or `<rule>:<option>=<value>`).
+/// Collects all syntax errors and returns them together.
+pub fn parse_rule_overrides(specs: &[String]) -> Result<Vec<RuleOverride>, Vec<String>> {
+    let parse_level = |rule: &str, raw: &str| -> Result<Level, String> {
+        serde_json::from_value(serde_json::Value::String(raw.to_string())).map_err(|_| {
+            format!("invalid level `{raw}` for rule `{rule}`: expected `off`, `warn`, or `error`")
+        })
+    };
+
+    let mut out = Vec::with_capacity(specs.len());
+    let mut errors = vec![];
+    for spec in specs {
+        let Some((lhs, rhs)) = spec.split_once('=') else {
+            errors.push(format!(
+                "invalid `--rule` value `{spec}`: expected `<rule>=<level>` or `<rule>:<option>=<value>`"
+            ));
+            continue;
+        };
+        if lhs.is_empty() {
+            errors.push(format!(
+                "invalid `--rule` value `{spec}`: expected `<rule>=<level>` or `<rule>:<option>=<value>`"
+            ));
+            continue;
+        }
+        if let Some((rule, option)) = lhs.split_once(':') {
+            if rule.is_empty() || option.is_empty() {
+                errors.push(format!(
+                    "invalid `--rule` value `{spec}`: expected `<rule>:<option>=<value>`"
+                ));
+                continue;
+            }
+            if option == "level" {
+                match parse_level(rule, rhs) {
+                    Ok(level) => out.push(RuleOverride::Level {
+                        rule: rule.to_string(),
+                        level,
+                    }),
+                    Err(e) => errors.push(e),
+                }
+            } else {
+                let value = if rhs.starts_with(['{', '[', '"']) {
+                    match serde_json::from_str::<serde_json::Value>(rhs) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            errors.push(format!(
+                                "invalid JSON value `{rhs}` for `{rule}:{option}`: {e}"
+                            ));
+                            continue;
+                        }
+                    }
+                } else {
+                    serde_json::from_str::<serde_json::Value>(rhs)
+                        .unwrap_or_else(|_| serde_json::Value::String(rhs.to_string()))
+                };
+                out.push(RuleOverride::Option {
+                    rule: rule.to_string(),
+                    key: option.to_string(),
+                    value,
+                });
+            }
+        } else {
+            match parse_level(lhs, rhs) {
+                Ok(level) => out.push(RuleOverride::Level {
+                    rule: lhs.to_string(),
+                    level,
+                }),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
     fn the_flag_lists_agree() {
         assert_eq!(CHECK_ONLY[0], "format");
         assert_eq!(&CHECK_ONLY[1..], CHECK_ONLY_BESIDES_FORMAT);
+    }
+
+    #[test]
+    fn parse_rule_overrides_parses_levels_and_values() {
+        let specs: Vec<String> = [
+            "unused-exports=off",
+            "unused-modules:level=warn",
+            "unused-exports:types=false",
+            "unused-exports:duplicates=aliases",
+            r#"unused-exports:members={"enum":false}"#,
+            r#"unused-exports:ignore=["src/gen/**"]"#,
+            "acme/max-fan-out:max=10",
+            r#"unused-exports:duplicates="off""#,
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_rule_overrides(&specs).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                RuleOverride::Level {
+                    rule: "unused-exports".into(),
+                    level: Level::Off,
+                },
+                RuleOverride::Level {
+                    rule: "unused-modules".into(),
+                    level: Level::Warn,
+                },
+                RuleOverride::Option {
+                    rule: "unused-exports".into(),
+                    key: "types".into(),
+                    value: json!(false),
+                },
+                RuleOverride::Option {
+                    rule: "unused-exports".into(),
+                    key: "duplicates".into(),
+                    value: json!("aliases"),
+                },
+                RuleOverride::Option {
+                    rule: "unused-exports".into(),
+                    key: "members".into(),
+                    value: json!({ "enum": false }),
+                },
+                RuleOverride::Option {
+                    rule: "unused-exports".into(),
+                    key: "ignore".into(),
+                    value: json!(["src/gen/**"]),
+                },
+                RuleOverride::Option {
+                    rule: "acme/max-fan-out".into(),
+                    key: "max".into(),
+                    value: json!(10),
+                },
+                RuleOverride::Option {
+                    rule: "unused-exports".into(),
+                    key: "duplicates".into(),
+                    value: json!("off"),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_rule_overrides_reports_all_errors_at_once() {
+        let specs: Vec<String> = [
+            "missing-equals",
+            "=error",
+            "unused-exports:=true",
+            ":types=false",
+            "unused-exports=nope",
+            "unused-exports:members={enum:false}",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let errs = parse_rule_overrides(&specs).unwrap_err();
+        assert_eq!(errs.len(), 6, "{errs:?}");
+        assert!(errs[4].contains("invalid level `nope`"), "{errs:?}");
+        assert!(errs[5].contains("invalid JSON value"), "{errs:?}");
     }
 }

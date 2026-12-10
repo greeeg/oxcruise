@@ -322,20 +322,60 @@ impl<'s> FactsBuilder<'s> {
 
         let mut exports = std::mem::take(&mut self.exports);
         if self.opts.symbols && !exports.is_empty() {
+            #[derive(Hash, PartialEq, Eq)]
+            enum BindingKey {
+                Local(String),
+                Reexport(String, String),
+                Namespace(String),
+            }
+
             let li = self.line_index();
             let has_suppressions = !self.suppressions.is_empty();
-            let mut first_of: FxHashMap<String, String> = FxHashMap::default();
+            let mut first_of: FxHashMap<BindingKey, (Option<String>, Option<String>)> =
+                FxHashMap::default();
             for (e, &(at, stmt)) in exports.iter_mut().zip(&self.export_pos) {
                 e.loc = Some(li.loc(at));
                 if has_suppressions {
                     e.suppressed = self.suppressions_at(at, stmt);
                 }
-                if let Some(local) = e.local.clone().filter(|l| !l.starts_with('*')) {
-                    match first_of.get(&local) {
-                        Some(first) => e.duplicate_of = Some(first.clone()),
-                        None => {
-                            first_of.insert(local, e.name.clone());
+                let key = match e.kind {
+                    ExportKind::Local => e
+                        .local
+                        .as_deref()
+                        .filter(|l| !l.starts_with('*'))
+                        .map(|l| BindingKey::Local(l.to_string())),
+                    ExportKind::Reexport => e
+                        .from
+                        .as_deref()
+                        .zip(e.imported.as_deref())
+                        .map(|(from, imp)| BindingKey::Reexport(from.to_string(), imp.to_string())),
+                    ExportKind::Namespace => e
+                        .from
+                        .as_deref()
+                        .map(|from| BindingKey::Namespace(from.to_string())),
+                    ExportKind::Star => None,
+                };
+                if let Some(key) = key {
+                    let (first_any, first_named) = first_of.entry(key).or_default();
+                    if e.name == "default" {
+                        if let Some(first) = first_any.as_deref()
+                            && first != "default"
+                        {
+                            e.duplicate_of = Some(first.to_string());
                         }
+                        first_any.get_or_insert_with(|| "default".to_string());
+                    } else {
+                        if let Some(named) = first_named.as_deref() {
+                            if named != e.name {
+                                e.duplicate_of = Some(named.to_string());
+                            }
+                        } else if let Some(any) = first_any.as_deref()
+                            && any != e.name
+                        {
+                            e.duplicate_of = Some(any.to_string());
+                        }
+                        first_any.get_or_insert_with(|| e.name.clone());
+                        first_named.get_or_insert_with(|| e.name.clone());
                     }
                 }
             }

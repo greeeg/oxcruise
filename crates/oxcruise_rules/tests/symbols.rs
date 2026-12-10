@@ -919,3 +919,260 @@ fn tool_config_entries_and_packages_respect_production_mode() {
     let prod_pkg = with_configs(deps(json!({ "production": true }))).fail(&["src/app.ts"]);
     assert!(prod_pkg.contains("allure-playwright"), "{prod_pkg}");
 }
+
+#[test]
+fn members_option_can_configure_enum_and_namespace_independently() {
+    let lines = [
+        "main.ts -> lib.ts [names=E.A,Ns.f]",
+        "main.ts [exports=run]",
+        "lib.ts [exports=E{A+B},Ns:ns{f+g}]",
+    ];
+
+    // Default (`members: true`): reports both enum and namespace unused members.
+    let all = exports(json!({ "members": true })).fail(&lines);
+    assert!(all.contains("unused member `E.B`"), "{all}");
+    assert!(all.contains("unused member `Ns.g`"), "{all}");
+
+    // `members: false`: skips both.
+    exports(json!({ "members": false })).pass(&lines);
+
+    // `members: { enum: false }`: skips enum members, reports namespace members.
+    let no_enum = exports(json!({ "members": { "enum": false } })).fail(&lines);
+    assert!(!no_enum.contains("E.B"), "{no_enum}");
+    assert!(no_enum.contains("unused member `Ns.g`"), "{no_enum}");
+
+    // `members: { namespace: false }`: reports enum members, skips namespace members.
+    let no_ns = exports(json!({ "members": { "namespace": false } })).fail(&lines);
+    assert!(no_ns.contains("unused member `E.B`"), "{no_ns}");
+    assert!(!no_ns.contains("Ns.g"), "{no_ns}");
+
+    // `members: { enum: false, namespace: false }`: skips both.
+    exports(json!({ "members": { "enum": false, "namespace": false } })).pass(&lines);
+
+    // Unknown key in `members` object fails with a clear `unknown field` error.
+    let cfg: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "rules": { "unused-exports": { "level": "error", "members": { "enums": false } } }
+    }))
+    .unwrap();
+    let err = oxcruise_rules::Engine::new(&cfg, None).err().unwrap();
+    assert!(
+        err.iter().any(|e| e.contains("unknown field `enums`")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn duplicates_option_controls_duplicate_export_reporting() {
+    // Default + named pair + second named alias (`Foo` duplicates `default`, `Bar` duplicates `Foo`).
+    let lines = [
+        "main.ts -> lib.ts [names=default,Foo,Bar,a,b]",
+        "main.ts [exports=run]",
+        "lib.ts [exports=default,Foo@default,Bar@Foo,a,b@a]",
+    ];
+
+    // `"all"` (default): reports `default`/`Foo`, `Foo`/`Bar`, and `a`/`b`.
+    let all = exports(Value::Null).fail(&lines);
+    assert!(
+        all.contains("`default` and `Foo` export the same binding"),
+        "{all}"
+    );
+    assert!(
+        all.contains("`Foo` and `Bar` export the same binding"),
+        "{all}"
+    );
+    assert!(all.contains("`a` and `b` export the same binding"), "{all}");
+
+    // `"aliases"`: skips `default`+`Foo`, reports `Foo`+`Bar` and `a`+`b`.
+    let aliases = exports(json!({ "duplicates": "aliases" })).fail(&lines);
+    assert!(!aliases.contains("`default` and `Foo`"), "{aliases}");
+    assert!(
+        aliases.contains("`Foo` and `Bar` export the same binding"),
+        "{aliases}"
+    );
+    assert!(
+        aliases.contains("`a` and `b` export the same binding"),
+        "{aliases}"
+    );
+
+    // `"aliases"` passes when the only duplicate is `default` + one named export (in either order).
+    exports(json!({ "duplicates": "aliases" })).pass(&[
+        "main.ts -> lib.ts [names=default,Foo]",
+        "main.ts [exports=run]",
+        "lib.ts [exports=default,Foo@default]",
+    ]);
+    exports(json!({ "duplicates": "aliases" })).pass(&[
+        "main.ts -> lib.ts [names=default,Foo]",
+        "main.ts [exports=run]",
+        "lib.ts [exports=Foo,default@Foo]",
+    ]);
+
+    // `"off"`: reports no duplicate exports.
+    exports(json!({ "duplicates": "off" })).pass(&lines);
+
+    // Invalid `duplicates` values are rejected cleanly.
+    for bad in [json!(false), json!("nope")] {
+        let cfg: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+            "rules": { "unused-exports": { "level": "error", "duplicates": bad } }
+        }))
+        .unwrap();
+        assert!(oxcruise_rules::Engine::new(&cfg, None).is_err());
+    }
+}
+
+#[test]
+fn apply_cli_overrides_handles_levels_options_production_and_errors() {
+    use oxcruise_config::{Level, OxcruiseConfig};
+    use oxcruise_rules::{Engine, RuleOverride};
+
+    let make_engine = |cfg_json: Value| {
+        let cfg: OxcruiseConfig = serde_json::from_value(cfg_json).unwrap();
+        Engine::new(&cfg, None).unwrap()
+    };
+
+    let graph = Tester::config(json!({})).graph(&[
+        "src/app.ts -> src/lib.ts [names=used]",
+        "src/app.ts [exports=run]",
+        "src/lib.test.ts -> src/lib.ts [names=testOnly]",
+        "src/lib.test.ts [exports=helper]",
+        "src/lib.ts [exports=used,testOnly,T:type]",
+        "src/ignored.ts -> src/lib.ts [names=used]",
+        "src/ignored.ts [exports=deadIgnored]",
+    ]);
+
+    // 1. Option override patches base and config overrides while preserving override `level: "off"`.
+    let mut engine = make_engine(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": { "level": "error", "includeEntryExports": true } },
+        "overrides": [
+            { "files": ["src/ignored.ts"], "rules": { "unused-exports": "off" } }
+        ]
+    }));
+    engine
+        .apply_cli_overrides(
+            false,
+            &[RuleOverride::Option {
+                rule: "unused-exports".into(),
+                key: "types".into(),
+                value: json!(false),
+            }],
+        )
+        .unwrap();
+    let res = engine.run(&graph, std::path::Path::new("/"), &[], &[], None, true);
+    let msgs: Vec<&str> = res.violations.iter().map(|v| v.message.as_str()).collect();
+    assert!(!msgs.iter().any(|m| m.contains("`T`")), "{msgs:?}");
+    assert!(!msgs.iter().any(|m| m.contains("deadIgnored")), "{msgs:?}");
+
+    // 2. Order independence: [Option, Level] behaves identically to [Level, Option].
+    let base_cfg = json!({
+        "categories": { "correctness": "off", "suspicious": "off" }
+    });
+    let ov_level = RuleOverride::Level {
+        rule: "unused-exports".into(),
+        level: Level::Error,
+    };
+    let ov_opt = RuleOverride::Option {
+        rule: "unused-exports".into(),
+        key: "types".into(),
+        value: json!(false),
+    };
+    let mut e1 = make_engine(base_cfg.clone());
+    e1.apply_cli_overrides(false, &[ov_level.clone(), ov_opt.clone()])
+        .unwrap();
+    let mut e2 = make_engine(base_cfg.clone());
+    e2.apply_cli_overrides(false, &[ov_opt, ov_level]).unwrap();
+    let r1 = e1.run(&graph, std::path::Path::new("/"), &[], &[], None, true);
+    let r2 = e2.run(&graph, std::path::Path::new("/"), &[], &[], None, true);
+    assert_eq!(r1.violations, r2.violations);
+
+    // 3. `--production` + `--rule unused-exports=error` sets `production: true` on `unused-exports`.
+    let mut e_prod = make_engine(base_cfg.clone());
+    e_prod
+        .apply_cli_overrides(
+            true,
+            &[RuleOverride::Level {
+                rule: "unused-exports".into(),
+                level: Level::Error,
+            }],
+        )
+        .unwrap();
+    let r_prod = e_prod.run(&graph, std::path::Path::new("/"), &[], &[], None, true);
+    assert!(
+        r_prod
+            .violations
+            .iter()
+            .any(|v| v.message.contains("testOnly")),
+        "{:?}",
+        r_prod.violations
+    );
+
+    // 4. `--production` + `--rule unused-exports:production=false` keeps `production: false`.
+    let mut e_no_prod = make_engine(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": "error" }
+    }));
+    e_no_prod
+        .apply_cli_overrides(
+            true,
+            &[RuleOverride::Option {
+                rule: "unused-exports".into(),
+                key: "production".into(),
+                value: json!(false),
+            }],
+        )
+        .unwrap();
+    let r_no_prod = e_no_prod.run(&graph, std::path::Path::new("/"), &[], &[], None, true);
+    assert!(
+        !r_no_prod
+            .violations
+            .iter()
+            .any(|v| v.message.contains("testOnly")),
+        "{:?}",
+        r_no_prod.violations
+    );
+
+    // 5. All errors collected and returned together (unknown rule, unknown option on active and
+    //    inactive rules, wrong type, and forbid rule option).
+    let mut e_err = make_engine(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": "error" },
+        "forbid": [{ "name": "no-foo", "to": { "path": "foo" } }]
+    }));
+    let errs = e_err
+        .apply_cli_overrides(
+            false,
+            &[
+                RuleOverride::Level {
+                    rule: "no-such-rule".into(),
+                    level: Level::Error,
+                },
+                RuleOverride::Option {
+                    rule: "unused-exports".into(),
+                    key: "types".into(),
+                    value: json!("not-a-bool"),
+                },
+                RuleOverride::Option {
+                    rule: "unused-modules".into(),
+                    key: "bogus".into(),
+                    value: json!(true),
+                },
+                RuleOverride::Option {
+                    rule: "no-foo".into(),
+                    key: "anything".into(),
+                    value: json!(true),
+                },
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(errs.len(), 4, "{errs:?}");
+    assert!(errs.iter().any(|e| e.contains("no-such-rule")), "{errs:?}");
+    assert!(
+        errs.iter().any(|e| e.contains("unused-exports")),
+        "{errs:?}"
+    );
+    assert!(errs.iter().any(|e| e.contains("bogus")), "{errs:?}");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("forbid rule `no-foo` does not take options")),
+        "{errs:?}"
+    );
+}

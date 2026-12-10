@@ -37,10 +37,19 @@ pub enum ExportKind {
     Namespace,
 }
 
+/// Whether an [`ExportMember`] belongs to an exported enum or a TypeScript namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberKind {
+    Enum,
+    Namespace,
+}
+
 /// A member of an exported enum or TypeScript namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportMember {
     pub name: String,
+    pub kind: MemberKind,
     pub loc: Loc,
 }
 

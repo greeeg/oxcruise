@@ -47,10 +47,25 @@ struct Plan {
     overrides: Vec<(usize, Override)>,
 }
 
+/// A rule level or option override, typically from `--rule` on the command line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuleOverride {
+    Level {
+        rule: String,
+        level: Level,
+    },
+    Option {
+        rule: String,
+        key: String,
+        value: serde_json::Value,
+    },
+}
+
 pub struct Engine {
     plans: Vec<Plan>,
     override_files: Vec<PathMatcher>,
     external: Option<Arc<dyn ExternalRules>>,
+    next_external: u32,
     /// `wanted()`, which parses every rule's options; cleared when they change.
     wanted: OnceLock<Analyses>,
 }
@@ -241,6 +256,7 @@ impl Engine {
                 plans,
                 override_files,
                 external,
+                next_external,
                 wanted: OnceLock::new(),
             })
         } else {
@@ -285,6 +301,139 @@ impl Engine {
             .collect();
         for name in names {
             self.set_option(&name, "production", serde_json::json!(true));
+        }
+    }
+
+    /// Apply `--production` and `--rule` overrides on top of the loaded config, validating every
+    /// modified rule and reporting all errors at once.
+    pub fn apply_cli_overrides(
+        &mut self,
+        production: bool,
+        overrides: &[RuleOverride],
+    ) -> Result<(), Vec<String>> {
+        let mut errors = vec![];
+
+        // 1. Apply level overrides first so order between level and option flags does not matter.
+        for ov in overrides {
+            let RuleOverride::Level { rule, level } = ov else {
+                continue;
+            };
+            if let Some(plan) = self.plans.iter_mut().find(|p| p.name == *rule) {
+                match &mut plan.base {
+                    Some(base) => base.level = *level,
+                    None => {
+                        plan.base = Some(Entry {
+                            level: *level,
+                            options: serde_json::Value::Null,
+                        });
+                    }
+                }
+                for (_, o) in &mut plan.overrides {
+                    o.level = Some(*level);
+                }
+            } else if RuleEnum::builtin(rule, serde_json::Value::Null).is_some() {
+                self.plans.push(Plan {
+                    name: rule.clone(),
+                    source: Source::Builtin,
+                    base: Some(Entry {
+                        level: *level,
+                        options: serde_json::Value::Null,
+                    }),
+                    overrides: vec![],
+                });
+            } else if self.external.as_ref().is_some_and(|x| x.rule_exists(rule)) {
+                let id = ExternalRuleId(self.next_external);
+                self.next_external += 1;
+                self.plans.push(Plan {
+                    name: rule.clone(),
+                    source: Source::External(id),
+                    base: Some(Entry {
+                        level: *level,
+                        options: serde_json::Value::Null,
+                    }),
+                    overrides: vec![],
+                });
+            } else {
+                errors.push(unknown_rule_message(rule));
+            }
+        }
+
+        // 2. Apply `--production` after level overrides (so newly enabled `unused-*` rules get it)
+        //    and before option overrides (so `--rule <rule>:production=false` can override it).
+        if production {
+            self.set_production();
+        }
+
+        // 3. Apply option overrides.
+        let patch = |options: &mut serde_json::Value, key: &str, value: &serde_json::Value| {
+            if options.is_null() {
+                *options = serde_json::json!({});
+            }
+            if let Some(o) = options.as_object_mut() {
+                o.insert(key.to_string(), value.clone());
+            }
+        };
+        let mut dirty_plans: Vec<usize> = vec![];
+        for ov in overrides {
+            let RuleOverride::Option { rule, key, value } = ov else {
+                continue;
+            };
+            if let Some(idx) = self.plans.iter().position(|p| p.name == *rule) {
+                match &self.plans[idx].source {
+                    Source::Builtin => {
+                        let plan = &mut self.plans[idx];
+                        plan.base
+                            .iter_mut()
+                            .for_each(|e| patch(&mut e.options, key, value));
+                        plan.overrides
+                            .iter_mut()
+                            .for_each(|(_, e)| patch(&mut e.options, key, value));
+                        if !dirty_plans.contains(&idx) {
+                            dirty_plans.push(idx);
+                        }
+                    }
+                    Source::External(_) => {
+                        if let Some(base) = &mut self.plans[idx].base {
+                            patch(&mut base.options, key, value);
+                        }
+                    }
+                    Source::Declarative(_) => {
+                        errors.push(format!("forbid rule `{rule}` does not take options"));
+                    }
+                }
+            } else {
+                let mut map = serde_json::Map::new();
+                map.insert(key.clone(), value.clone());
+                match RuleEnum::builtin(rule, serde_json::Value::Object(map)) {
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => errors.push(e),
+                    None if self.external.as_ref().is_some_and(|x| x.rule_exists(rule)) => {}
+                    None => errors.push(unknown_rule_message(rule)),
+                }
+            }
+        }
+
+        // 4. Validate every modified built-in plan (base and all overrides).
+        for idx in dirty_plans {
+            let plan = &self.plans[idx];
+            if let Some(base) = &plan.base
+                && let Some(Err(e)) = RuleEnum::builtin(&plan.name, base.options.clone())
+            {
+                errors.push(e);
+            }
+            for (oi, o) in &plan.overrides {
+                if let Some(Err(e)) = RuleEnum::builtin(&plan.name, o.options.clone()) {
+                    errors.push(format!("overrides[{oi}]: {e}"));
+                }
+            }
+        }
+
+        self.wanted = OnceLock::new();
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
         }
     }
 

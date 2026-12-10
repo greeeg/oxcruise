@@ -4,7 +4,7 @@ use oxc_span::GetSpan;
 use oxc_syntax::module_record::{
     ExportExportName, ExportImportName, ExportLocalName, ImportImportName, ModuleRecord,
 };
-use oxcruise_core::{DepKinds, ExportMember, ModuleSystem};
+use oxcruise_core::{DepKinds, ExportMember, MemberKind, ModuleSystem};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::facts::{ExportFact, ExportKind, FactsBuilder, ImportFact, UsedRefs};
@@ -300,8 +300,9 @@ fn declared_members(
     b: &FactsBuilder<'_>,
 ) -> FxHashMap<String, Vec<ExportMember>> {
     let li = b.line_index();
-    let member = |name: &str, start: u32| ExportMember {
+    let member = |name: &str, kind: MemberKind, start: u32| ExportMember {
         name: name.to_string(),
+        kind,
         loc: li.loc(start + offset),
     };
     let mut out: FxHashMap<String, Vec<ExportMember>> = FxHashMap::default();
@@ -310,10 +311,13 @@ fn declared_members(
             .members
             .iter()
             .filter_map(|m| match &m.id {
-                TSEnumMemberName::Identifier(i) => Some(member(&i.name, m.span.start)),
-                TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => {
-                    s.value.as_str().map(|v| member(v, m.span.start))
+                TSEnumMemberName::Identifier(i) => {
+                    Some(member(&i.name, MemberKind::Enum, m.span.start))
                 }
+                TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => s
+                    .value
+                    .as_str()
+                    .map(|v| member(v, MemberKind::Enum, m.span.start)),
                 TSEnumMemberName::ComputedTemplateString(_) => None,
             })
             .collect()
@@ -328,7 +332,7 @@ fn declared_members(
                 list.extend(
                     declaration_names(&x.declaration)
                         .into_iter()
-                        .map(|(name, start)| member(name, start)),
+                        .map(|(name, start)| member(name, MemberKind::Namespace, start)),
                 );
             }
         }
@@ -341,10 +345,14 @@ fn declared_members(
         };
         match decl {
             Some(Declaration::TSEnumDeclaration(e)) => {
-                out.insert(e.id.name.to_string(), enum_members(e));
+                out.entry(e.id.name.to_string())
+                    .or_default()
+                    .extend(enum_members(e));
             }
             Some(Declaration::TSNamespaceDeclaration(n)) => {
-                out.insert(n.id.name.to_string(), namespace_members(n));
+                out.entry(n.id.name.to_string())
+                    .or_default()
+                    .extend(namespace_members(n));
             }
             _ => {}
         }

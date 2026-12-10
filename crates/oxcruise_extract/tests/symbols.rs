@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use oxc_allocator::Allocator;
+use oxcruise_core::MemberKind;
 use oxcruise_extract::{ExportFact, ExportKind, ExtractOptions, FileFacts, UsedRefs, extract};
 
 fn facts(file: &str, source: &str) -> FileFacts {
@@ -139,18 +140,52 @@ fn enum_and_namespace_members_are_listed() {
         "a.ts",
         "export enum E { A, B = 2, 'c-d' = 3 }\nenum Local { X }\nexport { Local };\nexport namespace N { export const a = 1; export function f() {} const hidden = 1; }\nexport declare const C: number;",
     );
-    let names = |n: &str| -> Vec<String> {
+    let members_of = |n: &str| -> Vec<(String, MemberKind)> {
         export(&f, n)
             .members
             .iter()
-            .map(|m| m.name.clone())
+            .map(|m| (m.name.clone(), m.kind))
             .collect()
     };
-    assert_eq!(names("E"), ["A", "B", "c-d"]);
-    assert_eq!(names("Local"), ["X"]);
-    assert_eq!(names("N"), ["a", "f"]);
-    assert!(names("C").is_empty());
+    assert_eq!(
+        members_of("E"),
+        [
+            ("A".to_string(), MemberKind::Enum),
+            ("B".to_string(), MemberKind::Enum),
+            ("c-d".to_string(), MemberKind::Enum),
+        ]
+    );
+    assert_eq!(members_of("Local"), [("X".to_string(), MemberKind::Enum)]);
+    assert_eq!(
+        members_of("N"),
+        [
+            ("a".to_string(), MemberKind::Namespace),
+            ("f".to_string(), MemberKind::Namespace),
+        ]
+    );
+    assert!(members_of("C").is_empty());
     assert_eq!(export(&f, "E").members[1].loc.line, 1);
+}
+
+#[test]
+fn merged_enum_and_namespace_keep_both_member_kinds() {
+    let f = facts(
+        "a.ts",
+        "export enum Color { Red, Green }\nexport namespace Color { export function parse(s: string) { return s; } }",
+    );
+    let members: Vec<(&str, MemberKind)> = export(&f, "Color")
+        .members
+        .iter()
+        .map(|m| (m.name.as_str(), m.kind))
+        .collect();
+    assert_eq!(
+        members,
+        [
+            ("Red", MemberKind::Enum),
+            ("Green", MemberKind::Enum),
+            ("parse", MemberKind::Namespace),
+        ]
+    );
 }
 
 #[test]
@@ -174,7 +209,35 @@ fn one_binding_under_two_names_is_a_duplicate() {
     );
     assert_eq!(export(&f, "default").duplicate_of, None);
     assert_eq!(export(&f, "Foo").duplicate_of.as_deref(), Some("default"));
-    assert_eq!(export(&f, "Bar").duplicate_of.as_deref(), Some("default"));
+    assert_eq!(export(&f, "Bar").duplicate_of.as_deref(), Some("Foo"));
+}
+
+#[test]
+fn reexport_duplicates_are_tracked() {
+    let f = facts("a.ts", "export { a, a as b } from './x';");
+    assert_eq!(export(&f, "a").duplicate_of, None);
+    assert_eq!(export(&f, "b").duplicate_of.as_deref(), Some("a"));
+
+    let f = facts("a.ts", "export { default, default as Foo } from './x';");
+    assert_eq!(export(&f, "default").duplicate_of, None);
+    assert_eq!(export(&f, "Foo").duplicate_of.as_deref(), Some("default"));
+
+    let f = facts(
+        "a.ts",
+        "export { default as Foo, default as Bar } from './x';",
+    );
+    assert_eq!(export(&f, "Foo").duplicate_of, None);
+    assert_eq!(export(&f, "Bar").duplicate_of.as_deref(), Some("Foo"));
+
+    let f = facts("a.ts", "import { a } from './x';\nexport { a, a as b };");
+    assert_eq!(export(&f, "a").duplicate_of, None);
+    assert_eq!(export(&f, "b").duplicate_of.as_deref(), Some("a"));
+}
+
+#[test]
+fn value_and_type_merge_with_same_name_is_not_a_duplicate() {
+    let f = facts("a.ts", "export const Foo = 1;\nexport type Foo = number;");
+    assert!(f.exports.iter().all(|e| e.duplicate_of.is_none()));
 }
 
 #[test]

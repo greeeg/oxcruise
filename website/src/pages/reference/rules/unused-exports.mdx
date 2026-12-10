@@ -48,7 +48,8 @@ The rule does not report the exports of entry points, because they are public AP
 * `includeEntryExports`: also check the exports of entry points.
 * `ignoreExportsUsedInFile`: skip an export that its own file uses.
 * `types`: set to `false` to skip unused types and interfaces.
-* `members`: set to `false` to skip unused members of enums and namespaces.
+* `members`: set to `false` to skip unused enum and namespace members, or `{ enum, namespace }` to configure each kind.
+* `duplicates`: `"all"` (default) reports all duplicate exports, `"aliases"` skips `default` with one named export, and `"off"` disables duplicate checks.
 * `ignore`: globs of modules to skip.
 
 To suppress one export, put `// oxcruise-ignore-next-line unused-exports` above it.

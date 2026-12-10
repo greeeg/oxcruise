@@ -554,4 +554,33 @@ describe("misc", () => {
     const apiProd = await cruise({ cwd: dir, production: true });
     expect(apiProd.violations).toEqual(prodViolations);
   });
+
+  test("cruise({ rules }) overrides rule levels and options on top of the config", async () => {
+    const dir = project({
+      "package.json": JSON.stringify({ name: "rules-api", main: "src/index.ts" }),
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        rules: { "unused-exports": "error" },
+      }),
+      "src/index.ts": 'import { used } from "./lib";\nexport const main = used;\n',
+      "src/lib.test.ts": 'import { testOnly } from "./lib";\nconsole.log(testOnly);\n',
+      "src/lib.ts":
+        "export const used = 1;\nexport const testOnly = 2;\nexport type UnusedType = string;\n",
+    });
+
+    const prodNoTypes = await cruise({
+      cwd: dir,
+      production: true,
+      rules: { "unused-exports": { types: false } },
+    });
+    expect(prodNoTypes.violations.some((v) => v.message.includes("UnusedType"))).toBe(false);
+    expect(prodNoTypes.violations.some((v) => v.message.includes("testOnly"))).toBe(true);
+
+    const off = await cruise({
+      cwd: dir,
+      rules: { "unused-exports": "off" },
+    });
+    expect(off.violations).toEqual([]);
+  });
 });
