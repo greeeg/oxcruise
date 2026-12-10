@@ -10,6 +10,7 @@
 //   expect(g.whoImports("src/db/client.ts", "query").every((m) => m.path.startsWith("src/repo/"))).toBe(true);
 
 import { runCruise } from "./bindings.js";
+import type { Rules } from "./config.generated.ts";
 import { matchesGlob } from "./glob.ts";
 import { createHost } from "./host.ts";
 import { GraphFacade } from "./plugins/graph.ts";
@@ -40,6 +41,13 @@ export interface CruiseOptions {
    * entries are left out, and `devDependencies` are not checked (the CLI's `--production`).
    */
   production?: boolean;
+  /**
+   * Rule level and option overrides, on top of the config file (the CLI's `--rule`).
+   * For example `{ "unused-exports": { types: false } }` or `{ "unused-modules": "off" }`.
+   * Unlike `rules` in a config file, an object without `level` keeps the rule's configured level
+   * (rules that are `off` stay `off`), and passing a `level` overrides per-file `overrides` too.
+   */
+  rules?: Rules;
   /**
    * Also extract exports and the names each import uses (default `false`: costs an extra walk over
    * every file). Needed for `ModuleHandle.exports`, `unusedExports()`, `importersOf()`, `isUsed()`
@@ -217,6 +225,35 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
   if (options.threads !== undefined) args.push("--threads", String(options.threads));
   if (options.symbols) args.push("--symbols");
   if (options.production) args.push("--production");
+  if (options.rules) {
+    const emptyRules: string[] = [];
+    for (const [name, entry] of Object.entries(options.rules)) {
+      if (entry === undefined) continue;
+      if (typeof entry === "string") {
+        args.push("--rule", `${name}=${entry}`);
+      } else {
+        const entries = Object.entries(entry).filter(([, value]) => value !== undefined);
+        if (entries.length === 0) {
+          emptyRules.push(name);
+          continue;
+        }
+        for (const [key, value] of entries) {
+          if (key === "level") args.push("--rule", `${name}=${String(value)}`);
+          else args.push("--rule", `${name}:${key}=${JSON.stringify(value)}`);
+        }
+      }
+    }
+    if (emptyRules.length > 0) {
+      throw new Error(
+        emptyRules
+          .map(
+            (name) =>
+              `empty rule override for \`${name}\`: pass a level (\`off\`, \`warn\`, \`error\`) or at least one option`,
+          )
+          .join("\n"),
+      );
+    }
+  }
   flag("--ignore-pattern", options.ignorePatterns);
   // after `--`, so that a path starting with a dash is not taken for a flag
   if (options.paths?.length) args.push("--", ...options.paths);

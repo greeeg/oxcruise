@@ -13,8 +13,8 @@
 use oxcruise_config::OxcruiseConfig;
 use oxcruise_core::{
     DeclaredDep, DeclaredManifest, DepKinds, DepSection, Edge, Export, ExportKind, ExportMember,
-    FileTree, Graph, Loc, Module, ModuleId, ModuleKind, ModuleSystem, Subject, ToolConfigFact,
-    UsedNames,
+    FileTree, Graph, Loc, MemberKind, Module, ModuleId, ModuleKind, ModuleSystem, Subject,
+    ToolConfigFact, UsedNames,
 };
 use oxcruise_resolve::WorkspacePackage;
 use rustc_hash::FxHashMap;
@@ -32,7 +32,7 @@ pub struct Tester {
     unlisted: Vec<String>,
 }
 
-/// `name[:type][{A+B}][~rule][^][@duplicate]`
+/// `name[:type][:ns|:namespace][{A+B}][~rule][^][@duplicate]`
 fn parse_export(token: &str, line: u32) -> Export {
     let end = token.find([':', '{', '~', '^', '@']).unwrap_or(token.len());
     let mut x = Export {
@@ -48,18 +48,26 @@ fn parse_export(token: &str, line: u32) -> Export {
         duplicate_of: None,
         fix: None,
     };
+    let mut member_kind = MemberKind::Enum;
     let mut rest = &token[end..];
     while let Some(c) = rest.chars().next() {
         let body = &rest[1..];
         let stop = body.find([':', '{', '~', '^', '@']).unwrap_or(body.len());
         match c {
-            ':' if body.starts_with("type") => x.is_type = true,
+            ':' if &body[..stop] == "type" => x.is_type = true,
+            ':' if matches!(&body[..stop], "ns" | "namespace") => {
+                member_kind = MemberKind::Namespace;
+                for m in &mut x.members {
+                    m.kind = MemberKind::Namespace;
+                }
+            }
             '{' => {
                 let close = body.find('}').expect("closing brace");
                 x.members = body[..close]
                     .split('+')
                     .map(|m| ExportMember {
                         name: m.to_string(),
+                        kind: member_kind,
                         loc: Loc { line, col: 1 },
                     })
                     .collect();

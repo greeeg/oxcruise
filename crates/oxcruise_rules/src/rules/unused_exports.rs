@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use oxcruise_core::{ExportKind, ModuleId, ModuleKind};
+use oxcruise_core::{ExportKind, MemberKind, ModuleId, ModuleKind};
 use oxcruise_graph::analyses::{BitSet, ExportUsage, export_usage};
 use oxcruise_macros::declare_rule;
 use schemars::JsonSchema;
@@ -10,6 +10,103 @@ use super::is_test_module;
 use crate::conventions::ConventionFilter;
 use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
+
+/// Which member kinds `unused-exports` checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct MemberKinds {
+    /// Report unused members of exported enums (default `true`).
+    #[serde(rename = "enum")]
+    pub r#enum: bool,
+    /// Report unused members of exported TypeScript namespaces (default `true`).
+    pub namespace: bool,
+}
+
+impl Default for MemberKinds {
+    fn default() -> Self {
+        Self {
+            r#enum: true,
+            namespace: true,
+        }
+    }
+}
+
+/// Report unused members of exported enums and namespaces: `true` (all, the default), `false`
+/// (none), or `{ enum, namespace }` to configure each kind on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
+#[serde(untagged)]
+pub enum MemberFilter {
+    /// Enable or disable member checks for both enums and namespaces.
+    Switch(bool),
+    /// Configure enum and namespace member checks on their own.
+    Kinds(MemberKinds),
+}
+
+impl Default for MemberFilter {
+    fn default() -> Self {
+        MemberFilter::Switch(true)
+    }
+}
+
+// Not derived: an untagged enum reports "did not match any variant" and loses unknown-field errors.
+impl<'de> Deserialize<'de> for MemberFilter {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Bool(b) => Ok(MemberFilter::Switch(b)),
+            obj @ serde_json::Value::Object(_) => serde_json::from_value(obj)
+                .map(MemberFilter::Kinds)
+                .map_err(D::Error::custom),
+            _ => Err(D::Error::custom(
+                "expected a boolean or an object with `enum` and `namespace`",
+            )),
+        }
+    }
+}
+
+impl MemberFilter {
+    pub fn is_any_enabled(&self) -> bool {
+        match self {
+            MemberFilter::Switch(on) => *on,
+            MemberFilter::Kinds(k) => k.r#enum || k.namespace,
+        }
+    }
+
+    pub fn checks(&self, kind: MemberKind) -> bool {
+        match self {
+            MemberFilter::Switch(on) => *on,
+            MemberFilter::Kinds(k) => match kind {
+                MemberKind::Enum => k.r#enum,
+                MemberKind::Namespace => k.namespace,
+            },
+        }
+    }
+}
+
+/// Which duplicate exports of the same binding `unused-exports` reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicateExports {
+    /// Report every binding that a module exports under more than one name, including `default`
+    /// and a named export.
+    #[default]
+    All,
+    /// Report bindings that a module exports under more than one named export. Skip `default`
+    /// with one named export.
+    Aliases,
+    /// Do not report duplicate exports.
+    Off,
+}
+
+impl DuplicateExports {
+    pub fn reports(self, first: &str, name: &str) -> bool {
+        match self {
+            DuplicateExports::All => true,
+            DuplicateExports::Aliases => first != "default" && name != "default",
+            DuplicateExports::Off => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
@@ -26,8 +123,12 @@ pub struct UnusedExportsConfig {
     pub ignore_exports_used_in_file: bool,
     /// Report unused types and interfaces too (default `true`).
     pub types: bool,
-    /// Report unused members of exported enums and namespaces (default `true`).
-    pub members: bool,
+    /// Report unused members of exported enums and namespaces: `true` (all, the default), `false`
+    /// (none), or `{ enum, namespace }` to configure each kind on its own.
+    pub members: MemberFilter,
+    /// Which duplicate exports of the same binding to report: `"all"` (default), `"aliases"`
+    /// (skip `default` with one named export), or `"off"`.
+    pub duplicates: DuplicateExports,
     /// Globs of modules that are never reported.
     pub ignore: Vec<String>,
     /// Which tool conventions and tool configuration files count as entry points: `true` (all, the
@@ -48,7 +149,8 @@ impl Default for UnusedExportsConfig {
             include_entry_exports: false,
             ignore_exports_used_in_file: false,
             types: true,
-            members: true,
+            members: MemberFilter::default(),
+            duplicates: DuplicateExports::default(),
             ignore: vec![],
             conventions: ConventionFilter::default(),
             production: false,
@@ -97,7 +199,8 @@ declare_rule! {
     /// * `includeEntryExports`: also check the exports of entry points.
     /// * `ignoreExportsUsedInFile`: skip an export that its own file uses.
     /// * `types`: set to `false` to skip unused types and interfaces.
-    /// * `members`: set to `false` to skip unused members of enums and namespaces.
+    /// * `members`: set to `false` to skip unused enum and namespace members, or `{ enum, namespace }` to configure each kind.
+    /// * `duplicates`: `"all"` (default) reports all duplicate exports, `"aliases"` skips `default` with one named export, and `"off"` disables duplicate checks.
     /// * `ignore`: globs of modules to skip.
     ///
     /// To suppress one export, put `// oxcruise-ignore-next-line unused-exports` above it.
@@ -261,7 +364,9 @@ impl Rule for UnusedExports {
             if x.kind == ExportKind::Star {
                 continue;
             }
-            if let Some(first) = &x.duplicate_of {
+            if let Some(first) = &x.duplicate_of
+                && self.config.duplicates.reports(first, &x.name)
+            {
                 cx.report_export(
                     m,
                     i,
@@ -289,9 +394,11 @@ impl Rule for UnusedExports {
                     format!("unused {what} `{}`", x.name)
                 };
                 cx.report_export(m, i, None, message, true);
-            } else if self.config.members {
+            } else if self.config.members.is_any_enabled() {
                 for member in &x.members {
-                    if !usage.is_member_used(m, &x.name, &member.name) {
+                    if self.config.members.checks(member.kind)
+                        && !usage.is_member_used(m, &x.name, &member.name)
+                    {
                         cx.report_export(
                             m,
                             i,

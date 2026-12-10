@@ -81,6 +81,21 @@ export type RuleEntry =
  * via the `definition` "ConventionFilter".
  */
 export type ConventionFilter = boolean | string[];
+/**
+ * Which duplicate exports of the same binding `unused-exports` reports.
+ *
+ * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
+ * via the `definition` "DuplicateExports".
+ */
+export type DuplicateExports = "all" | "aliases" | "off";
+/**
+ * Report unused members of exported enums and namespaces: `true` (all, the default), `false`
+ * (none), or `{ enum, namespace }` to configure each kind on its own.
+ *
+ * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
+ * via the `definition` "MemberFilter".
+ */
+export type MemberFilter = boolean | MemberKinds;
 
 /**
  * The oxcruise config file.
@@ -406,6 +421,11 @@ export interface Rules {
          */
         devEntries?: string[];
         /**
+         * Which duplicate exports of the same binding to report: `"all"` (default), `"aliases"`
+         * (skip `default` with one named export), or `"off"`.
+         */
+        duplicates?: "all" | "aliases" | "off";
+        /**
          * Globs of modules whose exports are public API, on top of the entry points oxcruise finds:
          * modules nothing imports, and the files `package.json` points to.
          */
@@ -424,9 +444,10 @@ export interface Rules {
         includeEntryExports?: boolean;
         level?: Level;
         /**
-         * Report unused members of exported enums and namespaces (default `true`).
+         * Report unused members of exported enums and namespaces: `true` (all, the default), `false`
+         * (none), or `{ enum, namespace }` to configure each kind on its own.
          */
-        members?: boolean;
+        members?: boolean | MemberKinds;
         /**
          * Production mode: tests and dev entries neither are entry points nor use anything, so an
          * export used only by them is reported.
@@ -575,6 +596,19 @@ export interface FolderStructureFolder {
   require?: OneOrMany | null;
 }
 /**
+ * Configure enum and namespace member checks on their own.
+ */
+export interface MemberKinds {
+  /**
+   * Report unused members of exported enums (default `true`).
+   */
+  enum?: boolean;
+  /**
+   * Report unused members of exported TypeScript namespaces (default `true`).
+   */
+  namespace?: boolean;
+}
+/**
  * One entry of `folders`: a folder and what it shows to the code outside it.
  *
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
@@ -634,6 +668,22 @@ export interface AliasedPlugin1 {
    * A path or a package name.
    */
   specifier: string;
+}
+/**
+ * Which member kinds `unused-exports` checks.
+ *
+ * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
+ * via the `definition` "MemberKinds".
+ */
+export interface MemberKinds1 {
+  /**
+   * Report unused members of exported enums (default `true`).
+   */
+  enum?: boolean;
+  /**
+   * Report unused members of exported TypeScript namespaces (default `true`).
+   */
+  namespace?: boolean;
 }
 /**
  * How oxcruise resolves imports.

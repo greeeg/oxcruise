@@ -546,6 +546,7 @@ fn modes_conflict() {
         &["--rules", "--fix"],
         &["--rules", "--threads", "2"],
         &["--print-config", "--production"],
+        &["--print-config", "--rule", "unused-exports=off"],
         &["--print-config", "src"],
         &["--print-config", "-f", "json"],
     ] {
@@ -1166,5 +1167,174 @@ fn scripts_and_tool_configs_prevent_false_positives_and_are_deterministic() {
             ),
         ],
         "unexpected violations: {violations:?}"
+    );
+}
+
+#[test]
+fn rule_flag_overrides_unused_exports_options_and_levels() {
+    // `--production --rule unused-exports:types=false` skips unused type exports while still
+    // reporting unused value exports and test-only exports.
+    let prod_no_types = run_in(
+        &unused_fixture(),
+        &[
+            "-f",
+            "github",
+            "--production",
+            "--rule",
+            "unused-exports:types=false",
+        ],
+    );
+    assert_eq!(prod_no_types.result.code(), 1, "{}", prod_no_types.stdout);
+    assert!(
+        !prod_no_types.stdout.contains("UnusedType"),
+        "{}",
+        prod_no_types.stdout
+    );
+    assert!(
+        prod_no_types.stdout.contains("unused export `dead`"),
+        "{}",
+        prod_no_types.stdout
+    );
+    assert!(
+        prod_no_types.stdout.contains("unused export `testOnly`"),
+        "{}",
+        prod_no_types.stdout
+    );
+
+    // `--rule unused-exports=off` disables `unused-exports`.
+    let off = run_in(
+        &unused_fixture(),
+        &["-f", "github", "--rule", "unused-exports=off"],
+    );
+    assert!(!off.stdout.contains("unused-exports"), "{}", off.stdout);
+
+    // `--rule 'unused-exports:members={"enum":false}'` skips enum members while reporting
+    // namespace members; `--rule unused-exports:duplicates=aliases` and `off` filter duplicates.
+    let d = project(&[
+        ("package.json", r#"{ "name": "p", "main": "src/index.ts" }"#),
+        (
+            ".oxcruiserc.json",
+            r#"{ "entries": ["src"], "categories": { "correctness": "off", "suspicious": "off" }, "rules": { "unused-exports": "error" } }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { Color, Ns, Foo, Bar } from './lib';\nimport def from './lib';\nexport const x = [Color.Red, Ns.used, def, Foo, Bar];\n",
+        ),
+        (
+            "src/lib.ts",
+            "export enum Color { Red, Green }\nexport namespace Ns { export const used = 1; export const dead = 2; }\nconst Foo = 1;\nexport default Foo;\nexport { Foo };\nexport { Foo as Bar };\n",
+        ),
+    ]);
+
+    let no_enum = run_in(
+        d.path(),
+        &[
+            "-f",
+            "github",
+            "--rule",
+            r#"unused-exports:members={"enum":false}"#,
+        ],
+    );
+    assert_eq!(no_enum.result.code(), 1, "{}", no_enum.stdout);
+    assert!(
+        !no_enum.stdout.contains("Color.Green"),
+        "{}",
+        no_enum.stdout
+    );
+    assert!(no_enum.stdout.contains("Ns.dead"), "{}", no_enum.stdout);
+
+    let aliases = run_in(
+        d.path(),
+        &[
+            "-f",
+            "github",
+            "--rule",
+            "unused-exports:members=false",
+            "--rule",
+            "unused-exports:duplicates=aliases",
+        ],
+    );
+    assert_eq!(aliases.result.code(), 1, "{}", aliases.stdout);
+    assert!(
+        !aliases.stdout.contains("`default` and `Foo`"),
+        "{}",
+        aliases.stdout
+    );
+    assert!(
+        aliases
+            .stdout
+            .contains("`Foo` and `Bar` export the same binding"),
+        "{}",
+        aliases.stdout
+    );
+
+    let dups_off = run_in(
+        d.path(),
+        &[
+            "-f",
+            "github",
+            "--rule",
+            "unused-exports:members=false",
+            "--rule",
+            "unused-exports:duplicates=off",
+        ],
+    );
+    assert_eq!(dups_off.result.code(), 0, "{}", dups_off.stdout);
+}
+
+#[test]
+fn bad_rule_flags_exit_2_with_all_errors() {
+    let syntax = run_in(
+        &unused_fixture(),
+        &[
+            "--rule",
+            "bad-spec",
+            "--rule",
+            "unused-exports=bogus",
+            "--rule",
+            "unused-exports:members={enum:false}",
+        ],
+    );
+    assert_eq!(syntax.result, CliRunResult::InvalidOptions);
+    assert_eq!(syntax.result.code(), 2);
+    assert!(syntax.stderr.contains("bad-spec"), "{}", syntax.stderr);
+    assert!(
+        syntax.stderr.contains("invalid level `bogus`"),
+        "{}",
+        syntax.stderr
+    );
+    assert!(
+        syntax.stderr.contains("invalid JSON value"),
+        "{}",
+        syntax.stderr
+    );
+
+    let semantic = run_in(
+        &unused_fixture(),
+        &[
+            "--rule",
+            "no-such-rule=error",
+            "--rule",
+            "unused-exports:types=nope",
+            "--rule",
+            "unused-modules:unknownOpt=true",
+        ],
+    );
+    assert_eq!(semantic.result, CliRunResult::InvalidOptions);
+    assert_eq!(semantic.result.code(), 2);
+    assert!(
+        semantic.stderr.contains("no-such-rule"),
+        "{}",
+        semantic.stderr
+    );
+    assert!(
+        semantic.stderr.contains("unused-exports"),
+        "{}",
+        semantic.stderr
+    );
+    assert!(
+        semantic.stderr.contains("unknownOpt"),
+        "{}",
+        semantic.stderr
     );
 }

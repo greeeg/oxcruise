@@ -407,16 +407,28 @@ impl CliRunner {
         {
             return Err(fail(err, e));
         }
-        let engine = match Engine::new(&config, self.external_rules.clone()) {
-            Ok(mut e) => {
-                if args.production {
-                    e.set_production();
+        let parsed_overrides = crate::args::parse_rule_overrides(&args.rule);
+        let built_engine = Engine::new(&config, self.external_rules.clone());
+        let engine = match (built_engine, parsed_overrides) {
+            (Ok(mut e), Ok(overrides)) => {
+                if let Err(errors) = e.apply_cli_overrides(args.production, &overrides) {
+                    for msg in errors {
+                        let _ = writeln!(err, "error: {msg}");
+                    }
+                    return Err(CliRunResult::InvalidOptions);
                 }
                 e
             }
-            Err(errors) => {
-                for e in errors {
-                    let _ = writeln!(err, "error: {e}");
+            (engine_res, overrides_res) => {
+                if let Err(errors) = engine_res {
+                    for msg in errors {
+                        let _ = writeln!(err, "error: {msg}");
+                    }
+                }
+                if let Err(errors) = overrides_res {
+                    for msg in errors {
+                        let _ = writeln!(err, "error: {msg}");
+                    }
                 }
                 return Err(CliRunResult::InvalidOptions);
             }

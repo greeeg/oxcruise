@@ -80,6 +80,26 @@
       ],
       "type": "string"
     },
+    "DuplicateExports": {
+      "description": "Which duplicate exports of the same binding `unused-exports` reports.",
+      "oneOf": [
+        {
+          "const": "all",
+          "description": "Report every binding that a module exports under more than one name, including `default`\nand a named export.",
+          "type": "string"
+        },
+        {
+          "const": "aliases",
+          "description": "Report bindings that a module exports under more than one named export. Skip `default`\nwith one named export.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "Do not report duplicate exports.",
+          "type": "string"
+        }
+      ]
+    },
     "FolderStructureFolder": {
       "additionalProperties": false,
       "description": "One entry of `folders`: the folders it matches and the checks for each of them.",
@@ -203,6 +223,36 @@
         "error"
       ],
       "type": "string"
+    },
+    "MemberFilter": {
+      "anyOf": [
+        {
+          "description": "Enable or disable member checks for both enums and namespaces.",
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/MemberKinds",
+          "description": "Configure enum and namespace member checks on their own."
+        }
+      ],
+      "description": "Report unused members of exported enums and namespaces: `true` (all, the default), `false`\n(none), or `{ enum, namespace }` to configure each kind on its own."
+    },
+    "MemberKinds": {
+      "additionalProperties": false,
+      "description": "Which member kinds `unused-exports` checks.",
+      "properties": {
+        "enum": {
+          "default": true,
+          "description": "Report unused members of exported enums (default `true`).",
+          "type": "boolean"
+        },
+        "namespace": {
+          "default": true,
+          "description": "Report unused members of exported TypeScript namespaces (default `true`).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
     },
     "ModuleKind": {
       "description": "What a module is. The names are the ones the config (`to.kind`), the JSON and plugins use.",
@@ -704,6 +754,10 @@
                   },
                   "type": "array"
                 },
+                "duplicates": {
+                  "$ref": "#/$defs/DuplicateExports",
+                  "description": "Which duplicate exports of the same binding to report: `\"all\"` (default), `\"aliases\"`\n(skip `default` with one named export), or `\"off\"`."
+                },
                 "entries": {
                   "default": [],
                   "description": "Globs of modules whose exports are public API, on top of the entry points oxcruise finds:\nmodules nothing imports, and the files `package.json` points to.",
@@ -734,9 +788,8 @@
                   "$ref": "#/$defs/Level"
                 },
                 "members": {
-                  "default": true,
-                  "description": "Report unused members of exported enums and namespaces (default `true`).",
-                  "type": "boolean"
+                  "$ref": "#/$defs/MemberFilter",
+                  "description": "Report unused members of exported enums and namespaces: `true` (all, the default), `false`\n(none), or `{ enum, namespace }` to configure each kind on its own."
                 },
                 "production": {
                   "default": false,

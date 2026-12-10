@@ -178,7 +178,7 @@ website: [Configuration](website/src/pages/guide/configuration.mdx), [Monorepos]
 * **Overrides** change a rule's level and options for importing modules matching `files`. The engine runs one variant of
   the rule per distinct effective setting, limited to the modules it applies to. A whole-graph finding (`unused-packages`)
   belongs to the module it is reported on: the first module of the package that declares the dependency.
-* **CLI-only settings** (`--max-warnings`, `--deny-warnings`, `--max-depth`, `--ignore-pattern`, `--production`, `--fix`)
+* **CLI-only settings** (`--max-warnings`, `--deny-warnings`, `--max-depth`, `--ignore-pattern`, `--rule`, `--production`, `--fix`)
   are in the [CLI reference](website/src/pages/reference/cli.mdx). `--max-depth` leaves deeper modules out of the graph,
   so every output and rule leaves them out. `--fix` does not chase cascades: run again.
 * **Loading.** The standalone binary evaluates a TS or JS config by spawning `node`; the addon evaluates it in the host

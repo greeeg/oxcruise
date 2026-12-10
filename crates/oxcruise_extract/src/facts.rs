@@ -324,19 +324,66 @@ impl<'s> FactsBuilder<'s> {
         if self.opts.symbols && !exports.is_empty() {
             let li = self.line_index();
             let has_suppressions = !self.suppressions.is_empty();
-            let mut first_of: FxHashMap<String, String> = FxHashMap::default();
             for (e, &(at, stmt)) in exports.iter_mut().zip(&self.export_pos) {
                 e.loc = Some(li.loc(at));
                 if has_suppressions {
                     e.suppressed = self.suppressions_at(at, stmt);
                 }
-                if let Some(local) = e.local.clone().filter(|l| !l.starts_with('*')) {
-                    match first_of.get(&local) {
-                        Some(first) => e.duplicate_of = Some(first.clone()),
-                        None => {
-                            first_of.insert(local, e.name.clone());
+            }
+
+            if exports.len() > 1 {
+                #[derive(Hash, PartialEq, Eq)]
+                enum BindingKey<'a> {
+                    Local(&'a str),
+                    Reexport(&'a str, &'a str),
+                    Namespace(&'a str),
+                }
+
+                let mut first_of: FxHashMap<BindingKey<'_>, (Option<usize>, Option<usize>)> =
+                    FxHashMap::with_capacity_and_hasher(exports.len(), Default::default());
+                let mut duplicates: Vec<(usize, usize)> = vec![];
+                for (idx, e) in exports.iter().enumerate() {
+                    let key = match e.kind {
+                        ExportKind::Local => e
+                            .local
+                            .as_deref()
+                            .filter(|l| !l.starts_with('*'))
+                            .map(BindingKey::Local),
+                        ExportKind::Reexport => e
+                            .from
+                            .as_deref()
+                            .zip(e.imported.as_deref())
+                            .map(|(from, imp)| BindingKey::Reexport(from, imp)),
+                        ExportKind::Namespace => e.from.as_deref().map(BindingKey::Namespace),
+                        ExportKind::Star => None,
+                    };
+                    if let Some(key) = key {
+                        let (first_any, first_named) = first_of.entry(key).or_default();
+                        if e.name == "default" {
+                            if let Some(first_idx) = *first_any
+                                && exports[first_idx].name != "default"
+                            {
+                                duplicates.push((idx, first_idx));
+                            }
+                            first_any.get_or_insert(idx);
+                        } else {
+                            if let Some(named_idx) = *first_named {
+                                if exports[named_idx].name != e.name {
+                                    duplicates.push((idx, named_idx));
+                                }
+                            } else if let Some(any_idx) = *first_any
+                                && exports[any_idx].name != e.name
+                            {
+                                duplicates.push((idx, any_idx));
+                            }
+                            first_any.get_or_insert(idx);
+                            first_named.get_or_insert(idx);
                         }
                     }
+                }
+                for (idx, first_idx) in duplicates {
+                    let first_name = exports[first_idx].name.clone();
+                    exports[idx].duplicate_of = Some(first_name);
                 }
             }
         }

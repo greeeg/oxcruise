@@ -16,7 +16,7 @@ pub mod schema;
 pub mod testing;
 
 pub use conventions::ConventionFilter;
-pub use engine::{Engine, RunResult};
+pub use engine::{Engine, RuleOverride, RunResult};
 pub use external::{
     ExternalRuleId, ExternalRuleSpec, ExternalRules, ExternalTarget, ExternalViolation, PluginRef,
 };

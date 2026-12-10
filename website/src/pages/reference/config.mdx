@@ -133,6 +133,16 @@ One of:
 
 Allowed values: `"dependencies"` or `"devDependencies"` or `"peerDependencies"` or `"optionalDependencies"`.
 
+### DuplicateExports
+
+Which duplicate exports of the same binding `unused-exports` reports.
+
+| Value | Description |
+|---|---|
+| `"all"` | Report every binding that a module exports under more than one name, including `default` and a named export. |
+| `"aliases"` | Report bindings that a module exports under more than one named export. Skip `default` with one named export. |
+| `"off"` | Do not report duplicate exports. |
+
 ### FolderStructureFolder
 
 One entry of `folders`: the folders it matches and the checks for each of them.
@@ -171,6 +181,24 @@ One of:
 The level of a rule. `off` disables the rule, `warn` reports violations as warnings, and `error` reports them as errors.
 
 Allowed values: `"off"` or `"warn"` or `"error"`.
+
+### MemberFilter
+
+Report unused members of exported enums and namespaces: `true` (all, the default), `false` (none), or `{ enum, namespace }` to configure each kind on its own.
+
+One of:
+
+* `boolean`: Enable or disable member checks for both enums and namespaces.
+* [`MemberKinds`](#memberkinds): Configure enum and namespace member checks on their own.
+
+### MemberKinds
+
+Which member kinds `unused-exports` checks.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enum` | `boolean` | `true` | Report unused members of exported enums (default `true`). |
+| `namespace` | `boolean` | `true` | Report unused members of exported TypeScript namespaces (default `true`). |
 
 ### ModuleKind
 

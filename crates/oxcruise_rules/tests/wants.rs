@@ -76,3 +76,47 @@ fn only_the_unused_rules_have_a_production_option() {
     );
     assert!(!oxcruise_rules::RuleEnum::has_production_option("nope"));
 }
+
+#[test]
+fn cli_level_overrides_update_wanted_analyses() {
+    use oxcruise_config::Level;
+    use oxcruise_rules::RuleOverride;
+
+    let mut e = engine(json!({}));
+    assert!(!e.wants_symbols());
+    assert!(!e.wants_file_tree());
+
+    e.apply_cli_overrides(
+        false,
+        &[
+            RuleOverride::Level {
+                rule: "unused-exports".into(),
+                level: Level::Error,
+            },
+            RuleOverride::Level {
+                rule: "folder-structure".into(),
+                level: Level::Warn,
+            },
+        ],
+    )
+    .unwrap();
+    assert!(e.wants_symbols());
+    assert!(e.wants_file_tree());
+
+    e.apply_cli_overrides(
+        false,
+        &[
+            RuleOverride::Level {
+                rule: "unused-exports".into(),
+                level: Level::Off,
+            },
+            RuleOverride::Level {
+                rule: "folder-structure".into(),
+                level: Level::Off,
+            },
+        ],
+    )
+    .unwrap();
+    assert!(!e.wants_symbols());
+    assert!(!e.wants_file_tree());
+}

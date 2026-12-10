@@ -22,6 +22,7 @@ Mode Options:
 
 Config Options:
   -c, --config <FILE>  The config file to read. With `--init` or `--migrate`, the file to write
+      --rule <SPEC>    Override a rule level (`<rule>=<level>`) or option (`<rule>:<option>=<value>`). Level overrides apply across all per-file `overrides`. Option values accept bare values or JSON (`{"enum":false}`), and rules that are `off` stay `off`. Repeat the flag for more rules
 
 Input Options:
       --ignore-pattern <GLOB>  Leave out modules that match these globs, in addition to `ignorePatterns`. Repeat the flag for more globs
