@@ -11,6 +11,8 @@ const expected = JSON.parse(readFileSync(new URL("monorepo.graph.json", dir), "u
     kind: string;
     package: string | null;
     notFollowed: boolean;
+    orphan: boolean;
+    parseError: string | null;
     dependents: number;
     exports: {
       name: string;
@@ -29,6 +31,7 @@ const expected = JSON.parse(readFileSync(new URL("monorepo.graph.json", dir), "u
     to: string;
     specifier: string;
     kinds: string[];
+    moduleSystem: string;
     line: number | null;
     col: number | null;
     typeOnly: boolean;
@@ -50,6 +53,8 @@ describe("graph buffer written by Rust", () => {
       expect(m.kind).toBe(want.kind);
       expect(m.package ?? null).toBe(want.package);
       expect(m.notFollowed).toBe(want.notFollowed);
+      expect(m.orphan).toBe(want.orphan);
+      expect(m.parseError ?? null).toBe(want.parseError);
       expect(m.dependentCount).toBe(want.dependents);
     });
   });
@@ -69,21 +74,22 @@ describe("graph buffer written by Rust", () => {
         expect(x.imported ?? null).toBe(w.imported);
       });
     });
-    g.edges.forEach((d, i) => expect(d.names).toEqual(expected.edges[i]!.names));
+    g.dependencies.forEach((d, i) => expect(d.names).toEqual(expected.edges[i]!.names));
     expect(expected.modules.some((m) => m.exports.length > 0)).toBe(true);
     expect(expected.edges.some((e) => Array.isArray(e.names))).toBe(true);
   });
 
   test("every dependency decodes, including the 64-bit kinds", () => {
     const g = graph();
-    expect(g.edges).toHaveLength(expected.edges.length);
-    g.edges.forEach((d, i) => {
+    expect(g.dependencies).toHaveLength(expected.edges.length);
+    g.dependencies.forEach((d, i) => {
       const want = expected.edges[i]!;
       expect(d.from.path).toBe(want.from);
       expect(d.to.path).toBe(want.to);
       expect(d.specifier).toBe(want.specifier);
       // order of the generated DEP_KINDS table, same as Rust's `names()`
       expect([...d.kinds]).toEqual(want.kinds);
+      expect(d.moduleSystem).toBe(want.moduleSystem);
       expect(d.loc ?? null).toEqual(want.line === null ? null : { line: want.line, col: want.col });
       expect(d.typeOnly).toBe(want.typeOnly);
       expect(d.circular).toBe(want.circular);

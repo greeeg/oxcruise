@@ -66,7 +66,7 @@ const NOT_FOR_RULES: &[&str] = &[
 #[command(
     name = "oxcruise",
     version,
-    about = "Validate and visualise JS/TS dependency graphs",
+    about = "Zero-config architecture rules, unused code detection, and graph visualization",
     group(
         ArgGroup::new("mode")
             .args([

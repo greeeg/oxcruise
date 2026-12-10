@@ -73,6 +73,12 @@ fn compile_to(spec: &Option<ToSpec>, rule: &str) -> Result<To, String> {
             "rule `{rule}`: `reachable` can only be combined with `path`, `kind`, and `typeOnly: false`"
         ));
     }
+    if let Some(p) = &c.path {
+        let globs = many(p);
+        if globs.is_empty() {
+            return Err(format!("rule `{rule}`: `to.path` needs at least one glob"));
+        }
+    }
     Ok(To {
         path: c
             .path
@@ -96,16 +102,55 @@ impl ForbidSpec {
                 format!("rule `{}`: {e}", r.name)
             }
         };
+        if let Some(p) = &r.from
+            && many(p).is_empty()
+        {
+            return Err(err("`from` needs at least one glob".to_string()));
+        }
+        let from = r
+            .from
+            .as_ref()
+            .map(|p| PathPatterns::new(&many(p), Role::Capturing))
+            .transpose()
+            .map_err(err)?;
+        let to = compile_to(&r.to, &r.name).map_err(err)?;
+
+        // Validate that every `{name}` placeholder in `to.path` is captured by a positive glob in `from`.
+        let to_globs = match &r.to {
+            Some(ToSpec::Paths(p)) => Some(many(p)),
+            Some(ToSpec::Cond(c)) => c.path.as_ref().map(many),
+            None => None,
+        };
+        if let Some(globs) = to_globs {
+            let from_globs = r.from.as_ref().map(many).unwrap_or_default();
+            let captured: Vec<&str> = from_globs
+                .iter()
+                .filter(|g| !g.starts_with('!'))
+                .flat_map(|g| crate::pattern::placeholder_names(g.strip_prefix("./").unwrap_or(g)))
+                .collect();
+            let mut ref_errors = vec![];
+            for glob in &globs {
+                for name in
+                    crate::pattern::placeholder_names(glob.strip_prefix('!').unwrap_or(glob))
+                {
+                    if !captured.contains(&name) {
+                        ref_errors.push(format!(
+                            "rule `{}`: `to.path`: `{{{name}}}` in `{glob}` is not captured by `from`",
+                            r.name
+                        ));
+                    }
+                }
+            }
+            if !ref_errors.is_empty() {
+                return Err(ref_errors.join("\n"));
+            }
+        }
+
         Ok(Self {
             name: r.name.clone(),
             message: r.message.clone(),
-            from: r
-                .from
-                .as_ref()
-                .map(|p| PathPatterns::new(&many(p), Role::Capturing))
-                .transpose()
-                .map_err(err)?,
-            to: compile_to(&r.to, &r.name).map_err(err)?,
+            from,
+            to,
         })
     }
 }
@@ -333,6 +378,7 @@ fn parent_of(dir: &str) -> &str {
 }
 
 pub(crate) fn relation_holds(r: Relation, from: &Module, to: &Module) -> bool {
+    let both_local = from.kind == ModuleKind::Local && to.kind == ModuleKind::Local;
     let (fd, td) = (dir_of(&from.path), dir_of(&to.path));
     let below = |dir: &str, base: &str| {
         base.is_empty()
@@ -342,12 +388,13 @@ pub(crate) fn relation_holds(r: Relation, from: &Module, to: &Module) -> bool {
                 .is_some_and(|rest| rest.starts_with('/'))
     };
     match r {
-        Relation::SameFolder => fd == td,
+        Relation::SameFolder => both_local && fd == td,
         Relation::DescendantOfFrom => {
-            !fd.is_empty() && td != fd && below(td, fd) || fd.is_empty() && !td.is_empty()
+            both_local
+                && (!fd.is_empty() && td != fd && below(td, fd) || fd.is_empty() && !td.is_empty())
         }
-        Relation::DescendantOfFromParent => below(td, parent_of(fd)),
-        Relation::Sibling => td != fd && parent_of(td) == parent_of(fd),
+        Relation::DescendantOfFromParent => both_local && below(td, parent_of(fd)),
+        Relation::Sibling => both_local && td != fd && parent_of(td) == parent_of(fd),
         Relation::SamePackage => from.package.is_some() && from.package == to.package,
         Relation::CrossPackage => {
             from.package.is_some() && to.package.is_some() && from.package != to.package

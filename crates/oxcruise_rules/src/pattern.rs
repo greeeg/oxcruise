@@ -331,15 +331,14 @@ fn substitute(src: &str, caps: &Captures) -> Option<(String, String)> {
 }
 
 fn escape_glob(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| {
-            if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
-                vec!['\\', c]
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The text of `glob` before its first wildcard, `{` or escape.
@@ -446,6 +445,11 @@ pub fn glob_to_regex(glob: &str, capturing: bool) -> String {
 
 /// [`glob_to_regex`], where `exact` makes a glob match only the paths it names.
 fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
+    let glob = if !exact && glob.len() > 1 {
+        glob.trim_end_matches('/')
+    } else {
+        glob
+    };
     let chars: Vec<char> = glob.chars().collect();
     let mut out = String::from("^");
     let mut i = 0;
@@ -485,7 +489,7 @@ fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
             '[' => {
                 if let Some(close) = chars[i..].iter().position(|&c| c == ']') {
                     let class: String = chars[i..=i + close].iter().collect();
-                    out.push_str(&class.replacen("[!", "[^", 1));
+                    out.push_str(&class.replacen("[!", "[^/", 1));
                     i += close + 1;
                     continue;
                 }

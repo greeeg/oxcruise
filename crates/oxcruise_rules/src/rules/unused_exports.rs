@@ -224,15 +224,10 @@ declare_rule! {
     ///
     /// ```json
     /// {
-    ///   "rules": {
-    ///     "unused-exports": {
-    ///       "level": "warn",
-    ///       "entries": ["src/index.ts"],
-    ///       "devEntries": ["scripts/*.ts"],
-    ///       "members": { "enum": true, "namespace": false },
-    ///       "duplicates": "aliases"
-    ///     }
-    ///   }
+    ///   "entries": ["src/index.ts"],
+    ///   "devEntries": ["scripts/*.ts"],
+    ///   "members": { "enum": true, "namespace": false },
+    ///   "duplicates": "aliases"
     /// }
     /// ```
     ///
@@ -459,7 +454,7 @@ impl Rule for UnusedExports {
                 Some(Use::Members(used_members)) if self.config.members.is_any_enabled() => {
                     for member in &x.members {
                         if self.config.members.checks(member.kind)
-                            && !used_members.contains(member.name.as_str())
+                            && !usage.contains_member(used_members, member.name.as_str())
                         {
                             cx.report_export(
                                 m,

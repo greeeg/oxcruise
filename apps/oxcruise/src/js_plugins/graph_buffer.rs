@@ -7,7 +7,7 @@
 //! ```text
 //! header   26 x u32   magic, version, counts, section offsets (bytes)
 //! strings  (n_strings + 1) x u32 offsets, then UTF-8 bytes padded to 4
-//! modules  n_modules x 4 x u32   path, flags, package, distinct dependents
+//! modules  n_modules x 5 x u32   path, flags, package, distinct dependents, parse error
 //! edges    n_edges   x 8 x u32   from, to, specifier, kinds lo, kinds hi, line, col, flags
 //! out_off  (n_modules + 1) x u32   edges are sorted by `from`, so this indexes `edges`
 //! in_off   (n_modules + 1) x u32
@@ -33,17 +33,19 @@
 //! `from` is `NO_MODULE` and `imported` `NO_STRING` when they do not apply.
 //!
 //! Module flags: bits 0-3 kind (0 local, 1 package, 2 builtin, 3 unresolved), bit 4 not followed,
-//! bit 5 parse error. Edge flags: bit 0 type-only, bit 1 on a cycle, bit 2 unresolved target,
-//! bit 3 uses any name (`Dependency.names === "*"`; the edge's name list is then empty).
+//! bit 5 parse error. `parse error` is a string index or `NO_STRING`.
+//! Edge flags: bit 0 type-only, bit 1 on a cycle, bit 2 unresolved target,
+//! bit 3 uses any name (`Dependency.names === "*"`; the edge's name list is then empty),
+//! bits 4-5 module system (0 es6, 1 cjs, 2 amd, 3 tsd).
 
-use oxcruise_core::{ExportKind, Graph, ModuleId, ModuleKind, UsedNames};
+use oxcruise_core::{ExportKind, Graph, ModuleId, ModuleKind, ModuleSystem, UsedNames};
 use oxcruise_graph::analyses::{ExportUsage, Use, distinct_dependents, strongly_connected_all};
 use oxcruise_resolve::WorkspacePackage;
 use oxcruise_rules::AnalysisCache;
 use string_table::StringTable;
 
 pub const MAGIC: u32 = 0x5247_584F; // "OXGR" little-endian
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const NO_PACKAGE: u32 = u32::MAX;
 pub const NO_MODULE: u32 = u32::MAX;
 pub const NO_STRING: u32 = u32::MAX;
@@ -98,7 +100,7 @@ pub fn encode_with(
     };
 
     let mut strings = StringTable::default();
-    let mut modules: Vec<u32> = Vec::with_capacity(n_mod * 4);
+    let mut modules: Vec<u32> = Vec::with_capacity(n_mod * 5);
     for id in graph.module_ids() {
         let m = graph.module(id);
         let kind = match m.kind {
@@ -108,6 +110,10 @@ pub fn encode_with(
             ModuleKind::Unresolved => 3,
         };
         let flags = kind | u32::from(m.not_followed) << 4 | u32::from(m.parse_error.is_some()) << 5;
+        let parse_error = m
+            .parse_error
+            .as_deref()
+            .map_or(NO_STRING, |s| strings.intern(s));
         modules.extend([
             strings.intern(&m.path),
             flags,
@@ -116,18 +122,26 @@ pub fn encode_with(
                 Some(d) => d[id.idx()],
                 None => distinct_dependents(graph, id),
             },
+            parse_error,
         ]);
     }
 
     let mut edges: Vec<u32> = Vec::with_capacity(n_edge * 8);
-    for (i, e) in graph.edges().iter().enumerate() {
+    for e in graph.edges() {
         let bits = e.kinds.bits();
-        let cyclic = scc.is_cyclic_edge(graph, oxcruise_core::EdgeId(i as u32));
+        let cyclic = scc.is_cyclic_pair(e.from, e.to);
         let unresolved = graph.module(e.to).kind == ModuleKind::Unresolved;
+        let module_system = match e.module_system {
+            ModuleSystem::Es6 => 0u32,
+            ModuleSystem::Cjs => 1,
+            ModuleSystem::Amd => 2,
+            ModuleSystem::Tsd => 3,
+        };
         let flags = u32::from(e.is_type_only())
             | u32::from(cyclic) << 1
             | u32::from(unresolved) << 2
-            | u32::from(e.used == UsedNames::All) << 3;
+            | u32::from(e.used == UsedNames::All) << 3
+            | module_system << 4;
         edges.extend([
             e.from.0,
             e.to.0,
@@ -154,16 +168,15 @@ pub fn encode_with(
                 ExportKind::Star => 2,
                 ExportKind::Namespace => 3,
             };
-            let used = usage.is_some_and(|u| u.is_used(id, &x.name));
-            let all_members = usage.is_some_and(|u| {
-                u.all.contains(id.idx())
-                    || matches!(u.used[id.idx()].get(&*x.name), Some(Use::Whole))
-            });
+            let (used, all_members, member_ids) =
+                match usage.and_then(|u| u.used_state(id, &x.name)) {
+                    None => (false, false, None),
+                    Some(Use::Whole) => (true, true, None),
+                    Some(Use::Members(ids)) => (true, false, Some(ids.as_slice())),
+                };
             mem_off.push(members.len() as u32);
-            if let Some(Use::Members(set)) = usage.and_then(|u| u.used[id.idx()].get(&*x.name))
-                && !all_members
-            {
-                let mut sorted: Vec<&str> = set.iter().map(|m| &**m).collect();
+            if let (Some(u), Some(ids)) = (usage, member_ids) {
+                let mut sorted: Vec<&str> = ids.iter().map(|&mid| u.member_name(mid)).collect();
                 sorted.sort_unstable();
                 members.extend(sorted.into_iter().map(|m| strings.intern(m)));
             }
@@ -311,13 +324,15 @@ pub(crate) mod decode {
             );
             std::str::from_utf8(&self.0[bytes + a..bytes + b]).unwrap()
         }
-        pub fn module(&self, i: usize) -> (&'a str, u32, u32, u32) {
-            let base = self.header(8) as usize + i * 16;
+        pub fn module(&self, i: usize) -> (&'a str, u32, u32, u32, Option<&'a str>) {
+            let base = self.header(8) as usize + i * 20;
+            let err = self.word(base + 16);
             (
                 self.string(self.word(base) as usize),
                 self.word(base + 4),
                 self.word(base + 8),
                 self.word(base + 12),
+                (err != super::NO_STRING).then(|| self.string(err as usize)),
             )
         }
         /// `(from, to, specifier, kinds, line, col, flags)`
@@ -480,7 +495,7 @@ mod tests {
         );
 
         for (i, m) in g.modules().iter().enumerate() {
-            let (path, flags, pkg, dependents) = d.module(i);
+            let (path, flags, pkg, dependents, parse_error) = d.module(i);
             assert_eq!(path, m.path);
             let kind = match m.kind {
                 ModuleKind::Local => 0,
@@ -491,6 +506,7 @@ mod tests {
             assert_eq!(flags & 0xF, kind);
             assert_eq!(pkg, m.package.unwrap_or(NO_PACKAGE));
             assert_eq!(dependents, distinct_dependents(&g, ModuleId(i as u32)));
+            assert_eq!(parse_error, m.parse_error.as_deref());
         }
         for (i, e) in g.edges().iter().enumerate() {
             let (from, to, spec, kinds, line, col, flags) = d.edge(i);
@@ -629,11 +645,10 @@ mod fixtures {
 
     /// `"*"` when any member may be read, else the members that are, sorted.
     fn used_members(usage: &ExportUsage, m: ModuleId, name: &str) -> serde_json::Value {
-        match usage.used[m.idx()].get(name) {
-            _ if usage.all.contains(m.idx()) => serde_json::json!("*"),
+        match usage.used_state(m, name) {
             Some(Use::Whole) => serde_json::json!("*"),
-            Some(Use::Members(set)) => {
-                let mut sorted: Vec<&str> = set.iter().map(|s| &**s).collect();
+            Some(Use::Members(ids)) => {
+                let mut sorted: Vec<&str> = ids.iter().map(|&id| usage.member_name(id)).collect();
                 sorted.sort_unstable();
                 serde_json::json!(sorted)
             }
@@ -655,6 +670,10 @@ mod fixtures {
                 "kind": format!("{:?}", m.kind).to_lowercase(),
                 "package": m.package.and_then(|p| workspace.get(p as usize)).map(|p| p.name.clone()),
                 "notFollowed": m.not_followed,
+                "orphan": m.kind == ModuleKind::Local
+                    && g.in_degree(oxcruise_core::ModuleId(i as u32)) == 0
+                    && g.out_degree(oxcruise_core::ModuleId(i as u32)) == 0,
+                "parseError": m.parse_error,
                 "dependents": distinct_dependents(g, oxcruise_core::ModuleId(i as u32)),
                 "exports": m.exports.iter().map(|x| serde_json::json!({
                     "name": x.name,
@@ -678,6 +697,12 @@ mod fixtures {
                 "to": g.module(e.to).path,
                 "specifier": e.specifier,
                 "kinds": e.kinds.names().collect::<Vec<_>>(),
+                "moduleSystem": match e.module_system {
+                    ModuleSystem::Es6 => "es6",
+                    ModuleSystem::Cjs => "cjs",
+                    ModuleSystem::Amd => "amd",
+                    ModuleSystem::Tsd => "tsd",
+                },
                 "line": e.loc.map(|l| l.line),
                 "col": e.loc.map(|l| l.col),
                 "typeOnly": e.is_type_only(),

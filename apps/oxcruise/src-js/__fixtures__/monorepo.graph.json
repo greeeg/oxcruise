@@ -9,6 +9,8 @@
       "kind": "unresolved",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -17,6 +19,8 @@
       "kind": "unresolved",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -25,6 +29,8 @@
       "kind": "unresolved",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -33,6 +39,8 @@
       "kind": "unresolved",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -41,6 +49,8 @@
       "kind": "builtin",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -49,6 +59,8 @@
       "kind": "package",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -57,6 +69,8 @@
       "kind": "package",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -65,6 +79,8 @@
       "kind": "package",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -73,6 +89,8 @@
       "kind": "package",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -81,6 +99,8 @@
       "kind": "package",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -89,6 +109,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     },
@@ -97,6 +119,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 2,
       "exports": [
         {
@@ -117,6 +141,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": [
         {
@@ -137,6 +163,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 2,
       "exports": [
         {
@@ -157,6 +185,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 0,
       "exports": [
         {
@@ -320,6 +350,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": [
         {
@@ -340,6 +372,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": [
         {
@@ -360,6 +394,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": true,
+      "parseError": null,
       "dependents": 0,
       "exports": [
         {
@@ -380,6 +416,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 0,
       "exports": []
     },
@@ -388,6 +426,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": [
         {
@@ -408,6 +448,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 0,
       "exports": [
         {
@@ -428,6 +470,8 @@
       "kind": "local",
       "package": "@acme/app",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 2,
       "exports": [
         {
@@ -448,6 +492,8 @@
       "kind": "local",
       "package": "@acme/lib",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": [
         {
@@ -468,6 +514,8 @@
       "kind": "local",
       "package": "@acme/lib",
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": [
         {
@@ -488,6 +536,8 @@
       "kind": "builtin",
       "package": null,
       "notFollowed": false,
+      "orphan": false,
+      "parseError": null,
       "dependents": 1,
       "exports": []
     }
@@ -501,6 +551,7 @@
         "local",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 1,
       "col": 19,
       "typeOnly": false,
@@ -517,6 +568,7 @@
         "local",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 1,
       "col": 19,
       "typeOnly": false,
@@ -534,6 +586,7 @@
         "type-only",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 1,
       "col": 27,
       "typeOnly": true,
@@ -550,6 +603,7 @@
         "unknown",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 11,
       "col": 22,
       "typeOnly": false,
@@ -566,6 +620,7 @@
         "core",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 9,
       "col": 16,
       "typeOnly": false,
@@ -582,6 +637,7 @@
         "npm-optional",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 7,
       "col": 22,
       "typeOnly": false,
@@ -599,6 +655,7 @@
         "deprecated",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 8,
       "col": 21,
       "typeOnly": false,
@@ -615,6 +672,7 @@
         "npm",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 4,
       "col": 15,
       "typeOnly": false,
@@ -631,6 +689,7 @@
         "npm-peer",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 6,
       "col": 19,
       "typeOnly": false,
@@ -647,6 +706,7 @@
         "npm-dev",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 5,
       "col": 22,
       "typeOnly": false,
@@ -663,6 +723,7 @@
         "local",
         "require"
       ],
+      "moduleSystem": "cjs",
       "line": 14,
       "col": 21,
       "typeOnly": false,
@@ -677,6 +738,7 @@
         "local",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 13,
       "col": 19,
       "typeOnly": false,
@@ -696,6 +758,7 @@
         "aliased-tsconfig-paths",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 2,
       "col": 24,
       "typeOnly": false,
@@ -714,6 +777,7 @@
         "aliased-subpath-import",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 3,
       "col": 24,
       "typeOnly": false,
@@ -730,6 +794,7 @@
         "local",
         "dynamic-import"
       ],
+      "moduleSystem": "es6",
       "line": 15,
       "col": 8,
       "typeOnly": false,
@@ -744,6 +809,7 @@
         "local",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 1,
       "col": 22,
       "typeOnly": false,
@@ -762,6 +828,7 @@
         "aliased-workspace",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 12,
       "col": 24,
       "typeOnly": false,
@@ -779,6 +846,7 @@
         "deprecated",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 10,
       "col": 17,
       "typeOnly": false,
@@ -795,6 +863,7 @@
         "unknown",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 3,
       "col": 8,
       "typeOnly": false,
@@ -809,6 +878,7 @@
         "unknown",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 2,
       "col": 8,
       "typeOnly": false,
@@ -823,6 +893,7 @@
         "local",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 1,
       "col": 19,
       "typeOnly": false,
@@ -839,6 +910,7 @@
         "local",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 1,
       "col": 24,
       "typeOnly": false,
@@ -855,6 +927,7 @@
         "unknown",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 2,
       "col": 24,
       "typeOnly": false,
@@ -874,6 +947,7 @@
         "aliased-tsconfig-paths",
         "import"
       ],
+      "moduleSystem": "es6",
       "line": 1,
       "col": 23,
       "typeOnly": false,

@@ -86,7 +86,7 @@ A `!` at the start of a glob negates it.
 ### Top-level `entries` vs rule `entries` and `devEntries`
 
 Top-level `entries` control where graph discovery starts.
-Rule-level `entries` and `devEntries` on [`unused-modules`](/reference/rules/unused-modules), [`unused-exports`](/reference/rules/unused-exports), and [`unused-packages`](/reference/rules/unused-packages) mark which discovered modules are public entry points or dev entry points.
+Rule-level `entries` and `devEntries` on [`unused-modules`](/reference/rules/unused-modules) and [`unused-exports`](/reference/rules/unused-exports), and `devEntries` on [`unused-packages`](/reference/rules/unused-packages), mark which discovered modules are public entry points or dev entry points.
 In `--production` mode, those rules skip `devEntries` and test modules.
 
 ## Resolve imports

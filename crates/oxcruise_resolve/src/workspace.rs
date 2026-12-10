@@ -20,6 +20,7 @@ pub struct WorkspacePackage {
 pub struct Workspace {
     pub packages: Vec<WorkspacePackage>,
     by_name: FxHashMap<String, usize>,
+    by_dir: FxHashMap<PathBuf, usize>,
 }
 
 impl Workspace {
@@ -52,41 +53,55 @@ impl Workspace {
             .max()
             .unwrap_or(1);
 
-        let mut packages = vec![];
-        let walker = WalkBuilder::new(root)
+        let packages = std::sync::Mutex::new(vec![]);
+        WalkBuilder::new(root)
             .standard_filters(false)
+            .git_ignore(true)
             .max_depth(Some(max_depth))
             .filter_entry(|e| {
                 let n = e.file_name();
                 n != "node_modules" && n != ".git"
             })
-            .build();
-        for entry in walker.flatten() {
-            if !entry.file_type().is_some_and(|t| t.is_dir()) || entry.path() == root {
-                continue;
-            }
-            let rel = crate::relative_to(root, entry.path());
-            if !include.is_match(&rel) || exclude.is_match(&rel) {
-                continue;
-            }
-            if let Some(m) = Manifest::read(entry.path()) {
-                let name = m.name.clone().unwrap_or_else(|| rel.clone());
-                if let Some(c) = cache {
-                    c.seed(m);
-                }
-                packages.push(WorkspacePackage {
-                    name,
-                    dir: entry.path().to_path_buf(),
-                    rel_dir: rel,
-                });
-            }
-        }
+            .build_parallel()
+            .run(|| {
+                Box::new(|entry| {
+                    let Ok(entry) = entry else {
+                        return ignore::WalkState::Continue;
+                    };
+                    if !entry.file_type().is_some_and(|t| t.is_dir()) || entry.path() == root {
+                        return ignore::WalkState::Continue;
+                    }
+                    let rel = crate::relative_to(root, entry.path());
+                    if !include.is_match(&rel) || exclude.is_match(&rel) {
+                        return ignore::WalkState::Continue;
+                    }
+                    if let Some(m) = Manifest::read(entry.path()) {
+                        let name = m.name.clone().unwrap_or_else(|| rel.clone());
+                        if let Some(c) = cache {
+                            c.seed(m);
+                        }
+                        packages.lock().expect("poisoned").push(WorkspacePackage {
+                            name,
+                            dir: entry.path().to_path_buf(),
+                            rel_dir: rel,
+                        });
+                    }
+                    ignore::WalkState::Continue
+                })
+            });
+        let mut packages = packages.into_inner().expect("poisoned");
         packages.sort_by(|a, b| a.rel_dir.cmp(&b.rel_dir));
         let mut by_name = FxHashMap::default();
+        let mut by_dir = FxHashMap::default();
         for (i, p) in packages.iter().enumerate() {
             by_name.entry(p.name.clone()).or_insert(i);
+            by_dir.insert(p.dir.clone(), i);
         }
-        Workspace { packages, by_name }
+        Workspace {
+            packages,
+            by_name,
+            by_dir,
+        }
     }
 
     pub fn by_name(&self, name: &str) -> Option<usize> {
@@ -95,13 +110,16 @@ impl Workspace {
 
     /// Index of the package that owns `path` (deepest directory wins).
     pub fn package_of(&self, path: &Path) -> Option<usize> {
-        let path = &*crate::plain(path);
-        self.packages
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| path.starts_with(&p.dir))
-            .max_by_key(|(_, p)| p.dir.components().count())
-            .map(|(i, _)| i)
+        if self.by_dir.is_empty() {
+            return None;
+        }
+        let path = crate::plain(path);
+        for ancestor in path.ancestors() {
+            if let Some(&idx) = self.by_dir.get(ancestor) {
+                return Some(idx);
+            }
+        }
+        None
     }
 }
 

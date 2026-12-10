@@ -6,7 +6,7 @@ use oxcruise_core::{
     ModuleSystem, UsedNames,
 };
 use oxcruise_graph::analyses::{
-    BitSet, Reach, export_usage, shortest_cycle, strongly_connected_all,
+    BitSet, Reach, export_usage, shortest_cycle_compact, strongly_connected_all,
 };
 use rayon::prelude::*;
 
@@ -125,7 +125,7 @@ fn bench(c: &mut Criterion) {
             let found = (0..g.edge_count() as u32)
                 .into_par_iter()
                 .filter(|&e| scc.is_cyclic_edge(&g, EdgeId(e)))
-                .filter_map(|e| shortest_cycle(&g, &scc, EdgeId(e), &|_| true))
+                .filter_map(|e| shortest_cycle_compact(&g, &scc, EdgeId(e), false, None))
                 .count();
             black_box(found)
         })

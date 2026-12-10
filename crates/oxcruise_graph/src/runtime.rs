@@ -116,7 +116,11 @@ thread_local! {
     static ALLOC: RefCell<Allocator> = RefCell::new(Allocator::default());
 }
 
-fn process(resolver: &Resolver, opts: &CruiseOptions, path: &Path) -> Processed {
+fn process(
+    resolver: &Resolver,
+    extract_opts: &oxcruise_extract::ExtractOptions,
+    path: &Path,
+) -> Processed {
     let source = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
@@ -129,14 +133,10 @@ fn process(resolver: &Resolver, opts: &CruiseOptions, path: &Path) -> Processed 
             };
         }
     };
-    let mut extract_opts = opts.extract.clone();
-    if !extract_opts.symbols {
-        extract_opts.skip_bindings = true;
-    }
     let facts = ALLOC.with(|a| {
         let mut a = a.borrow_mut();
         a.reset();
-        extract(path, &source, &extract_opts, &a)
+        extract(path, &source, extract_opts, &a)
     });
     let mut file_manifest: Option<Option<Arc<Manifest>>> = None;
     let from_dir = path.parent().unwrap_or(path);
@@ -171,7 +171,7 @@ fn process(resolver: &Resolver, opts: &CruiseOptions, path: &Path) -> Processed 
             file_suppressions.extend(s.rules.iter().cloned());
         }
     }
-    let (exports, used) = if opts.extract.symbols {
+    let (exports, used) = if extract_opts.symbols {
         (facts.exports, used_names(&facts.imports))
     } else {
         (vec![], FxHashMap::default())
@@ -242,11 +242,17 @@ fn discover(
     pool: &rayon::ThreadPool,
     entries: Vec<PathBuf>,
 ) -> Discovered {
+    let mut extract_opts = opts.extract.clone();
+    if !extract_opts.symbols {
+        extract_opts.skip_bindings = true;
+    }
+    let extract_opts = &extract_opts;
+
     let mut g = Discoverer {
         opts,
         resolver,
         nodes: Vec::with_capacity(entries.len()),
-        index: FxHashMap::default(),
+        cores: FxHashMap::default(),
         paths: FxHashMap::default(),
         pending: 0,
     };
@@ -254,13 +260,18 @@ fn discover(
     let mut queue: Vec<Work> = Vec::with_capacity(entries.len());
     let mut initial: Vec<usize> = Vec::with_capacity(entries.len());
     for e in entries {
-        let rel = resolver.relative(&e);
-        let not_followed =
-            !oxcruise_extract::is_source_path(&e) || opts.do_not_follow.is_match(&rel);
-        let idx = g.node(NodeKey::Path(e.clone()), ModuleKind::Local, rel);
-        g.paths.insert(e, Some(idx));
-        // doNotFollow also holds for entries: they are kept, but not explored.
-        g.nodes[idx].not_followed = not_followed;
+        let idx = if let Some(&Some(existing)) = g.paths.get(e.as_path()) {
+            existing
+        } else {
+            let rel = resolver.relative(&e);
+            let not_followed =
+                !oxcruise_extract::is_source_path(&e) || opts.do_not_follow.is_match(&rel);
+            let idx = g.push_path_node(e.clone(), ModuleKind::Local, rel);
+            g.paths.insert(e, Some(idx));
+            // doNotFollow also holds for entries: they are kept, but not explored.
+            g.nodes[idx].not_followed = not_followed;
+            idx
+        };
         if g.nodes[idx].depth > 0 {
             g.nodes[idx].depth = 0;
             if g.wants_exploring(idx, 0) && !g.nodes[idx].spawned {
@@ -280,7 +291,7 @@ fn discover(
                     let NodeKey::Path(path) = &nodes_ref[idx].key else {
                         unreachable!("initial entries are paths");
                     };
-                    (idx, process(resolver, opts, path))
+                    (idx, process(resolver, extract_opts, path))
                 })
                 .collect()
         });
@@ -304,8 +315,9 @@ fn discover(
                         g.pending += 1;
                         let tx = tx.clone();
                         scope.spawn(move |_| {
-                            let done =
-                                catch_unwind(AssertUnwindSafe(|| process(resolver, opts, &path)));
+                            let done = catch_unwind(AssertUnwindSafe(|| {
+                                process(resolver, extract_opts, &path)
+                            }));
                             let _ = tx.send((idx, done));
                         });
                     }
@@ -323,6 +335,13 @@ fn discover(
             let processed = done.unwrap_or_else(|payload| resume_unwind(payload));
             g.nodes[idx].processed = Some(processed);
             queue.push(Work::Expand(idx));
+            // Drain any additional completed workers before expanding/spawning.
+            while let Ok((idx, done)) = rx.try_recv() {
+                g.pending -= 1;
+                let processed = done.unwrap_or_else(|payload| resume_unwind(payload));
+                g.nodes[idx].processed = Some(processed);
+                queue.push(Work::Expand(idx));
+            }
             drain(&mut g, &mut queue);
         }
         g
@@ -334,7 +353,7 @@ struct Discoverer<'a> {
     opts: &'a CruiseOptions,
     resolver: &'a Resolver,
     nodes: Vec<Node>,
-    index: FxHashMap<NodeKey, usize>,
+    cores: FxHashMap<String, usize>,
     /// Files seen as dependency targets, so a repeated one costs a lookup and nothing else;
     /// `None` is a file the `ignore` patterns drop.
     paths: FxHashMap<PathBuf, Option<usize>>,
@@ -342,16 +361,31 @@ struct Discoverer<'a> {
 }
 
 impl Discoverer<'_> {
-    fn node(&mut self, key: NodeKey, kind: ModuleKind, rel: String) -> usize {
-        if let Some(&i) = self.index.get(&key) {
+    fn push_path_node(&mut self, path: PathBuf, kind: ModuleKind, rel: String) -> usize {
+        let i = self.nodes.len();
+        self.nodes.push(Node {
+            key: NodeKey::Path(path),
+            kind,
+            rel,
+            depth: u32::MAX,
+            not_followed: false,
+            spawned: false,
+            out: None,
+            processed: None,
+        });
+        i
+    }
+
+    fn core_node(&mut self, name: &str) -> usize {
+        if let Some(&i) = self.cores.get(name) {
             return i;
         }
         let i = self.nodes.len();
-        self.index.insert(key.clone(), i);
+        self.cores.insert(name.to_string(), i);
         self.nodes.push(Node {
-            key,
-            kind,
-            rel,
+            key: NodeKey::Core(name.to_string()),
+            kind: ModuleKind::Builtin,
+            rel: name.to_string(),
             depth: u32::MAX,
             not_followed: false,
             spawned: false,
@@ -408,15 +442,11 @@ impl Discoverer<'_> {
         if !self.wants_exploring(idx, depth) {
             return;
         }
-        let targets: Vec<usize> = self.nodes[idx]
-            .out
-            .as_ref()
-            .unwrap()
-            .iter()
-            .filter_map(|(_, t)| *t)
-            .collect();
-        for t in targets {
-            self.reach(t, depth + 1, queue);
+        let out_len = self.nodes[idx].out.as_ref().unwrap().len();
+        for k in 0..out_len {
+            if let Some(t) = self.nodes[idx].out.as_ref().unwrap()[k].1 {
+                self.reach(t, depth + 1, queue);
+            }
         }
     }
 
@@ -426,13 +456,7 @@ impl Discoverer<'_> {
         let keep = |rel: &str| !opts.ignore.is_match(rel);
         match &r.target {
             Target::Skip => None,
-            Target::Core(name) => keep(name).then(|| {
-                self.node(
-                    NodeKey::Core(name.clone()),
-                    ModuleKind::Builtin,
-                    name.clone(),
-                )
-            }),
+            Target::Core(name) => keep(name).then(|| self.core_node(name)),
             // Unresolved specifiers become leaf modules in `freeze`.
             Target::Unresolved(_) => None,
             Target::Local(p) => {
@@ -446,7 +470,7 @@ impl Discoverer<'_> {
                 }
                 let not_followed =
                     !oxcruise_extract::is_source_path(p) || opts.do_not_follow.is_match(&rel);
-                let i = self.node(NodeKey::Path(p.clone()), ModuleKind::Local, rel);
+                let i = self.push_path_node(p.clone(), ModuleKind::Local, rel);
                 if not_followed {
                     self.nodes[i].not_followed = true;
                 }
@@ -463,7 +487,7 @@ impl Discoverer<'_> {
                     return None;
                 }
                 // node_modules are always leaves
-                let i = self.node(NodeKey::Path(path.clone()), ModuleKind::Package, rel);
+                let i = self.push_path_node(path.clone(), ModuleKind::Package, rel);
                 self.paths.insert(path.clone(), Some(i));
                 Some(i)
             }

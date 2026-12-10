@@ -189,14 +189,18 @@ fn a_forbid_rule_takes_its_level_from_level_only() {
     let out = t(json!({ "forbid": forbid })).fail(&["a.ts -> bad.ts"]);
     assert!(out.starts_with("warn r"), "{out}");
 
-    // `rules` is for built-in and plugin rules; naming a forbid rule there is an error
+    // `rules` can adjust a forbid rule's level, but cannot pass options to it
+    t(json!({ "forbid": forbid, "rules": { "r": "off" } })).pass(&["a.ts -> bad.ts"]);
     let err = oxcruise_rules::Engine::new(
-        &serde_json::from_value(json!({ "forbid": forbid, "rules": { "r": "off" } })).unwrap(),
+        &serde_json::from_value(
+            json!({ "forbid": forbid, "rules": { "r": { "level": "warn", "extra": true } } }),
+        )
+        .unwrap(),
         None,
     )
     .err()
     .unwrap();
-    assert!(err[0].contains("unknown rule `r`"), "{err:?}");
+    assert!(err[0].contains("does not take options"), "{err:?}");
 
     // a forbid rule may not reuse a built-in name
     let err = oxcruise_rules::Engine::new(

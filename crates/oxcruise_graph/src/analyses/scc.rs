@@ -1,5 +1,7 @@
 use oxcruise_core::{CycleStep, EDGE_FLAG_TYPE_ONLY, Edge, EdgeId, Graph, ModuleId};
 
+use super::BitSet;
+
 /// Strongly connected components, computed once for the whole graph.
 #[derive(Debug, Clone)]
 pub struct Scc {
@@ -18,11 +20,21 @@ impl Scc {
         self.sizes[self.comp[m.idx()] as usize]
     }
 
+    /// Whether the component of `m` has a self-edge (relevant for size-1 components).
+    pub fn has_self_loop(&self, m: ModuleId) -> bool {
+        self.self_loops[self.comp[m.idx()] as usize]
+    }
+
+    /// Both ends in the same component (a self-edge counts): the edge lies on a cycle.
+    pub fn is_cyclic_pair(&self, from: ModuleId, to: ModuleId) -> bool {
+        let c = self.comp[from.idx()];
+        c == self.comp[to.idx()] && (self.sizes[c as usize] > 1 || self.self_loops[c as usize])
+    }
+
     /// Both ends in the same component (a self-edge counts): the edge lies on a cycle.
     pub fn is_cyclic_edge(&self, g: &Graph, e: EdgeId) -> bool {
         let edge = g.edge(e);
-        let c = self.comp[edge.from.idx()];
-        c == self.comp[edge.to.idx()] && (self.sizes[c as usize] > 1 || self.self_loops[c as usize])
+        self.is_cyclic_pair(edge.from, edge.to)
     }
 
     pub fn component_count(&self) -> usize {
@@ -45,13 +57,15 @@ fn tarjan<'a, T: 'a>(
     n: usize,
     out: impl Fn(usize) -> &'a [T],
     to: impl Fn(&T) -> Option<usize>,
-) -> Components {
+) -> (Components, Vec<bool>) {
     const UNVISITED: u32 = u32::MAX;
     let mut index = vec![UNVISITED; n];
     let mut low = vec![0u32; n];
     let mut on_stack = vec![false; n];
+    let mut node_self_loop = vec![false; n];
     let mut comp = vec![UNVISITED; n];
     let mut sizes: Vec<u32> = vec![];
+    let mut self_loops: Vec<bool> = vec![];
     let mut stack: Vec<u32> = vec![];
     let mut next_index = 0u32;
     // (node, position within its out list)
@@ -80,6 +94,9 @@ fn tarjan<'a, T: 'a>(
                 let Some(w) = to(item) else {
                     continue;
                 };
+                if w == vi {
+                    node_self_loop[vi] = true;
+                }
                 if index[w] == UNVISITED {
                     call.last_mut().unwrap().1 = p;
                     call.push((w as u32, 0));
@@ -100,20 +117,23 @@ fn tarjan<'a, T: 'a>(
             if low[vi] == index[vi] {
                 let id = sizes.len() as u32;
                 let mut size = 0;
+                let mut has_loop = false;
                 loop {
                     let w = stack.pop().expect("tarjan stack");
                     on_stack[w as usize] = false;
                     comp[w as usize] = id;
+                    has_loop |= node_self_loop[w as usize];
                     size += 1;
                     if w == v {
                         break;
                     }
                 }
                 sizes.push(size);
+                self_loops.push(has_loop);
             }
         }
     }
-    Components { comp, sizes }
+    (Components { comp, sizes }, self_loops)
 }
 
 /// The strongly connected components of a graph in CSR form: the targets of node `v` are
@@ -125,23 +145,17 @@ pub fn components_csr(offsets: &[u32], targets: &[u32]) -> Components {
         |v| &targets[offsets[v] as usize..offsets[v + 1] as usize],
         |&t| Some(t as usize),
     )
+    .0
 }
 
 /// Tarjan over all edges of `g`, scanning the compact 4-byte `out_targets` CSR array.
 pub fn strongly_connected_all(g: &Graph) -> Scc {
     let n = g.module_count();
-    let Components { comp, sizes } = tarjan(
+    let (Components { comp, sizes }, self_loops) = tarjan(
         n,
         |v| g.out_targets(ModuleId(v as u32)),
         |&to| Some(to.idx()),
     );
-    let mut self_loops = vec![false; sizes.len()];
-    for m in 0..n as u32 {
-        let mid = ModuleId(m);
-        if g.out_targets(mid).contains(&mid) {
-            self_loops[comp[m as usize] as usize] = true;
-        }
-    }
     Scc {
         comp,
         sizes,
@@ -151,20 +165,7 @@ pub fn strongly_connected_all(g: &Graph) -> Scc {
 
 /// Tarjan over non-type-only (runtime) edges of `g`, scanning compact CSR arrays.
 pub fn strongly_connected_runtime(g: &Graph) -> Scc {
-    let n = g.module_count();
-    let Components { comp, sizes } = tarjan_runtime(g);
-    let mut self_loops = vec![false; sizes.len()];
-    for m in 0..n as u32 {
-        let mid = ModuleId(m);
-        let targets = g.out_targets(mid);
-        let flags = g.out_flags(mid);
-        for (&to, &flag) in targets.iter().zip(flags) {
-            if to == mid && (flag & EDGE_FLAG_TYPE_ONLY) == 0 {
-                self_loops[comp[m as usize] as usize] = true;
-                break;
-            }
-        }
-    }
+    let (Components { comp, sizes }, self_loops) = tarjan_runtime(g);
     Scc {
         comp,
         sizes,
@@ -172,14 +173,16 @@ pub fn strongly_connected_runtime(g: &Graph) -> Scc {
     }
 }
 
-fn tarjan_runtime(g: &Graph) -> Components {
+fn tarjan_runtime(g: &Graph) -> (Components, Vec<bool>) {
     let n = g.module_count();
     const UNVISITED: u32 = u32::MAX;
     let mut index = vec![UNVISITED; n];
     let mut low = vec![0u32; n];
     let mut on_stack = vec![false; n];
+    let mut node_self_loop = vec![false; n];
     let mut comp = vec![UNVISITED; n];
     let mut sizes: Vec<u32> = vec![];
+    let mut self_loops: Vec<bool> = vec![];
     let mut stack: Vec<u32> = vec![];
     let mut next_index = 0u32;
     let mut call: Vec<(u32, usize)> = vec![];
@@ -210,6 +213,9 @@ fn tarjan_runtime(g: &Graph) -> Components {
                 if (flag & EDGE_FLAG_TYPE_ONLY) != 0 {
                     continue;
                 }
+                if w == vi {
+                    node_self_loop[vi] = true;
+                }
                 if index[w] == UNVISITED {
                     call.last_mut().unwrap().1 = p;
                     call.push((w as u32, 0));
@@ -230,20 +236,23 @@ fn tarjan_runtime(g: &Graph) -> Components {
             if low[vi] == index[vi] {
                 let id = sizes.len() as u32;
                 let mut size = 0;
+                let mut has_loop = false;
                 loop {
                     let w = stack.pop().expect("tarjan stack");
                     on_stack[w as usize] = false;
                     comp[w as usize] = id;
+                    has_loop |= node_self_loop[w as usize];
                     size += 1;
                     if w == v {
                         break;
                     }
                 }
                 sizes.push(size);
+                self_loops.push(has_loop);
             }
         }
     }
-    Components { comp, sizes }
+    (Components { comp, sizes }, self_loops)
 }
 
 /// Tarjan over the edges accepted by `keep`.
@@ -251,17 +260,11 @@ fn tarjan_runtime(g: &Graph) -> Components {
 /// Rules such as `circular-dependencies` (by default) pass a filter that drops
 /// type-only edges *before* the search, so the result is exact.
 pub fn strongly_connected(g: &Graph, keep: &(dyn Fn(&Edge) -> bool + Sync)) -> Scc {
-    let Components { comp, sizes } = tarjan(
+    let (Components { comp, sizes }, self_loops) = tarjan(
         g.module_count(),
         |v| g.out_edges(ModuleId(v as u32)),
         |e: &Edge| keep(e).then(|| e.to.idx()),
     );
-    let mut self_loops = vec![false; sizes.len()];
-    for e in g.edges() {
-        if e.from == e.to && keep(e) {
-            self_loops[comp[e.from.idx()] as usize] = true;
-        }
-    }
     Scc {
         comp,
         sizes,
@@ -296,6 +299,90 @@ impl Scratch {
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
+/// Shortest cycle through `edge` scanning compact CSR arrays (`out_targets`/`out_flags`),
+/// avoiding full `Edge` dereferences and dynamic dispatch during BFS.
+pub fn shortest_cycle_compact(
+    g: &Graph,
+    scc: &Scc,
+    edge: EdgeId,
+    runtime_only: bool,
+    removed: Option<&BitSet>,
+) -> Option<Vec<CycleStep>> {
+    let e = g.edge(edge);
+    if (runtime_only && e.is_type_only())
+        || removed.is_some_and(|r| r.contains(e.from.idx()) || r.contains(e.to.idx()))
+        || !scc.is_cyclic_pair(e.from, e.to)
+    {
+        return None;
+    }
+    let (a, b) = (e.from, e.to);
+    if a == b {
+        return Some(vec![CycleStep {
+            module: a,
+            edge: Some(edge),
+        }]);
+    }
+    let comp = scc.component(a);
+    SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.begin(g.module_count());
+        let stamp = sc.stamp;
+        sc.seen[b.idx()] = stamp;
+        sc.queue.push(b);
+        let mut head = 0;
+        let mut found = false;
+        'bfs: while head < sc.queue.len() {
+            let m = sc.queue[head];
+            head += 1;
+            let range = g.out_edge_range(m);
+            let targets = g.out_targets(m);
+            let flags = g.out_flags(m);
+            for (offset, &to) in targets.iter().enumerate() {
+                if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
+                    continue;
+                }
+                if sc.seen[to.idx()] == stamp || scc.component(to) != comp {
+                    continue;
+                }
+                if let Some(rem) = removed
+                    && rem.contains(to.idx())
+                {
+                    continue;
+                }
+                sc.seen[to.idx()] = stamp;
+                sc.via[to.idx()] = EdgeId((range.start + offset) as u32);
+                if to == a {
+                    found = true;
+                    break 'bfs;
+                }
+                sc.queue.push(to);
+            }
+        }
+        if !found {
+            return None;
+        }
+        let mut back: Vec<EdgeId> = vec![];
+        let mut cur = a;
+        while cur != b {
+            let id = sc.via[cur.idx()];
+            back.push(id);
+            cur = g.edge(id).from;
+        }
+        back.reverse();
+        let mut steps = vec![CycleStep {
+            module: a,
+            edge: Some(edge),
+        }];
+        for id in back {
+            steps.push(CycleStep {
+                module: g.edge(id).from,
+                edge: Some(id),
+            });
+        }
+        Some(steps)
+    })
 }
 
 /// Shortest cycle through `edge`: `edge.from -> edge.to -> ... -> edge.from`.

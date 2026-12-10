@@ -133,7 +133,7 @@ lists exports and names only then. Without it, nothing changes in speed or outpu
   binaries are matched against each installed dependency's `bin` field (read once alongside `peerDependencies` and
   memoized in `ManifestCache`), and preloaded packages (`node -r`/`--import`/`--loader`) count as used in
   `unused-packages`.
-* Production mode (`--production`, or `production: true`) leaves tests and dev entries out as entries and as importers, and skips
+* Production mode (`--production`, `production: true` on `unused-*` rules, or `cruise({ production: true })`) leaves tests and dev entries out as entries and as importers, and skips
   `devDependencies`. `--fix` applies the repairs the rules attach (drop `export`, drop a list entry, drop a
   `package.json` member); edits that overlap wait for the next run.
 
@@ -167,7 +167,7 @@ website: [Configuration](website/src/pages/guide/configuration.mdx), [Monorepos]
   config reference page (`just config-docs`) are generated from it. The doc comments of the config types are the text of
   the reference page and follow [website/STYLE.md](website/STYLE.md).
 * **Layering.** `extends` entries are layered first (`OxcruiseConfig::layered` in `crates/oxcruise_config/src/merge.rs`):
-  non-empty lists replace, `categories`, `rules` and `resolve.alias` merge by key, `forbid`, `overrides`, `calls` and
+  non-empty lists replace, `categories`, `rules` and `resolve.alias` merge by key, `resolve.tsconfig` and `$schema` replace when set, `symbols` overrides when set, and `forbid`, `overrides`, `calls` and
   `jsPlugins` concatenate.
 * **Paths are globs**, compiled to regexes for the linear-time `regex` crate. `{name}` in a `from` glob captures a path
   segment and is substituted wherever `{name}` appears on the `to` side; a leading `!` negates.
@@ -181,7 +181,8 @@ website: [Configuration](website/src/pages/guide/configuration.mdx), [Monorepos]
 * **Overrides** change a rule's level and options for importing modules matching `files`. The engine runs one variant of
   the rule per distinct effective setting, limited to the modules it applies to. A whole-graph finding (`unused-packages`)
   belongs to the module it is reported on: the first module of the package that declares the dependency.
-* **CLI-only settings** (`--max-warnings`, `--deny-warnings`, `--max-depth`, `--ignore-pattern`, `--rule`, `--production`, `--symbols`, `--fix`, `--baseline`, `--write-baseline`, `--fail-on-stale-baseline`)
+* **CLI-only settings** (`--max-warnings`, `--deny-warnings`, `--max-depth`, `--fix`, `--baseline`, `--write-baseline`, `--fail-on-stale-baseline`)
+  and CLI overrides of config/rule options (`--ignore-pattern`, `--rule`, `--production`, `--symbols`)
   are in the [CLI reference](website/src/pages/reference/cli.mdx). `--max-depth` leaves deeper modules out of the graph,
   so every output and rule leaves them out. `--fix` does not chase cascades: run again.
 * **Loading.** The standalone binary evaluates a TS or JS config by spawning `node`; the addon evaluates it in the host
@@ -218,7 +219,7 @@ written once into a flat `u32` little-endian buffer (layout documented in `graph
 an independent decoder); the JS side wraps sections in `Uint32Array` views and decodes strings lazily. The bit ↔ name
 table for `DepKinds` is generated into TypeScript from the Rust source, with a test that fails when it is stale.
 
-The buffer has two more sections for symbols (version 3): the exports of each module (name, flags, line, column, the
+The buffer has three symbol section pairs (`exports`, `names`, and `members`): the exports of each module (name, flags, line, column, the
 module a re-export reads from, the name it reads, and used members) and the names each edge uses; the header says whether symbols
 were extracted.
 
@@ -335,8 +336,7 @@ identical (it must not depend on the thread count).
 3. Run `just ready`, and the generator recipes above if you touched their sources.
 4. Fill in the pull request template: what changed and why, how to try it, and the numbers for a performance change.
 
-CI (`.github/workflows/ci.yml`) runs on Linux, macOS and Windows for the Rust checks, and on Linux for the Node, generated-file,
-website and visualizer checks.
+CI (`.github/workflows/ci.yml`) runs on Linux by default for all Rust, Node, generated-file, website and visualizer checks; prefixing a commit message with `[full-ci]` also runs the Rust checks on macOS and Windows.
 
 ## Releases
 

@@ -64,15 +64,10 @@ To suppress one export, put `// oxcruise-ignore-next-line unused-exports` above 
 
 ```json
 {
-  "rules": {
-    "unused-exports": {
-      "level": "warn",
-      "entries": ["src/index.ts"],
-      "devEntries": ["scripts/*.ts"],
-      "members": { "enum": true, "namespace": false },
-      "duplicates": "aliases"
-    }
-  }
+  "entries": ["src/index.ts"],
+  "devEntries": ["scripts/*.ts"],
+  "members": { "enum": true, "namespace": false },
+  "duplicates": "aliases"
 }
 ```
 
@@ -89,22 +84,17 @@ In `.mdx` files, it fixes re-exports and skips local exports.
   "rules": {
     "unused-exports": {
       "level": "error",
-      "rules": {
-        "unused-exports": {
-          "level": "warn",
-          "entries": [
-            "src/index.ts"
-          ],
-          "devEntries": [
-            "scripts/*.ts"
-          ],
-          "members": {
-            "enum": true,
-            "namespace": false
-          },
-          "duplicates": "aliases"
-        }
-      }
+      "entries": [
+        "src/index.ts"
+      ],
+      "devEntries": [
+        "scripts/*.ts"
+      ],
+      "members": {
+        "enum": true,
+        "namespace": false
+      },
+      "duplicates": "aliases"
     }
   }
 }

@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use oxcruise_config::Paths;
 use oxcruise_core::{EdgeId, Graph, ModuleKind, parent_path};
@@ -160,11 +160,17 @@ type Matches = FxHashMap<String, Vec<(usize, Captures)>>;
 
 #[derive(Debug, Default)]
 pub struct Visibility {
-    entries: Vec<Entry>,
+    entries: Arc<[Entry]>,
     matches: OnceLock<Matches>,
 }
 
 impl Visibility {
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            entries: Arc::clone(&self.entries),
+            matches: OnceLock::new(),
+        }
+    }
     /// Test every folder of the graph against every entry once, so a dependency only looks up.
     fn matches(&self, g: &Graph) -> &Matches {
         self.matches.get_or_init(|| {
@@ -217,7 +223,7 @@ impl Rule for Visibility {
         }
         if errors.is_empty() {
             Ok(Self {
-                entries,
+                entries: entries.into(),
                 matches: OnceLock::new(),
             })
         } else {

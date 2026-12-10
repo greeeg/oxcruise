@@ -37,15 +37,30 @@ fn astro_frontmatter(source: &str) -> Option<Block> {
     })
 }
 
+fn find_ascii_ci(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    let first = needle[0];
+    let mut i = from;
+    while let Some(rel) = haystack[i..].iter().position(|&b| b == first) {
+        let pos = i + rel;
+        if haystack
+            .get(pos..pos + needle.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(needle))
+        {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
+}
+
 fn script_tags(source: &str, from: usize) -> Vec<Block> {
     let mut out = vec![];
-    let lower = source.to_ascii_lowercase();
+    let bytes = source.as_bytes();
     let mut pos = from;
-    while let Some(i) = lower[pos..].find("<script") {
-        let tag_start = pos + i;
+    while let Some(tag_start) = find_ascii_ci(bytes, pos, b"<script") {
         let after_name = tag_start + "<script".len();
         // `<scripts>` or `<script-foo>` are not script tags.
-        match lower.as_bytes().get(after_name) {
+        match bytes.get(after_name) {
             Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') => {}
             _ => {
                 pos = after_name;
@@ -62,10 +77,9 @@ fn script_tags(source: &str, from: usize) -> Vec<Block> {
             pos = body_start;
             continue;
         }
-        let Some(close) = lower[body_start..].find("</script") else {
+        let Some(body_end) = find_ascii_ci(bytes, body_start, b"</script") else {
             break;
         };
-        let body_end = body_start + close;
         pos = body_end;
         if let Some(st) = source_type_from_attrs(attrs) {
             out.push(Block {

@@ -179,6 +179,16 @@
    "pages/\\*",
    "pages/*/a.ts",
    true
+  ],
+  [
+   "src/",
+   "src/a.ts",
+   true
+  ],
+  [
+   "src/[!a].ts",
+   "src//.ts",
+   false
   ]
  ]
 }

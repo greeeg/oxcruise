@@ -147,6 +147,15 @@ for (const [key, prop] of Object.entries(schema.properties)) {
   const d = defaultOf(prop);
   if (d) page += ` Default: ${d}.`;
   page += `\n\n${describe(full)}\n\n`;
+  if (!prop.$ref && prop.properties && Object.keys(prop.properties).length) {
+    page += `| Property | Type | Default | Description |\n|---|---|---|---|\n`;
+    for (const [pk, pv] of Object.entries(prop.properties)) {
+      const pfull = withRef(pv);
+      const pd = defaultOf(pv) ?? "";
+      page += `| \`${pk}\` | ${typeOf(pv)} | ${pd} | ${describe(pfull).replace(/\n/g, " ")} |\n`;
+    }
+    page += "\n";
+  }
 }
 
 const shown = Object.entries(defs).filter(([, def]) => !oneOrMany(def));

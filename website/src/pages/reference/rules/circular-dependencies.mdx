@@ -42,8 +42,10 @@ That violation gives the number of dependencies that the rule did not search.
   The rule groups the modules below each matching folder.
   A dependency between modules in two folders of one entry is a dependency between the folders.
   A cycle between two or more folders of one entry is a violation.
-  The rule honours `includeTypeOnly`, `ignore` and `maxCyclesPerComponent`. It also reports the cycles between modules, as before.
+  The rule honors `includeTypeOnly`, `ignore` and `maxCyclesPerComponent`. It also reports the cycles between modules, as before.
   To silence a folder cycle, put an `oxcruise-ignore-next-line circular-dependencies` comment above one dependency of the cycle.
+
+## Example
 
 ```json
 { "includeTypeOnly": true, "folders": [{ "path": "src/features/{f}" }] }
@@ -54,9 +56,17 @@ That violation gives the number of dependencies that the rule did not search.
 ```json
 {
   "rules": {
-    "circular-dependencies": "warn"
+    "circular-dependencies": {
+      "level": "warn",
+      "includeTypeOnly": true,
+      "folders": [
+        {
+          "path": "src/features/{f}"
+        }
+      ]
+    }
   }
 }
 ```
 
-To set options, use an object: the `level`, then the options of the rule.
+The object has the `level` first, then the options of the rule.

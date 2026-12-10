@@ -10,7 +10,7 @@ The `cruise()` function runs a check and returns the graph, the violations and a
 ```ts
 import { cruise } from "oxcruise";
 
-const result = await cruise({ paths: ["src"] });
+const result = await cruise({ entries: ["src"] });
 expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 ```
 
@@ -19,7 +19,7 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 | Option | Meaning |
 |---|---|
 | `cwd` | The folder to run in. The default is the current folder. |
-| `paths` | The entries. The default is `entries` from the config file, or `.`. |
+| `entries` | The entries: a string or a list of strings. The default is `entries` from the config file, or `.`. |
 | `config` | The config file. The default is the file in `cwd`. |
 | `baseline` | Path to a baseline file, as for `--baseline`. Oxcruise leaves baselined violations out of `violations` and counts them in `summary.baselined`. |
 | `ignorePatterns` | Globs of modules to leave out, in addition to the config file. |
@@ -35,6 +35,7 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 |---|---|
 | `graph` | The whole graph, as plugin rules see it. |
 | `violations`, `summary` | What the rules reported, and the counts. |
+| `warnings` | Config and engine warnings, such as a `forbid` rule that matched no module. |
 | `staleBaseline` | Sorted `baseline` entries that no longer match a violation. Empty when none are stale or no baseline is set. |
 | `modules` | A handle for each module. It does not include modules that Oxcruise cannot resolve. |
 | `module(path)` | The handle of one module. |
@@ -42,13 +43,13 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 | `violationsOf(path)` | The violations on one module. |
 | `whoImports(path, name)` | The modules that use an export. Needs `symbols: true`. |
 
-A module handle has `path`, `kind`, `dependencies`, `dependents` and `violations`. It also has these methods:
+A module handle has `module`, `path`, `kind`, `package`, `notFollowed`, `dependentCount`, `dependencies`, `dependents`, `exports` (needs `symbols: true`) and `violations`. It also has these methods:
 
 | Method | Answer |
 |---|---|
+| `is(kind)` | Does the module have `kind` (`local`, `package`, `builtin` or `unresolved`)? |
 | `dependsOn(target)` | Does the module import a module that matches `target`? A path or a glob. |
 | `dependsOnTransitively(target)` | Does the module reach a module that matches `target` through other modules? |
-| `exports` | What the module exports. Needs `symbols: true`. |
 | `unusedExports()` | The exports that no module uses. Needs `symbols: true`. |
 | `isUsed(name)` | Does a module use the export `name`? Pass `"Enum.Member"` to check an enum or namespace member. Needs `symbols: true`. |
 | `importersOf(name)` | The modules that use the export `name`. Needs `symbols: true`. |
@@ -57,7 +58,7 @@ A module handle has `path`, `kind`, `dependencies`, `dependents` and `violations
 
 ```ts
 const graph = await cruise({
-  paths: ["src"],
+  entries: ["src"],
   symbols: true,
   rules: { "unused-exports": { types: false } },
 });

@@ -47,13 +47,13 @@ export interface CruiseOptions {
   /** Directory to run in (default: the current directory). */
   cwd?: string;
   /** Entries; default: the config's `entries`, or `.` */
-  paths?: readonly string[];
+  entries?: string | readonly string[];
   /** Config file; default: discovered in `cwd`. */
   config?: string;
   /** Path to a baseline file (the CLI's `--baseline`). Violations listed in it are left out of `violations` and counted in `summary.baselined`. */
   baseline?: string;
   /** Globs of modules to leave out of the graph, on top of the config's `ignorePatterns`. */
-  ignorePatterns?: readonly string[];
+  ignorePatterns?: string | readonly string[];
   /** Follow dependencies at most this many hops from the entries. Deeper modules are not in the graph, so no rule sees them either. */
   maxDepth?: number;
   threads?: number;
@@ -83,6 +83,7 @@ interface Report {
   violations: ViolationJson[];
   summary: CruiseResultJson["summary"];
   staleBaseline?: string[];
+  warnings?: string[];
 }
 
 export class ModuleHandle {
@@ -99,6 +100,18 @@ export class ModuleHandle {
   }
   get kind(): ModuleKind {
     return this.module.kind;
+  }
+  get package(): string | undefined {
+    return this.module.package;
+  }
+  get notFollowed(): boolean {
+    return this.module.notFollowed;
+  }
+  get dependentCount(): number {
+    return this.module.dependentCount;
+  }
+  is(kind: ModuleKind): boolean {
+    return this.module.is(kind);
   }
   get dependencies(): readonly Dependency[] {
     return this.module.dependencies;
@@ -177,6 +190,8 @@ export class CruiseResult {
   readonly summary: CruiseResultJson["summary"];
   /** Sorted `baseline` entries that matched no violation in this run. */
   readonly staleBaseline: readonly string[];
+  /** Config and engine warnings (dead `forbid` rules, no-entry warnings, etc.). */
+  readonly warnings: readonly string[];
   private readonly handles: (ModuleHandle | undefined)[];
   private all: readonly ModuleHandle[] | undefined;
   private byModule: Map<string, ViolationJson[]> | undefined;
@@ -186,7 +201,8 @@ export class CruiseResult {
     this.violations = report.violations;
     this.summary = report.summary;
     this.staleBaseline = report.staleBaseline ?? [];
-    this.handles = new Array(graph.modules.length);
+    this.warnings = report.warnings ?? [];
+    this.handles = new Array(graph.moduleCount);
   }
 
   /** Every module except unresolved specifiers; the handles are built once. */
@@ -198,7 +214,7 @@ export class CruiseResult {
 
   module(path: string): ModuleHandle | undefined {
     const m = this.graph.module(path);
-    return m && this.handle(m);
+    return m && m.kind !== "unresolved" ? this.handle(m) : undefined;
   }
 
   /** Source modules whose path matches the glob. */
@@ -279,9 +295,12 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
       throw new Error(ruleErrors.join("\n"));
     }
   }
-  flag("--ignore-pattern", options.ignorePatterns);
+  const toList = (v: string | readonly string[] | undefined): readonly string[] | undefined =>
+    typeof v === "string" ? [v] : v;
+  flag("--ignore-pattern", toList(options.ignorePatterns));
   // after `--`, so that a path starting with a dash is not taken for a flag
-  if (options.paths?.length) args.push("--", ...options.paths);
+  const entries = toList(options.entries);
+  if (entries?.length) args.push("--", ...entries);
 
   const host = createHost();
   const outcome = await runCruise(

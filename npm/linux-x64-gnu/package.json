@@ -1,29 +1,29 @@
 {
   "name": "@oxcruise/binding-linux-x64-gnu",
   "version": "0.4.0",
-  "cpu": [
-    "x64"
-  ],
-  "main": "oxcruise.linux-x64-gnu.node",
-  "files": [
-    "oxcruise.linux-x64-gnu.node"
-  ],
-  "description": "Validate and visualise JS/TS dependency graphs. A fast, parallel dependency-cruiser alternative built on oxc.",
+  "description": "Zero-config architecture rules, unused code detection, and graph visualization. Built on oxc.",
+  "homepage": "https://github.com/greeeg/oxcruise#readme",
+  "bugs": "https://github.com/greeeg/oxcruise/issues",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/greeeg/oxcruise.git",
     "directory": "npm/linux-x64-gnu"
   },
-  "homepage": "https://github.com/greeeg/oxcruise#readme",
-  "bugs": "https://github.com/greeeg/oxcruise/issues",
-  "engines": {
-    "node": ">=22.18"
-  },
+  "files": [
+    "oxcruise.linux-x64-gnu.node"
+  ],
   "os": [
     "linux"
   ],
+  "cpu": [
+    "x64"
+  ],
   "libc": [
     "glibc"
-  ]
+  ],
+  "main": "oxcruise.linux-x64-gnu.node",
+  "engines": {
+    "node": ">=22.18"
+  }
 }

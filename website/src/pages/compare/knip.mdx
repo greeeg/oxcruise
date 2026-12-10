@@ -20,7 +20,7 @@ This page compares Oxcruise with [Knip](https://knip.dev) and maps Knip concepts
 | Production mode | `--production` (`devEntries` and tests excluded) | `--production` |
 | Automatic fixes | `--fix` (top-level exports and `package.json` entries) | `--fix` (exports, types, dependencies, files) |
 | Architecture rules | Built-in cycles, layers, visibility, folder structure, `forbid`, and `--visualize` | Circular dependencies (`--cycles`) only |
-| Speed (5,000 TS modules) | 0.12 s / 60 MB peak RSS | 0.88 s / 267 MB peak RSS |
+| Speed (5,000 TS modules) | 0.11 s / 60 MB peak RSS | 0.78 s / 269 MB peak RSS |
 
 See [Performance](/features/performance) for full benchmark tables.
 
@@ -44,7 +44,7 @@ Oxcruise intentionally leaves out several Knip features to stay fast and side-ef
 
 | Knip | Oxcruise |
 | --- | --- |
-| `entry` | `entries` and `devEntries` on `unused-modules` / `unused-exports` |
+| `entry` | `entries` and `devEntries` on `unused-modules` / `unused-exports`, and `devEntries` on `unused-packages` |
 | `project` | Top-level `entries` and `ignorePatterns` |
 | `ignoreDependencies` | `ignore` on `unused-packages` |
 | `ignoreExportsUsedInFile` | `ignoreExportsUsedInFile` on `unused-exports` |

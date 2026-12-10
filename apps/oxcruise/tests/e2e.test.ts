@@ -259,7 +259,7 @@ describe("cruise() programmatic API", () => {
   test("answers architecture questions about a result", async () => {
     const g = await cruise({
       cwd: join(fixtures, "plugin-project"),
-      paths: ["src"],
+      entries: ["src"],
     });
     expect(g.summary.totalModules).toBeGreaterThan(5);
 
@@ -281,7 +281,7 @@ describe("cruise() programmatic API", () => {
   test("module handles are built once and share the plugin graph", async () => {
     const g = await cruise({
       cwd: join(fixtures, "plugin-project"),
-      paths: ["src"],
+      entries: ["src"],
     });
     expect(g.modules).toBe(g.modules);
     const page = g.module("src/ui/page.ts")!;
@@ -297,14 +297,14 @@ describe("cruise() programmatic API", () => {
       "src/domain.ts": "import './db';\n",
       "src/db.ts": "export {};\n",
     });
-    const g = await cruise({ cwd: dir, paths: ["src"] });
+    const g = await cruise({ cwd: dir, entries: ["src"] });
     expect(g.module("src/ui.ts")!.dependsOn("src/db.ts")).toBe(false);
     expect(g.module("src/ui.ts")!.dependsOnTransitively("src/db.ts")).toBe(true);
   });
 
   test("a result with errors is still a result; a failing run throws", async () => {
     const dir = project({ "src/a.ts": "import './a';\n" });
-    const g = await cruise({ cwd: dir, paths: ["src"] });
+    const g = await cruise({ cwd: dir, entries: ["src"] });
     expect(g.violations.map((v) => v.rule)).toContain("circular-dependencies");
     expect(g.module("src/a.ts")!.violations).toHaveLength(1);
     await expect(cruise({ cwd: dir, config: "nope.json" })).rejects.toThrow(/does not exist/);
@@ -334,7 +334,7 @@ describe("cruise() with symbols", () => {
     });
 
   test("exports, usage and importers", async () => {
-    const g = await cruise({ cwd: symbolProject(), paths: ["src"], symbols: true });
+    const g = await cruise({ cwd: symbolProject(), entries: ["src"], symbols: true });
     const db = g.module("src/repo/db.ts")!;
     expect(db.exports.map((x) => [x.name, x.used])).toEqual([
       ["Color", true],
@@ -411,7 +411,7 @@ describe("cruise() with symbols", () => {
     expect(o.stdout).not.toContain("unused export `story`");
 
     // plugins also see which exports are used
-    const g = await cruise({ cwd: project(files), paths: ["src"] });
+    const g = await cruise({ cwd: project(files), entries: ["src"] });
     expect(g.module("src/stories/a.stories.ts")!.exports.map((x) => x.used)).toEqual([true]);
     expect(
       g
@@ -422,7 +422,7 @@ describe("cruise() with symbols", () => {
   });
 
   test("importersOf agrees with a hand-computed answer on the unused fixture", async () => {
-    const g = await cruise({ cwd: join(fixtures, "unused"), paths: ["src"], symbols: true });
+    const g = await cruise({ cwd: join(fixtures, "unused"), entries: ["src"], symbols: true });
     const who = (path: string, name: string) =>
       g
         .module(path)!
@@ -448,7 +448,7 @@ describe("cruise() with symbols", () => {
       "src/c.ts": 'import { x, y } from "./b";\nconsole.log(x, y);\n',
       ".oxcruiserc.json": '{ "entries": ["src"] }',
     });
-    const g = await cruise({ cwd: dir, paths: ["src"], symbols: true });
+    const g = await cruise({ cwd: dir, entries: ["src"], symbols: true });
     const who = (name: string) =>
       g
         .module("src/a.ts")!
@@ -463,7 +463,7 @@ describe("cruise() with symbols", () => {
   });
 
   test("without symbols the questions throw instead of answering nothing", async () => {
-    const g = await cruise({ cwd: symbolProject(), paths: ["src"] });
+    const g = await cruise({ cwd: symbolProject(), entries: ["src"] });
     const db = g.module("src/repo/db.ts")!;
     expect(() => db.exports).toThrow(/symbols: true/);
     expect(() => db.unusedExports()).toThrow(/symbols: true/);
@@ -725,5 +725,19 @@ describe("misc", () => {
     const r = await runCli(dir, []);
     expect(r.code).toBe(0);
     expect(r.stderr).not.toContain("MODULE_TYPELESS_PACKAGE_JSON");
+  });
+
+  test("CruiseResult.module() excludes unresolved specifiers and exposes warnings", async () => {
+    const dir = project({
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        forbid: [{ name: "never-matches", from: "src/nonexistent/**", to: "src/db/**" }],
+      }),
+      "src/index.ts": 'import "./missing";\n',
+    });
+    const res = await cruise({ cwd: dir, entries: "src" });
+    expect(res.module("./missing")).toBeUndefined();
+    expect(res.graph.module("./missing")?.kind).toBe("unresolved");
+    expect(res.warnings.some((w) => w.includes("never-matches"))).toBe(true);
   });
 });

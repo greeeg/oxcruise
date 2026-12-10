@@ -30,6 +30,13 @@ Type: `object`.
 
 The level of each category of built-in rules. The categories are `correctness`, `suspicious`, `style` and `restriction`. The default is `correctness: error, suspicious: warn`.
 
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `correctness` | [`Level`](#level) |  | The level of a rule. `off` disables the rule, `warn` reports violations as warnings, and `error` reports them as errors. |
+| `restriction` | [`Level`](#level) |  | The level of a rule. `off` disables the rule, `warn` reports violations as warnings, and `error` reports them as errors. |
+| `style` | [`Level`](#level) |  | The level of a rule. `off` disables the rule, `warn` reports violations as warnings, and `error` reports them as errors. |
+| `suspicious` | [`Level`](#level) |  | The level of a rule. `off` disables the rule, `warn` reports violations as warnings, and `error` reports them as errors. |
+
 ## doNotFollow
 
 Type: `string` or a list.
@@ -86,7 +93,7 @@ The built-in and plugin rules, by name. A rule listed here wins over its categor
 
 ## symbols
 
-Type: `boolean`. Default: `false`.
+Type: `boolean`.
 
 Extract exports and the names that each import uses, for `json` output and plugins. Rules that need them enable this option.
 
@@ -218,7 +225,7 @@ Changes the settings of rules for some modules.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `files` (required) | `string` or a list |  | Globs of the importing modules that this override applies to. |
-| `rules` | [`Rules`](#rules) |  | The built-in and plugin rules, by name. A rule listed here wins over its category. |
+| `rules` | [`Rules`](#rules) |  | The built-in and forbid rules to change, by name. Plugin rules cannot be changed in overrides. |
 
 ### Relation
 

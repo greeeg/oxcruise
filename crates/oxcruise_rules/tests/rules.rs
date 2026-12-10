@@ -1110,3 +1110,91 @@ fn baseline_keys_populate_detail_for_multi_finding_rules() {
         vec!["circular-dependencies:folders:src/features/a->src/features/b->src/features/a"]
     );
 }
+
+#[test]
+fn bare_level_override_preserves_base_rule_options() {
+    let t = Tester::config(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": {
+            "layers": {
+                "level": "error",
+                "layers": { "ui": "src/ui/**", "db": "src/db/**" },
+                "allow": { "ui": [] }
+            }
+        },
+        "overrides": [
+            { "files": "src/ui/legacy.ts", "rules": { "layers": "warn" } }
+        ]
+    }));
+    let g = t.graph(&[
+        "src/ui/app.ts -> src/db/client.ts",
+        "src/ui/legacy.ts -> src/db/client.ts",
+    ]);
+    let res = t.run_graph(&g);
+    assert_eq!(res.violations.len(), 2);
+    let legacy = res
+        .violations
+        .iter()
+        .find(|v| g.module(v.from).path == "src/ui/legacy.ts")
+        .expect("legacy override should still enforce base layers options");
+    assert_eq!(legacy.level, oxcruise_core::ViolationLevel::Warn);
+    let app = res
+        .violations
+        .iter()
+        .find(|v| g.module(v.from).path == "src/ui/app.ts")
+        .unwrap();
+    assert_eq!(app.level, oxcruise_core::ViolationLevel::Error);
+}
+
+#[test]
+fn forbid_validates_capture_references_and_empty_globs() {
+    let bad_capture: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "forbid": [{
+            "name": "bad-cap",
+            "from": "src/{feature}/**",
+            "to": "src/{feat}/**"
+        }]
+    }))
+    .unwrap();
+    let errs = oxcruise_rules::Engine::new(&bad_capture, None)
+        .err()
+        .unwrap();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("{feat}") && e.contains("not captured by `from`")),
+        "expected uncaptured placeholder error, got {errs:?}"
+    );
+
+    let empty_from: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "forbid": [{ "name": "empty-from", "from": [], "to": "src/db/**" }]
+    }))
+    .unwrap();
+    assert!(oxcruise_rules::Engine::new(&empty_from, None).is_err());
+}
+
+#[test]
+fn config_rules_can_adjust_forbid_rule_level() {
+    let t = Tester::config(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "forbid": [{ "name": "no-db", "from": "src/ui/**", "to": "src/db/**" }],
+        "rules": { "no-db": "off" }
+    }));
+    let g = t.graph(&["src/ui/a.ts -> src/db/b.ts"]);
+    let res = t.run_graph(&g);
+    assert!(res.violations.is_empty());
+}
+
+#[test]
+fn dependencies_on_tests_accepts_custom_test_globs() {
+    let t = Tester::rule(
+        "dependencies-on-tests",
+        json!({ "test": ["src/fixtures/**"] }),
+    );
+    let g = t.graph(&[
+        "src/app.ts -> src/fixtures/user.ts",
+        "src/fixtures/helper.ts -> src/fixtures/user.ts",
+    ]);
+    let res = t.run_graph(&g);
+    assert_eq!(res.violations.len(), 1);
+    assert_eq!(g.module(res.violations[0].from).path, "src/app.ts");
+}

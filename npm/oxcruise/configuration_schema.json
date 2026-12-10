@@ -327,7 +327,8 @@
           "description": "Globs of the importing modules that this override applies to."
         },
         "rules": {
-          "$ref": "#/$defs/Rules"
+          "$ref": "#/$defs/Rules",
+          "description": "The built-in and forbid rules to change, by name. Plugin rules cannot be changed in overrides."
         }
       },
       "required": [
@@ -496,6 +497,11 @@
               "properties": {
                 "level": {
                   "$ref": "#/$defs/Level"
+                },
+                "test": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Extra globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
                 }
               },
               "type": "object"
@@ -598,10 +604,7 @@
               "properties": {
                 "allow": {
                   "additionalProperties": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
+                    "$ref": "#/$defs/OneOrMany"
                   },
                   "default": {},
                   "description": "Layer name to the layers it may import. A layer missing here is unrestricted.\nImporting within the same layer is always allowed.",
@@ -612,7 +615,7 @@
                     "$ref": "#/$defs/OneOrMany"
                   },
                   "default": {},
-                  "description": "Layer name to the paths it contains. Layers should not overlap; if they do the first by name wins.",
+                  "description": "Layer name to the paths it contains. Layers must not overlap; if they do the first by name wins.",
                   "type": "object"
                 },
                 "level": {
@@ -914,7 +917,6 @@
       "description": "Conditions on the dependency and the module it points to.",
       "properties": {
         "dynamic": {
-          "default": null,
           "description": "The dependency is a dynamic `import()`.",
           "type": [
             "boolean",
@@ -930,7 +932,6 @@
               "type": "null"
             }
           ],
-          "default": null,
           "description": "What the dependency points to. A dependency matches when it has any of these kinds.\nBy default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules."
         },
         "path": {
@@ -942,11 +943,9 @@
               "type": "null"
             }
           ],
-          "default": null,
           "description": "Globs that the target of the dependency must match."
         },
         "reachable": {
-          "default": null,
           "description": "`to` is reachable from `from` through other modules. Combine with `typeOnly: false`\nto ignore `import type` and `export type` dependencies along the path.",
           "type": [
             "boolean",
@@ -962,11 +961,9 @@
               "type": "null"
             }
           ],
-          "default": null,
           "description": "How `to` relates to `from`. A dependency matches when it has any of these relations."
         },
         "typeOnly": {
-          "default": null,
           "description": "The dependency is only `import type` or `export type`. With `reachable: true`,\n`typeOnly: false` follows only non-type-only dependencies.",
           "type": [
             "boolean",
@@ -1037,7 +1034,6 @@
   "description": "The oxcruise config file.",
   "properties": {
     "$schema": {
-      "default": null,
       "description": "The URL or path of the JSON schema, for editors.",
       "type": [
         "string",
@@ -1132,9 +1128,11 @@
       "$ref": "#/$defs/Rules"
     },
     "symbols": {
-      "default": false,
       "description": "Extract exports and the names that each import uses, for `json` output and plugins.\nRules that need them enable this option.",
-      "type": "boolean"
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "title": "OxcruiseConfig",

@@ -151,16 +151,39 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
             .filter(|c| !c.dev_entries.is_empty())
             .collect();
         let rel_dir = manifest.rel_dir.as_str();
-        for &m in owned {
-            let module = graph.module(m);
-            let Some(rel) = strip_rel_dir(&module.path, rel_dir) else {
-                continue;
-            };
-            if is_program_entry(rel) || prod_convs.iter().any(|c| c.matches_entry(rel)) {
-                declared.insert(m.idx());
+        if owned.len() > 256 {
+            use rayon::prelude::*;
+            let flags: Vec<(usize, bool, bool)> = owned
+                .par_iter()
+                .filter_map(|&m| {
+                    let module = graph.module(m);
+                    let rel = strip_rel_dir(&module.path, rel_dir)?;
+                    let is_prod =
+                        is_program_entry(rel) || prod_convs.iter().any(|c| c.matches_entry(rel));
+                    let is_dev = dev_convs.iter().any(|c| c.matches_dev_entry(rel));
+                    (is_prod || is_dev).then_some((m.idx(), is_prod, is_dev))
+                })
+                .collect();
+            for (idx, is_prod, is_dev) in flags {
+                if is_prod {
+                    declared.insert(idx);
+                }
+                if is_dev {
+                    dev_declared.insert(idx);
+                }
             }
-            if dev_convs.iter().any(|c| c.matches_dev_entry(rel)) {
-                dev_declared.insert(m.idx());
+        } else {
+            for &m in owned {
+                let module = graph.module(m);
+                let Some(rel) = strip_rel_dir(&module.path, rel_dir) else {
+                    continue;
+                };
+                if is_program_entry(rel) || prod_convs.iter().any(|c| c.matches_entry(rel)) {
+                    declared.insert(m.idx());
+                }
+                if dev_convs.iter().any(|c| c.matches_dev_entry(rel)) {
+                    dev_declared.insert(m.idx());
+                }
             }
         }
         // entries discovered statically from tool configuration files
@@ -282,7 +305,7 @@ pub fn compute_usage(
     if !starts.is_empty() {
         let mut reach = Reach::new(graph.module_count());
         if let Some(np) = non_prod {
-            reach.run(graph, &starts, &|e| !np.contains(e.to.idx()));
+            reach.run_excluding_targets(graph, &starts, np);
         } else {
             reach.run_all(graph, &starts);
         }

@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use globset::Glob;
 use ignore::{WalkBuilder, WalkState};
 
 use crate::options::CruiseOptions;
@@ -28,20 +27,25 @@ pub struct Expanded {
 /// own files are in the tree, and their other folders are `unlisted`.
 pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     let mut out = Expanded::default();
-    let mut globs = vec![];
+    let mut glob_patterns = vec![];
     let mut walked_root = false;
     let mut entry_files = vec![];
     let mut entry_dirs = vec![];
+    let mut errors = vec![];
     for e in &opts.entries {
-        if e.contains(['*', '?', '[', '{']) {
-            let g = Glob::new(e.strip_prefix("./").unwrap_or(e))
-                .map_err(|err| format!("invalid entry glob `{e}`: {err}"))?;
-            globs.push(g.compile_matcher());
+        if e.starts_with('!') || e.contains(['*', '?', '[', '{']) {
+            glob_patterns.push(e.clone());
             continue;
         }
         let abs = opts.root.join(e);
         if abs.is_file() {
-            out.sources.push(abs.clone());
+            let ignored = !opts.ignore.is_empty() && {
+                let rel = oxcruise_resolve::relative_to(&opts.root, &abs);
+                opts.ignore.is_match(&rel)
+            };
+            if !ignored {
+                out.sources.push(abs.clone());
+            }
             if opts.file_tree {
                 out.files.push(abs.clone());
                 entry_files.push(abs);
@@ -53,16 +57,32 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
             out.sources.extend(sources);
             out.files.extend(files);
         } else {
-            return Err(format!("entry `{e}` does not exist"));
+            errors.push(format!("entry `{e}` does not exist"));
         }
     }
-    let whole_root = !globs.is_empty() || (opts.file_tree && entry_dirs.is_empty());
+    let glob_matcher = if glob_patterns.is_empty() {
+        None
+    } else {
+        match crate::PathMatcher::new(&glob_patterns) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                errors.push(format!("invalid entry glob: {err}"));
+                None
+            }
+        }
+    };
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    let whole_root = glob_matcher.is_some() || (opts.file_tree && entry_dirs.is_empty());
     if whole_root {
         let (sources, files) = walk_dir(&opts.root, opts);
-        out.sources.extend(sources.into_iter().filter(|p| {
-            let rel = oxcruise_resolve::relative_to(&opts.root, p);
-            globs.iter().any(|g| g.is_match(&rel))
-        }));
+        if let Some(matcher) = &glob_matcher {
+            out.sources.extend(sources.into_iter().filter(|p| {
+                let rel = oxcruise_resolve::relative_to(&opts.root, p);
+                matcher.is_match(&rel)
+            }));
+        }
         // an entry that is the root has walked it already
         if !walked_root {
             out.files.extend(files);
@@ -70,12 +90,6 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     }
     out.sources.sort();
     out.sources.dedup();
-    if !opts.ignore.is_empty() {
-        out.sources.retain(|p| {
-            let rel = oxcruise_resolve::relative_to(&opts.root, p);
-            !opts.ignore.is_match(&rel)
-        });
-    }
     if opts.file_tree && !whole_root && !walked_root {
         list_above(&entry_dirs, &entry_files, opts, &mut out);
     }

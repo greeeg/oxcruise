@@ -1,9 +1,14 @@
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use oxcruise_config::Paths;
-use oxcruise_core::{CycleStep, Edge, EdgeId, Graph, ModuleId, ModuleKind, Violation, parent_path};
-use oxcruise_graph::analyses::{BitSet, Scc, components_csr, shortest_cycle, strongly_connected};
+use oxcruise_core::{
+    CycleStep, EDGE_FLAG_TYPE_ONLY, Edge, EdgeId, Graph, ModuleId, ModuleKind, Violation,
+    parent_path,
+};
+use oxcruise_graph::analyses::{
+    BitSet, Scc, components_csr, shortest_cycle_compact, strongly_connected,
+};
 use oxcruise_macros::declare_rule;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -79,8 +84,10 @@ declare_rule! {
     ///   The rule groups the modules below each matching folder.
     ///   A dependency between modules in two folders of one entry is a dependency between the folders.
     ///   A cycle between two or more folders of one entry is a violation.
-    ///   The rule honours `includeTypeOnly`, `ignore` and `maxCyclesPerComponent`. It also reports the cycles between modules, as before.
+    ///   The rule honors `includeTypeOnly`, `ignore` and `maxCyclesPerComponent`. It also reports the cycles between modules, as before.
     ///   To silence a folder cycle, put an `oxcruise-ignore-next-line circular-dependencies` comment above one dependency of the cycle.
+    ///
+    /// ### Example
     ///
     /// ```json
     /// { "includeTypeOnly": true, "folders": [{ "path": "src/features/{f}" }] }
@@ -103,14 +110,23 @@ struct Plan {
 
 #[derive(Debug, Default)]
 pub struct CircularDependencies {
-    folders: Vec<FolderPath>,
+    folders: Arc<[FolderPath]>,
     include_type_only: bool,
-    ignore: Option<PathPatterns>,
+    ignore: Option<Arc<PathPatterns>>,
     max_per_component: u32,
     plan: OnceLock<Plan>,
 }
 
 impl CircularDependencies {
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            folders: Arc::clone(&self.folders),
+            include_type_only: self.include_type_only,
+            ignore: self.ignore.as_ref().map(Arc::clone),
+            max_per_component: self.max_per_component,
+            plan: OnceLock::new(),
+        }
+    }
     fn keeps(&self, edge: &Edge, removed: Option<&BitSet>) -> bool {
         (self.include_type_only || !edge.is_type_only())
             && removed.is_none_or(|r| !r.contains(edge.from.idx()) && !r.contains(edge.to.idx()))
@@ -141,21 +157,36 @@ impl CircularDependencies {
             let mut taken = vec![0u32; comp_count];
             let mut left_out = vec![0u32; comp_count];
             let mut any_left_out = false;
-            for id in (0..g.edge_count() as u32).map(EdgeId) {
-                let e = g.edge(id);
-                if !self.keeps(e, removed) || !scc.is_cyclic_edge(g, id) {
+            let runtime_only = !self.include_type_only;
+            for m in g.module_ids() {
+                if scc.component_size(m) == 1 && !scc.has_self_loop(m) {
                     continue;
                 }
-                let c = scc.component(e.from) as usize;
-                if e.from == e.to
-                    || self.max_per_component == 0
-                    || taken[c] < self.max_per_component
-                {
-                    searched.push(id);
-                    taken[c] += 1;
-                } else {
-                    left_out[c] += 1;
-                    any_left_out = true;
+                if removed.is_some_and(|r| r.contains(m.idx())) {
+                    continue;
+                }
+                let c = scc.component(m) as usize;
+                let range = g.out_edge_range(m);
+                let targets = g.out_targets(m);
+                let flags = g.out_flags(m);
+                for (offset, &to) in targets.iter().enumerate() {
+                    if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
+                        continue;
+                    }
+                    if removed.is_some_and(|r| r.contains(to.idx())) {
+                        continue;
+                    }
+                    if !scc.is_cyclic_pair(m, to) {
+                        continue;
+                    }
+                    let id = EdgeId((range.start + offset) as u32);
+                    if m == to || self.max_per_component == 0 || taken[c] < self.max_per_component {
+                        searched.push(id);
+                        taken[c] += 1;
+                    } else {
+                        left_out[c] += 1;
+                        any_left_out = true;
+                    }
                 }
             }
             let mut omitted = Vec::new();
@@ -199,10 +230,10 @@ impl Rule for CircularDependencies {
             ));
         }
         Ok(Self {
-            folders,
+            folders: folders.into(),
             include_type_only: c.include_type_only,
             ignore: (!c.ignore.is_empty())
-                .then(|| PathPatterns::new(&c.ignore, Role::Referencing))
+                .then(|| PathPatterns::new(&c.ignore, Role::Referencing).map(Arc::new))
                 .transpose()?,
             max_per_component: c
                 .max_cycles_per_component
@@ -239,12 +270,12 @@ impl Rule for CircularDependencies {
                 Some((scc, removed)) => (scc, Some(removed)),
                 None => (cx.analyses().scc(!self.include_type_only), None),
             };
+            let runtime_only = !self.include_type_only;
             let found: Vec<(EdgeId, String, Vec<CycleStep>)> = plan
                 .searched
                 .par_iter()
                 .filter_map(|&e| {
-                    let keep = |edge: &Edge| self.keeps(edge, removed);
-                    let cycle = shortest_cycle(g, scc, e, &keep)?;
+                    let cycle = shortest_cycle_compact(g, scc, e, runtime_only, removed)?;
                     let mut names: Vec<&str> = cycle
                         .iter()
                         .map(|s| g.module(s.module).path.as_str())
@@ -265,7 +296,7 @@ impl Rule for CircularDependencies {
             return;
         }
         let removed = plan.pruned.as_ref().map(|(_, removed)| removed);
-        for folder in &self.folders {
+        for folder in self.folders.iter() {
             self.folder_cycles(cx, folder, removed);
         }
     }

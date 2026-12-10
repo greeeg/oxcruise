@@ -48,8 +48,8 @@ Each dependency has one or more kinds. The `json` format and the plugin API list
 | `dynamic-import` | `import("x")` with a string or a template literal without expressions |
 | `require` | `require("x")` |
 | `import-equals`, `type-import` | `import x = require("x")`, `import("x").T` |
-| `triple-slash-*` | `/// <reference path>`, `/// <reference types>` and `<amd-dependency>` before the first statement |
-| `jsdoc*` | `@import {X} from "x"` and `import("x")` in JSDoc |
+| `triple-slash-directive`, `triple-slash-file-reference`, `triple-slash-type-reference`, `triple-slash-amd-dependency` | `/// <reference path>`, `/// <reference types>` and `<amd-dependency>` before the first statement |
+| `jsdoc`, `jsdoc-import-tag`, `jsdoc-bracket-import` | `@import {X} from "x"` and `import("x")` in JSDoc |
 | `amd-define` | `define([...])` and `require([...])`. Oxcruise looks for these only in files that have no ES module syntax. |
 | `url`, `worker` | `new URL("./x", import.meta.url)`, and `new Worker(new URL(...))` or `new SharedWorker(new URL(...))` |
 | `call` | A function that you list in the `calls` key, such as `jest.mock` |

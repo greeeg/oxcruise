@@ -47,14 +47,9 @@ To keep a module and the modules that it imports, mark it with `// oxcruise-igno
 
 ```json
 {
-  "rules": {
-    "unused-modules": {
-      "level": "warn",
-      "entries": ["src/index.ts"],
-      "devEntries": ["scripts/*.ts"],
-      "ignore": ["src/generated/**"]
-    }
-  }
+  "entries": ["src/index.ts"],
+  "devEntries": ["scripts/*.ts"],
+  "ignore": ["src/generated/**"]
 }
 ```
 
@@ -65,20 +60,15 @@ To keep a module and the modules that it imports, mark it with `// oxcruise-igno
   "rules": {
     "unused-modules": {
       "level": "error",
-      "rules": {
-        "unused-modules": {
-          "level": "warn",
-          "entries": [
-            "src/index.ts"
-          ],
-          "devEntries": [
-            "scripts/*.ts"
-          ],
-          "ignore": [
-            "src/generated/**"
-          ]
-        }
-      }
+      "entries": [
+        "src/index.ts"
+      ],
+      "devEntries": [
+        "scripts/*.ts"
+      ],
+      "ignore": [
+        "src/generated/**"
+      ]
     }
   }
 }

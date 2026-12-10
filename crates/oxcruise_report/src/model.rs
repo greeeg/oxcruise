@@ -610,9 +610,17 @@ impl Serialize for DepRef<'_> {
         let g = self.report.graph;
         let e = g.edge(self.id);
         let to = g.module(e.to);
-        let cycle = self.ann.cycles.get(&self.id.0).map(Vec::as_slice);
-        let rules = self.ann.rules.get(&self.id.0).map(Vec::as_slice);
-        let circular = self.scc.is_cyclic_edge(g, self.id);
+        let cycle = if self.ann.cycles.is_empty() {
+            None
+        } else {
+            self.ann.cycles.get(&self.id.0).map(Vec::as_slice)
+        };
+        let rules = if self.ann.rules.is_empty() {
+            None
+        } else {
+            self.ann.rules.get(&self.id.0).map(Vec::as_slice)
+        };
+        let circular = self.scc.is_cyclic_pair(e.from, e.to);
         let len = 6
             + usize::from(e.loc.is_some()) * 2
             + usize::from(cycle.is_some_and(|c| !c.is_empty()))

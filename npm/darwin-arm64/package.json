@@ -1,26 +1,26 @@
 {
   "name": "@oxcruise/binding-darwin-arm64",
   "version": "0.4.0",
-  "cpu": [
-    "arm64"
-  ],
-  "main": "oxcruise.darwin-arm64.node",
-  "files": [
-    "oxcruise.darwin-arm64.node"
-  ],
-  "description": "Validate and visualise JS/TS dependency graphs. A fast, parallel dependency-cruiser alternative built on oxc.",
+  "description": "Zero-config architecture rules, unused code detection, and graph visualization. Built on oxc.",
+  "homepage": "https://github.com/greeeg/oxcruise#readme",
+  "bugs": "https://github.com/greeeg/oxcruise/issues",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/greeeg/oxcruise.git",
     "directory": "npm/darwin-arm64"
   },
-  "homepage": "https://github.com/greeeg/oxcruise#readme",
-  "bugs": "https://github.com/greeeg/oxcruise/issues",
-  "engines": {
-    "node": ">=22.18"
-  },
+  "files": [
+    "oxcruise.darwin-arm64.node"
+  ],
   "os": [
     "darwin"
-  ]
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "oxcruise.darwin-arm64.node",
+  "engines": {
+    "node": ">=22.18"
+  }
 }

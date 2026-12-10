@@ -8,7 +8,7 @@ Zero-config architecture rules, unused code detection, and graph visualization. 
 npx oxcruise src
 ```
 
-```
+```text
 error[circular-dependencies]: circular dependency: src/a.ts → src/b.ts → src/a.ts
   --> src/a.ts:1:19
    |
@@ -164,13 +164,13 @@ where Oxcruise behaves differently (it is tested against dependency-cruiser 18.7
 
 ## Documentation
 
-The documentation site is in [`website/`](https://github.com/greeeg/oxcruise/tree/master/website) and is built with [Vocs](https://vocs.dev). Until it has its own URL, read the pages
-on GitHub:
+The documentation site is at [oxcruise.dev](https://oxcruise.dev) (source in [`website/`](https://github.com/greeeg/oxcruise/tree/master/website), built with [Vocs](https://vocs.dev)):
 
 - Guide: [Quickstart](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/quickstart.mdx), [Configuration](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/configuration.mdx),
   [Monorepos](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/monorepos.mdx)
-- Features: [Performance](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/performance.mdx), [Output formats](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/output-formats.mdx),
-  [Ignore code](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/ignore.mdx)
+- Features: [Performance](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/performance.mdx), [Languages](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/languages.mdx),
+  [Output formats](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/output-formats.mdx), [Ignore code](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/ignore.mdx),
+  [Automatic fixes](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/automatic-fixes.mdx), [Visualize the graph](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/visualize.mdx)
 - Compare: [dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx), [Knip](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/knip.mdx)
 - Reference: [CLI](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/cli.mdx), [config](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/config.mdx),
   [rules](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/rules/index.mdx)

@@ -93,10 +93,12 @@ export function runRules(buffer: Uint8Array, specsJson: string, registry: Plugin
       ruleName: spec.name,
       level: spec.level,
       report(report: Report) {
-        const targets = (["module", "dependency", "export"] as const).filter(
-          (k) => (report as Record<string, unknown>)[k] !== undefined,
-        );
-        if (targets.length !== 1) {
+        const r = report as { module?: Module; dependency?: Dependency; export?: unknown };
+        const targetCount =
+          Number(r.module !== undefined) +
+          Number(r.dependency !== undefined) +
+          Number(r.export !== undefined);
+        if (targetCount !== 1) {
           throw new Error(
             `rule \`${spec.name}\`: report() needs exactly one of \`module\`, \`dependency\` or \`export\``,
           );
@@ -139,7 +141,7 @@ export function runRules(buffer: Uint8Array, specsJson: string, registry: Plugin
   }
   for (const a of each("dependency")) {
     guard(a.spec.name, () => {
-      for (const d of graph.edges) a.visitors.dependency!(d);
+      for (const d of graph.dependencies) a.visitors.dependency!(d);
     });
   }
   for (const a of each("graph")) guard(a.spec.name, () => a.visitors.graph!(graph));

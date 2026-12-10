@@ -64,7 +64,10 @@ pub fn config_json_schema() -> Value {
     );
     root["$defs"] = Value::Object(defs);
     root["properties"]["rules"] = json!({ "$ref": "#/$defs/Rules" });
-    root["$defs"]["Override"]["properties"]["rules"] = json!({ "$ref": "#/$defs/Rules" });
+    root["$defs"]["Override"]["properties"]["rules"] = json!({
+        "description": "The built-in and forbid rules to change, by name. Plugin rules cannot be changed in overrides.",
+        "$ref": "#/$defs/Rules"
+    });
     sort_keys(&mut root);
     root
 }

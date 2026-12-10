@@ -239,19 +239,25 @@ pub use oxcruise_core::ModuleKind as Kind;
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct ToCondition {
     /// Globs that the target of the dependency must match.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<Paths>,
     /// What the dependency points to. A dependency matches when it has any of these kinds.
     /// By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<OneOrMany<Kind>>,
     /// The dependency is only `import type` or `export type`. With `reachable: true`,
     /// `typeOnly: false` follows only non-type-only dependencies.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub type_only: Option<bool>,
     /// The dependency is a dynamic `import()`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<bool>,
     /// How `to` relates to `from`. A dependency matches when it has any of these relations.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub relation: Option<OneOrMany<Relation>>,
     /// `to` is reachable from `from` through other modules. Combine with `typeOnly: false`
     /// to ignore `import type` and `export type` dependencies along the path.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reachable: Option<bool>,
 }
 
@@ -311,7 +317,7 @@ pub struct Override {
 }
 
 /// A JS or TS plugin: a path or package name, or an object that also gives the prefix of its rules.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum JsPlugin {
     /// A path, such as `"./tools/acme.ts"`, or a package name, such as `"acme"`.
@@ -319,6 +325,21 @@ pub enum JsPlugin {
     Path(String),
     /// An object with the specifier of the plugin and the prefix of its rules.
     Aliased(AliasedPlugin),
+}
+
+impl<'de> Deserialize<'de> for JsPlugin {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        match value {
+            serde_json::Value::String(s) => Ok(JsPlugin::Path(s)),
+            serde_json::Value::Object(_) => serde_json::from_value::<AliasedPlugin>(value)
+                .map(JsPlugin::Aliased)
+                .map_err(serde::de::Error::custom),
+            _ => Err(serde::de::Error::custom(
+                "expected a plugin path/package string or `{ name, specifier }` object",
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -350,7 +371,7 @@ impl JsPlugin {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct OxcruiseConfig {
     /// The URL or path of the JSON schema, for editors.
-    #[serde(rename = "$schema")]
+    #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
     #[schemars(rename = "$schema")]
     pub schema: Option<String>,
     /// Paths to other config files. Their settings are the base, and this file changes them.
@@ -383,7 +404,8 @@ pub struct OxcruiseConfig {
     pub calls: Vec<String>,
     /// Extract exports and the names that each import uses, for `json` output and plugins.
     /// Rules that need them enable this option.
-    pub symbols: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<bool>,
     /// JS or TS plugins: paths or package names.
     pub js_plugins: Vec<JsPlugin>,
 }
@@ -393,6 +415,10 @@ pub fn json_schema() -> schemars::Schema {
 }
 
 impl OxcruiseConfig {
+    /// Whether symbol extraction was explicitly enabled in this config.
+    pub fn symbols(&self) -> bool {
+        self.symbols.unwrap_or(false)
+    }
     /// JSON with everything that equals its default removed, for writing config files.
     pub fn to_minimal_json(&self) -> serde_json::Value {
         let mut v = serde_json::to_value(self).expect("config serialises");

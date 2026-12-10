@@ -19,6 +19,10 @@ Test directories are `test`, `tests`, `__tests__` and `__mocks__`.
 
 Test code and its dependencies go into the production bundle, or crash there.
 
+## Options
+
+* `test`: extra globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+
 ## Configure the rule
 
 ```json
@@ -29,4 +33,4 @@ Test code and its dependencies go into the production bundle, or crash there.
 }
 ```
 
-
+To set options, use an object: the `level`, then the options of the rule.

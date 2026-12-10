@@ -94,11 +94,38 @@ pub fn all() -> &'static [Convention] {
 
 /// Which conventions a rule takes into account: `true` (all, the default), `false` (none) or the
 /// names of the ones to use.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[serde(untagged)]
 pub enum ConventionFilter {
     Switch(bool),
     Only(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for ConventionFilter {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        match value {
+            serde_json::Value::Bool(b) => Ok(ConventionFilter::Switch(b)),
+            serde_json::Value::String(s) => Ok(ConventionFilter::Only(vec![s])),
+            serde_json::Value::Array(arr) => {
+                let mut names = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match item {
+                        serde_json::Value::String(s) => names.push(s),
+                        _ => {
+                            return Err(serde::de::Error::custom(
+                                "expected a boolean, convention name, or list of convention names",
+                            ));
+                        }
+                    }
+                }
+                Ok(ConventionFilter::Only(names))
+            }
+            _ => Err(serde::de::Error::custom(
+                "expected a boolean, convention name, or list of convention names",
+            )),
+        }
+    }
 }
 
 impl Default for ConventionFilter {

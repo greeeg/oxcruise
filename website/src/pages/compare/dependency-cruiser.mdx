@@ -20,7 +20,7 @@ This page compares Oxcruise with [dependency-cruiser](https://github.com/sverwei
 | Visualization | Interactive static HTML site (`--visualize`) | Graphviz DOT, Mermaid, D2, and HTML reporters |
 | Plugins | TypeScript and JS plugins (`definePlugin`) over the finished graph | Custom reporters and JS config helpers |
 | Module resolution | Separate ESM (`import`) and CJS (`require`) resolution like Node.js | Merged condition resolution |
-| Speed (5,000 JS modules) | 0.12 s / 38 MB peak RSS | 38.98 s / 351 MB peak RSS |
+| Speed (5,000 JS modules) | 0.10 s / 37 MB peak RSS | 38.98 s / 351 MB peak RSS |
 
 See [Performance](/features/performance) for full benchmark tables.
 
@@ -83,11 +83,11 @@ Two of the rules default to `off`: `optional-dependencies` and `peer-dependencie
 | `required[]` | Dropped. | The `require` option of `folder-structure` for a file that a folder must have. Otherwise a JS plugin rule. |
 | `from.orphan`, `to.orphan` | Dropped. | The `orphan-modules` rule. |
 | `numberOfDependents{Less,More}Than` | Dropped. | A JS plugin rule. |
-| `to.dependencyTypes`, `dependencyTypesNot` | `to.kind` (`local`, `npm`, `core`, `unknown`) and `to.typeOnly` (`type-only`). Other values drop the rule. | The rules `undeclared-packages`, `dev-dependencies-in-production`, `duplicate-packages`, `optional-dependencies`, `peer-dependencies` and `deprecated-dependencies`. |
+| `to.dependencyTypes`, `dependencyTypesNot` | `to.kind` (`local`, `npm` -> `package`, `core` -> `builtin`, `unknown` -> `unresolved`) and `to.typeOnly` (`type-only`). Other values drop the rule. | The rules `undeclared-packages`, `dev-dependencies-in-production`, `duplicate-packages`, `optional-dependencies`, `peer-dependencies` and `deprecated-dependencies`. |
 | `to.moreThanOneDependencyType` | Dropped. | The `duplicate-packages` rule. |
 | `to.circular`, `via`, `viaOnly` | Dropped. | The `circular-dependencies` rule with `ignore` and `includeTypeOnly`. Use `overrides.files` to limit it. |
 | `to.exoticallyRequired`, `license`, `moreUnstable`, `ancestor` | Dropped. | A JS plugin rule. |
-| `scope: "folder"` | Dropped. | The `folders` option of `circular-dependencies` for cycles between folders. Otherwise a JS plugin rule. |
+| `scope: "folder"` | Dropped. | The `folders` option of `circular-dependencies` for cycles between folders, or the `visibility` rule for folder boundaries. Otherwise a JS plugin rule. |
 | `options.doNotFollow` | `doNotFollow`. Files in `node_modules` are always leaves. | |
 | `options.exclude` | `ignorePatterns` | |
 | `options.includeOnly` | Dropped. | Start from the right `entries` and list the rest in `ignorePatterns`. |
@@ -116,7 +116,6 @@ Two of the rules default to `off`: `optional-dependencies` and `peer-dependencie
 | `^(src\|lib)/` | `{src,lib}/**` |
 | `^src/([^/]+)/` | `src/{c1}/**` |
 | `a\|b` at the top level | Two globs. |
-
 | `^src/(?!legacy/\|shared/)` | `["src/**", "!src/legacy/**", "!src/shared/**"]` (one top-level negative lookahead). |
 | `\.[tj]s$` | `**/*.[tj]s` (unquantified character class without `/` or `\`). |
 

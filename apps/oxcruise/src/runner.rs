@@ -37,6 +37,8 @@ pub struct Analysis {
     pub scc_all: Option<Scc>,
     pub errors: usize,
     pub warnings: usize,
+    /// Config and engine warnings (dead `forbid` rules, no-entry warnings, etc.).
+    pub report_warnings: Vec<String>,
 }
 
 pub struct CliRunner {
@@ -240,6 +242,7 @@ impl CliRunner {
             scc_all,
             errors,
             warnings,
+            report_warnings,
         } = analysis;
         let (violations, errors, warnings) = if args.fix {
             match crate::fix::apply(&cwd, violations) {
@@ -277,6 +280,13 @@ impl CliRunner {
         let used = usage
             .as_ref()
             .map(|u| move |m, name: &str| u.is_used(m, name));
+        // Human/Long already printed config/engine warnings to stderr; pass them into structured formats.
+        let structured_warnings: &[String] =
+            if matches!(format, OutputFormat::Json | OutputFormat::External(_)) {
+                &report_warnings
+            } else {
+                &[]
+            };
         let report = GraphReport {
             graph: &graph,
             workspace: &workspace,
@@ -289,7 +299,7 @@ impl CliRunner {
                 suppressed,
                 baselined,
             },
-            warnings: &[],
+            warnings: structured_warnings,
             stale_baseline: &stale_baseline,
             scc_all: scc_all.as_ref(),
             symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
@@ -539,6 +549,18 @@ impl CliRunner {
             }
             return Err(CliRunResult::InvalidOptions);
         }
+        // Validate external reporter up front before walking the graph.
+        if let Ok(OutputFormat::External(ref name)) = args.format.parse::<OutputFormat>() {
+            match &self.external_reporters {
+                None => pre_errors.push(format!(
+                    "reporter `{name}` needs the npm package: run oxcruise through `npx oxcruise` (the standalone binary has no JS runtime)"
+                )),
+                Some(host) if !host.reporter_exists(name) => pre_errors.push(format!(
+                    "no loaded plugin provides the reporter `{name}`; is its plugin listed in `jsPlugins`?"
+                )),
+                Some(_) => {}
+            }
+        }
         let parsed_overrides = crate::args::parse_rule_overrides(&args.rule);
         let built_engine = Engine::new(&config, self.external_rules.clone());
         let built_opts = options::build(&cwd, &config, args);
@@ -583,7 +605,7 @@ impl CliRunner {
             .is_some_and(|x| x.needs_symbols());
         let need_report_usage = need_report_usage || plugins_need_symbols;
         opts.extract.symbols =
-            engine.wants_symbols() || config.symbols || args.symbols || plugins_need_symbols;
+            engine.wants_symbols() || config.symbols() || args.symbols || plugins_need_symbols;
         // what is used depends on the manifests (entry points), whichever rules are on
         opts.manifests = engine.wants_manifests() || opts.extract.symbols;
         opts.manifest_peers = engine.wants_peers();
@@ -632,6 +654,8 @@ impl CliRunner {
         for w in &run.warnings {
             let _ = writeln!(err, "warning: {w}");
         }
+        let mut report_warnings = loaded.warnings;
+        report_warnings.extend(run.warnings);
         let usage = run.usage.or_else(|| {
             (symbols && need_report_usage).then(|| ExportUsage::empty(output.graph.module_count()))
         });
@@ -647,6 +671,7 @@ impl CliRunner {
             scc_all: run.scc_all,
             errors,
             warnings,
+            report_warnings,
         })
     }
 }

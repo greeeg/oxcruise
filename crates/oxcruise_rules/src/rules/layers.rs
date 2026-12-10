@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use oxcruise_config::Paths;
 use oxcruise_core::{EdgeId, Graph, ModuleKind};
@@ -14,11 +14,11 @@ use crate::pattern::{Captures, PathPatterns, Role};
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct LayersConfig {
-    /// Layer name to the paths it contains. Layers should not overlap; if they do the first by name wins.
+    /// Layer name to the paths it contains. Layers must not overlap; if they do the first by name wins.
     pub layers: BTreeMap<String, Paths>,
     /// Layer name to the layers it may import. A layer missing here is unrestricted.
     /// Importing within the same layer is always allowed.
-    pub allow: BTreeMap<String, Vec<String>>,
+    pub allow: BTreeMap<String, Paths>,
 }
 
 declare_rule! {
@@ -49,14 +49,21 @@ declare_rule! {
 
 #[derive(Debug, Default)]
 pub struct Layers {
-    layers: Vec<(String, PathPatterns)>,
+    layers: Arc<[(String, PathPatterns)]>,
     /// Per layer index: `Some(allowed)` bitset of target layer indices, or `None` if unrestricted.
-    allow: Vec<Option<BitSet>>,
+    allow: Arc<[Option<BitSet>]>,
     /// Precomputed layer index per module (`None` if not in any layer), built once per run.
     module_layers: OnceLock<Vec<Option<u16>>>,
 }
 
 impl Layers {
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            layers: Arc::clone(&self.layers),
+            allow: Arc::clone(&self.allow),
+            module_layers: OnceLock::new(),
+        }
+    }
     fn layer_of_path(&self, path: &str) -> Option<u16> {
         let none = Captures::default();
         self.layers
@@ -84,12 +91,12 @@ impl Rule for Layers {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: LayersConfig = parse_options(Self::NAME, value)?;
+        let mut errors = vec![];
         for (from, tos) in &c.allow {
-            for name in std::iter::once(from).chain(tos) {
+            let tos = tos.to_vec();
+            for name in std::iter::once(from.as_str()).chain(tos.iter().map(String::as_str)) {
                 if !c.layers.contains_key(name) {
-                    return Err(format!(
-                        "invalid options for `layers`: `allow` refers to unknown layer `{name}`"
-                    ));
+                    errors.push(format!("`allow` refers to unknown layer `{name}`"));
                 }
             }
         }
@@ -97,23 +104,30 @@ impl Rule for Layers {
         let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
         for (idx, (name, specs)) in c.layers.iter().enumerate() {
             ids.insert(name.as_str(), idx);
-            layers.push((
-                name.clone(),
-                PathPatterns::new(&specs.to_vec(), Role::Referencing)?,
+            match PathPatterns::new(&specs.to_vec(), Role::Referencing) {
+                Ok(p) => layers.push((name.clone(), p)),
+                Err(e) => errors.push(format!("layer `{name}`: {e}")),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(format!(
+                "invalid options for `{}`: {}",
+                Self::NAME,
+                errors.join("; ")
             ));
         }
         let n_layers = layers.len();
         let mut allow = vec![None; n_layers];
         for (from, tos) in &c.allow {
             let mut set = BitSet::new(n_layers);
-            for to in tos {
+            for to in tos.to_vec() {
                 set.insert(ids[to.as_str()]);
             }
             allow[ids[from.as_str()]] = Some(set);
         }
         Ok(Self {
-            layers,
-            allow,
+            layers: layers.into(),
+            allow: allow.into(),
             module_layers: OnceLock::new(),
         })
     }

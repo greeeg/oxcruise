@@ -6,8 +6,8 @@ Simplified Technical English rules in [STYLE.md](STYLE.md).
 ## Layout
 
 ```
-vocs.config.ts            title, sidebar (the four groups: overview, guides, features, reference), top navigation
-src/pages/                the pages (MDX): index, guide/, features/, reference/
+vocs.config.ts            title, sidebar (the five groups: overview, guides, features, compare, reference), top navigation
+src/pages/                the pages (MDX): index, guide/, features/, compare/, reference/
 src/rules-sidebar.generated.ts   the sidebar entries of the rule pages (generated)
 public/                   logo and icon
 ```

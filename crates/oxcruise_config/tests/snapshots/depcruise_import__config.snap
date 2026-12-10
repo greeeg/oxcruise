@@ -3,7 +3,6 @@ source: crates/oxcruise_config/tests/depcruise_import.rs
 expression: cfg
 ---
 {
-  "$schema": null,
   "extends": [],
   "entries": [],
   "ignorePatterns": [
@@ -46,11 +45,7 @@ expression: cfg
       "from": "**/web/**",
       "to": {
         "path": "{fs,path}",
-        "kind": null,
-        "typeOnly": null,
-        "dynamic": true,
-        "relation": null,
-        "reachable": null
+        "dynamic": true
       }
     },
     {
@@ -59,12 +54,7 @@ expression: cfg
       "level": "error",
       "from": null,
       "to": {
-        "path": null,
-        "kind": "unresolved",
-        "typeOnly": null,
-        "dynamic": null,
-        "relation": null,
-        "reachable": null
+        "kind": "unresolved"
       }
     },
     {
@@ -74,10 +64,6 @@ expression: cfg
       "from": "src/ui/**",
       "to": {
         "path": "src/db/**",
-        "kind": null,
-        "typeOnly": null,
-        "dynamic": null,
-        "relation": null,
         "reachable": true
       }
     },
@@ -103,6 +89,5 @@ expression: cfg
   "calls": [
     "need"
   ],
-  "symbols": false,
   "jsPlugins": []
 }

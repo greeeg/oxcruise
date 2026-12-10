@@ -30,6 +30,16 @@ impl OxcruiseConfig {
         categories.extend(child.categories.clone());
         let mut rules = self.rules.clone();
         rules.extend(child.rules.clone());
+        // Child `forbid` rules with the same name replace the base rule (letting child configs
+        // adjust the level or disable a base `forbid` rule); new names are appended.
+        let mut forbid = self.forbid.clone();
+        for c in &child.forbid {
+            if let Some(existing) = forbid.iter_mut().find(|r| r.name == c.name) {
+                *existing = c.clone();
+            } else {
+                forbid.push(c.clone());
+            }
+        }
         OxcruiseConfig {
             schema: child.schema.clone().or_else(|| self.schema.clone()),
             extends: vec![],
@@ -38,7 +48,7 @@ impl OxcruiseConfig {
             do_not_follow: pick(&self.do_not_follow, &child.do_not_follow),
             categories,
             rules,
-            forbid: concat(&self.forbid, &child.forbid),
+            forbid,
             overrides: concat(&self.overrides, &child.overrides),
             resolve: ResolveSection {
                 tsconfig: child
@@ -54,7 +64,7 @@ impl OxcruiseConfig {
                 },
             },
             calls: concat(&self.calls, &child.calls),
-            symbols: self.symbols || child.symbols,
+            symbols: child.symbols.or(self.symbols),
             js_plugins: concat(&self.js_plugins, &child.js_plugins),
         }
     }

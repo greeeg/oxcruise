@@ -153,7 +153,7 @@ export interface OxcruiseConfig {
    * Extract exports and the names that each import uses, for `json` output and plugins.
    * Rules that need them enable this option.
    */
-  symbols?: boolean;
+  symbols?: boolean | null;
 }
 /**
  * A dependency that the project does not allow.
@@ -243,10 +243,7 @@ export interface Override {
   rules?: Rules;
 }
 /**
- * The built-in and plugin rules, by name. A rule listed here wins over its category.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "Rules".
+ * The built-in and forbid rules to change, by name. Plugin rules cannot be changed in overrides.
  */
 export interface Rules {
   /**
@@ -293,6 +290,10 @@ export interface Rules {
     | Level
     | {
         level?: Level;
+        /**
+         * Extra globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+         */
+        test?: string | readonly string[];
       };
   /**
    * Reports imports of deprecated Node.js built-in modules and deprecated npm packages.
@@ -349,10 +350,10 @@ export interface Rules {
          * Importing within the same layer is always allowed.
          */
         allow?: {
-          [k: string]: readonly string[];
+          [k: string]: OneOrMany;
         };
         /**
-         * Layer name to the paths it contains. Layers should not overlap; if they do the first by name wins.
+         * Layer name to the paths it contains. Layers must not overlap; if they do the first by name wins.
          */
         layers?: {
           [k: string]: OneOrMany;

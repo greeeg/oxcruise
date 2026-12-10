@@ -47,7 +47,7 @@ Use these terms, and no others, for these things.
 | Term | Meaning | Do not use |
 |---|---|---|
 | module | A source file in the graph. | file (for a module), node |
-| dependency | An import from one module to another module, package or built-in. | edge, link, import (as a noun) |
+| dependency | An import from one module to another module, package or built-in. | edge, link, import (for a graph edge; `import` is allowed for JS/TS syntax such as `type-only import` or `dynamic import`) |
 | rule | A check that reports violations. | check, validator |
 | category | A group of built-in rules that has one default level. | preset, group |
 | level | `off`, `warn` or `error`: what a rule does when it finds a violation. | severity, mode |

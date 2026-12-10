@@ -109,6 +109,53 @@ impl Reach {
         }
     }
 
+    /// Like [`Reach::run_all`], skipping targets in `excluded` (compact CSR scan).
+    pub fn run_excluding_targets(&mut self, g: &Graph, starts: &[ModuleId], excluded: &BitSet) {
+        self.reset_state(g.module_count());
+        for &s in starts {
+            if self.reached.insert(s.idx()) {
+                self.visited.push(s);
+            }
+        }
+        let mut head = 0;
+        while let Some(&m) = self.visited.get(head) {
+            head += 1;
+            let range = g.out_edge_range(m);
+            let targets = g.out_targets(m);
+            for (offset, &to) in targets.iter().enumerate() {
+                if !excluded.contains(to.idx()) && self.reached.insert(to.idx()) {
+                    self.pred[to.idx()] = Some(EdgeId((range.start + offset) as u32));
+                    self.visited.push(to);
+                }
+            }
+        }
+    }
+
+    /// Like [`Reach::run_all`], not traversing outgoing edges of modules in `excluded` (compact CSR scan).
+    pub fn run_excluding_sources(&mut self, g: &Graph, starts: &[ModuleId], excluded: &BitSet) {
+        self.reset_state(g.module_count());
+        for &s in starts {
+            if self.reached.insert(s.idx()) {
+                self.visited.push(s);
+            }
+        }
+        let mut head = 0;
+        while let Some(&m) = self.visited.get(head) {
+            head += 1;
+            if excluded.contains(m.idx()) {
+                continue;
+            }
+            let range = g.out_edge_range(m);
+            let targets = g.out_targets(m);
+            for (offset, &to) in targets.iter().enumerate() {
+                if self.reached.insert(to.idx()) {
+                    self.pred[to.idx()] = Some(EdgeId((range.start + offset) as u32));
+                    self.visited.push(to);
+                }
+            }
+        }
+    }
+
     /// Like [`Reach::run_all`], skipping `import type` / `export type` edges.
     pub fn run_runtime(&mut self, g: &Graph, starts: &[ModuleId]) {
         self.reset_state(g.module_count());

@@ -29,6 +29,10 @@ export interface Module {
   readonly package: string | undefined;
   /** Kept in the graph but its dependencies were not explored (`doNotFollow`, depth limit, node_modules). */
   readonly notFollowed: boolean;
+  /** Local module with no incoming and no outgoing dependencies. */
+  readonly orphan: boolean;
+  /** Parse error message if the module could not be parsed. */
+  readonly parseError: string | undefined;
   /** Dependencies of this module, sorted by target path, then specifier. */
   readonly dependencies: readonly Dependency[];
   /** Distinct modules that depend on this one. */
@@ -74,13 +78,14 @@ export interface Export {
 
 /** One import, export, require... of `from` pointing at `to`. */
 export interface Dependency {
-  /** Index in `graph.edges`; stable within a run. */
+  /** Index in `graph.dependencies`; stable within a run. */
   readonly index: number;
   readonly from: Module;
   readonly to: Module;
   /** The specifier as written in the source. */
   readonly specifier: string;
   readonly kinds: readonly DepKind[];
+  readonly moduleSystem: ModuleSystem;
   readonly loc: Loc | undefined;
   readonly typeOnly: boolean;
   /**
@@ -101,8 +106,10 @@ export interface Dependency {
 }
 
 export interface Graph {
+  /** Number of modules in the graph, without materializing the `modules` array. */
+  readonly moduleCount: number;
   readonly modules: readonly Module[];
-  readonly edges: readonly Dependency[];
+  readonly dependencies: readonly Dependency[];
   /** Exports and used names were extracted, so `Module.exports`, `Dependency.names` and `importersOf` are meaningful. */
   readonly symbols: boolean;
   /**
@@ -220,7 +227,7 @@ export interface DependencyJson {
    * edges by default (`includeTypeOnly`).
    */
   circular: boolean;
-  /** The cycle this dependency is part of, starting here; omitted when it is not circular. */
+  /** The cycle a rule reported through this dependency, starting here; omitted when no rule reported a cycle on it. */
   cycle?: CycleHopJson[];
   /** The rules that reported this dependency. */
   rules?: RuleRefJson[];
@@ -243,8 +250,8 @@ export interface ViolationJson {
   rule: string;
   level: "error" | "warn";
   /**
-   * `export`: an export of the module `from`. `file`: a file that is not a module (a
-   * `package.json`), and `from` is its path.
+   * `export`: an export of the module `from`. `file`: a non-module file (such as `package.json`),
+   * or a folder / missing file reported by `folder-structure`, and `from` is its path.
    */
   kind: "dependency" | "module" | "cycle" | "reachability" | "export" | "file";
   from: string;

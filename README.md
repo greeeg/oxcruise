@@ -8,7 +8,7 @@ Zero-config architecture rules, unused code detection, and graph visualization. 
 npx oxcruise src
 ```
 
-```
+```text
 error[circular-dependencies]: circular dependency: src/a.ts → src/b.ts → src/a.ts
   --> src/a.ts:1:19
    |
@@ -164,13 +164,13 @@ where Oxcruise behaves differently (it is tested against dependency-cruiser 18.7
 
 ## Documentation
 
-The documentation site is in [`website/`](website) and is built with [Vocs](https://vocs.dev). Until it has its own URL, read the pages
-on GitHub:
+The documentation site is at [oxcruise.dev](https://oxcruise.dev) (source in [`website/`](website), built with [Vocs](https://vocs.dev)):
 
 - Guide: [Quickstart](website/src/pages/guide/quickstart.mdx), [Configuration](website/src/pages/guide/configuration.mdx),
   [Monorepos](website/src/pages/guide/monorepos.mdx)
-- Features: [Performance](website/src/pages/features/performance.mdx), [Output formats](website/src/pages/features/output-formats.mdx),
-  [Ignore code](website/src/pages/features/ignore.mdx)
+- Features: [Performance](website/src/pages/features/performance.mdx), [Languages](website/src/pages/features/languages.mdx),
+  [Output formats](website/src/pages/features/output-formats.mdx), [Ignore code](website/src/pages/features/ignore.mdx),
+  [Automatic fixes](website/src/pages/features/automatic-fixes.mdx), [Visualize the graph](website/src/pages/features/visualize.mdx)
 - Compare: [dependency-cruiser](website/src/pages/compare/dependency-cruiser.mdx), [Knip](website/src/pages/compare/knip.mdx)
 - Reference: [CLI](website/src/pages/reference/cli.mdx), [config](website/src/pages/reference/config.mdx),
   [rules](website/src/pages/reference/rules/index.mdx)
@@ -180,7 +180,7 @@ on GitHub:
 ## Development
 
 ```sh
-just ready                 # fmt, clippy, cargo test, typecheck, vitest
+just ready                 # fmt, clippy, cargo test, typecheck, vitest, visualizer-check
 just oxcruise-node-debug   # build the napi addon + bundle the JS (needed by the vitest e2e tests)
 just smoke                 # npm pack, install the tarballs into a fresh project, run npx oxcruise
 just conformance           # diff against dependency-cruiser 18.7

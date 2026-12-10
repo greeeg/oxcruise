@@ -27,10 +27,20 @@ if (ts === compiled) throw new Error("the `Rules` interface has no RuleEntry ind
 // `unreachableDefinitions: true` re-emits definitions already emitted from references as `*1`
 // duplicates (e.g. `AliasedPlugin1`, `MemberKinds1`). Strip those duplicates when the base
 // interface is already exported.
+const stripped = new Map<string, string>();
 ts = ts.replace(
-  /\/\*\*(?:(?!\*\/)[\s\S])*?via the `definition` "([A-Za-z0-9_]+)"\.(?:(?!\*\/)[\s\S])*?\*\/\nexport interface \1\d+ \{[\s\S]*?\n\}\n?/g,
-  (match, base: string) => (ts.includes(`export interface ${base} {`) ? "" : match),
+  /\/\*\*(?:(?!\*\/)[\s\S])*?via the `definition` "([A-Za-z0-9_]+)"\.(?:(?!\*\/)[\s\S])*?\*\/\nexport interface (\1\d+) \{[\s\S]*?\n\}\n?/g,
+  (match, base: string, dup: string) => {
+    if (ts.includes(`export interface ${base} {`)) {
+      stripped.set(dup, base);
+      return "";
+    }
+    return match;
+  },
 );
+for (const [dup, base] of stripped) {
+  ts = ts.replaceAll(new RegExp(`\\b${dup}\\b`, "g"), base);
+}
 
 // Emit readonly arrays so `as const` config literals typecheck directly.
 ts = ts

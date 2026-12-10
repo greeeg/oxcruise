@@ -3,12 +3,22 @@
 // until a rule asks for it; strings are decoded on demand and memoised.
 
 import { DEP_KINDS, type DepKind } from "./kinds.generated.ts";
-import type { Dependency, Export, ExportKind, Graph, Loc, Module, ModuleKind } from "./types.ts";
+import type {
+  Dependency,
+  Export,
+  ExportKind,
+  Graph,
+  Loc,
+  Module,
+  ModuleKind,
+  ModuleSystem,
+} from "./types.ts";
 
 const MAGIC = 0x5247584f;
-const VERSION = 3;
+const VERSION = 4;
 const NO_PACKAGE = 0xffffffff;
 const MODULE_KINDS: ModuleKind[] = ["local", "package", "builtin", "unresolved"];
+const MODULE_SYSTEMS: ModuleSystem[] = ["es6", "cjs", "amd", "tsd"];
 const HEADER_WORDS = 26;
 const NO_REF = 0xffffffff;
 const EXPORT_KINDS: ExportKind[] = ["local", "reexport", "star", "namespace"];
@@ -18,7 +28,7 @@ export class GraphBuffer {
   readonly moduleCount: number;
   readonly edgeCount: number;
   private readonly words: Uint32Array;
-  private readonly bytes: Uint8Array;
+  private readonly bytes: Buffer;
   private readonly stringOffsets: Uint32Array;
   private readonly stringBase: number;
   private readonly modules: Uint32Array;
@@ -36,14 +46,13 @@ export class GraphBuffer {
   private readonly members: Uint32Array;
   /** Exports and used names were extracted (`cruise({ symbols: true })`, or a symbol rule/plugin). */
   readonly symbols: boolean;
-  private readonly decoder = new TextDecoder();
   private readonly strings: (string | undefined)[];
   private readonly nameLists: (string[] | undefined)[];
 
   constructor(source: Uint8Array) {
     // A Node Buffer can start at any byte of a pooled ArrayBuffer; Uint32Array needs 4-byte alignment.
     const aligned = source.byteOffset % 4 === 0 ? source : Uint8Array.from(source);
-    this.bytes = aligned;
+    this.bytes = Buffer.from(aligned.buffer, aligned.byteOffset, aligned.byteLength);
     this.words = new Uint32Array(
       aligned.buffer,
       aligned.byteOffset,
@@ -61,7 +70,7 @@ export class GraphBuffer {
       this.words.subarray(byteOffset / 4, byteOffset / 4 + length);
     this.stringOffsets = view(h[6]!, stringCount + 1);
     this.stringBase = h[7]!;
-    this.modules = view(h[8]!, this.moduleCount * 4);
+    this.modules = view(h[8]!, this.moduleCount * 5);
     this.edges = view(h[9]!, this.edgeCount * 8);
     this.outOffsets = view(h[10]!, this.moduleCount + 1);
     this.inOffsets = view(h[11]!, this.moduleCount + 1);
@@ -135,7 +144,7 @@ export class GraphBuffer {
     if (s === undefined) {
       const start = this.stringBase + this.stringOffsets[i]!;
       const end = this.stringBase + this.stringOffsets[i + 1]!;
-      s = this.decoder.decode(this.bytes.subarray(start, end));
+      s = this.bytes.toString("utf8", start, end);
       this.strings[i] = s;
     }
     return s;
@@ -149,16 +158,20 @@ export class GraphBuffer {
   }
 
   modulePath(m: number): string {
-    return this.string(this.modules[m * 4]!);
+    return this.string(this.modules[m * 5]!);
   }
   moduleFlags(m: number): number {
-    return this.modules[m * 4 + 1]!;
+    return this.modules[m * 5 + 1]!;
   }
   modulePackage(m: number): number {
-    return this.modules[m * 4 + 2]!;
+    return this.modules[m * 5 + 2]!;
   }
   moduleDependents(m: number): number {
-    return this.modules[m * 4 + 3]!;
+    return this.modules[m * 5 + 3]!;
+  }
+  moduleParseError(m: number): string | undefined {
+    const s = this.modules[m * 5 + 4]!;
+    return s === NO_REF ? undefined : this.string(s);
   }
 
   edgeFrom(e: number): number {
@@ -209,6 +222,17 @@ class ModuleFacade implements Module {
   get notFollowed(): boolean {
     return (this.g.buf.moduleFlags(this.index) & (1 << 4)) !== 0;
   }
+  get orphan(): boolean {
+    const { inOffsets, outOffsets } = this.g.buf;
+    return (
+      this.kind === "local" &&
+      inOffsets[this.index] === inOffsets[this.index + 1] &&
+      outOffsets[this.index] === outOffsets[this.index + 1]
+    );
+  }
+  get parseError(): string | undefined {
+    return this.g.buf.moduleParseError(this.index);
+  }
   get dependencies(): readonly Dependency[] {
     if (!this.deps) {
       const { outOffsets } = this.g.buf;
@@ -221,12 +245,16 @@ class ModuleFacade implements Module {
   get dependents(): readonly Module[] {
     if (!this.dependentList) {
       const { inOffsets, inEdges } = this.g.buf;
-      const seen = new Set<number>();
+      const out: Module[] = [];
+      let last = -1;
       for (let i = inOffsets[this.index]!; i < inOffsets[this.index + 1]!; i++) {
         const from = this.g.buf.edgeFrom(inEdges[i]!);
-        if (from !== this.index) seen.add(from);
+        if (from !== this.index && from !== last) {
+          last = from;
+          out.push(this.g.module_(from));
+        }
       }
-      this.dependentList = [...seen].map((m) => this.g.module_(m));
+      this.dependentList = out;
     }
     return this.dependentList;
   }
@@ -304,6 +332,9 @@ class DependencyFacade implements Dependency {
     }
     return this.kindsCache;
   }
+  get moduleSystem(): ModuleSystem {
+    return MODULE_SYSTEMS[(this.g.buf.edgeFlags(this.index) >>> 4) & 3] ?? "es6";
+  }
   get names(): "*" | readonly string[] {
     return this.g.buf.edgeUsesAll(this.index) ? "*" : this.g.buf.edgeNames(this.index);
   }
@@ -369,12 +400,15 @@ export class GraphFacade implements Graph {
     return (this.edgeCache[i] ??= new DependencyFacade(this, i));
   }
 
+  get moduleCount(): number {
+    return this.buf.moduleCount;
+  }
   get modules(): readonly Module[] {
     return (this.allModules ??= Array.from({ length: this.buf.moduleCount }, (_, i) =>
       this.module_(i),
     ));
   }
-  get edges(): readonly Dependency[] {
+  get dependencies(): readonly Dependency[] {
     return (this.allEdges ??= Array.from({ length: this.buf.edgeCount }, (_, i) => this.edge(i)));
   }
   get packages(): readonly string[] {
@@ -452,7 +486,9 @@ export class GraphFacade implements Graph {
    */
   importersOf(module: Module, name: string): Module[] {
     if (!this.buf.symbols)
-      throw new Error("exports were not extracted; run cruise() with `symbols: true`");
+      throw new Error(
+        'exports were not extracted; declare `needs: ["symbols"]` on the plugin or pass `symbols: true` to `cruise()`',
+      );
     const { buf } = this;
     const found = new Set<number>();
     const seen = new Set<string>();
@@ -545,22 +581,28 @@ export class GraphFacade implements Graph {
     const via = new Map<number, number>(); // module -> edge used to reach it
     const seen = new Set<number>([b]);
     const queue = [b];
-    for (let head = 0; head < queue.length && !seen.has(a); head++) {
+    let found = false;
+    bfs: for (let head = 0; head < queue.length; head++) {
       const m = queue[head]!;
       for (let e = this.buf.outOffsets[m]!; e < this.buf.outOffsets[m + 1]!; e++) {
         const to = this.buf.edgeTo(e);
         if (seen.has(to) || this.buf.scc[to] !== component) continue;
         seen.add(to);
         via.set(to, e);
+        if (to === a) {
+          found = true;
+          break bfs;
+        }
         queue.push(to);
       }
     }
-    if (!seen.has(a)) return undefined;
+    if (!found) return undefined;
     const back: number[] = [];
     for (let cur = a; cur !== b;) {
       const e = via.get(cur)!;
-      back.push(this.buf.edgeFrom(e));
-      cur = this.buf.edgeFrom(e);
+      const from = this.buf.edgeFrom(e);
+      back.push(from);
+      cur = from;
     }
     return [this.module_(a), ...back.reverse().map((m) => this.module_(m))];
   }

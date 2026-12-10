@@ -348,8 +348,11 @@ impl PreloadedInstalled {
 type TsconfigDirs = (Option<PathBuf>, Option<PathBuf>);
 
 /// `package.json` files by directory, shared by all worker threads.
-#[derive(Default)]
+///
+/// Hot lookups (`at` and `nearest`) check a per-thread cache first to avoid `RwLock` atomic
+/// contention across rayon workers.
 pub(crate) struct ManifestCache {
+    id: u64,
     by_dir: RwLock<FxHashMap<PathBuf, Option<Arc<Manifest>>>>,
     /// `nearest` answers, so a repeated lookup is one read lock instead of one per ancestor.
     nearest: RwLock<FxHashMap<PathBuf, Option<Arc<Manifest>>>>,
@@ -358,6 +361,42 @@ pub(crate) struct ManifestCache {
     installed: RwLock<FxHashMap<PathBuf, Option<Arc<InstalledMeta>>>>,
     /// Memoized `(outDir, rootDir)` for normalized `tsconfig*.json` paths.
     tsconfigs: RwLock<FxHashMap<PathBuf, TsconfigDirs>>,
+}
+
+static NEXT_MANIFEST_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Default)]
+struct LocalManifestCache {
+    cache_id: u64,
+    by_dir: FxHashMap<PathBuf, Option<Arc<Manifest>>>,
+    nearest: FxHashMap<PathBuf, Option<Arc<Manifest>>>,
+}
+
+impl LocalManifestCache {
+    fn sync(&mut self, id: u64) {
+        if self.cache_id != id {
+            self.cache_id = id;
+            self.by_dir.clear();
+            self.nearest.clear();
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_MANIFESTS: std::cell::RefCell<LocalManifestCache> =
+        std::cell::RefCell::new(LocalManifestCache::default());
+}
+
+impl Default for ManifestCache {
+    fn default() -> Self {
+        Self {
+            id: NEXT_MANIFEST_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            by_dir: RwLock::default(),
+            nearest: RwLock::default(),
+            installed: RwLock::default(),
+            tsconfigs: RwLock::default(),
+        }
+    }
 }
 
 impl ManifestCache {
@@ -372,35 +411,65 @@ impl ManifestCache {
 
     /// Manifest in `dir` itself (cached).
     pub fn at(&self, dir: &Path) -> Option<Arc<Manifest>> {
-        if let Some(hit) = self.by_dir.read().expect("poisoned").get(dir) {
-            return hit.clone();
+        let hit = LOCAL_MANIFESTS.with(|cell| {
+            let mut local = cell.borrow_mut();
+            local.sync(self.id);
+            local.by_dir.get(dir).cloned()
+        });
+        if let Some(cached) = hit {
+            return cached;
         }
-        let loaded = Manifest::read(dir).map(Arc::new);
-        self.by_dir
-            .write()
-            .expect("poisoned")
-            .insert(dir.to_path_buf(), loaded.clone());
+        let loaded = if let Some(hit) = self.by_dir.read().expect("poisoned").get(dir) {
+            hit.clone()
+        } else {
+            let loaded = Manifest::read(dir).map(Arc::new);
+            self.by_dir
+                .write()
+                .expect("poisoned")
+                .insert(dir.to_path_buf(), loaded.clone());
+            loaded
+        };
+        LOCAL_MANIFESTS.with(|cell| {
+            let mut local = cell.borrow_mut();
+            local.sync(self.id);
+            local.by_dir.insert(dir.to_path_buf(), loaded.clone());
+        });
         loaded
     }
 
     /// Nearest manifest in `dir` or an ancestor.
     pub fn nearest(&self, dir: &Path) -> Option<Arc<Manifest>> {
-        if let Some(hit) = self.nearest.read().expect("poisoned").get(dir) {
-            return hit.clone();
+        let hit = LOCAL_MANIFESTS.with(|cell| {
+            let mut local = cell.borrow_mut();
+            local.sync(self.id);
+            local.nearest.get(dir).cloned()
+        });
+        if let Some(cached) = hit {
+            return cached;
         }
-        let mut visited = vec![];
-        let mut found = None;
-        for d in dir.ancestors() {
-            visited.push(d);
-            found = self.at(d);
-            if found.is_some() {
-                break;
+        let found = if let Some(hit) = self.nearest.read().expect("poisoned").get(dir) {
+            hit.clone()
+        } else {
+            let mut visited = vec![];
+            let mut found = None;
+            for d in dir.ancestors() {
+                visited.push(d);
+                found = self.at(d);
+                if found.is_some() {
+                    break;
+                }
             }
-        }
-        let mut memo = self.nearest.write().expect("poisoned");
-        for d in visited {
-            memo.insert(d.to_path_buf(), found.clone());
-        }
+            let mut memo = self.nearest.write().expect("poisoned");
+            for d in visited {
+                memo.insert(d.to_path_buf(), found.clone());
+            }
+            found
+        };
+        LOCAL_MANIFESTS.with(|cell| {
+            let mut local = cell.borrow_mut();
+            local.sync(self.id);
+            local.nearest.insert(dir.to_path_buf(), found.clone());
+        });
         found
     }
 }

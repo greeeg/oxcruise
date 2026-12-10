@@ -123,13 +123,8 @@ declare_rule! {
     ///
     /// ```json
     /// {
-    ///   "rules": {
-    ///     "unused-packages": {
-    ///       "level": "warn",
-    ///       "sections": ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"],
-    ///       "ignore": ["tailwindcss"]
-    ///     }
-    ///   }
+    ///   "sections": ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"],
+    ///   "ignore": ["tailwindcss"]
     /// }
     /// ```
     ///
@@ -249,10 +244,10 @@ impl Rule for UnusedPackages {
                 .map(DepSection::from)
                 .filter(|s| !(c.production && *s == DepSection::DevDependencies))
                 .collect(),
-            test: c
-                .production
-                .then(|| PathPatterns::new(&c.test, Role::Referencing))
-                .transpose()?,
+            test: {
+                let compiled = PathPatterns::new(&c.test, Role::Referencing)?;
+                c.production.then_some(compiled)
+            },
             dev_entries: Some(PathPatterns::new(&c.dev_entries, Role::Referencing)?),
             ignore: Some(PathPatterns::new(&c.ignore, Role::Referencing)?),
         })

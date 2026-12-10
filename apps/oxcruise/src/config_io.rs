@@ -52,7 +52,10 @@ pub fn write_new(target: &Path, json: serde_json::Value, header: &[String]) -> R
     if target.exists() {
         return Err(format!("{} already exists", target.display()));
     }
-    let is_json = target.extension().is_some_and(|e| e == "json");
+    let is_json = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e, "json" | "jsonc"));
     let body = if is_json {
         let mut json = json;
         if let Some(o) = json.as_object_mut() {

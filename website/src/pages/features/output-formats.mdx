@@ -48,7 +48,7 @@ The `json` format is the complete result of a run. Its keys are in camelCase.
 | `modules` | Each module with its `path`, `kind`, `dependencies` and `dependents`. |
 | `violations` | Each violation. See below. |
 | `summary` | `error`, `warn`, `suppressed`, `baselined`, `totalModules` and `totalDependencies`. |
-| `warnings` | Always an empty list. Oxcruise writes warnings about the config to stderr, as `warning: ...`. |
+| `warnings` | Config and engine warnings, such as a `forbid` rule that matched no module. Oxcruise also writes them to stderr, as `warning: ...`. |
 | `staleBaseline` | Sorted `--baseline` keys that no longer match a violation. Absent when empty. |
 
 A module `kind` is `local`, `package` or `builtin`. A dependency on a module that Oxcruise cannot resolve has the `toKind` `unresolved`, and the list has no entry for that module.
@@ -78,7 +78,7 @@ Each module in `modules` has these keys:
 | `orphan` | `true` when no module imports the module and it imports nothing. |
 | `parseError` | The error message, when Oxcruise could not parse the module. |
 | `dependencies`, `dependents` | The dependencies of the module, and the paths of the modules that import it. |
-| `exports` | The exports of the module. Present with `--symbols`. Each export has `name`, `kind`, `isType`, `line`, `col`, `from`, `imported` and `used`. |
+| `exports` | The exports of the module. Present with `--symbols` when the module has at least one export. Each export has `name`, `kind`, `isType`, `line`, `col`, `from`, `imported` and `used`. |
 
 Each dependency has these keys:
 

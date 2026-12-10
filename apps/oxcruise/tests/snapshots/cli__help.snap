@@ -1,9 +1,8 @@
 ---
 source: apps/oxcruise/tests/cli.rs
-assertion_line: 562
 expression: o.stdout
 ---
-Validate and visualise JS/TS dependency graphs
+Zero-config architecture rules, unused code detection, and graph visualization
 
 Usage: oxcruise [OPTIONS] [PATHS]...
 

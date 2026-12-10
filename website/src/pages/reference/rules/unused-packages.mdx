@@ -58,13 +58,8 @@ Use `ignore` instead.
 
 ```json
 {
-  "rules": {
-    "unused-packages": {
-      "level": "warn",
-      "sections": ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"],
-      "ignore": ["tailwindcss"]
-    }
-  }
+  "sections": ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"],
+  "ignore": ["tailwindcss"]
 }
 ```
 
@@ -79,20 +74,15 @@ This rule is fixable. `oxcruise --fix` removes the entry from the `package.json`
   "rules": {
     "unused-packages": {
       "level": "error",
-      "rules": {
-        "unused-packages": {
-          "level": "warn",
-          "sections": [
-            "dependencies",
-            "devDependencies",
-            "peerDependencies",
-            "optionalDependencies"
-          ],
-          "ignore": [
-            "tailwindcss"
-          ]
-        }
-      }
+      "sections": [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies"
+      ],
+      "ignore": [
+        "tailwindcss"
+      ]
     }
   }
 }

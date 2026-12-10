@@ -6,6 +6,9 @@ use oxcruise_core::{Graph, ModuleKind, ViolationLevel};
 use super::ReporterOptions;
 use crate::{CruiseResult, Summary, ViolationKind, ViolationOut};
 
+type CachedFile = (String, Vec<usize>);
+type FileCache = Option<(String, Option<CachedFile>)>;
+
 struct Paint(bool);
 
 impl Paint {
@@ -104,7 +107,7 @@ fn render_parts<'a>(
         writeln!(out, "{} {w}", p.level(ViolationLevel::Warn, "warning:"))?;
     }
 
-    let mut file_cache: Option<(String, Option<String>)> = None;
+    let mut file_cache: FileCache = None;
     for v in violations {
         writeln!(
             out,
@@ -181,29 +184,39 @@ fn snippet(
     root: &Path,
     v: &ViolationOut,
     p: &Paint,
-    file_cache: &mut Option<(String, Option<String>)>,
+    file_cache: &mut FileCache,
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let (Some(line), Some(col)) = (v.line, v.col) else {
         return Ok(());
     };
-    let text = match file_cache {
-        Some((cached_path, contents)) if cached_path == &v.from => contents.as_deref(),
+    let entry = match file_cache {
+        Some((cached_path, contents)) if cached_path == &v.from => contents.as_ref(),
         _ => {
-            let contents = std::fs::read_to_string(root.join(&v.from)).ok();
+            let contents = std::fs::read_to_string(root.join(&v.from)).ok().map(|s| {
+                let mut starts = vec![0usize];
+                starts.extend(
+                    s.bytes()
+                        .enumerate()
+                        .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+                );
+                (s, starts)
+            });
             *file_cache = Some((v.from.clone(), contents));
-            file_cache.as_ref().and_then(|(_, c)| c.as_deref())
+            file_cache.as_ref().and_then(|(_, c)| c.as_ref())
         }
     };
-    let Some(text) = text else {
+    let Some((text, starts)) = entry else {
         return Ok(());
     };
     let Some(line_idx) = (line as usize).checked_sub(1) else {
         return Ok(());
     };
-    let Some(src) = text.lines().nth(line_idx) else {
+    let Some(&start) = starts.get(line_idx) else {
         return Ok(());
     };
+    let end = starts.get(line_idx + 1).copied().unwrap_or(text.len());
+    let src = text[start..end].trim_end_matches(['\r', '\n']);
     let gutter = line.to_string();
     let pad = " ".repeat(gutter.len());
     let len = v.specifier_len.unwrap_or(1) as usize;

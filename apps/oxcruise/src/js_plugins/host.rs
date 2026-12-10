@@ -117,18 +117,29 @@ fn js_err(e: napi::Error) -> String {
 
 impl ExternalRules for Host {
     fn load_plugins(&self, plugins: &[PluginRef], cwd: &Path) -> Result<(), String> {
+        let mut errors = vec![];
         for plugin in plugins {
             let spec = &plugin.specifier;
             let request =
                 serde_json::json!({ "specifier": spec, "alias": plugin.alias, "cwd": cwd })
                     .to_string();
-            let reply = block_on(async {
+            let reply = match block_on(async {
                 let promise = self.cb.load_plugin.call_async(request).await?;
                 promise.await
-            })
-            .map_err(|e| format!("loading plugin `{spec}`: {}", js_err(e)))?;
-            let plugin: LoadedPlugin = serde_json::from_str(&reply)
-                .map_err(|e| format!("plugin `{spec}` returned invalid metadata: {e}"))?;
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(format!("loading plugin `{spec}`: {}", js_err(e)));
+                    continue;
+                }
+            };
+            let plugin: LoadedPlugin = match serde_json::from_str(&reply) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(format!("plugin `{spec}` returned invalid metadata: {e}"));
+                    continue;
+                }
+            };
             let mut glob_errs = vec![];
             if let Err(e) = oxcruise_rules::validate_entry_globs(&plugin.entries) {
                 glob_errs.push(format!("plugin `{spec}`: invalid `entries` glob: {e}"));
@@ -137,11 +148,16 @@ impl ExternalRules for Host {
                 glob_errs.push(format!("plugin `{spec}`: invalid `devEntries` glob: {e}"));
             }
             if !glob_errs.is_empty() {
-                return Err(glob_errs.join("\n"));
+                errors.extend(glob_errs);
+                continue;
             }
             self.plugins.lock().expect("poisoned").push(plugin);
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
     }
 
     fn entries(&self) -> Vec<String> {
@@ -280,14 +296,16 @@ fn parse_violations(
 }
 
 impl ExternalReporters for Host {
-    fn render(&self, name: &str, result_json: &str) -> Result<String, String> {
-        let known = self
-            .plugins
+    fn reporter_exists(&self, name: &str) -> bool {
+        self.plugins
             .lock()
             .expect("poisoned")
             .iter()
-            .any(|p| p.reporters.iter().any(|r| is_qualified(name, &p.name, r)));
-        if !known {
+            .any(|p| p.reporters.iter().any(|r| is_qualified(name, &p.name, r)))
+    }
+
+    fn render(&self, name: &str, result_json: &str) -> Result<String, String> {
+        if !self.reporter_exists(name) {
             return Err(format!(
                 "no loaded plugin provides the reporter `{name}`; is its plugin listed in `jsPlugins`?"
             ));

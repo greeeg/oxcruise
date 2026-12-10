@@ -4,8 +4,6 @@
 //! uses once, and a mark travels through re-exports to the module that really defines the
 //! name. Each mark is set once, so the work is linear in marks and re-export cycles end.
 
-use std::rc::Rc;
-
 use oxcruise_core::{ExportKind, Graph, ModuleId, ModuleKind, UsedNames};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -16,16 +14,97 @@ use super::BitSet;
 pub enum Use {
     /// The export itself: any member may be read.
     Whole,
-    /// Only these members are read (`E.A`, `ns.a`).
-    Members(FxHashSet<Box<str>>),
+    /// Only these interned member ids are read (`E.A`, `ns.a`).
+    Members(Vec<u32>),
+}
+
+/// Compact per-module export usage: avoids allocating a hash map for empty or small modules.
+#[derive(Debug, Clone, Default)]
+enum ModuleUse {
+    #[default]
+    Empty,
+    Small(Vec<(u32, Use)>),
+    Large(FxHashMap<u32, Use>),
+}
+
+impl ModuleUse {
+    const PROMOTE_AT: usize = 12;
+
+    fn get(&self, id: u32) -> Option<&Use> {
+        match self {
+            ModuleUse::Empty => None,
+            ModuleUse::Small(entries) => entries.iter().find(|(k, _)| *k == id).map(|(_, v)| v),
+            ModuleUse::Large(map) => map.get(&id),
+        }
+    }
+
+    fn get_mut(&mut self, id: u32) -> Option<&mut Use> {
+        match self {
+            ModuleUse::Empty => None,
+            ModuleUse::Small(entries) => entries.iter_mut().find(|(k, _)| *k == id).map(|(_, v)| v),
+            ModuleUse::Large(map) => map.get_mut(&id),
+        }
+    }
+
+    fn insert(&mut self, id: u32, val: Use) {
+        match self {
+            ModuleUse::Empty => *self = ModuleUse::Small(vec![(id, val)]),
+            ModuleUse::Small(entries) => {
+                if entries.len() >= Self::PROMOTE_AT {
+                    let mut map: FxHashMap<u32, Use> =
+                        FxHashMap::with_capacity_and_hasher(entries.len() + 4, Default::default());
+                    for (k, v) in entries.drain(..) {
+                        map.insert(k, v);
+                    }
+                    map.insert(id, val);
+                    *self = ModuleUse::Large(map);
+                } else {
+                    entries.push((id, val));
+                }
+            }
+            ModuleUse::Large(map) => {
+                map.insert(id, val);
+            }
+        }
+    }
+}
+
+/// Interned export and member names, stored once across the whole graph.
+#[derive(Debug, Clone, Default)]
+struct NameTable {
+    ids: FxHashMap<Box<str>, u32>,
+    names: Vec<Box<str>>,
+}
+
+impl NameTable {
+    fn get(&self, name: &str) -> Option<u32> {
+        self.ids.get(name).copied()
+    }
+
+    fn intern(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.ids.get(name) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        let boxed: Box<str> = name.into();
+        self.names.push(boxed.clone());
+        self.ids.insert(boxed, id);
+        id
+    }
+
+    fn resolve(&self, id: u32) -> &str {
+        &self.names[id as usize]
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ExportUsage {
     /// Modules every export of which is used (entry points and `import *` users).
     pub all: BitSet,
-    /// Per module, the exports that are used and how.
-    pub used: Vec<FxHashMap<Box<str>, Use>>,
+    /// Interned export/member names shared across all modules.
+    names: NameTable,
+    /// Per module, the exports that are used and how, keyed by interned name id.
+    used: Vec<ModuleUse>,
 }
 
 impl ExportUsage {
@@ -33,12 +112,17 @@ impl ExportUsage {
     pub fn empty(modules: usize) -> Self {
         ExportUsage {
             all: BitSet::new(modules),
-            used: vec![FxHashMap::default(); modules],
+            names: NameTable::default(),
+            used: vec![ModuleUse::Empty; modules],
         }
     }
 
     pub fn is_used(&self, m: ModuleId, name: &str) -> bool {
-        self.all.contains(m.idx()) || self.used[m.idx()].contains_key(name)
+        self.all.contains(m.idx())
+            || self
+                .names
+                .get(name)
+                .is_some_and(|id| self.used[m.idx()].get(id).is_some())
     }
 
     /// How export `name` of module `m` is used, or `None` if unused.
@@ -46,39 +130,32 @@ impl ExportUsage {
         if self.all.contains(m.idx()) {
             Some(&Use::Whole)
         } else {
-            self.used[m.idx()].get(name)
+            let id = self.names.get(name)?;
+            self.used[m.idx()].get(id)
         }
+    }
+
+    /// Resolve an interned member id from [`Use::Members`] back to its string name.
+    pub fn member_name(&self, id: u32) -> &str {
+        self.names.resolve(id)
+    }
+
+    /// Whether `member` is present in an interned [`Use::Members`] slice.
+    pub fn contains_member(&self, members: &[u32], member: &str) -> bool {
+        self.names
+            .get(member)
+            .is_some_and(|id| members.contains(&id))
     }
 
     /// Whether member `member` of export `name` is read. Members of an export that is used as a
     /// whole count as read.
     pub fn is_member_used(&self, m: ModuleId, name: &str, member: &str) -> bool {
         self.all.contains(m.idx())
-            || match self.used[m.idx()].get(name) {
+            || match self.used_state(m, name) {
                 Some(Use::Whole) => true,
-                Some(Use::Members(set)) => set.contains(member),
+                Some(Use::Members(ids)) => self.contains_member(ids, member),
                 None => false,
             }
-    }
-}
-
-/// Names of one walk by number, so a mark is two integers and each distinct name is stored once.
-#[derive(Default)]
-struct Interner {
-    ids: FxHashMap<Rc<str>, u32>,
-    names: Vec<Rc<str>>,
-}
-
-impl Interner {
-    fn id(&mut self, name: &str) -> u32 {
-        if let Some(&id) = self.ids.get(name) {
-            return id;
-        }
-        let id = self.names.len() as u32;
-        let name: Rc<str> = name.into();
-        self.names.push(name.clone());
-        self.ids.insert(name, id);
-        id
     }
 }
 
@@ -92,9 +169,11 @@ struct Walk<'g> {
     out: ExportUsage,
     has_reexports: BitSet,
     has_star: BitSet,
-    names: Interner,
     seen: FxHashSet<(u32, u32)>,
     queue: Vec<Mark>,
+    /// Reusable buffer for `Mark::Name` stepping and `{imported}.{rest}` formatting.
+    scratch: String,
+    reexport_buf: String,
 }
 
 impl Walk<'_> {
@@ -114,34 +193,32 @@ impl Walk<'_> {
             return;
         }
         let (head, rest) = name.split_once('.').unwrap_or((name, ""));
-        let slot = &mut self.out.used[m.idx()];
-        // the key is allocated the first time an export is used in this module
+        let head_id = self.out.names.intern(head);
         if rest.is_empty() {
-            match slot.get_mut(head) {
+            let slot = &mut self.out.used[m.idx()];
+            match slot.get_mut(head_id) {
                 Some(Use::Whole) => return,
                 Some(used) => *used = Use::Whole,
-                None => {
-                    slot.insert(head.into(), Use::Whole);
-                }
+                None => slot.insert(head_id, Use::Whole),
             }
         } else {
             let (member, has_nested) = match rest.split_once('.') {
                 Some((m, _)) => (m, true),
                 None => (rest, false),
             };
-            match slot.get_mut(head) {
+            let member_id = self.out.names.intern(member);
+            let slot = &mut self.out.used[m.idx()];
+            match slot.get_mut(head_id) {
                 Some(Use::Whole) => return,
                 Some(Use::Members(set)) => {
-                    if !set.contains(member) {
-                        set.insert(member.into());
+                    if !set.contains(&member_id) {
+                        set.push(member_id);
                     } else if !has_nested {
                         return;
                     }
                 }
                 None => {
-                    let mut set = FxHashSet::default();
-                    set.insert(member.into());
-                    slot.insert(head.into(), Use::Members(set));
+                    slot.insert(head_id, Use::Members(vec![member_id]));
                 }
             }
         }
@@ -158,7 +235,11 @@ impl Walk<'_> {
         if !propagates {
             return;
         }
-        let id = self.names.id(name);
+        let id = if rest.is_empty() {
+            head_id
+        } else {
+            self.out.names.intern(name)
+        };
         if self.seen.insert((m.0, id)) {
             self.queue.push(Mark::Name(m, id));
         }
@@ -181,8 +262,10 @@ impl Walk<'_> {
                 }
             }
             Mark::Name(m, id) => {
-                let name = self.names.names[id as usize].clone();
-                let (head, rest) = name.split_once('.').unwrap_or((&name, ""));
+                let mut scratch = std::mem::take(&mut self.scratch);
+                scratch.clear();
+                scratch.push_str(self.out.names.resolve(id));
+                let (head, rest) = scratch.split_once('.').unwrap_or((&scratch, ""));
                 let module = g.module(m);
                 let declared = module.exports_named(head);
                 if declared.is_empty() {
@@ -190,10 +273,11 @@ impl Walk<'_> {
                     if head != "default" {
                         for star in module.exports_named("*") {
                             if let Some(t) = star.from {
-                                self.name(t, &name);
+                                self.name(t, &scratch);
                             }
                         }
                     }
+                    self.scratch = scratch;
                     return;
                 }
                 for x in declared {
@@ -204,7 +288,13 @@ impl Walk<'_> {
                             if rest.is_empty() {
                                 self.name(t, imported);
                             } else {
-                                self.name(t, &format!("{imported}.{rest}"));
+                                let mut buf = std::mem::take(&mut self.reexport_buf);
+                                buf.clear();
+                                buf.push_str(imported);
+                                buf.push('.');
+                                buf.push_str(rest);
+                                self.name(t, &buf);
+                                self.reexport_buf = buf;
                             }
                         }
                         ExportKind::Namespace if rest.is_empty() => self.all(t),
@@ -212,6 +302,7 @@ impl Walk<'_> {
                         ExportKind::Local | ExportKind::Star => {}
                     }
                 }
+                self.scratch = scratch;
             }
         }
     }
@@ -243,15 +334,13 @@ pub fn export_usage(
     }
     let mut w = Walk {
         g,
-        out: ExportUsage {
-            all: BitSet::new(n),
-            used: vec![FxHashMap::default(); n],
-        },
+        out: ExportUsage::empty(n),
         has_reexports,
         has_star,
-        names: Interner::default(),
         seen: FxHashSet::default(),
         queue: vec![],
+        scratch: String::new(),
+        reexport_buf: String::new(),
     };
     for m in entries.iter() {
         w.all(ModuleId(m as u32));

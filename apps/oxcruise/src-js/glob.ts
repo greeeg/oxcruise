@@ -7,8 +7,9 @@
  */
 
 /** The regex body for `glob`, without anchors. */
-function body(glob: string, exact = false): string {
-  const g = glob.replace(/^\.\//, "");
+function body(glob: string, exact = false, topLevel = true): string {
+  let g = topLevel ? glob.replace(/^\.\//, "") : glob;
+  if (!exact && g.length > 1) g = g.replace(/\/+$/, "");
   let out = "";
   let endsWithGlobstarDir = false;
   let endsWithWildcard = false;
@@ -40,7 +41,7 @@ function body(glob: string, exact = false): string {
       const close = g.indexOf("]", i);
       if (close < 0) out += "\\[";
       else {
-        out += g.slice(i, close + 1).replace("[!", "[^");
+        out += g.slice(i, close + 1).replace("[!", "[^/");
         i = close;
       }
     } else if (c === "\\" && i + 1 < g.length) {
@@ -52,7 +53,7 @@ function body(glob: string, exact = false): string {
         out += `(?:${g
           .slice(i + 1, close)
           .split(",")
-          .map((alt) => body(alt, true))
+          .map((alt) => body(alt, true, false))
           .join("|")})`;
         i = close;
       }
@@ -80,5 +81,6 @@ function cachedRegExp(glob: string): RegExp {
 }
 
 export function matchesGlob(glob: string, path: string): boolean {
+  if (glob.startsWith("!")) return !cachedRegExp(glob.slice(1)).test(path);
   return cachedRegExp(glob).test(path);
 }

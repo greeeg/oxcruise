@@ -83,14 +83,9 @@ declare_rule! {
     ///
     /// ```json
     /// {
-    ///   "rules": {
-    ///     "unused-modules": {
-    ///       "level": "warn",
-    ///       "entries": ["src/index.ts"],
-    ///       "devEntries": ["scripts/*.ts"],
-    ///       "ignore": ["src/generated/**"]
-    ///     }
-    ///   }
+    ///   "entries": ["src/index.ts"],
+    ///   "devEntries": ["scripts/*.ts"],
+    ///   "ignore": ["src/generated/**"]
     /// }
     /// ```
     UnusedModules, category = suspicious, version = "0.1.0", config = UnusedModulesConfig
@@ -214,7 +209,7 @@ impl UnusedModules {
                 }
                 let mut reach = Reach::new(g.module_count());
                 if let Some(non_prod) = non_prod {
-                    reach.run(g, &starts, &|e| !non_prod.contains(e.from.idx()));
+                    reach.run_excluding_sources(g, &starts, non_prod);
                 } else {
                     reach.run_all(g, &starts);
                 }
@@ -244,10 +239,10 @@ impl Rule for UnusedModules {
             ignore: Some(Arc::new(PathPatterns::new(&ignore, Role::Referencing)?)),
             conventions: c.conventions,
             production: c.production,
-            test: c
-                .production
-                .then(|| PathPatterns::new(&c.test, Role::Referencing).map(Arc::new))
-                .transpose()?,
+            test: {
+                let compiled = PathPatterns::new(&c.test, Role::Referencing)?;
+                c.production.then(|| Arc::new(compiled))
+            },
             reached: OnceLock::new(),
             non_prod: OnceLock::new(),
         })

@@ -34,22 +34,29 @@ pub fn data_script(data: &VizData) -> String {
 
 fn escape_js_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + s.len() / 16);
-    let mut rest = s;
-    while let Some(c) = rest.chars().next() {
-        if let Some(tail) = rest.strip_prefix("</script") {
-            out.push_str("<\\/script");
-            rest = tail;
-            continue;
+    let bytes = s.as_bytes();
+    let mut clean = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let rep = match b {
+            b'\\' => Some(("\\\\", 1)),
+            b'\'' => Some(("\\'", 1)),
+            b'<' if bytes[i..].starts_with(b"</script") => Some(("<\\/script", 8)),
+            0xe2 if bytes.get(i..i + 3) == Some(&[0xe2, 0x80, 0xa8]) => Some(("\\u2028", 3)),
+            0xe2 if bytes.get(i..i + 3) == Some(&[0xe2, 0x80, 0xa9]) => Some(("\\u2029", 3)),
+            _ => None,
+        };
+        if let Some((r, len)) = rep {
+            out.push_str(&s[clean..i]);
+            out.push_str(r);
+            i += len;
+            clean = i;
+        } else {
+            i += 1;
         }
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(c),
-        }
-        rest = &rest[c.len_utf8()..];
     }
+    out.push_str(&s[clean..]);
     out
 }
 

@@ -157,6 +157,11 @@ export async function loadPlugin(
     );
   }
   const def = validatePlugin(mod.default, source);
+  if (request.alias != null && !NAME.test(request.alias)) {
+    throw new Error(
+      `invalid plugin alias \`${request.alias}\` in \`jsPlugins\`: must match ${NAME}`,
+    );
+  }
   const name = request.alias ?? def.meta.name;
   const existing = registry.plugins.get(name);
   if (existing && existing.source !== source) {

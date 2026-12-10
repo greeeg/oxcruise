@@ -33,6 +33,8 @@ struct Entry {
 struct Override {
     level: Option<Level>,
     options: serde_json::Value,
+    /// Whether this override explicitly provided options (as opposed to a bare level).
+    has_options: bool,
     /// Pre-compiled built-in rule for `options`, reused across `wanted()` and `run()`.
     compiled: Option<Arc<RuleEnum>>,
 }
@@ -115,9 +117,11 @@ fn entry_of(e: &RuleEntry) -> Entry {
 
 fn override_of(e: &RuleEntry) -> Override {
     let (level, options) = e.parts();
+    let has_options = !options.is_null();
     Override {
         level,
         options,
+        has_options,
         compiled: None,
     }
 }
@@ -157,9 +161,52 @@ impl Engine {
             }
         }
 
-        // ... then `rules`, which win over the category.
+        // Forbidden dependencies. Register before `rules` so `rules` can adjust a forbid rule's level.
+        let builtin_names: Vec<&str> = builtin_rules().into_iter().map(|r| r.name).collect();
+        for r in &config.forbid {
+            let taken = builtin_names.contains(&r.name.as_str())
+                || external.as_ref().is_some_and(|x| x.rule_exists(&r.name))
+                || plans
+                    .iter()
+                    .any(|p| p.name == r.name && !matches!(p.source, Source::Builtin));
+            if taken {
+                errors.push(format!(
+                    "forbid rule `{}`: the name is already used by another rule",
+                    r.name
+                ));
+                continue;
+            }
+            match ForbidSpec::forbid(r) {
+                Ok(c) => plans.push(Plan {
+                    name: r.name.clone(),
+                    source: Source::Declarative(Arc::new(c)),
+                    base: Some(Entry {
+                        level: r.level,
+                        options: serde_json::Value::Null,
+                        compiled: None,
+                    }),
+                    overrides: vec![],
+                }),
+                Err(e) => errors.push(e),
+            }
+        }
+
+        // ... then `rules`, which win over the category (and can adjust a `forbid` rule's level).
         for (name, entry) in &config.rules {
             let mut entry = entry_of(entry);
+            if let Some(plan) = plans
+                .iter_mut()
+                .find(|p| &p.name == name && matches!(p.source, Source::Declarative(_)))
+            {
+                if !entry.options.is_null() {
+                    errors.push(format!("forbid rule `{name}` does not take options"));
+                    continue;
+                }
+                if let Some(base) = &mut plan.base {
+                    base.level = entry.level;
+                }
+                continue;
+            }
             let source = match RuleEnum::builtin(name, entry.options.clone()) {
                 Some(Ok(rule)) => {
                     entry.compiled = Some(Arc::new(rule));
@@ -191,35 +238,6 @@ impl Engine {
             }
         }
 
-        // Forbidden dependencies. Their level comes only from their own `level`.
-        let builtin_names: Vec<&str> = builtin_rules().into_iter().map(|r| r.name).collect();
-        for r in &config.forbid {
-            let taken = builtin_names.contains(&r.name.as_str())
-                || plans
-                    .iter()
-                    .any(|p| p.name == r.name && !matches!(p.source, Source::Builtin));
-            if taken {
-                errors.push(format!(
-                    "forbid rule `{}`: the name is already used by another rule",
-                    r.name
-                ));
-                continue;
-            }
-            match ForbidSpec::forbid(r) {
-                Ok(c) => plans.push(Plan {
-                    name: r.name.clone(),
-                    source: Source::Declarative(Arc::new(c)),
-                    base: Some(Entry {
-                        level: r.level,
-                        options: serde_json::Value::Null,
-                        compiled: None,
-                    }),
-                    overrides: vec![],
-                }),
-                Err(e) => errors.push(e),
-            }
-        }
-
         // Overrides.
         let mut override_files = vec![];
         for (i, o) in config.overrides.iter().enumerate() {
@@ -236,13 +254,15 @@ impl Engine {
                     Some(plan) => {
                         match &plan.source {
                             Source::Builtin => {
-                                match RuleEnum::builtin(name, entry.options.clone()) {
-                                    Some(Ok(rule)) => entry.compiled = Some(Arc::new(rule)),
-                                    Some(Err(e)) => {
-                                        errors.push(format!("overrides[{i}]: {e}"));
-                                        continue;
+                                if entry.has_options || plan.base.is_none() {
+                                    match RuleEnum::builtin(name, entry.options.clone()) {
+                                        Some(Ok(rule)) => entry.compiled = Some(Arc::new(rule)),
+                                        Some(Err(e)) => {
+                                            errors.push(format!("overrides[{i}]: {e}"));
+                                            continue;
+                                        }
+                                        None => {}
                                     }
-                                    None => {}
                                 }
                             }
                             Source::External(_) => {
@@ -324,10 +344,12 @@ impl Engine {
                     .map(Arc::new);
             }
             for (_, e) in &mut plan.overrides {
-                patch(&mut e.options);
-                e.compiled = RuleEnum::builtin(&plan.name, e.options.clone())
-                    .and_then(Result::ok)
-                    .map(Arc::new);
+                if e.has_options || plan.base.is_none() {
+                    patch(&mut e.options);
+                    e.compiled = RuleEnum::builtin(&plan.name, e.options.clone())
+                        .and_then(Result::ok)
+                        .map(Arc::new);
+                }
             }
         }
     }
@@ -930,7 +952,9 @@ impl Engine {
         let (mut slot, mut level) = (0, base_level);
         for (k, (oi, o)) in plan.overrides.iter().enumerate() {
             if matches(*oi) {
-                slot = k + 1;
+                if o.has_options || (slot == 0 && plan.base.is_none()) {
+                    slot = k + 1;
+                }
                 level = o.level.unwrap_or(level);
             }
         }

@@ -74,7 +74,8 @@ pub enum Subject {
     /// suppress a violation in it.
     File(String),
     /// A file or folder of the file tree that a rule checks, relative to the root. It can be one
-    /// that does not exist (a required file). Like [`Subject::File`], no comment can suppress it.
+    /// that does not exist (a required file). If the path matches a module carrying
+    /// `oxcruise-ignore-file`, that comment suppresses it; otherwise no comment can suppress it.
     /// `from` only orders it, and overrides scope it by this path, not by `from`.
     Path(String),
 }

@@ -20,6 +20,10 @@ pub struct ReporterOptions {
 /// Plugin-provided reporters (`-f acme/json-lines`). The `oxcruise` app implements this
 /// on top of its napi callbacks; the core reporters never depend on it.
 pub trait ExternalReporters: Send + Sync {
+    /// Whether a loaded plugin provides the named reporter (`plugin/reporter`).
+    fn reporter_exists(&self, _name: &str) -> bool {
+        true
+    }
     /// Render `result_json` (the native `json` format) with the named reporter.
     fn render(&self, name: &str, result_json: &str) -> Result<String, String>;
 }

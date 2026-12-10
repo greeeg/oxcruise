@@ -163,6 +163,7 @@ pub async fn run_cruise(
                             },
                         ),
                         "staleBaseline": a.stale_baseline,
+                        "warnings": a.report_warnings,
                     })
                     .to_string(),
                 ),

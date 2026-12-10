@@ -100,64 +100,73 @@ impl AnalysisCache {
         entries: &EntryInputs<'_>,
         need_usage: bool,
     ) -> Self {
-        // Independent analyses run in parallel.
-        let (scc, (rt, dep)) = rayon::join(
-            || {
-                wanted
-                    .contains(Analyses::CYCLES)
-                    .then(|| strongly_connected_all(graph))
-            },
-            || {
-                rayon::join(
-                    || {
-                        wanted
-                            .contains(Analyses::CYCLES_RUNTIME)
-                            .then(|| strongly_connected_runtime(graph))
-                    },
-                    || {
-                        wanted.contains(Analyses::DEPENDENTS).then(|| {
-                            (0..graph.module_count() as u32)
-                                .into_par_iter()
-                                .map(|m| distinct_dependents(graph, ModuleId(m)))
-                                .collect::<Vec<_>>()
-                        })
-                    },
-                )
-            },
-        );
+        // Independent analyses run in parallel: SCC/dependents alongside entries/export_usage.
         let default = [ConventionFilter::default()];
         let wants_entries = wanted.contains(Analyses::ENTRIES);
         let has_default_conv = wants_entries && entries.conventions.contains(&default[0]);
-        // Only compute `default_entries` when shared `usage` needs it or a rule with default
-        // conventions will reuse it.
-        let default_entries = (need_usage || has_default_conv).then(|| {
-            entries::compute(
-                graph,
-                &EntryInputs {
-                    manifests: entries.manifests,
-                    conventions: &default,
-                    plugin_entries: entries.plugin_entries,
-                    plugin_dev_entries: entries.plugin_dev_entries,
+        let ((scc, (rt, dep)), (default_entries, usage, usage_reached, rules_entries)) =
+            rayon::join(
+                || {
+                    rayon::join(
+                        || {
+                            wanted
+                                .contains(Analyses::CYCLES)
+                                .then(|| strongly_connected_all(graph))
+                        },
+                        || {
+                            rayon::join(
+                                || {
+                                    wanted
+                                        .contains(Analyses::CYCLES_RUNTIME)
+                                        .then(|| strongly_connected_runtime(graph))
+                                },
+                                || {
+                                    wanted.contains(Analyses::DEPENDENTS).then(|| {
+                                        (0..graph.module_count() as u32)
+                                            .into_par_iter()
+                                            .map(|m| distinct_dependents(graph, ModuleId(m)))
+                                            .collect::<Vec<_>>()
+                                    })
+                                },
+                            )
+                        },
+                    )
                 },
-            )
-        });
-        let (usage, usage_reached) = match default_entries.as_ref().filter(|_| need_usage) {
-            Some(e) => {
-                let (u, r) = entries::compute_usage(graph, e, None, None, false);
-                (Some(u), r)
-            }
-            None => (None, None),
-        };
-        // a default filter allows every convention, so it makes the others redundant
-        let rules_entries = wants_entries.then(|| {
-            if has_default_conv {
-                default_entries
-                    .clone()
-                    .expect("computed for default conventions")
-            } else {
-                entries::compute(graph, entries)
-            }
-        });
+                || {
+                    // Only compute `default_entries` when shared `usage` needs it or a rule with default
+                    // conventions will reuse it.
+                    let default_entries = (need_usage || has_default_conv).then(|| {
+                        entries::compute(
+                            graph,
+                            &EntryInputs {
+                                manifests: entries.manifests,
+                                conventions: &default,
+                                plugin_entries: entries.plugin_entries,
+                                plugin_dev_entries: entries.plugin_dev_entries,
+                            },
+                        )
+                    });
+                    let (usage, usage_reached) =
+                        match default_entries.as_ref().filter(|_| need_usage) {
+                            Some(e) => {
+                                let (u, r) = entries::compute_usage(graph, e, None, None, false);
+                                (Some(u), r)
+                            }
+                            None => (None, None),
+                        };
+                    // a default filter allows every convention, so it makes the others redundant
+                    let rules_entries = wants_entries.then(|| {
+                        if has_default_conv {
+                            default_entries
+                                .clone()
+                                .expect("computed for default conventions")
+                        } else {
+                            entries::compute(graph, entries)
+                        }
+                    });
+                    (default_entries, usage, usage_reached, rules_entries)
+                },
+            );
         Self {
             scc_all: scc,
             scc_runtime: rt,
