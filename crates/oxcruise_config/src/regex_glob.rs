@@ -15,10 +15,102 @@ pub fn regex_to_globs(re: &str) -> Result<Vec<String>, String> {
     let chars: Vec<char> = re.chars().collect();
     let mut globs = vec![];
     let mut group = 0;
-    for alt in split_alternatives(&chars)? {
+    for alt in split_top_level_alternatives(&chars)? {
         globs.push(convert_alternative(alt, &mut group).map_err(|e| format!("`{re}` ({e})"))?);
     }
     Ok(globs)
+}
+
+/// Like [`regex_to_globs`], but also translates a single top-level negative lookahead
+/// `<prefix>(?!<neg>)<suffix>` into positive globs followed by `!`-negated globs.
+pub fn regex_to_path_globs(re: &str) -> Result<Vec<String>, String> {
+    let chars: Vec<char> = re.chars().collect();
+    let alts = split_top_level_alternatives(&chars)?;
+    if alts.len() == 1
+        && let Some((prefix, neg, suffix)) = split_top_level_negative_lookahead(alts[0])?
+    {
+        let prefix_str: String = prefix.iter().collect();
+        let suffix_str: String = suffix.iter().collect();
+        let pos_re = format!("{prefix_str}{suffix_str}");
+        let mut out = if pos_re.is_empty() || pos_re == "^" {
+            vec!["**".to_string()]
+        } else {
+            regex_to_globs(&pos_re)
+                .map_err(|_| format!("`{re}` (unsupported negative lookahead)"))?
+        };
+        for neg_alt in split_top_level_alternatives(neg)? {
+            let neg_part: String = neg_alt.iter().collect();
+            let neg_re = format!("{prefix_str}{neg_part}");
+            for g in regex_to_globs(&neg_re).map_err(|e| format!("`{re}` ({e})"))? {
+                out.push(format!("!{g}"));
+            }
+        }
+        return Ok(out);
+    }
+    regex_to_globs(re)
+}
+
+/// Recursively split top-level `|` alternatives, unwrapping single outer unquantified groups
+/// like `(^src/|^lib/)` or `(?:^src/|^lib/)`.
+fn split_top_level_alternatives(chars: &[char]) -> Result<Vec<&[char]>, String> {
+    let alts = split_alternatives(chars)?;
+    let mut out = vec![];
+    for alt in alts {
+        if alt.first() == Some(&'(')
+            && let Ok((inner, next)) = group_body(alt, 0)
+            && next == alt.len()
+        {
+            let (is_non_capturing, body) = match inner.strip_prefix(&['?', ':']) {
+                Some(rest) => (true, rest),
+                None if inner.starts_with(&['?']) => {
+                    out.push(alt);
+                    continue;
+                }
+                None => (false, inner),
+            };
+            let inner_alts = split_alternatives(body)?;
+            if is_non_capturing
+                || inner_alts.len() > 1
+                || body.starts_with(&['^'])
+                || body.starts_with(&['(', '^', '|', '/', ')'])
+            {
+                out.extend(split_top_level_alternatives(body)?);
+                continue;
+            }
+        }
+        out.push(alt);
+    }
+    Ok(out)
+}
+
+type LookaheadSplit<'a> = (&'a [char], &'a [char], &'a [char]);
+
+/// Find the first top-level `(?!...)` in `chars` and return `(prefix, neg, suffix)`.
+fn split_top_level_negative_lookahead(
+    chars: &[char],
+) -> Result<Option<LookaheadSplit<'_>>, String> {
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '[' => {
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+            }
+            '(' => {
+                if depth == 0 && chars[i..].starts_with(&['(', '?', '!']) {
+                    let (inner, next) = group_body(chars, i)?;
+                    return Ok(Some((&chars[..i], &inner[2..], &chars[next..])));
+                }
+                depth += 1;
+            }
+            ')' => depth = depth.checked_sub(1).ok_or("unbalanced `)`")?,
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(None)
 }
 
 /// The `{cN}` capture names a glob refers to.
@@ -84,12 +176,8 @@ fn convert_alternative(mut chars: &[char], group: &mut usize) -> Result<String, 
     }
     let body = convert_atoms(chars, group)?;
     let mut glob = format!("{prefix}{body}");
-    if !end_anchored && !body.is_empty() {
-        if body.ends_with('/') {
-            glob.push_str("**");
-        } else if !body.ends_with('*') {
-            glob.push('*');
-        }
+    if !end_anchored && !body.is_empty() && (body.ends_with('/') || !body.ends_with("**")) {
+        glob.push_str("**");
     }
     // `**/*` followed by a body that starts with `*` would otherwise read as `***`
     while glob.contains("***") {
@@ -127,7 +215,26 @@ fn convert_atoms(chars: &[char], group: &mut usize) -> Result<String, String> {
                         out.push('*');
                     }
                     [c] if *c != '^' => push_literal(&mut out, *c),
-                    _ => return Err(format!("unsupported character class `[{class}]`")),
+                    _ => {
+                        if class.is_empty()
+                            || class.contains('/')
+                            || class.contains('\\')
+                            || matches!(chars.get(i), Some('?' | '*' | '+' | '{'))
+                        {
+                            return Err(format!("unsupported character class `[{class}]`"));
+                        }
+                        out.push('[');
+                        if let Some(rest) = class.strip_prefix('^') {
+                            if rest.is_empty() {
+                                return Err(format!("unsupported character class `[{class}]`"));
+                            }
+                            out.push('!');
+                            out.push_str(rest);
+                        } else {
+                            out.push_str(&class);
+                        }
+                        out.push(']');
+                    }
                 }
             }
             '.' => match chars.get(i + 1) {
@@ -135,7 +242,11 @@ fn convert_atoms(chars: &[char], group: &mut usize) -> Result<String, String> {
                     out.push_str("**");
                     i += 2;
                 }
-                _ => return Err("unsupported `.`".into()),
+                Some('?' | '{') => return Err("unsupported `.`".into()),
+                _ => {
+                    out.push('?');
+                    i += 1;
+                }
             },
             '(' => {
                 let (inner, next) = group_body(chars, i)?;
@@ -240,7 +351,7 @@ mod tests {
     #[test]
     fn common_shapes() {
         assert_eq!(one("^src/"), "src/**");
-        assert_eq!(one("^src"), "src*");
+        assert_eq!(one("^src"), "src**");
         assert_eq!(one("[.]spec[.]ts$"), "**/*.spec.ts");
         assert_eq!(one(r"\.spec\.ts$"), "**/*.spec.ts");
         assert_eq!(one("(^|/)x/"), "**/x/**");
@@ -249,6 +360,13 @@ mod tests {
         assert_eq!(one("^(src|lib)/"), "{src,lib}/**");
         assert_eq!(one(r"\.(js|ts)$"), "**/*.{js,ts}");
         assert_eq!(one("^src/[^/]+/index[.]ts$"), "src/*/index.ts");
+        assert_eq!(
+            one(r"\.[tj]sx?$".replace("x?", "x").as_str()),
+            "**/*.[tj]sx"
+        );
+        assert_eq!(one(r"\.[tj]s$"), "**/*.[tj]s");
+        assert_eq!(one("^src/[^a]/x$"), "src/[!a]/x");
+        assert_eq!(one("^a.b$"), "a?b");
     }
 
     #[test]
@@ -266,6 +384,27 @@ mod tests {
     #[test]
     fn top_level_alternatives_become_several_globs() {
         assert_eq!(regex_to_globs("^src/|^lib/").unwrap(), ["src/**", "lib/**"]);
+        assert_eq!(
+            regex_to_globs("(^src/|^lib/)").unwrap(),
+            ["src/**", "lib/**"]
+        );
+        assert_eq!(
+            regex_to_globs("(?:^src/|^lib/)").unwrap(),
+            ["src/**", "lib/**"]
+        );
+    }
+
+    #[test]
+    fn negative_lookahead_path_globs() {
+        assert_eq!(
+            regex_to_path_globs("^src/(?!legacy/|shared/)").unwrap(),
+            ["src/**", "!src/legacy/**", "!src/shared/**"]
+        );
+        assert_eq!(
+            regex_to_path_globs("^(?!node_modules/)").unwrap(),
+            ["**", "!node_modules/**"]
+        );
+        assert!(regex_to_path_globs("^src/(?!a/)(?!b/)").is_err());
     }
 
     #[test]
@@ -273,7 +412,7 @@ mod tests {
         for re in [
             r"^src/\d+/",
             "^src/[a-z]+/",
-            "^a.b",
+            "^a.?b",
             "^a(b)?c",
             "a{2}",
             "^a(?=b)",

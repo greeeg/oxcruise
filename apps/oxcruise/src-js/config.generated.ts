@@ -11,17 +11,17 @@ export type Level = "off" | "warn" | "error";
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "OneOrMany".
  */
-export type OneOrMany = string | string[];
+export type OneOrMany = string | readonly string[];
 /**
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "ToSpec".
  */
-export type ToSpec = (string | string[]) | ToCondition;
+export type ToSpec = (string | readonly string[]) | ToCondition;
 /**
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "OneOrMany2".
  */
-export type OneOrMany2 = ModuleKind | ModuleKind[];
+export type OneOrMany2 = ModuleKind | readonly ModuleKind[];
 /**
  * What a module is. The names are the ones the config (`to.kind`), the JSON and plugins use.
  *
@@ -33,7 +33,7 @@ export type ModuleKind = "local" | "package" | "builtin" | "unresolved";
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "OneOrMany3".
  */
-export type OneOrMany3 = Relation | Relation[];
+export type OneOrMany3 = Relation | readonly Relation[];
 /**
  * How two modules relate, for the `relation` condition.
  *
@@ -80,7 +80,7 @@ export type RuleEntry =
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "ConventionFilter".
  */
-export type ConventionFilter = boolean | string[];
+export type ConventionFilter = boolean | readonly string[];
 /**
  * Which duplicate exports of the same binding `unused-exports` reports.
  *
@@ -108,7 +108,7 @@ export interface OxcruiseConfig {
   /**
    * Names of functions whose first string argument is a dependency, for example `jest.mock`.
    */
-  calls?: string[];
+  calls?: readonly string[];
   /**
    * The level of each category of built-in rules. The categories are `correctness`, `suspicious`,
    * `style` and `restriction`. The default is `correctness: error, suspicious: warn`.
@@ -122,31 +122,31 @@ export interface OxcruiseConfig {
   /**
    * Globs of modules that stay in the graph. Oxcruise does not parse their imports.
    */
-  doNotFollow?: string | string[];
+  doNotFollow?: string | readonly string[];
   /**
    * Files, directories or globs where the graph starts. The default is `["."]`.
    */
-  entries?: string | string[];
+  entries?: string | readonly string[];
   /**
    * Paths to other config files. Their settings are the base, and this file changes them.
    */
-  extends?: string[];
+  extends?: readonly string[];
   /**
    * Forbidden dependencies, written as rules.
    */
-  forbid?: ForbidRule[];
+  forbid?: readonly ForbidRule[];
   /**
    * Globs of modules to leave out of the graph. Oxcruise also uses the rules of `.gitignore` when it looks for modules.
    */
-  ignorePatterns?: string | string[];
+  ignorePatterns?: string | readonly string[];
   /**
    * JS or TS plugins: paths or package names.
    */
-  jsPlugins?: JsPlugin[];
+  jsPlugins?: readonly JsPlugin[];
   /**
    * Settings that change rules for some modules.
    */
-  overrides?: Override[];
+  overrides?: readonly Override[];
   resolve?: ResolveSection;
   rules?: Rules;
   /**
@@ -202,7 +202,8 @@ export interface ToCondition {
    */
   path?: OneOrMany | null;
   /**
-   * `to` is reachable from `from` through other modules.
+   * `to` is reachable from `from` through other modules. Combine with `typeOnly: false`
+   * to ignore `import type` and `export type` dependencies along the path.
    */
   reachable?: boolean | null;
   /**
@@ -210,7 +211,8 @@ export interface ToCondition {
    */
   relation?: OneOrMany3 | null;
   /**
-   * The dependency is only `import type` or `export type`.
+   * The dependency is only `import type` or `export type`. With `reachable: true`,
+   * `typeOnly: false` follows only non-type-only dependencies.
    */
   typeOnly?: boolean | null;
 }
@@ -237,7 +239,7 @@ export interface Override {
   /**
    * Globs of the importing modules that this override applies to.
    */
-  files: string | string[];
+  files: string | readonly string[];
   rules?: Rules;
 }
 /**
@@ -259,11 +261,11 @@ export interface Rules {
          * folders. A cycle between two or more of them is a violation. The limit
          * `maxCyclesPerComponent` applies to the dependencies between folders as well.
          */
-        folders?: CircularFolder[];
+        folders?: readonly CircularFolder[];
         /**
          * Globs of modules to leave out before looking for cycles, so no cycle goes through them.
          */
-        ignore?: string | string[];
+        ignore?: string | readonly string[];
         /**
          * Also report cycles that exist only through type-only imports (`import type`).
          * By default only cycles that exist at runtime are reported.
@@ -310,11 +312,11 @@ export interface Rules {
         /**
          * Globs of production code. Defaults to `src`, `app`, `lib` and `packages/* /src`.
          */
-        prod?: string | string[];
+        prod?: string | readonly string[];
         /**
          * Globs of test code, exempt from the rule (on top of `*.test.*`, `*.spec.*` and test directories).
          */
-        test?: string | string[];
+        test?: string | readonly string[];
       };
   /**
    * Reports a package that more than one `package.json` section declares, for example both `dependencies` and `devDependencies`.
@@ -333,7 +335,7 @@ export interface Rules {
         /**
          * The folders to check. When several entries match one folder, all of them apply.
          */
-        folders?: FolderStructureFolder[];
+        folders?: readonly FolderStructureFolder[];
         level?: Level;
       };
   /**
@@ -347,7 +349,7 @@ export interface Rules {
          * Importing within the same layer is always allowed.
          */
         allow?: {
-          [k: string]: string[];
+          [k: string]: readonly string[];
         };
         /**
          * Layer name to the paths it contains. Layers should not overlap; if they do the first by name wins.
@@ -375,7 +377,7 @@ export interface Rules {
          * Globs of modules that are never reported, on top of the defaults
          * (`** /.*`, `** /*.d.ts`, `** /tsconfig*.json`, `** /*.config.*`).
          */
-        ignore?: string | string[];
+        ignore?: string | readonly string[];
         level?: Level;
       };
   /**
@@ -404,7 +406,7 @@ export interface Rules {
          * Globs of imports that are allowed to be unresolvable. An import is skipped when its
          * specifier (`virtual:icons`) or the importing module's path matches.
          */
-        ignore?: string | string[];
+        ignore?: string | readonly string[];
         level?: Level;
       };
   /**
@@ -417,26 +419,26 @@ export interface Rules {
          * Which tool conventions and tool configuration files count as entry points: `true` (all, the
          * default), `false`, or names.
          */
-        conventions?: boolean | string[];
+        conventions?: boolean | readonly string[];
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public
          * modules in a normal run, and `production` mode skips them.
          */
-        devEntries?: string | string[];
+        devEntries?: string | readonly string[];
         /**
          * Which duplicate exports of the same binding to report: `"all"` (default), `"aliases"`
          * (skip `default` with one named export), or `"off"`.
          */
         duplicates?: "all" | "aliases" | "off";
         /**
-         * Globs of modules whose exports are public API, on top of the entry points oxcruise finds:
-         * modules nothing imports, and the files `package.json` points to.
+         * Globs of modules whose exports are public API, on top of the entry points oxcruise finds
+         * (`package.json` entries, conventions, `index`/`main`/`cli` files, plugins).
          */
-        entries?: string | string[];
+        entries?: string | readonly string[];
         /**
          * Globs of modules that are never reported.
          */
-        ignore?: string | string[];
+        ignore?: string | readonly string[];
         /**
          * Do not report an export that the file itself uses.
          */
@@ -459,7 +461,7 @@ export interface Rules {
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
          */
-        test?: string | string[];
+        test?: string | readonly string[];
         /**
          * Report unused types and interfaces too (default `true`).
          */
@@ -475,22 +477,22 @@ export interface Rules {
          * Which tool conventions and tool configuration files count as entry points: `true` (all, the
          * default), `false`, or names.
          */
-        conventions?: boolean | string[];
+        conventions?: boolean | readonly string[];
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry
          * points in a normal run, and `production` mode skips them.
          */
-        devEntries?: string | string[];
+        devEntries?: string | readonly string[];
         /**
          * Globs of entry points, on top of the ones oxcruise finds (`package.json` entry files, the
          * conventions of the tools you use, `index`, `main` and `cli` files, plugins).
          */
-        entries?: string | string[];
+        entries?: string | readonly string[];
         /**
          * Globs of modules that are never reported, on top of the defaults
          * (`** /.*`, `** /*.d.ts`, `** /*.config.*`).
          */
-        ignore?: string | string[];
+        ignore?: string | readonly string[];
         level?: Level;
         /**
          * Production mode: tests and dev entries are not entry points and are not reported, so a
@@ -500,7 +502,7 @@ export interface Rules {
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
          */
-        test?: string | string[];
+        test?: string | readonly string[];
       };
   /**
    * Reports a package that a `package.json` declares and that nothing uses.
@@ -512,16 +514,16 @@ export interface Rules {
          * Whether packages loaded by tool conventions or tool configuration files count as used:
          * `true` (all, the default), `false`, or the names of the conventions to use.
          */
-        conventions?: boolean | string[];
+        conventions?: boolean | readonly string[];
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
          * mode, the rule ignores their dependencies.
          */
-        devEntries?: string | string[];
+        devEntries?: string | readonly string[];
         /**
          * Globs of package names that are never reported.
          */
-        ignore?: string | string[];
+        ignore?: string | readonly string[];
         level?: Level;
         /**
          * Production mode: `devDependencies` are not checked and tests and dev entries do not use
@@ -532,11 +534,11 @@ export interface Rules {
          * The `package.json` sections to check (default `dependencies`, `peerDependencies` and
          * `optionalDependencies`; `devDependencies` are mostly tools that are never imported).
          */
-        sections?: DepSectionName[];
+        sections?: readonly DepSectionName[];
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
          */
-        test?: string | string[];
+        test?: string | readonly string[];
       };
   /**
    * Restricts what a folder shows to the code outside it.
@@ -547,7 +549,7 @@ export interface Rules {
         /**
          * The folders to check. The rule does nothing without them.
          */
-        folders?: VisibilityFolder[];
+        folders?: readonly VisibilityFolder[];
         level?: Level;
       };
   [k: string]: RuleEntry | undefined;
@@ -563,7 +565,7 @@ export interface CircularFolder {
    * Globs of the folders. `{name}` captures a path segment. A module below a matching folder
    * belongs to it. A glob matches only the folder it names.
    */
-  path: string | string[];
+  path: string | readonly string[];
 }
 /**
  * One entry of `folders`: the folders it matches and the checks for each of them.
@@ -591,7 +593,7 @@ export interface FolderStructureFolder {
    * can use the capture. A glob matches only the folder it names.
    * A glob can also match a file. Then the checks apply to the folder of the file.
    */
-  path: string | string[];
+  path: string | readonly string[];
   /**
    * Globs of the files and folders that must be in the folder. A glob is relative to the
    * folder and can contain `/`. Each glob needs a match.
@@ -626,7 +628,7 @@ export interface VisibilityFolder {
    * Globs of the folders. `{name}` captures a path segment, and `public` and `private` can use
    * the capture. A glob matches only the folder it names. `**` matches every folder.
    */
-  path: string | string[];
+  path: string | readonly string[];
   /**
    * Globs of the modules in the folder that code outside it cannot import. A glob is relative
    * to the folder. `private` wins over `public`.
@@ -652,7 +654,7 @@ export interface ResolveSection {
    * Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.
    * For example, use `["source"]` to resolve workspace packages to their source.
    */
-  conditions?: string[];
+  conditions?: readonly string[];
   /**
    * The tsconfig for every file. By default, each file uses the nearest tsconfig.
    */

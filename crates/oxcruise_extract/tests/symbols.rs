@@ -404,3 +404,39 @@ export * as ns from './ns'
     let (s, e) = export(&f, "ns").fix.expect("namespace re-export fix");
     assert_eq!(&src[s as usize..e as usize], "export * as ns from './ns'");
 }
+
+#[test]
+fn reexported_import_marks_used_in_file_only_when_referenced_locally() {
+    let used = facts(
+        "a.ts",
+        "import { X, Y } from './mod';\nimport * as ns from './ns';\nconsole.log(X, ns.a);\nexport { X, Y, ns };\n",
+    );
+    assert!(export(&used, "X").used_in_file);
+    assert!(!export(&used, "Y").used_in_file);
+    assert!(export(&used, "ns").used_in_file);
+
+    let pure_reexport = facts(
+        "b.ts",
+        "import { X } from './mod';\nimport * as ns from './ns';\nexport { X, ns };\n",
+    );
+    assert!(!export(&pure_reexport, "X").used_in_file);
+    assert!(!export(&pure_reexport, "ns").used_in_file);
+}
+
+#[test]
+fn type_and_value_reexports_of_same_binding_are_not_duplicates() {
+    let f = facts(
+        "a.ts",
+        "export type { Foo as FooType } from './mod';\nexport { Foo } from './mod';\n",
+    );
+    assert_eq!(export(&f, "FooType").duplicate_of, None);
+    assert_eq!(export(&f, "Foo").duplicate_of, None);
+
+    // Two value re-exports of the same binding under different names are still duplicates.
+    let dup = facts(
+        "b.ts",
+        "export { Foo } from './mod';\nexport { Foo as Bar } from './mod';\n",
+    );
+    assert_eq!(export(&dup, "Foo").duplicate_of, None);
+    assert_eq!(export(&dup, "Bar").duplicate_of.as_deref(), Some("Foo"));
+}

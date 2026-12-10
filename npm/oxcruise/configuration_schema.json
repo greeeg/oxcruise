@@ -743,7 +743,7 @@
                 "entries": {
                   "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of modules whose exports are public API, on top of the entry points oxcruise finds:\nmodules nothing imports, and the files `package.json` points to."
+                  "description": "Globs of modules whose exports are public API, on top of the entry points oxcruise finds\n(`package.json` entries, conventions, `index`/`main`/`cli` files, plugins)."
                 },
                 "ignore": {
                   "$ref": "#/$defs/OneOrMany",
@@ -947,7 +947,7 @@
         },
         "reachable": {
           "default": null,
-          "description": "`to` is reachable from `from` through other modules.",
+          "description": "`to` is reachable from `from` through other modules. Combine with `typeOnly: false`\nto ignore `import type` and `export type` dependencies along the path.",
           "type": [
             "boolean",
             "null"
@@ -967,7 +967,7 @@
         },
         "typeOnly": {
           "default": null,
-          "description": "The dependency is only `import type` or `export type`.",
+          "description": "The dependency is only `import type` or `export type`. With `reachable: true`,\n`typeOnly: false` follows only non-type-only dependencies.",
           "type": [
             "boolean",
             "null"

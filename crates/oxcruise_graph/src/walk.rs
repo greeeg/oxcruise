@@ -127,14 +127,21 @@ fn list_dir(dir: &Path, opts: &CruiseOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (files, dirs)
 }
 
+fn has_git_ancestor(dir: &Path) -> bool {
+    dir.ancestors().any(|a| a.join(".git").exists())
+}
+
 fn walk_builder(dir: &Path, opts: &CruiseOptions) -> WalkBuilder {
     let root = opts.root.clone();
     let ignore = opts.ignore.clone();
+    let in_git = has_git_ancestor(dir);
     let mut builder = WalkBuilder::new(dir);
     builder
         .standard_filters(false)
         .git_ignore(true)
-        .require_git(false)
+        .git_exclude(in_git)
+        .parents(true)
+        .require_git(in_git)
         .threads(opts.threads.unwrap_or(0))
         .filter_entry(move |e| {
             let name = e.file_name();
@@ -145,7 +152,11 @@ fn walk_builder(dir: &Path, opts: &CruiseOptions) -> WalkBuilder {
                 return true;
             }
             let rel = oxcruise_resolve::relative_to(&root, e.path());
-            !ignore.is_match(&rel)
+            if e.file_type().is_some_and(|t| t.is_dir()) {
+                !ignore.prunes_dir(&rel)
+            } else {
+                !ignore.is_match(&rel)
+            }
         });
     builder
 }

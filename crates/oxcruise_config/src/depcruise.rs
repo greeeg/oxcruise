@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use crate::regex_glob::{placeholders, regex_to_globs};
+use crate::regex_glob::{placeholders, regex_to_globs, regex_to_path_globs};
 use crate::{Category, ForbidRule, Kind, Level, OneOrMany, OxcruiseConfig, ToCondition, ToSpec};
 
 /// dependency-cruiser's recommended rule names and the oxcruise built-in that does the same job.
@@ -113,10 +113,15 @@ impl Importer {
     }
 
     /// Regexes to globs. `None` (after a warning) when one does not convert.
-    fn globs(&mut self, v: &Value, rule: &str) -> Option<Vec<String>> {
+    fn globs(&mut self, v: &Value, rule: &str, allow_neg_lookahead: bool) -> Option<Vec<String>> {
         let mut out = vec![];
         for re in strings(v) {
-            match regex_to_globs(&re) {
+            let res = if allow_neg_lookahead {
+                regex_to_path_globs(&re)
+            } else {
+                regex_to_globs(&re)
+            };
+            match res {
                 Ok(globs) => out.extend(globs),
                 Err(e) => {
                     self.warn(format!(
@@ -134,10 +139,14 @@ impl Importer {
     fn path_list(&mut self, o: &serde_json::Map<String, Value>, rule: &str) -> Option<Vec<String>> {
         let mut list = vec![];
         if let Some(p) = o.get("path") {
-            list.extend(self.globs(p, rule)?);
+            list.extend(self.globs(p, rule, true)?);
         }
         if let Some(p) = o.get("pathNot") {
-            list.extend(self.globs(p, rule)?.into_iter().map(|g| format!("!{g}")));
+            list.extend(
+                self.globs(p, rule, false)?
+                    .into_iter()
+                    .map(|g| format!("!{g}")),
+            );
         }
         Some(list)
     }
@@ -180,18 +189,94 @@ impl Importer {
                     "path" | "pathNot" => {}
                     "dynamic" => cond.dynamic = v.as_bool(),
                     "preCompilationOnly" => {
-                        cond.type_only = v.as_bool();
-                        self.warn(format!(
-                            "rule `{name}`: `preCompilationOnly` was mapped to `typeOnly` \
-                             (type-only imports; oxcruise has exact type-only information)"
-                        ));
+                        if let Some(b) = v.as_bool() {
+                            if !merge_type_only(&mut cond.type_only, b) {
+                                unsupported.push("to.preCompilationOnly".into());
+                            } else {
+                                self.warn(format!(
+                                    "rule `{name}`: `preCompilationOnly` was mapped to `typeOnly` \
+                                     (type-only imports; oxcruise has exact type-only information)"
+                                ));
+                            }
+                        }
                     }
                     "couldNotResolve" if v.as_bool() == Some(true) => {
-                        cond.kind = Some(OneOrMany::One(Kind::Unresolved));
+                        if !merge_kind(&mut cond.kind, vec![Kind::Unresolved]) {
+                            unsupported.push("to.couldNotResolve".into());
+                        }
                     }
                     "reachable" if v.as_bool() == Some(true) => cond.reachable = Some(true),
+                    "dependencyTypes" => {
+                        let types = strings(v);
+                        let mut kinds = vec![];
+                        let mut has_type_only = false;
+                        let mut ok = !types.is_empty();
+                        for t in &types {
+                            match t.as_str() {
+                                "type-only" => has_type_only = true,
+                                "local" => push_unique(&mut kinds, Kind::Local),
+                                "npm" => push_unique(&mut kinds, Kind::Package),
+                                "core" => push_unique(&mut kinds, Kind::Builtin),
+                                "unknown" => push_unique(&mut kinds, Kind::Unresolved),
+                                _ => ok = false,
+                            }
+                        }
+                        if !ok || (has_type_only && !kinds.is_empty()) {
+                            unsupported.push("to.dependencyTypes".into());
+                        } else {
+                            if has_type_only && !merge_type_only(&mut cond.type_only, true) {
+                                unsupported.push("to.dependencyTypes".into());
+                            }
+                            if !kinds.is_empty() && !merge_kind(&mut cond.kind, kinds) {
+                                unsupported.push("to.dependencyTypes".into());
+                            }
+                        }
+                    }
+                    "dependencyTypesNot" => {
+                        let types = strings(v);
+                        let mut excluded_kinds = vec![];
+                        let mut not_type_only = false;
+                        let mut ok = !types.is_empty();
+                        for t in &types {
+                            match t.as_str() {
+                                "type-only" => not_type_only = true,
+                                "local" => push_unique(&mut excluded_kinds, Kind::Local),
+                                "npm" => push_unique(&mut excluded_kinds, Kind::Package),
+                                "core" => push_unique(&mut excluded_kinds, Kind::Builtin),
+                                "unknown" => push_unique(&mut excluded_kinds, Kind::Unresolved),
+                                _ => ok = false,
+                            }
+                        }
+                        if !ok {
+                            unsupported.push("to.dependencyTypesNot".into());
+                        } else {
+                            if not_type_only && !merge_type_only(&mut cond.type_only, false) {
+                                unsupported.push("to.dependencyTypesNot".into());
+                            }
+                            if !excluded_kinds.is_empty() {
+                                let complement: Vec<Kind> =
+                                    [Kind::Local, Kind::Package, Kind::Builtin, Kind::Unresolved]
+                                        .into_iter()
+                                        .filter(|k| !excluded_kinds.contains(k))
+                                        .collect();
+                                if complement.is_empty() || !merge_kind(&mut cond.kind, complement)
+                                {
+                                    unsupported.push("to.dependencyTypesNot".into());
+                                }
+                            }
+                        }
+                    }
                     other => unsupported.push(format!("to.{other}")),
                 }
+            }
+        }
+
+        if cond.reachable == Some(true) {
+            if cond.type_only == Some(true) {
+                unsupported.push("to.reachable with type-only".into());
+            }
+            if cond.dynamic.is_some() {
+                unsupported.push("to.reachable with dynamic".into());
             }
         }
 
@@ -377,18 +462,74 @@ impl Importer {
         }
     }
 
-    /// `exclude` and `doNotFollow` take a regex, an array, or `{ path }`.
+    /// `exclude` and `doNotFollow` take a regex, an array, or `{ path, pathNot }`.
     fn option_globs(&mut self, key: &str, v: &Value) -> Vec<String> {
         let mut out = vec![];
         for re in strings(v.get("path").unwrap_or(v)) {
-            match regex_to_globs(&re) {
+            match regex_to_path_globs(&re) {
                 Ok(globs) => out.extend(globs),
                 Err(e) => self.warn(format!(
                     "`options.{key}` entry dropped: the regex {e} does not convert to a glob. Add it by hand"
                 )),
             }
         }
+        if let Some(not) = v.get("pathNot") {
+            for re in strings(not) {
+                match regex_to_globs(&re) {
+                    Ok(globs) => out.extend(globs.into_iter().map(|g| format!("!{g}"))),
+                    Err(e) => self.warn(format!(
+                        "`options.{key}.pathNot` entry dropped: the regex {e} does not convert to a glob. Add it by hand"
+                    )),
+                }
+            }
+        }
         out
+    }
+}
+
+fn merge_kind(slot: &mut Option<OneOrMany<Kind>>, next: Vec<Kind>) -> bool {
+    match slot.take() {
+        None => {
+            *slot = Some(one_or_many(next));
+            true
+        }
+        Some(existing) => {
+            let cur: Vec<Kind> = match existing {
+                OneOrMany::One(k) => vec![k],
+                OneOrMany::Many(v) => v,
+            };
+            let inter: Vec<Kind> = cur.into_iter().filter(|k| next.contains(k)).collect();
+            if inter.is_empty() {
+                false
+            } else {
+                *slot = Some(one_or_many(inter));
+                true
+            }
+        }
+    }
+}
+
+fn merge_type_only(slot: &mut Option<bool>, next: bool) -> bool {
+    match *slot {
+        None => {
+            *slot = Some(next);
+            true
+        }
+        Some(cur) => cur == next,
+    }
+}
+
+fn push_unique<T: PartialEq>(v: &mut Vec<T>, item: T) {
+    if !v.contains(&item) {
+        v.push(item);
+    }
+}
+
+fn one_or_many<T>(mut v: Vec<T>) -> OneOrMany<T> {
+    if v.len() == 1 {
+        OneOrMany::One(v.remove(0))
+    } else {
+        OneOrMany::Many(v)
     }
 }
 

@@ -24,7 +24,7 @@ describe("globs mean the same as in the Rust pattern module", () => {
     ["**/*.test.ts", "c.test.ts", true],
     ["a/**/z.ts", "a/z.ts", true],
     ["a/**/z.ts", "a/b/c/z.ts", true],
-    ["x/**", "x", true],
+    ["x/**", "x", false],
     ["x/**", "x/y/z", true],
     ["x/**", "xx/y", false],
     ["src/*.{ts,tsx}", "src/a.tsx", true],

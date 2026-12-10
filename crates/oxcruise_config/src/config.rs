@@ -243,13 +243,15 @@ pub struct ToCondition {
     /// What the dependency points to. A dependency matches when it has any of these kinds.
     /// By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules.
     pub kind: Option<OneOrMany<Kind>>,
-    /// The dependency is only `import type` or `export type`.
+    /// The dependency is only `import type` or `export type`. With `reachable: true`,
+    /// `typeOnly: false` follows only non-type-only dependencies.
     pub type_only: Option<bool>,
     /// The dependency is a dynamic `import()`.
     pub dynamic: Option<bool>,
     /// How `to` relates to `from`. A dependency matches when it has any of these relations.
     pub relation: Option<OneOrMany<Relation>>,
-    /// `to` is reachable from `from` through other modules.
+    /// `to` is reachable from `from` through other modules. Combine with `typeOnly: false`
+    /// to ignore `import type` and `export type` dependencies along the path.
     pub reachable: Option<bool>,
 }
 

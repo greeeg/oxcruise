@@ -255,7 +255,8 @@ fn discover(
     let mut initial: Vec<usize> = Vec::with_capacity(entries.len());
     for e in entries {
         let rel = resolver.relative(&e);
-        let not_followed = opts.do_not_follow.is_match(&rel);
+        let not_followed =
+            !oxcruise_extract::is_source_path(&e) || opts.do_not_follow.is_match(&rel);
         let idx = g.node(NodeKey::Path(e.clone()), ModuleKind::Local, rel);
         g.paths.insert(e, Some(idx));
         // doNotFollow also holds for entries: they are kept, but not explored.
@@ -443,7 +444,8 @@ impl Discoverer<'_> {
                     self.paths.insert(p.clone(), None);
                     return None;
                 }
-                let not_followed = opts.do_not_follow.is_match(&rel);
+                let not_followed =
+                    !oxcruise_extract::is_source_path(p) || opts.do_not_follow.is_match(&rel);
                 let i = self.node(NodeKey::Path(p.clone()), ModuleKind::Local, rel);
                 if not_followed {
                     self.nodes[i].not_followed = true;

@@ -1,13 +1,14 @@
 use std::sync::{Arc, OnceLock};
 
 use oxcruise_core::{ExportKind, MemberKind, ModuleId, ModuleKind};
-use oxcruise_graph::analyses::{BitSet, ExportUsage, Use, export_usage};
+use oxcruise_graph::analyses::{BitSet, ExportUsage, Use};
 use oxcruise_macros::declare_rule;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::is_test_module;
 use crate::conventions::ConventionFilter;
+use crate::entries;
 use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
 
@@ -111,8 +112,8 @@ impl DuplicateExports {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct UnusedExportsConfig {
-    /// Globs of modules whose exports are public API, on top of the entry points oxcruise finds:
-    /// modules nothing imports, and the files `package.json` points to.
+    /// Globs of modules whose exports are public API, on top of the entry points oxcruise finds
+    /// (`package.json` entries, conventions, `index`/`main`/`cli` files, plugins).
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub entries: Vec<String>,
@@ -190,13 +191,16 @@ declare_rule! {
     ///
     /// The rule does not report the exports of entry points, because they are public API. The entry points are:
     ///
-    /// * modules that no other module imports
     /// * the files that `package.json` lists as entry points
     /// * `index`, `main` and `cli` files
     /// * the files that the tools you use load by [convention](/reference/rules#conventions) or through [tool configuration files](/reference/rules#tool-configuration-files)
     /// * the entry points of plugins (`entries` and `devEntries`)
     /// * modules marked with `// oxcruise-ignore-file`
     /// * the modules that the `entries` and `devEntries` options list
+    ///
+    /// When entry points exist, the rule skips modules that no entry point reaches, and ignores their dependencies.
+    /// `unused-modules` reports those unreachable modules.
+    /// When no entry point exists, modules that no other module imports count as entry points instead.
     ///
     /// ### Options
     ///
@@ -248,7 +252,7 @@ pub struct UnusedExports {
     ignore: Option<Arc<PathPatterns>>,
     test: Option<Arc<PathPatterns>>,
     /// Computed by the first module checked when the options change what is used.
-    usage: OnceLock<ExportUsage>,
+    usage: OnceLock<(ExportUsage, Option<BitSet>)>,
     /// Modules excluded in production mode (tests, convention/plugin dev entries, `devEntries`).
     non_prod: OnceLock<BitSet>,
 }
@@ -303,60 +307,50 @@ impl UnusedExports {
             && c.conventions == ConventionFilter::default()
     }
 
-    fn usage<'a>(&'a self, cx: &RuleCtx<'a>) -> &'a ExportUsage {
+    fn usage<'a>(&'a self, cx: &RuleCtx<'a>) -> (&'a ExportUsage, Option<&'a BitSet>) {
         if self.is_plain()
             && let Some(shared) = &cx.analyses().usage
         {
-            return shared;
+            return (shared, cx.analyses().usage_reached.as_ref());
         }
-        self.usage.get_or_init(|| {
+        let (usage, reached) = self.usage.get_or_init(|| {
             let g = cx.graph();
             let none = Captures::default();
-            let mut entries = if self.config.production {
-                let mut e = cx.entries().roots.clone();
-                e.union_with(&cx.entries().declared);
-                e
-            } else {
-                cx.entries().all()
-            };
-            if let Some(extra) = &self.entries
-                && !extra.is_empty()
+            let mut extra = BitSet::new(g.module_count());
+            let mut has_extra = false;
+            if let Some(p) = &self.entries
+                && !p.is_empty()
             {
                 for m in g.module_ids() {
                     let module = g.module(m);
-                    if module.kind == ModuleKind::Local && extra.is_match(&module.path, &none) {
-                        entries.insert(m.idx());
+                    if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
+                        extra.insert(m.idx());
+                        has_extra = true;
                     }
                 }
             }
             if !self.config.production
-                && let Some(extra_dev) = &self.dev_entries
-                && !extra_dev.is_empty()
+                && let Some(p) = &self.dev_entries
+                && !p.is_empty()
             {
                 for m in g.module_ids() {
                     let module = g.module(m);
-                    if module.kind == ModuleKind::Local && extra_dev.is_match(&module.path, &none) {
-                        entries.insert(m.idx());
+                    if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
+                        extra.insert(m.idx());
+                        has_extra = true;
                     }
                 }
             }
             let non_prod = self.config.production.then(|| self.non_prod(cx));
-            if let Some(non_prod) = non_prod {
-                for m in non_prod.iter() {
-                    entries.remove(m);
-                }
-            }
-            let seeds = if self.config.include_entry_exports {
-                BitSet::new(g.module_count())
-            } else {
-                entries
-            };
-            if let Some(non_prod) = non_prod {
-                export_usage(g, &seeds, &|m| non_prod.contains(m.idx()))
-            } else {
-                export_usage(g, &seeds, &|_| false)
-            }
-        })
+            entries::compute_usage(
+                g,
+                cx.entries(),
+                has_extra.then_some(&extra),
+                non_prod,
+                self.config.include_entry_exports,
+            )
+        });
+        (usage, reached.as_ref())
     }
 }
 
@@ -418,7 +412,12 @@ impl Rule for UnusedExports {
         if self.config.production && self.non_prod(cx).contains(m.idx()) {
             return;
         }
-        let usage = self.usage(cx);
+        let (usage, reached) = self.usage(cx);
+        if let Some(reached) = reached
+            && !reached.contains(m.idx())
+        {
+            return;
+        }
         for (i, x) in module.exports.iter().enumerate() {
             if x.kind == ExportKind::Star {
                 continue;

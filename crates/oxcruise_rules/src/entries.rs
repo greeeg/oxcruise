@@ -8,7 +8,7 @@
 //! package uses, from plugins, and from modules marked `oxcruise-ignore-file`.
 
 use oxcruise_core::{DeclaredManifest, Graph, ModuleId, ModuleKind};
-use oxcruise_graph::analyses::BitSet;
+use oxcruise_graph::analyses::{BitSet, ExportUsage, Reach, export_usage};
 
 use crate::conventions::{self, ConventionFilter};
 use crate::meta::RuleMeta;
@@ -252,6 +252,66 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
         roots,
         declared,
         dev_declared,
+    }
+}
+
+/// Compute export usage and, when declared entry points exist, the set of modules reachable from
+/// them. Imports from unreachable modules are ignored; when no declared entries exist, falls back
+/// to `entries.roots`.
+pub fn compute_usage(
+    graph: &Graph,
+    entries: &EntrySet,
+    extra_declared: Option<&BitSet>,
+    non_prod: Option<&BitSet>,
+    include_entry_exports: bool,
+) -> (ExportUsage, Option<BitSet>) {
+    let mut declared = if non_prod.is_some() {
+        entries.declared.clone()
+    } else {
+        entries.all_declared()
+    };
+    if let Some(extra) = extra_declared {
+        declared.union_with(extra);
+    }
+    if let Some(np) = non_prod {
+        for m in np.iter() {
+            declared.remove(m);
+        }
+    }
+    let starts: Vec<ModuleId> = declared.iter().map(|i| ModuleId(i as u32)).collect();
+    if !starts.is_empty() {
+        let mut reach = Reach::new(graph.module_count());
+        if let Some(np) = non_prod {
+            reach.run(graph, &starts, &|e| !np.contains(e.to.idx()));
+        } else {
+            reach.run_all(graph, &starts);
+        }
+        let reached = reach.reached;
+        let seeds = if include_entry_exports {
+            BitSet::new(graph.module_count())
+        } else {
+            declared
+        };
+        let usage = export_usage(graph, &seeds, &|m| !reached.contains(m.idx()));
+        (usage, Some(reached))
+    } else {
+        let mut roots = entries.roots.clone();
+        if let Some(np) = non_prod {
+            for m in np.iter() {
+                roots.remove(m);
+            }
+        }
+        let seeds = if include_entry_exports {
+            BitSet::new(graph.module_count())
+        } else {
+            roots
+        };
+        let usage = if let Some(np) = non_prod {
+            export_usage(graph, &seeds, &|m| np.contains(m.idx()))
+        } else {
+            export_usage(graph, &seeds, &|_| false)
+        };
+        (usage, None)
     }
 }
 

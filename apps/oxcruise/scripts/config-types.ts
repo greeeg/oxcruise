@@ -32,5 +32,20 @@ ts = ts.replace(
   (match, base: string) => (ts.includes(`export interface ${base} {`) ? "" : match),
 );
 
+// Emit readonly arrays so `as const` config literals typecheck directly.
+ts = ts
+  .split("\n")
+  .map((line) => {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+      return line;
+    }
+    return line.replace(
+      /(?<!readonly )(\b[A-Za-z_][A-Za-z0-9_]*|\([^()]+\))\[\]/g,
+      "readonly $1[]",
+    );
+  })
+  .join("\n");
+
 writeFileSync(join(here, "../src-js/config.generated.ts"), ts);
 console.log("wrote src-js/config.generated.ts");

@@ -47,13 +47,13 @@ export interface CruiseOptions {
   /** Directory to run in (default: the current directory). */
   cwd?: string;
   /** Entries; default: the config's `entries`, or `.` */
-  paths?: string[];
+  paths?: readonly string[];
   /** Config file; default: discovered in `cwd`. */
   config?: string;
   /** Path to a baseline file (the CLI's `--baseline`). Violations listed in it are left out of `violations` and counted in `summary.baselined`. */
   baseline?: string;
   /** Globs of modules to leave out of the graph, on top of the config's `ignorePatterns`. */
-  ignorePatterns?: string[];
+  ignorePatterns?: readonly string[];
   /** Follow dependencies at most this many hops from the entries. Deeper modules are not in the graph, so no rule sees them either. */
   maxDepth?: number;
   threads?: number;

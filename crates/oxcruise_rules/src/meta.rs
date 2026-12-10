@@ -9,7 +9,7 @@ use oxcruise_core::{
     Subject, Violation, ViolationLevel,
 };
 use oxcruise_graph::analyses::{
-    ExportUsage, Scc, distinct_dependents, export_usage, strongly_connected_all,
+    BitSet, ExportUsage, Scc, distinct_dependents, strongly_connected_all,
     strongly_connected_runtime,
 };
 use oxcruise_resolve::WorkspacePackage;
@@ -89,6 +89,8 @@ pub struct AnalysisCache {
     /// What the exports of the project are used by, from `default_entries`. It does not depend
     /// on which rules are on, so every report agrees on it.
     pub usage: Option<ExportUsage>,
+    /// Modules reachable from declared entries when `usage` was computed with declared entries.
+    pub usage_reached: Option<BitSet>,
 }
 
 impl AnalysisCache {
@@ -139,10 +141,13 @@ impl AnalysisCache {
                 },
             )
         });
-        let usage = default_entries
-            .as_ref()
-            .filter(|_| need_usage)
-            .map(|e| export_usage(graph, &e.all(), &|_| false));
+        let (usage, usage_reached) = match default_entries.as_ref().filter(|_| need_usage) {
+            Some(e) => {
+                let (u, r) = entries::compute_usage(graph, e, None, None, false);
+                (Some(u), r)
+            }
+            None => (None, None),
+        };
         // a default filter allows every convention, so it makes the others redundant
         let rules_entries = wants_entries.then(|| {
             if has_default_conv {
@@ -160,6 +165,7 @@ impl AnalysisCache {
             entries: rules_entries,
             default_entries,
             usage,
+            usage_reached,
         }
     }
 

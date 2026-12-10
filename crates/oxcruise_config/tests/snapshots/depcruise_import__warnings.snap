@@ -5,10 +5,9 @@ expression: warnings
 [
   "rule `no-circular` was dropped: `to.circular` is not supported (the built-in rule `circular-dependencies` covers this)",
   "rule `no-orphans` was dropped: `from.orphan` is not supported (the built-in rule `orphan-modules` covers this)",
-  "rule `not-to-dev-dep` was dropped: `to.dependencyTypes`, `to.dependencyTypesNot` are not supported (the built-in rule `dev-dependencies-in-production` covers this)",
+  "rule `not-to-dev-dep` was dropped: `to.dependencyTypes` is not supported (the built-in rule `dev-dependencies-in-production` covers this)",
   "rule `only-via-index` was dropped: `to.circular`, `to.viaOnly` are not supported (write a JS plugin rule for it)",
   "rule `uses-license` was dropped: `to.license` is not supported (write a JS plugin rule for it)",
-  "rule `lookahead` was dropped: the regex `^(?!src)` (unsupported `?`) does not convert to a glob. Rewrite it by hand, or write a JS plugin rule",
   "rule `capture-not-defined` was dropped: `to` refers to capture group `1` that `from` does not define as `([^/]+)`",
   "rule `folder-rule` was dropped: folder-scope rules are not converted (for cycles between folders, use `circular-dependencies` with `folders`; for the visibility of a folder, use `visibility`)",
   "`allowed` rules were dropped: oxcruise has no allow-lists. Describe the architecture with the `layers` rule, or add `forbid` rules",

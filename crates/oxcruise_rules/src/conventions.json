@@ -239,5 +239,12 @@
     "entries": ["app/**"],
     "devEntries": ["app.config.*", "metro.config.*"],
     "uses": ["expo-*", "@expo/*"]
+  },
+  {
+    "name": "wxt",
+    "when": ["wxt"],
+    "entries": ["entrypoints/**", "src/entrypoints/**"],
+    "devEntries": ["wxt.config.*"],
+    "uses": ["@wxt-dev/*"]
   }
 ]

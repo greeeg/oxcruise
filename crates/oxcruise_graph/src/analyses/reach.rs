@@ -1,4 +1,4 @@
-use oxcruise_core::{CycleStep, Edge, EdgeId, Graph, ModuleId};
+use oxcruise_core::{CycleStep, EDGE_FLAG_TYPE_ONLY, Edge, EdgeId, Graph, ModuleId};
 
 use super::BitSet;
 
@@ -109,6 +109,29 @@ impl Reach {
         }
     }
 
+    /// Like [`Reach::run_all`], skipping `import type` / `export type` edges.
+    pub fn run_runtime(&mut self, g: &Graph, starts: &[ModuleId]) {
+        self.reset_state(g.module_count());
+        for &s in starts {
+            if self.reached.insert(s.idx()) {
+                self.visited.push(s);
+            }
+        }
+        let mut head = 0;
+        while let Some(&m) = self.visited.get(head) {
+            head += 1;
+            let range = g.out_edge_range(m);
+            let targets = g.out_targets(m);
+            let flags = g.out_flags(m);
+            for (offset, (&to, &flag)) in targets.iter().zip(flags).enumerate() {
+                if flag & EDGE_FLAG_TYPE_ONLY == 0 && self.reached.insert(to.idx()) {
+                    self.pred[to.idx()] = Some(EdgeId((range.start + offset) as u32));
+                    self.visited.push(to);
+                }
+            }
+        }
+    }
+
     fn reset_state(&mut self, n: usize) {
         assert_eq!(self.pred.len(), n, "graph size changed");
         if self.visited.len() < n / 64 {
@@ -132,6 +155,26 @@ pub fn can_reach(g: &Graph, targets: &BitSet) -> BitSet {
     let visit_dependents = |m: ModuleId, found: &mut BitSet, queue: &mut Vec<ModuleId>| {
         for &from in g.in_sources(m) {
             if found.insert(from.idx()) {
+                queue.push(from);
+            }
+        }
+    };
+    for t in targets.iter() {
+        visit_dependents(ModuleId(t as u32), &mut found, &mut queue);
+    }
+    while let Some(m) = queue.pop() {
+        visit_dependents(m, &mut found, &mut queue);
+    }
+    found
+}
+
+/// The modules with a path of at least one non-type-only edge to some module of `targets`.
+pub fn can_reach_runtime(g: &Graph, targets: &BitSet) -> BitSet {
+    let mut found = BitSet::new(g.module_count());
+    let mut queue: Vec<ModuleId> = vec![];
+    let visit_dependents = |m: ModuleId, found: &mut BitSet, queue: &mut Vec<ModuleId>| {
+        for (&from, &flag) in g.in_sources(m).iter().zip(g.in_flags(m)) {
+            if flag & EDGE_FLAG_TYPE_ONLY == 0 && found.insert(from.idx()) {
                 queue.push(from);
             }
         }

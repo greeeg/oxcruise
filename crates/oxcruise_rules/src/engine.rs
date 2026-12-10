@@ -638,6 +638,7 @@ impl Engine {
             })
             .collect();
 
+        let mut resolved_runs: Vec<Arc<CompiledRule>> = vec![];
         for (plan, run) in self.plans.iter().zip(&runs) {
             if let Source::External(id) = &plan.source {
                 let base = plan
@@ -654,7 +655,13 @@ impl Engine {
                 }
                 continue;
             }
+            let before = resolved.len();
             self.resolve_plan(plan, run.as_ref(), graph, &override_sets, &mut resolved);
+            if resolved.len() > before
+                && let Some(c) = run
+            {
+                resolved_runs.push(c.clone());
+            }
         }
 
         let mut wanted = resolved
@@ -770,8 +777,8 @@ impl Engine {
         // module ids follow path order (see `Graph::build`), so comparing ids compares paths
         violations.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
 
-        for run in runs.iter().flatten() {
-            warnings.extend(run.dead_reasons());
+        for run in &resolved_runs {
+            warnings.extend(run.dead_reasons(graph));
         }
         RunResult {
             violations,

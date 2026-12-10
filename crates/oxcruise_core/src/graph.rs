@@ -119,6 +119,8 @@ pub struct Graph {
     in_edges: Vec<EdgeId>,
     /// Hot source ids parallel to `in_edges`, avoiding random chases into `edges`.
     in_from: Vec<ModuleId>,
+    /// Hot per-edge flags parallel to `in_edges` (bit 0: `EDGE_FLAG_TYPE_ONLY`).
+    in_flags: Vec<u8>,
 }
 
 /// Reorder `data` in place so that the new `data[i]` is the old `data[perm[i]]`.
@@ -191,15 +193,18 @@ impl Graph {
         let mut cursor = in_count;
         let mut in_edges = vec![EdgeId(0); edges.len()];
         let mut in_from = vec![ModuleId(0); edges.len()];
+        let mut in_flags = vec![0u8; edges.len()];
         let mut out_to = Vec::with_capacity(edges.len());
         let mut out_flags = Vec::with_capacity(edges.len());
         for (i, e) in edges.iter().enumerate() {
+            let flag = u8::from(e.is_type_only());
             out_to.push(e.to);
-            out_flags.push(u8::from(e.is_type_only()));
+            out_flags.push(flag);
             let slot = &mut cursor[e.to.idx()];
             let pos = *slot as usize;
             in_edges[pos] = EdgeId(i as u32);
             in_from[pos] = e.from;
+            in_flags[pos] = flag;
             *slot += 1;
         }
         Graph {
@@ -211,6 +216,7 @@ impl Graph {
             in_off,
             in_edges,
             in_from,
+            in_flags,
         }
     }
 
@@ -269,6 +275,10 @@ impl Graph {
     /// Compact source ids of edges entering `m` (same order as [`Graph::in_edge_ids`]).
     pub fn in_sources(&self, m: ModuleId) -> &[ModuleId] {
         &self.in_from[self.in_off[m.idx()] as usize..self.in_off[m.idx() + 1] as usize]
+    }
+    /// Compact flags of edges entering `m` (bit 0 = [`EDGE_FLAG_TYPE_ONLY`]).
+    pub fn in_flags(&self, m: ModuleId) -> &[u8] {
+        &self.in_flags[self.in_off[m.idx()] as usize..self.in_off[m.idx() + 1] as usize]
     }
     pub fn out_degree(&self, m: ModuleId) -> usize {
         (self.out_off[m.idx() + 1] - self.out_off[m.idx()]) as usize
