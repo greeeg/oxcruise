@@ -226,8 +226,6 @@ struct Symbols {
     members: FxHashMap<usize, Vec<String>>,
     /// Imports used in any other way.
     opaque: FxHashSet<usize>,
-    /// Imports referenced anywhere in the file (value, member, or type position).
-    import_used: FxHashSet<usize>,
     /// `(exported_name, import_idx)` for `export { local [as exported] }` where `local` is an import.
     reexported_imports: Vec<(String, usize)>,
     /// Exported local names referenced somewhere in the file.
@@ -253,7 +251,6 @@ impl Symbols {
                 .collect(),
             members: FxHashMap::default(),
             opaque: FxHashSet::default(),
-            import_used: FxHashSet::default(),
             reexported_imports: vec![],
             referenced: FxHashSet::default(),
             export_locals: b.exports[first.exports..]
@@ -266,8 +263,28 @@ impl Symbols {
     }
 
     /// Write what was learned into the facts.
-    fn apply(self, stmts: &[Statement<'_>], offset: u32, b: &mut FactsBuilder<'_>) {
+    fn apply(mut self, stmts: &[Statement<'_>], offset: u32, b: &mut FactsBuilder<'_>) {
         let BlockStart { imports, exports } = self.first;
+        // Check local usage of re-exported imports before marking re-exported namespaces opaque.
+        for (exported, i) in self.reexported_imports {
+            let imp = &b.imports[i];
+            if self.opaque.contains(&i) || self.members.contains_key(&i) {
+                for e in &mut b.exports[exports..] {
+                    if e.local.is_none()
+                        && e.name == exported
+                        && e.from.as_deref() == Some(imp.specifier.as_str())
+                        && ((imp.imported == "*" && e.kind == ExportKind::Namespace)
+                            || (e.kind == ExportKind::Reexport
+                                && e.imported.as_deref() == Some(imp.imported.as_str())))
+                    {
+                        e.used_in_file = true;
+                    }
+                }
+            }
+            if imp.imported == "*" {
+                self.opaque.insert(i);
+            }
+        }
         for (i, f) in b.imports.iter_mut().enumerate().skip(imports) {
             if self.opaque.contains(&i) {
                 f.refs = UsedRefs::Opaque;
@@ -299,23 +316,6 @@ impl Symbols {
                     .flatten()
                     .map(|(s, end)| (s + offset, end + offset)),
             };
-        }
-        for (exported, i) in self.reexported_imports {
-            if !self.import_used.contains(&i) {
-                continue;
-            }
-            let imp = &b.imports[i];
-            for e in &mut b.exports[exports..] {
-                if e.local.is_none()
-                    && e.name == exported
-                    && e.from.as_deref() == Some(imp.specifier.as_str())
-                    && ((imp.imported == "*" && e.kind == ExportKind::Namespace)
-                        || (e.kind == ExportKind::Reexport
-                            && e.imported.as_deref() == Some(imp.imported.as_str())))
-                {
-                    e.used_in_file = true;
-                }
-            }
         }
         let has_local_exports = b.exports[exports..].iter().any(|e| e.local.is_some());
         if !has_local_exports {
@@ -738,7 +738,6 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
         if let Some(i) = self.symbols.import_of(&it.name) {
             self.symbols.opaque.insert(i);
-            self.symbols.import_used.insert(i);
         } else if self.symbols.export_locals.contains(it.name.as_str())
             && !self.symbols.referenced.contains(it.name.as_str())
         {
@@ -751,7 +750,6 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
         if let Expression::Identifier(id) = &it.object
             && let Some(i) = self.symbols.import_of(&id.name)
         {
-            self.symbols.import_used.insert(i);
             self.symbols
                 .members
                 .entry(i)
@@ -767,7 +765,6 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
         if let TSTypeName::IdentifierReference(id) = &it.left
             && let Some(i) = self.symbols.import_of(&id.name)
         {
-            self.symbols.import_used.insert(i);
             self.symbols
                 .members
                 .entry(i)
@@ -789,9 +786,6 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
                 self.symbols
                     .reexported_imports
                     .push((export_name_of(&spec.exported), i));
-                if self.b.imports[i].imported == "*" {
-                    self.symbols.opaque.insert(i);
-                }
             }
         }
     }

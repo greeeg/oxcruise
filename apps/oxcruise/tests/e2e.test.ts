@@ -705,7 +705,6 @@ describe("misc", () => {
     const cfg = defineConfig({
       entries: ["src"] as const,
       ignorePatterns: ["dist/**"] as const,
-      includeOnly: ["src/**"] as const,
       forbid: [
         {
           name: "no-ui-db",
@@ -714,15 +713,14 @@ describe("misc", () => {
         },
       ] as const,
     } as const);
-    expect(cfg.includeOnly).toEqual(["src/**"]);
+    expect(cfg.entries).toEqual(["src"]);
   });
 
   test("loading a .ts config without type: module emits no MODULE_TYPELESS_PACKAGE_JSON warning", async () => {
     const dir = project({
       "package.json": '{ "name": "typeless-ts-config" }',
-      "oxcruise.config.ts": 'export default { entries: ["src"], includeOnly: ["src/**"] };\n',
+      "oxcruise.config.ts": 'export default { entries: ["src"] };\n',
       "src/index.ts": "export const x = 1;\n",
-      "other/ignored.ts": "export const y = 2;\n",
     });
     const r = await runCli(dir, []);
     expect(r.code).toBe(0);

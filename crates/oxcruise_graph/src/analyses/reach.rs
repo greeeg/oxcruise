@@ -173,10 +173,9 @@ pub fn can_reach_runtime(g: &Graph, targets: &BitSet) -> BitSet {
     let mut found = BitSet::new(g.module_count());
     let mut queue: Vec<ModuleId> = vec![];
     let visit_dependents = |m: ModuleId, found: &mut BitSet, queue: &mut Vec<ModuleId>| {
-        for &id in g.in_edge_ids(m) {
-            let e = g.edge(id);
-            if !e.is_type_only() && found.insert(e.from.idx()) {
-                queue.push(e.from);
+        for (&from, &flag) in g.in_sources(m).iter().zip(g.in_flags(m)) {
+            if flag & EDGE_FLAG_TYPE_ONLY == 0 && found.insert(from.idx()) {
+                queue.push(from);
             }
         }
     };

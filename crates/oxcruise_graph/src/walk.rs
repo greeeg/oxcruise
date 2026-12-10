@@ -70,10 +70,10 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     }
     out.sources.sort();
     out.sources.dedup();
-    if !opts.ignore.is_empty() || !opts.include_only.is_empty() {
+    if !opts.ignore.is_empty() {
         out.sources.retain(|p| {
             let rel = oxcruise_resolve::relative_to(&opts.root, p);
-            opts.keeps(&rel)
+            !opts.ignore.is_match(&rel)
         });
     }
     if opts.file_tree && !whole_root && !walked_root {
@@ -152,7 +152,11 @@ fn walk_builder(dir: &Path, opts: &CruiseOptions) -> WalkBuilder {
                 return true;
             }
             let rel = oxcruise_resolve::relative_to(&root, e.path());
-            !ignore.is_match(&rel)
+            if e.file_type().is_some_and(|t| t.is_dir()) {
+                !ignore.prunes_dir(&rel)
+            } else {
+                !ignore.is_match(&rel)
+            }
         });
     builder
 }

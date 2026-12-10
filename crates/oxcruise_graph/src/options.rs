@@ -14,8 +14,6 @@ pub struct CruiseOptions {
     /// Modules matching this are not part of the graph at all. `.gitignore` is always honoured
     /// and `node_modules` are always leaves.
     pub ignore: PathMatcher,
-    /// When non-empty, only modules matching this are kept in the graph.
-    pub include_only: PathMatcher,
     /// Matching modules are kept as leaves: present, but their dependencies are not explored.
     pub do_not_follow: PathMatcher,
     /// Explore at most this many hops from the entries.
@@ -49,7 +47,6 @@ impl CruiseOptions {
             root,
             entries,
             ignore: PathMatcher::default(),
-            include_only: PathMatcher::default(),
             do_not_follow: PathMatcher::default(),
             max_depth: None,
             extract: ExtractOptions::default(),
@@ -60,11 +57,5 @@ impl CruiseOptions {
             file_tree: false,
             threads: None,
         }
-    }
-
-    /// Whether a module at `rel` is kept by `ignore` and `include_only`.
-    pub fn keeps(&self, rel: &str) -> bool {
-        !self.ignore.is_match(rel)
-            && (self.include_only.is_empty() || self.include_only.is_match(rel))
     }
 }

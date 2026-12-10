@@ -83,7 +83,8 @@ Two of the rules default to `off`: `optional-dependencies` and `peer-dependencie
 | `required[]` | Dropped. | The `require` option of `folder-structure` for a file that a folder must have. Otherwise a JS plugin rule. |
 | `from.orphan`, `to.orphan` | Dropped. | The `orphan-modules` rule. |
 | `numberOfDependents{Less,More}Than` | Dropped. | A JS plugin rule. |
-| `to.dependencyTypes`, `dependencyTypesNot`, `moreThanOneDependencyType` | Dropped. | `to.kind` and `to.typeOnly`. The rules `undeclared-packages`, `dev-dependencies-in-production`, `duplicate-packages`, `optional-dependencies`, `peer-dependencies` and `deprecated-dependencies`. |
+| `to.dependencyTypes`, `dependencyTypesNot` | `to.kind` (`local`, `npm`, `core`, `unknown`) and `to.typeOnly` (`type-only`). Other values drop the rule. | The rules `undeclared-packages`, `dev-dependencies-in-production`, `duplicate-packages`, `optional-dependencies`, `peer-dependencies` and `deprecated-dependencies`. |
+| `to.moreThanOneDependencyType` | Dropped. | The `duplicate-packages` rule. |
 | `to.circular`, `via`, `viaOnly` | Dropped. | The `circular-dependencies` rule with `ignore` and `includeTypeOnly`. Use `overrides.files` to limit it. |
 | `to.exoticallyRequired`, `license`, `moreUnstable`, `ancestor` | Dropped. | A JS plugin rule. |
 | `scope: "folder"` | Dropped. | The `folders` option of `circular-dependencies` for cycles between folders. Otherwise a JS plugin rule. |
@@ -109,14 +110,17 @@ Two of the rules default to `off`: `optional-dependencies` and `peer-dependencie
 | Regex | Glob |
 | --- | --- |
 | `^src/` | `src/**` |
-| `^src` | `src*`. A regex without `$` matches `src2/`, and the glob does too. |
+| `^src` | `src**`. A regex without `$` matches `src2/`, and the glob does too. |
 | `[.]spec[.]ts$` | `**/*.spec.ts` |
 | `(^\|/)x/` | `**/x/**` |
 | `^(src\|lib)/` | `{src,lib}/**` |
 | `^src/([^/]+)/` | `src/{c1}/**` |
 | `a\|b` at the top level | Two globs. |
 
-Other regexes do not convert. Examples include `\d`, `[a-z]`, look-around, and quantified groups.
+| `^src/(?!legacy/\|shared/)` | `["src/**", "!src/legacy/**", "!src/shared/**"]` (one top-level negative lookahead). |
+| `\.[tj]s$` | `**/*.[tj]s` (unquantified character class without `/` or `\`). |
+
+Other regexes do not convert. Examples include `\d`, quantified classes such as `[a-z]+`, positive look-around, and quantified groups.
 Oxcruise drops the rule or the entry and names the regex.
 
 ## Migrating from dependency-cruiser
@@ -182,7 +186,7 @@ Then it compares:
 * the module system of each dependency
 
 The task does **not** compare violations. The rule language of Oxcruise is much smaller.
-`migrate` drops the rules that use conditions such as `circular`, `orphan`, and `dependencyTypes`, with a warning.
+`migrate` drops the rules that use unsupported conditions such as `circular`, `orphan`, and fine-grained `dependencyTypes`, with a warning.
 The test suite of Oxcruise covers rule behavior.
 
 A difference outside `tasks/conformance/deviations.json` fails the run.

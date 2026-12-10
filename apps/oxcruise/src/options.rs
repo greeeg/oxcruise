@@ -28,10 +28,6 @@ pub fn build(root: &Path, cfg: &OxcruiseConfig, args: &Cli) -> Result<CruiseOpti
         Ok(m) => o.ignore = m,
         Err(e) => errors.push(format!("ignorePatterns: {e}")),
     }
-    match PathMatcher::new(&cfg.include_only) {
-        Ok(m) => o.include_only = m,
-        Err(e) => errors.push(format!("includeOnly: {e}")),
-    }
     match PathMatcher::new(&cfg.do_not_follow) {
         Ok(m) => o.do_not_follow = m,
         Err(e) => errors.push(format!("doNotFollow: {e}")),

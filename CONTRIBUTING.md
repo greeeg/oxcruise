@@ -119,7 +119,7 @@ lists exports and names only then. Without it, nothing changes in speed or outpu
   names it uses, a mark travels through `export { a } from`, `export *` (never `default`) and `export * as ns` to the
   defining module, and each mark is set once, so re-export cycles end. Knip answers the same question by walking up the
   importers once per export; this does the whole graph in one linear pass.
-* **Entry points** (`entries.rs`) are the modules whose exports are public: modules no other module imports, the files
+* **Entry points** (`entries.rs`) are the modules whose exports are public: the files
   each `package.json` publishes (`main`, `module`, `types`, `bin`, `exports`, mapped from the build output back to
   source with the tsconfig `outDir`/`rootDir`, following relative `extends`; an `extends` that names a package is not
   followed), `index`/`main`/`cli` files, the **conventions** of the tools the
@@ -127,6 +127,8 @@ lists exports and names only then. Without it, nothing changes in speed or outpu
   in the [rules reference](website/src/pages/reference/rules/index.mdx#conventions)), static entry points and packages
   discovered from supported tool configuration files (`tool_config.rs` / `tool_configs.rs`: Vite, Jest, Vitest,
   Playwright, Storybook and Babel), plugin `entries` and `devEntries`, and modules marked `oxcruise-ignore-file`.
+  When declared entry points exist, `unused-exports` skips unreachable modules and ignores their imports; otherwise it
+  falls back to modules no other module imports (`entries.roots`).
 * **`package.json` scripts** (`oxcruise_resolve/src/scripts.rs`) are parsed statically without running a shell; invoked
   binaries are matched against each installed dependency's `bin` field (read once alongside `peerDependencies` and
   memoized in `ManifestCache`), and preloaded packages (`node -r`/`--import`/`--loader`) count as used in

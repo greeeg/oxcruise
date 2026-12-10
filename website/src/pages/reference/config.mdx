@@ -60,12 +60,6 @@ Type: `string` or a list.
 
 Globs of modules to leave out of the graph. Oxcruise also uses the rules of `.gitignore` when it looks for modules.
 
-## includeOnly
-
-Type: `string` or a list.
-
-Globs of modules to keep in the graph. When set, modules that do not match are left out.
-
 ## jsPlugins
 
 Type: list of [`JsPlugin`](#jsplugin).
@@ -291,7 +285,7 @@ Conditions on the dependency and the module it points to.
 | `dynamic` | `boolean` |  | The dependency is a dynamic `import()`. |
 | `kind` | [`ModuleKind`](#modulekind) or a list |  | What the dependency points to. A dependency matches when it has any of these kinds. By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules. |
 | `path` | `string` or a list |  | Globs that the target of the dependency must match. |
-| `reachable` | `boolean` |  | `to` is reachable from `from` through other modules. Combine with `typeOnly: false` to ignore `import type` and `export type` edges along the path. |
+| `reachable` | `boolean` |  | `to` is reachable from `from` through other modules. Combine with `typeOnly: false` to ignore `import type` and `export type` dependencies along the path. |
 | `relation` | [`Relation`](#relation) or a list |  | How `to` relates to `from`. A dependency matches when it has any of these relations. |
 | `typeOnly` | `boolean` |  | The dependency is only `import type` or `export type`. With `reachable: true`, `typeOnly: false` follows only non-type-only dependencies. |
 

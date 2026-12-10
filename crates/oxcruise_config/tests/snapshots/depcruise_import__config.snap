@@ -10,9 +10,6 @@ expression: cfg
     "dist**",
     "**/*.stories.tsx"
   ],
-  "includeOnly": [
-    "src**"
-  ],
   "doNotFollow": [
     "**/*node_modules**",
     "**/*.generated.ts"

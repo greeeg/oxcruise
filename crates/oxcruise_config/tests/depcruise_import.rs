@@ -213,7 +213,7 @@ fn relative_extends_are_imported_and_layered() {
 }
 
 #[test]
-fn dependency_types_path_not_and_include_only_are_converted() {
+fn dependency_types_and_path_not_are_converted_without_silent_overwrites() {
     let v = serde_json::json!({
         "forbidden": [
             {
@@ -226,18 +226,29 @@ fn dependency_types_path_not_and_include_only_are_converted() {
                 "name": "no-runtime-npm",
                 "severity": "warn",
                 "from": { "path": r"\.[tj]s$" },
-                "to": { "dependencyTypesNot": ["type-only", "local", "core", "unknown"] }
+                "to": { "dependencyTypes": ["npm", "local"], "dependencyTypesNot": ["type-only", "local"] }
             },
             {
                 "name": "finer-dep-type-dropped",
                 "severity": "error",
                 "from": {},
                 "to": { "dependencyTypes": ["npm-dev"] }
+            },
+            {
+                "name": "conflicting-kinds-dropped",
+                "severity": "error",
+                "from": {},
+                "to": { "dependencyTypes": ["local"], "dependencyTypesNot": ["local"] }
+            },
+            {
+                "name": "reachable-type-only-dropped",
+                "severity": "error",
+                "from": { "path": "^src/ui/" },
+                "to": { "path": "^src/db/", "reachable": true, "dependencyTypes": ["type-only"] }
             }
         ],
         "options": {
-            "doNotFollow": { "path": "node_modules", "pathNot": "^node_modules/@myorg/" },
-            "includeOnly": { "path": "^src/", "pathNot": "[.]stories[.]ts$" }
+            "doNotFollow": { "path": "node_modules", "pathNot": "^node_modules/@myorg/" }
         }
     });
     let (cfg, warnings) = depcruise::import(&v);
@@ -245,7 +256,6 @@ fn dependency_types_path_not_and_include_only_are_converted() {
         cfg.do_not_follow,
         ["**/*node_modules**", "!node_modules/@myorg/**"]
     );
-    assert_eq!(cfg.include_only, ["src/**", "!**/*.stories.ts"]);
     assert_eq!(cfg.forbid.len(), 2);
     assert_eq!(cfg.forbid[0].name, "no-type-only-from-a");
     assert_eq!(
@@ -286,6 +296,18 @@ fn dependency_types_path_not_and_include_only_are_converted() {
         warnings
             .iter()
             .any(|w| w.contains("finer-dep-type-dropped") && w.contains("to.dependencyTypes")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("conflicting-kinds-dropped")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("reachable-type-only-dropped")),
         "{warnings:?}"
     );
 }

@@ -251,7 +251,7 @@ pub struct ToCondition {
     /// How `to` relates to `from`. A dependency matches when it has any of these relations.
     pub relation: Option<OneOrMany<Relation>>,
     /// `to` is reachable from `from` through other modules. Combine with `typeOnly: false`
-    /// to ignore `import type` and `export type` edges along the path.
+    /// to ignore `import type` and `export type` dependencies along the path.
     pub reachable: Option<bool>,
 }
 
@@ -363,10 +363,6 @@ pub struct OxcruiseConfig {
     #[serde(deserialize_with = "deserialize_paths")]
     #[schemars(with = "Paths")]
     pub ignore_patterns: Vec<String>,
-    /// Globs of modules to keep in the graph. When set, modules that do not match are left out.
-    #[serde(deserialize_with = "deserialize_paths")]
-    #[schemars(with = "Paths")]
-    pub include_only: Vec<String>,
     /// Globs of modules that stay in the graph. Oxcruise does not parse their imports.
     #[serde(deserialize_with = "deserialize_paths")]
     #[schemars(with = "Paths")]
@@ -543,7 +539,6 @@ mod tests {
             "extends",
             "entries",
             "ignorePatterns",
-            "includeOnly",
             "doNotFollow",
             "categories",
             "rules",
@@ -556,7 +551,7 @@ mod tests {
         ] {
             assert!(props.contains_key(k), "schema lacks {k}");
         }
-        assert_eq!(props.len(), 14, "unexpected extra keys: {props:?}");
+        assert_eq!(props.len(), 13, "unexpected extra keys: {props:?}");
     }
 
     #[test]
@@ -565,7 +560,7 @@ mod tests {
             (r#"{"options":{}}"#, "options"),
             (r#"{"follow":{}}"#, "follow"),
             (r#"{"exclude":[]}"#, "exclude"),
-            (r#"{"unknownKey":[]}"#, "unknownKey"),
+            (r#"{"includeOnly":[]}"#, "includeOnly"),
             (r#"{"allow":[]}"#, "allow"),
             (r#"{"require":[]}"#, "require"),
             (r#"{"extract":{}}"#, "extract"),

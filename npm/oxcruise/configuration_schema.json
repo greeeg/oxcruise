@@ -743,7 +743,7 @@
                 "entries": {
                   "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of modules whose exports are public API, on top of the entry points oxcruise finds:\nmodules nothing imports, and the files `package.json` points to."
+                  "description": "Globs of modules whose exports are public API, on top of the entry points oxcruise finds\n(`package.json` entries, conventions, `index`/`main`/`cli` files, plugins)."
                 },
                 "ignore": {
                   "$ref": "#/$defs/OneOrMany",
@@ -947,7 +947,7 @@
         },
         "reachable": {
           "default": null,
-          "description": "`to` is reachable from `from` through other modules. Combine with `typeOnly: false`\nto ignore `import type` and `export type` edges along the path.",
+          "description": "`to` is reachable from `from` through other modules. Combine with `typeOnly: false`\nto ignore `import type` and `export type` dependencies along the path.",
           "type": [
             "boolean",
             "null"
@@ -1102,11 +1102,6 @@
       "$ref": "#/$defs/OneOrMany",
       "default": [],
       "description": "Globs of modules to leave out of the graph. Oxcruise also uses the rules of `.gitignore` when it looks for modules."
-    },
-    "includeOnly": {
-      "$ref": "#/$defs/OneOrMany",
-      "default": [],
-      "description": "Globs of modules to keep in the graph. When set, modules that do not match are left out."
     },
     "jsPlugins": {
       "default": [],

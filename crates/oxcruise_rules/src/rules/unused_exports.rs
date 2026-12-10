@@ -112,8 +112,8 @@ impl DuplicateExports {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct UnusedExportsConfig {
-    /// Globs of modules whose exports are public API, on top of the entry points oxcruise finds:
-    /// modules nothing imports, and the files `package.json` points to.
+    /// Globs of modules whose exports are public API, on top of the entry points oxcruise finds
+    /// (`package.json` entries, conventions, `index`/`main`/`cli` files, plugins).
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub entries: Vec<String>,
@@ -191,13 +191,16 @@ declare_rule! {
     ///
     /// The rule does not report the exports of entry points, because they are public API. The entry points are:
     ///
-    /// * modules that no other module imports
     /// * the files that `package.json` lists as entry points
     /// * `index`, `main` and `cli` files
     /// * the files that the tools you use load by [convention](/reference/rules#conventions) or through [tool configuration files](/reference/rules#tool-configuration-files)
     /// * the entry points of plugins (`entries` and `devEntries`)
     /// * modules marked with `// oxcruise-ignore-file`
     /// * the modules that the `entries` and `devEntries` options list
+    ///
+    /// When entry points exist, the rule skips modules that no entry point reaches, and ignores their dependencies.
+    /// `unused-modules` reports those unreachable modules.
+    /// When no entry point exists, modules that no other module imports count as entry points instead.
     ///
     /// ### Options
     ///

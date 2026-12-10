@@ -140,10 +140,6 @@ export interface OxcruiseConfig {
    */
   ignorePatterns?: string | readonly string[];
   /**
-   * Globs of modules to keep in the graph. When set, modules that do not match are left out.
-   */
-  includeOnly?: string | readonly string[];
-  /**
    * JS or TS plugins: paths or package names.
    */
   jsPlugins?: readonly JsPlugin[];
@@ -207,7 +203,7 @@ export interface ToCondition {
   path?: OneOrMany | null;
   /**
    * `to` is reachable from `from` through other modules. Combine with `typeOnly: false`
-   * to ignore `import type` and `export type` edges along the path.
+   * to ignore `import type` and `export type` dependencies along the path.
    */
   reachable?: boolean | null;
   /**
@@ -435,8 +431,8 @@ export interface Rules {
          */
         duplicates?: "all" | "aliases" | "off";
         /**
-         * Globs of modules whose exports are public API, on top of the entry points oxcruise finds:
-         * modules nothing imports, and the files `package.json` points to.
+         * Globs of modules whose exports are public API, on top of the entry points oxcruise finds
+         * (`package.json` entries, conventions, `index`/`main`/`cli` files, plugins).
          */
         entries?: string | readonly string[];
         /**

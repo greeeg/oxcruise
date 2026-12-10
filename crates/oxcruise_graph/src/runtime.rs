@@ -423,7 +423,7 @@ impl Discoverer<'_> {
     /// Node for a resolved dependency, or `None` if the filters drop it.
     fn target_node(&mut self, r: &Resolved) -> Option<usize> {
         let opts = self.opts;
-        let keep = |rel: &str| opts.keeps(rel);
+        let keep = |rel: &str| !opts.ignore.is_match(rel);
         match &r.target {
             Target::Skip => None,
             Target::Core(name) => keep(name).then(|| {
@@ -520,7 +520,7 @@ fn freeze(
             let to = match (&res.target, target) {
                 (Target::Unresolved(_), _) => {
                     // Unresolved specifiers become leaf modules named after the specifier.
-                    if !opts.keeps(&dep.specifier) {
+                    if opts.ignore.is_match(&dep.specifier) {
                         continue;
                     }
                     *spec_nodes.entry(dep.specifier.clone()).or_insert_with(|| {

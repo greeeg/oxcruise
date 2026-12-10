@@ -151,7 +151,22 @@ impl UnusedModules {
         })
     }
 
-    fn reached(&self, cx: &RuleCtx<'_>) -> Option<&BitSet> {
+    fn is_plain(&self) -> bool {
+        !self.production
+            && self.entries.as_deref().is_none_or(PathPatterns::is_empty)
+            && self
+                .dev_entries
+                .as_deref()
+                .is_none_or(PathPatterns::is_empty)
+            && self.conventions == ConventionFilter::default()
+    }
+
+    fn reached<'a>(&'a self, cx: &RuleCtx<'a>) -> Option<&'a BitSet> {
+        if self.is_plain()
+            && let Some(shared) = &cx.analyses().usage_reached
+        {
+            return Some(shared);
+        }
         self.reached
             .get_or_init(|| {
                 let g = cx.graph();

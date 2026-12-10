@@ -414,7 +414,7 @@ fn parent_gitignore_is_honoured_when_walking_subdirectory() {
 }
 
 #[test]
-fn non_source_local_assets_are_not_parsed_and_include_only_filters_graph() {
+fn non_source_local_assets_are_not_parsed() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
@@ -429,7 +429,7 @@ fn non_source_local_assets_are_not_parsed_and_include_only_filters_graph() {
     std::fs::write(root.join("src/style.css"), "body { color: red; }\n").unwrap();
     std::fs::write(root.join("other/a.ts"), "export const a = 1;\n").unwrap();
 
-    let o = CruiseOptions::new(root.clone(), vec!["src".into()]);
+    let o = CruiseOptions::new(root, vec!["src".into()]);
     let g = cruise(&o).unwrap().graph;
     let webp = g.module(g.find("src/logo.webp").unwrap());
     assert!(webp.not_followed);
@@ -438,12 +438,4 @@ fn non_source_local_assets_are_not_parsed_and_include_only_filters_graph() {
     assert!(css.not_followed);
     assert_eq!(css.parse_error, None);
     assert!(g.find("other/a.ts").is_some());
-
-    // include_only keeps only matching modules (both walked and followed).
-    let mut o_inc = CruiseOptions::new(root, vec![".".into()]);
-    o_inc.include_only = oxcruise_graph::PathMatcher::new(&["src/**"]).unwrap();
-    let g_inc = cruise(&o_inc).unwrap().graph;
-    assert!(g_inc.find("src/index.ts").is_some());
-    assert!(g_inc.find("src/logo.webp").is_some());
-    assert!(g_inc.find("other/a.ts").is_none());
 }
