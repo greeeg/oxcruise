@@ -32,7 +32,7 @@ pub struct CruiseOutcome {
     pub stderr: String,
     /// The graph in the layout of `graph_buffer`; absent when the run failed.
     pub graph: Option<Buffer>,
-    /// JSON `{ violations, summary }`; absent when the run failed.
+    /// JSON `{ violations, summary, staleBaseline }`; absent when the run failed.
     pub report: Option<String>,
 }
 
@@ -137,7 +137,18 @@ pub async fn run_cruise(
                 exit_code: u32::from(a.errors > 0),
                 stderr,
                 graph: Some(Buffer::from(host.take_encoded(&a.graph).unwrap_or_else(
-                    || graph_buffer::encode(&a.graph, &a.workspace, a.usage.as_ref()),
+                    || {
+                        let analyses = oxcruise_rules::AnalysisCache {
+                            scc_all: a.scc_all,
+                            ..Default::default()
+                        };
+                        graph_buffer::encode_with(
+                            &a.graph,
+                            &a.workspace,
+                            a.usage.as_ref(),
+                            &analyses,
+                        )
+                    },
                 ))),
                 report: Some(
                     serde_json::json!({

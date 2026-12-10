@@ -114,7 +114,10 @@ export interface OxcruiseConfig {
    * `style` and `restriction`. The default is `correctness: error, suspicious: warn`.
    */
   categories?: {
-    [k: string]: Level;
+    correctness?: Level;
+    restriction?: Level;
+    style?: Level;
+    suspicious?: Level;
   };
   /**
    * Globs of modules that stay in the graph. Oxcruise does not parse their imports.
@@ -245,7 +248,7 @@ export interface Override {
  */
 export interface Rules {
   /**
-   * Reports dependencies that are part of a circular chain of imports. The message shows the shortest cycle through each dependency.
+   * Reports dependencies that are part of a circular chain of imports.
    */
   "circular-dependencies"?:
     | Level
@@ -260,7 +263,7 @@ export interface Rules {
         /**
          * Globs of modules to leave out before looking for cycles, so no cycle goes through them.
          */
-        ignore?: string[];
+        ignore?: string | string[];
         /**
          * Also report cycles that exist only through type-only imports (`import type`).
          * By default only cycles that exist at runtime are reported.
@@ -282,7 +285,7 @@ export interface Rules {
         level?: Level;
       };
   /**
-   * Reports a non-test module that imports a test file or a test directory. Test files match `*.test.*` or `*.spec.*`. Test directories are `test`, `tests`, `__tests__` and `__mocks__`.
+   * Reports a non-test module that imports a test file or a test directory.
    */
   "dependencies-on-tests"?:
     | Level
@@ -307,14 +310,14 @@ export interface Rules {
         /**
          * Globs of production code. Defaults to `src`, `app`, `lib` and `packages/* /src`.
          */
-        prod?: string[];
+        prod?: string | string[];
         /**
          * Globs of test code, exempt from the rule (on top of `*.test.*`, `*.spec.*` and test directories).
          */
-        test?: string[];
+        test?: string | string[];
       };
   /**
-   * Reports a package that more than one `package.json` section declares, for example both `dependencies` and `devDependencies`. The rule ignores type-only imports.
+   * Reports a package that more than one `package.json` section declares, for example both `dependencies` and `devDependencies`.
    */
   "duplicate-packages"?:
     | Level
@@ -322,7 +325,7 @@ export interface Rules {
         level?: Level;
       };
   /**
-   * Checks the shape of the file tree: the files that a folder must have, the names that it can have, and the case of its names. The rule looks at all files in the entry folders, not only at modules. For the folders above the entry folders, such as the root folder, it knows their own files and folders, but not what is inside the other folders. It does not check those other folders.
+   * Checks the shape of the file tree: the files that a folder must have, the names that it can have, and the case of its names.
    */
   "folder-structure"?:
     | Level
@@ -334,7 +337,7 @@ export interface Rules {
         level?: Level;
       };
   /**
-   * Enforces a layered architecture: a layer can import only the layers that `allow` lists for it. The rule checks dependencies on local modules. Packages and built-in modules have no layer.
+   * Enforces a layered architecture: a layer can import only the layers that `allow` lists for it.
    */
   layers?:
     | Level
@@ -355,7 +358,7 @@ export interface Rules {
         level?: Level;
       };
   /**
-   * Reports use of optional dependencies. An install can skip an optional dependency, so the package may not exist at runtime.
+   * Reports use of optional dependencies.
    */
   "optional-dependencies"?:
     | Level
@@ -372,11 +375,11 @@ export interface Rules {
          * Globs of modules that are never reported, on top of the defaults
          * (`** /.*`, `** /*.d.ts`, `** /tsconfig*.json`, `** /*.config.*`).
          */
-        ignore?: string[];
+        ignore?: string | string[];
         level?: Level;
       };
   /**
-   * Reports use of peer dependencies. The consuming project must provide a peer dependency.
+   * Reports use of peer dependencies.
    */
   "peer-dependencies"?:
     | Level
@@ -401,11 +404,11 @@ export interface Rules {
          * Globs of imports that are allowed to be unresolvable. An import is skipped when its
          * specifier (`virtual:icons`) or the importing module's path matches.
          */
-        ignore?: string[];
+        ignore?: string | string[];
         level?: Level;
       };
   /**
-   * Reports exports that no other module imports. The rule also reports:
+   * Reports exports that no other module imports.
    */
   "unused-exports"?:
     | Level
@@ -419,7 +422,7 @@ export interface Rules {
          * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public
          * modules in a normal run, and `production` mode skips them.
          */
-        devEntries?: string[];
+        devEntries?: string | string[];
         /**
          * Which duplicate exports of the same binding to report: `"all"` (default), `"aliases"`
          * (skip `default` with one named export), or `"off"`.
@@ -429,11 +432,11 @@ export interface Rules {
          * Globs of modules whose exports are public API, on top of the entry points oxcruise finds:
          * modules nothing imports, and the files `package.json` points to.
          */
-        entries?: string[];
+        entries?: string | string[];
         /**
          * Globs of modules that are never reported.
          */
-        ignore?: string[];
+        ignore?: string | string[];
         /**
          * Do not report an export that the file itself uses.
          */
@@ -456,7 +459,7 @@ export interface Rules {
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
          */
-        test?: string[];
+        test?: string | string[];
         /**
          * Report unused types and interfaces too (default `true`).
          */
@@ -477,17 +480,17 @@ export interface Rules {
          * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry
          * points in a normal run, and `production` mode skips them.
          */
-        devEntries?: string[];
+        devEntries?: string | string[];
         /**
          * Globs of entry points, on top of the ones oxcruise finds (`package.json` entry files, the
          * conventions of the tools you use, `index`, `main` and `cli` files, plugins).
          */
-        entries?: string[];
+        entries?: string | string[];
         /**
          * Globs of modules that are never reported, on top of the defaults
          * (`** /.*`, `** /*.d.ts`, `** /*.config.*`).
          */
-        ignore?: string[];
+        ignore?: string | string[];
         level?: Level;
         /**
          * Production mode: tests and dev entries are not entry points and are not reported, so a
@@ -497,7 +500,7 @@ export interface Rules {
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
          */
-        test?: string[];
+        test?: string | string[];
       };
   /**
    * Reports a package that a `package.json` declares and that nothing uses.
@@ -514,11 +517,11 @@ export interface Rules {
          * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
          * mode, the rule ignores their dependencies.
          */
-        devEntries?: string[];
+        devEntries?: string | string[];
         /**
          * Globs of package names that are never reported.
          */
-        ignore?: string[];
+        ignore?: string | string[];
         level?: Level;
         /**
          * Production mode: `devDependencies` are not checked and tests and dev entries do not use
@@ -533,10 +536,10 @@ export interface Rules {
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
          */
-        test?: string[];
+        test?: string | string[];
       };
   /**
-   * Restricts what a folder shows to the code outside it. A module inside a folder can import every module in that folder. A module outside it can import only the modules that the folder makes visible. The rule checks dependencies on local modules.
+   * Restricts what a folder shows to the code outside it.
    */
   visibility?:
     | Level
@@ -576,7 +579,7 @@ export interface FolderStructureFolder {
   allow?: OneOrMany | null;
   /**
    * The case that the names of the files and folders directly in the folder must have.
-   * The rule checks the name before its first `.`, so `Button.test.tsx` is checked as `Button`.
+   * The rule checks the name before its first `.`, so it checks `Button.test.tsx` as `Button`.
    */
   case?: Case | null;
   /**
@@ -654,90 +657,4 @@ export interface ResolveSection {
    * The tsconfig for every file. By default, each file uses the nearest tsconfig.
    */
   tsconfig?: string | null;
-}
-/**
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "AliasedPlugin".
- */
-export interface AliasedPlugin1 {
-  /**
-   * The prefix of the rules: `<name>/<rule>`. It replaces the `meta.name` of the plugin.
-   */
-  name: string;
-  /**
-   * A path or a package name.
-   */
-  specifier: string;
-}
-/**
- * Which member kinds `unused-exports` checks.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "MemberKinds".
- */
-export interface MemberKinds1 {
-  /**
-   * Report unused members of exported enums (default `true`).
-   */
-  enum?: boolean;
-  /**
-   * Report unused members of exported TypeScript namespaces (default `true`).
-   */
-  namespace?: boolean;
-}
-/**
- * How oxcruise resolves imports.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "ResolveSection".
- */
-export interface ResolveSection1 {
-  /**
-   * Path aliases. For example `{ "~": "./src" }`.
-   */
-  alias?: {
-    [k: string]: OneOrMany;
-  };
-  /**
-   * Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.
-   * For example, use `["source"]` to resolve workspace packages to their source.
-   */
-  conditions?: string[];
-  /**
-   * The tsconfig for every file. By default, each file uses the nearest tsconfig.
-   */
-  tsconfig?: string | null;
-}
-/**
- * Conditions on the dependency and the module it points to.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "ToCondition".
- */
-export interface ToCondition1 {
-  /**
-   * The dependency is a dynamic `import()`.
-   */
-  dynamic?: boolean | null;
-  /**
-   * What the dependency points to. A dependency matches when it has any of these kinds.
-   * By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules.
-   */
-  kind?: OneOrMany2 | null;
-  /**
-   * Globs that the target of the dependency must match.
-   */
-  path?: OneOrMany | null;
-  /**
-   * `to` is reachable from `from` through other modules.
-   */
-  reachable?: boolean | null;
-  /**
-   * How `to` relates to `from`. A dependency matches when it has any of these relations.
-   */
-  relation?: OneOrMany3 | null;
-  /**
-   * The dependency is only `import type` or `export type`.
-   */
-  typeOnly?: boolean | null;
 }

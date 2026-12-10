@@ -44,8 +44,22 @@ impl<T: Clone> OneOrMany<T> {
 pub type Paths = OneOrMany<String>;
 
 /// Reads [`Paths`] into a list, for fields that are lists in Rust.
-fn paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+pub fn deserialize_paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Ok(Paths::deserialize(d)?.to_vec())
+}
+
+fn categories_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let level = generator.subschema_for::<Level>();
+    schemars::json_schema!({
+        "type": "object",
+        "properties": {
+            "correctness": level,
+            "suspicious": level,
+            "style": level,
+            "restriction": level
+        },
+        "additionalProperties": false
+    })
 }
 
 /// The setting of a rule: a level, or an object with a `level` and the options of the rule.
@@ -286,7 +300,7 @@ pub struct ForbidRule {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Override {
     /// Globs of the importing modules that this override applies to.
-    #[serde(deserialize_with = "paths")]
+    #[serde(deserialize_with = "deserialize_paths")]
     #[schemars(with = "Paths")]
     pub files: Vec<String>,
     /// The rules to change, by name.
@@ -340,19 +354,20 @@ pub struct OxcruiseConfig {
     /// Paths to other config files. Their settings are the base, and this file changes them.
     pub extends: Vec<String>,
     /// Files, directories or globs where the graph starts. The default is `["."]`.
-    #[serde(deserialize_with = "paths")]
+    #[serde(deserialize_with = "deserialize_paths")]
     #[schemars(with = "Paths")]
     pub entries: Vec<String>,
     /// Globs of modules to leave out of the graph. Oxcruise also uses the rules of `.gitignore` when it looks for modules.
-    #[serde(deserialize_with = "paths")]
+    #[serde(deserialize_with = "deserialize_paths")]
     #[schemars(with = "Paths")]
     pub ignore_patterns: Vec<String>,
     /// Globs of modules that stay in the graph. Oxcruise does not parse their imports.
-    #[serde(deserialize_with = "paths")]
+    #[serde(deserialize_with = "deserialize_paths")]
     #[schemars(with = "Paths")]
     pub do_not_follow: Vec<String>,
     /// The level of each category of built-in rules. The categories are `correctness`, `suspicious`,
     /// `style` and `restriction`. The default is `correctness: error, suspicious: warn`.
+    #[schemars(schema_with = "categories_schema")]
     pub categories: BTreeMap<Category, Level>,
     /// The built-in and plugin rules, by name. A rule listed here wins over its category.
     pub rules: BTreeMap<String, RuleEntry>,

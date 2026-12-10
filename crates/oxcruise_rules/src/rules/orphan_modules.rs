@@ -14,6 +14,8 @@ const DEFAULT_IGNORE: &[&str] = &["**/.*", "**/*.d.ts", "**/tsconfig*.json", "**
 pub struct OrphanModulesConfig {
     /// Globs of modules that are never reported, on top of the defaults
     /// (`**/.*`, `**/*.d.ts`, `**/tsconfig*.json`, `**/*.config.*`).
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub ignore: Vec<String>,
 }
 

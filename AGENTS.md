@@ -16,8 +16,8 @@ Speed is the product. Keep the pipeline parallel and allocation-light.
 - **Work on ids, not strings.** Use the frozen CSR graph (`ModuleId`, `EdgeId`, `BitSet`) and `rustc-hash` maps.
 - **Plugins get one batched call** over the flat `u32` graph buffer, never one call per file.
 - **Output is deterministic** at any thread count (tests compare 1, 2 and 8 threads).
-- **Measure.** Back a speed claim with `cargo bench` or `node tasks/benchmark/run.mjs` numbers, and check the output is
-  identical.
+- **Measure.** Back a speed claim with `cargo bench` or `node tasks/benchmark/dependency-cruiser.mjs` /
+  `node tasks/benchmark/knip.mjs` numbers, and check the output is identical.
 
 ## API consistency
 

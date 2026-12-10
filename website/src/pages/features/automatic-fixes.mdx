@@ -9,7 +9,7 @@ The `--fix` flag applies the automatic fixes of two rules:
 
 | Rule | Fix |
 |---|---|
-| `unused-exports` | Removes the `export` keyword, or removes the name from an export list. |
+| `unused-exports` | Removes the `export` keyword, or removes the name from an export list (top-level exports only). |
 | `unused-packages` | Removes the entry from the `package.json`. |
 
 :::warning
@@ -35,6 +35,8 @@ When two fixes edit the same part of a file, Oxcruise applies one of them. The o
 ## Where `--fix` does not work
 
 Oxcruise refuses `--fix` together with `--init`, `--migrate`, `--rules`, `--print-config` and `--visualize`.
+`--fix` works with `--baseline` (fixes only new violations) and `--write-baseline` (fixes first, then writes the remaining violations).
 Rules other than the two above have no automatic fix.
+`unused-exports` does not fix unused enum or namespace members, or duplicate exports.
 In `.mdx` files, `unused-exports` skips local exports, because a declaration without `export` becomes Markdown text.
 It still fixes re-exports in `.mdx` files.

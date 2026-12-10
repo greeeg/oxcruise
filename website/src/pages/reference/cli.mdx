@@ -16,7 +16,7 @@ oxcruise [OPTIONS] [PATHS]...
 A mode flag replaces the check. Use one mode flag at a time.
 The `--write-baseline` flag is also a mode flag.
 Most mode flags refuse check flags such as `--fix`, `--quiet` and `--threads`.
-The `--rules` flag accepts `-f`, `--visualize` accepts input flags and `--threads`, and `--write-baseline` accepts input flags, `--fix` and `--threads`.
+The `--rules` flag accepts `-f`, `--visualize` accepts input flags, `--rule` and `--threads`, and `--write-baseline` accepts input flags, `--rule`, `--fix` and `--threads`.
 
 The exit code is:
 
@@ -73,7 +73,7 @@ The exit code is:
 | `--fix` | Apply the automatic fixes of `unused-exports` and `unused-packages`: remove an `export` keyword, a list entry or a `package.json` entry. Run again for the fixes that these changes unlock |
 | `--quiet` | Report errors only. Warnings still count for the warning limits |
 
-## Handle Warnings
+## Handle warnings
 
 | Flag | Description |
 |---|---|

@@ -17,8 +17,14 @@ Oxcruise parses files with the oxc parser. You do not install `typescript` or a 
 For `.vue`, `.svelte` and `.astro` files, Oxcruise reads each `<script>` block and the Astro frontmatter.
 It parses each block alone and maps the positions back to the file.
 
-For `.mdx` files, Oxcruise reads top-level `import` and `export` statements outside frontmatter and fenced code blocks.
+For `.mdx` files, Oxcruise reads column-0 `import` and `export` statements outside YAML (`---`) or TOML (`+++`) frontmatter and backtick or tilde fenced code blocks.
 It parses them as TSX and maps the positions back to the file.
+
+Templates and MDX bodies can reference bindings outside script blocks.
+For `.vue`, `.svelte`, `.astro`, and `.mdx` files, Oxcruise does not narrow namespace or enum imports, and it marks local exports as used in the file.
+In `.mdx` files, `unused-exports --fix` skips local exports (removing `export` turns a declaration into prose) and fixes re-exports only.
+Use `{/* oxcruise-ignore-* */}` at the top level of `.mdx` files; see [Ignore code](/features/ignore#comment-forms).
+Built-in [conventions](/reference/rules#conventions) recognize `.mdx` pages for Docusaurus, Nextra, Fumadocs, and Vocs.
 
 ## Type-only imports
 

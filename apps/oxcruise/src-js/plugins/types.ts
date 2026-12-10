@@ -194,12 +194,16 @@ export interface ModuleJson {
   exports?: ExportJson[];
 }
 
+export type ModuleSystem = "es6" | "cjs" | "amd" | "tsd";
+
 export interface ExportJson {
   name: string;
   kind: ExportKind;
   isType?: boolean;
-  line: number;
-  col: number;
+  line?: number;
+  col?: number;
+  from?: string;
+  imported?: string;
   used: boolean;
 }
 
@@ -208,7 +212,7 @@ export interface DependencyJson {
   toKind: ModuleKind;
   specifier: string;
   kinds: DepKind[];
-  moduleSystem: string;
+  moduleSystem: ModuleSystem;
   line?: number;
   col?: number;
   /**
@@ -216,7 +220,7 @@ export interface DependencyJson {
    * edges by default (`includeTypeOnly`).
    */
   circular: boolean;
-  /** The cycle this dependency is part of, starting here; empty when it is not circular. */
+  /** The cycle this dependency is part of, starting here; omitted when it is not circular. */
   cycle?: CycleHopJson[];
   /** The rules that reported this dependency. */
   rules?: RuleRefJson[];

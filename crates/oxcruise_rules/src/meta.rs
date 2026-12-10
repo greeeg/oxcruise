@@ -56,6 +56,12 @@ bitflags! {
         const DEP_PEERS = 1 << 6;
         /// Every file of the project and its folders (`RuleCtx::file_tree`).
         const FILE_TREE = 1 << 7;
+        /// Static inspection of tool configuration files beside each `package.json`
+        /// (`DeclaredManifest::tool_configs`). Implies `MANIFESTS`.
+        const TOOL_CONFIGS = 1 << 8;
+        /// Entry-only tool config sources (such as Vite `index.html` `<script src>`).
+        /// Implies `TOOL_CONFIGS`.
+        const TOOL_CONFIG_ENTRIES = 1 << 9;
     }
 }
 
@@ -90,7 +96,7 @@ impl AnalysisCache {
         graph: &Graph,
         wanted: Analyses,
         entries: &EntryInputs<'_>,
-        symbols: bool,
+        need_usage: bool,
     ) -> Self {
         // Independent analyses run in parallel.
         let (scc, (rt, dep)) = rayon::join(
@@ -118,9 +124,11 @@ impl AnalysisCache {
             },
         );
         let default = [ConventionFilter::default()];
-        // The usage of the whole project always goes with the default entries; rules that
-        // take other options compute their own.
-        let default_entries = (symbols || wanted.contains(Analyses::ENTRIES)).then(|| {
+        let wants_entries = wanted.contains(Analyses::ENTRIES);
+        let has_default_conv = wants_entries && entries.conventions.contains(&default[0]);
+        // Only compute `default_entries` when shared `usage` needs it or a rule with default
+        // conventions will reuse it.
+        let default_entries = (need_usage || has_default_conv).then(|| {
             entries::compute(
                 graph,
                 &EntryInputs {
@@ -133,12 +141,14 @@ impl AnalysisCache {
         });
         let usage = default_entries
             .as_ref()
-            .filter(|_| symbols)
+            .filter(|_| need_usage)
             .map(|e| export_usage(graph, &e.all(), &|_| false));
         // a default filter allows every convention, so it makes the others redundant
-        let rules_entries = wanted.contains(Analyses::ENTRIES).then(|| {
-            if entries.conventions.contains(&default[0]) {
-                default_entries.clone().expect("computed for ENTRIES")
+        let rules_entries = wants_entries.then(|| {
+            if has_default_conv {
+                default_entries
+                    .clone()
+                    .expect("computed for default conventions")
             } else {
                 entries::compute(graph, entries)
             }
@@ -289,7 +299,10 @@ impl<'a> RuleCtx<'a> {
     ) {
         let module = self.module(m);
         let mut v = Violation::module(self.rule, self.level, m, message.into());
-        v.loc = loc.or(Some(module.exports[export].loc));
+        v.loc = loc.or_else(|| {
+            let l = module.exports[export].loc;
+            (l.line != 0).then_some(l)
+        });
         v.subject = Subject::Export(export as u32);
         v.detail = detail;
         v.fix = module.exports[export]

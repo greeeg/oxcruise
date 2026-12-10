@@ -159,11 +159,14 @@ impl Tester {
                 format!("{rel_dir}/{name}")
             }
         };
+        let mut declared_names: Vec<String> = declared.iter().map(|d| d.name.clone()).collect();
+        declared_names.sort();
+        declared_names.dedup();
         self.manifests.push(DeclaredManifest {
             rel_path: join("package.json"),
             rel_dir: rel_dir.to_string(),
             name: None,
-            declared: declared.iter().map(|d| d.name.clone()).collect(),
+            declared: declared_names,
             deps: declared,
             entry_files: vec![],
             out_dir: None,

@@ -1,7 +1,7 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use oxcruise_core::{ExportKind, MemberKind, ModuleId, ModuleKind};
-use oxcruise_graph::analyses::{BitSet, ExportUsage, export_usage};
+use oxcruise_graph::analyses::{BitSet, ExportUsage, Use, export_usage};
 use oxcruise_macros::declare_rule;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -113,9 +113,13 @@ impl DuplicateExports {
 pub struct UnusedExportsConfig {
     /// Globs of modules whose exports are public API, on top of the entry points oxcruise finds:
     /// modules nothing imports, and the files `package.json` points to.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub entries: Vec<String>,
     /// Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public
     /// modules in a normal run, and `production` mode skips them.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub dev_entries: Vec<String>,
     /// Also report unused exports of entry points, checking them against their importers only.
     pub include_entry_exports: bool,
@@ -130,6 +134,8 @@ pub struct UnusedExportsConfig {
     /// (skip `default` with one named export), or `"off"`.
     pub duplicates: DuplicateExports,
     /// Globs of modules that are never reported.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub ignore: Vec<String>,
     /// Which tool conventions and tool configuration files count as entry points: `true` (all, the
     /// default), `false`, or names.
@@ -138,6 +144,8 @@ pub struct UnusedExportsConfig {
     /// export used only by them is reported.
     pub production: bool,
     /// Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub test: Vec<String>,
 }
 
@@ -184,7 +192,10 @@ declare_rule! {
     ///
     /// * modules that no other module imports
     /// * the files that `package.json` lists as entry points
-    /// * the files that the tools you use load by convention or through supported tool configuration files
+    /// * `index`, `main` and `cli` files
+    /// * the files that the tools you use load by [convention](/reference/rules#conventions) or through [tool configuration files](/reference/rules#tool-configuration-files)
+    /// * the entry points of plugins (`entries` and `devEntries`)
+    /// * modules marked with `// oxcruise-ignore-file`
     /// * the modules that the `entries` and `devEntries` options list
     ///
     /// ### Options
@@ -195,7 +206,7 @@ declare_rule! {
     /// * `entries`: globs of more public modules.
     /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
     ///   They are public in a normal run, and `production` mode skips them.
-    /// * `conventions`: `false`, or a list of names, to use only some tool conventions and tool configuration files.
+    /// * `conventions`: `false`, or a list of names, to use only some tool [conventions](/reference/rules#conventions) and [tool configuration files](/reference/rules#tool-configuration-files).
     /// * `includeEntryExports`: also check the exports of entry points.
     /// * `ignoreExportsUsedInFile`: skip an export that its own file uses.
     /// * `types`: set to `false` to skip unused types and interfaces.
@@ -205,9 +216,26 @@ declare_rule! {
     ///
     /// To suppress one export, put `// oxcruise-ignore-next-line unused-exports` above it.
     ///
+    /// ### Example
+    ///
+    /// ```json
+    /// {
+    ///   "rules": {
+    ///     "unused-exports": {
+    ///       "level": "warn",
+    ///       "entries": ["src/index.ts"],
+    ///       "devEntries": ["scripts/*.ts"],
+    ///       "members": { "enum": true, "namespace": false },
+    ///       "duplicates": "aliases"
+    ///     }
+    ///   }
+    /// }
+    /// ```
+    ///
     /// ### Fix
     ///
-    /// This rule is fixable. `oxcruise --fix` removes the `export` keyword, or removes the name from an export list.
+    /// This rule is fixable for top-level exports. `oxcruise --fix` removes the `export` keyword, or removes the name from an export list.
+    /// It does not fix unused enum or namespace members, or duplicate exports.
     /// In `.mdx` files, it fixes re-exports and skips local exports.
     UnusedExports, category = suspicious, version = "0.1.0", config = UnusedExportsConfig
 }
@@ -215,10 +243,10 @@ declare_rule! {
 #[derive(Debug, Default)]
 pub struct UnusedExports {
     config: UnusedExportsConfig,
-    entries: Option<PathPatterns>,
-    dev_entries: Option<PathPatterns>,
-    ignore: Option<PathPatterns>,
-    test: Option<PathPatterns>,
+    entries: Option<Arc<PathPatterns>>,
+    dev_entries: Option<Arc<PathPatterns>>,
+    ignore: Option<Arc<PathPatterns>>,
+    test: Option<Arc<PathPatterns>>,
     /// Computed by the first module checked when the options change what is used.
     usage: OnceLock<ExportUsage>,
     /// Modules excluded in production mode (tests, convention/plugin dev entries, `devEntries`).
@@ -226,15 +254,30 @@ pub struct UnusedExports {
 }
 
 impl UnusedExports {
+    /// Fresh per-run copy sharing the compiled globs with empty `OnceLock` caches.
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            entries: self.entries.clone(),
+            dev_entries: self.dev_entries.clone(),
+            ignore: self.ignore.clone(),
+            test: self.test.clone(),
+            usage: OnceLock::new(),
+            non_prod: OnceLock::new(),
+        }
+    }
+
     fn is_test(&self, path: &str) -> bool {
-        self.test.as_ref().is_some_and(|t| is_test_module(path, t))
+        self.test
+            .as_deref()
+            .is_some_and(|t| is_test_module(path, t))
     }
 
     fn non_prod(&self, cx: &RuleCtx<'_>) -> &BitSet {
         self.non_prod.get_or_init(|| {
             let g = cx.graph();
             let none = Captures::default();
-            let dev_entries = self.dev_entries.as_ref().filter(|p| !p.is_empty());
+            let dev_entries = self.dev_entries.as_deref().filter(|p| !p.is_empty());
             let mut set = cx.entries().dev_declared.clone();
             for m in g.module_ids() {
                 if set.contains(m.idx()) {
@@ -251,7 +294,7 @@ impl UnusedExports {
 
     /// The options that decide who is public and who counts as a user are the defaults: what
     /// is used is then the run's shared answer.
-    fn is_plain(&self) -> bool {
+    pub(crate) fn is_plain(&self) -> bool {
         let c = &self.config;
         c.entries.is_empty()
             && c.dev_entries.is_empty()
@@ -324,10 +367,22 @@ impl Rule for UnusedExports {
         let config: UnusedExportsConfig = parse_options(Self::NAME, value)?;
         config.conventions.validate()?;
         Ok(Self {
-            entries: Some(PathPatterns::new(&config.entries, Role::Referencing)?),
-            dev_entries: Some(PathPatterns::new(&config.dev_entries, Role::Referencing)?),
-            ignore: Some(PathPatterns::new(&config.ignore, Role::Referencing)?),
-            test: Some(PathPatterns::new(&config.test, Role::Referencing)?),
+            entries: Some(Arc::new(PathPatterns::new(
+                &config.entries,
+                Role::Referencing,
+            )?)),
+            dev_entries: Some(Arc::new(PathPatterns::new(
+                &config.dev_entries,
+                Role::Referencing,
+            )?)),
+            ignore: Some(Arc::new(PathPatterns::new(
+                &config.ignore,
+                Role::Referencing,
+            )?)),
+            test: Some(Arc::new(PathPatterns::new(
+                &config.test,
+                Role::Referencing,
+            )?)),
             config,
             usage: OnceLock::new(),
             non_prod: OnceLock::new(),
@@ -339,7 +394,11 @@ impl Rule for UnusedExports {
     }
 
     fn requirements(&self) -> Analyses {
-        Analyses::ENTRIES | Analyses::SYMBOLS | Analyses::MANIFESTS
+        let mut req = Analyses::ENTRIES | Analyses::SYMBOLS | Analyses::MANIFESTS;
+        if self.config.conventions.is_enabled() {
+            req |= Analyses::TOOL_CONFIGS | Analyses::TOOL_CONFIG_ENTRIES;
+        }
+        req
     }
 
     fn conventions(&self) -> ConventionFilter {
@@ -376,43 +435,48 @@ impl Rule for UnusedExports {
                     false,
                 );
             }
-            if !usage.is_used(m, &x.name) {
-                if (x.is_type && !self.config.types)
-                    || (x.used_in_file && self.config.ignore_exports_used_in_file)
-                {
-                    continue;
-                }
-                let what = match (x.kind, x.is_type) {
-                    (ExportKind::Namespace, _) => "namespace export",
-                    (_, true) if x.name == "default" => "default type export",
-                    (_, true) => "type export",
-                    _ if x.name == "default" => "default export",
-                    _ => "export",
-                };
-                let message = if x.name == "default" {
-                    format!("unused {what}")
-                } else {
-                    format!("unused {what} `{}`", x.name)
-                };
-                cx.report_export(m, i, None, message, None, true);
-            } else if self.config.members.is_any_enabled() {
-                for member in &x.members {
-                    if self.config.members.checks(member.kind)
-                        && !usage.is_member_used(m, &x.name, &member.name)
+            match usage.used_state(m, &x.name) {
+                None => {
+                    if (x.is_type && !self.config.types)
+                        || (x.used_in_file && self.config.ignore_exports_used_in_file)
                     {
-                        cx.report_export(
-                            m,
-                            i,
-                            Some(member.loc),
-                            format!("unused member `{}.{}`", x.name, member.name),
-                            Some(std::borrow::Cow::Owned(format!(
-                                "{}.{}",
-                                x.name, member.name
-                            ))),
-                            false,
-                        );
+                        continue;
+                    }
+                    let what = match (x.kind, x.is_type) {
+                        (ExportKind::Namespace, _) => "namespace export",
+                        (_, true) if x.name == "default" => "default type export",
+                        (_, true) => "type export",
+                        _ if x.name == "default" => "default export",
+                        _ => "export",
+                    };
+                    let message = if x.name == "default" {
+                        format!("unused {what}")
+                    } else {
+                        format!("unused {what} `{}`", x.name)
+                    };
+                    cx.report_export(m, i, None, message, None, true);
+                }
+                Some(Use::Whole) => {}
+                Some(Use::Members(used_members)) if self.config.members.is_any_enabled() => {
+                    for member in &x.members {
+                        if self.config.members.checks(member.kind)
+                            && !used_members.contains(member.name.as_str())
+                        {
+                            cx.report_export(
+                                m,
+                                i,
+                                Some(member.loc),
+                                format!("unused member `{}.{}`", x.name, member.name),
+                                Some(std::borrow::Cow::Owned(format!(
+                                    "{}.{}",
+                                    x.name, member.name
+                                ))),
+                                false,
+                            );
+                        }
                     }
                 }
+                Some(Use::Members(_)) => {}
             }
         }
     }

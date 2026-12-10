@@ -594,7 +594,7 @@ fn unused_packages_dev_entries_and_validation() {
 
     // Invalid `devEntries` option fails config validation even when production is false.
     let cfg: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
-        "rules": { "unused-packages": { "level": "error", "devEntries": "scripts/**" } }
+        "rules": { "unused-packages": { "level": "error", "devEntries": 123 } }
     }))
     .unwrap();
     assert!(oxcruise_rules::Engine::new(&cfg, None).is_err());

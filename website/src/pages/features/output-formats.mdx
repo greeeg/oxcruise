@@ -23,8 +23,9 @@ To see the graph as a picture, use [`--visualize`](/features/visualize). It is a
 ## default and long
 
 The `default` format shows the source line and underlines the specifier. It draws a cycle as a loop.
-The `default` and `long` formats write `finished in Xms on N thread(s)` to stderr after the report.
-When Oxcruise cannot parse a module, these formats write `warning: could not parse <path>: <message>` to stderr.
+When `--baseline` hides violations, the summary prints `N hidden by baseline`.
+The `default` and `long` formats write `finished in Xms on N thread(s)` to stderr after the report, along with a hint when `--baseline` has stale entries.
+When Oxcruise cannot parse a module, these formats write `warning: could not parse <path>: <message>` to stdout.
 
 The `long` format adds an `About` section for each rule that reported. The section contains the documentation of the rule.
 
@@ -61,7 +62,7 @@ Each violation has these keys:
 | `from`, `to` | The path of the module, and the path of the target. `to` is absent when the violation has no target. |
 | `line`, `col` | The position. Absent when the violation has no position. |
 | `message` | The text of the violation. |
-| `cycle` | For a cycle, the list of `module` and `kinds`. |
+| `cycle` | For a `cycle` or `reachability` violation, the list of `module` and `kinds`. |
 | `specifierLen` | The length of the specifier as written, with its quotes. Reporters use it to underline the specifier. |
 
 A violation `kind` is `dependency`, `module`, `cycle`, `reachability`, `export` or `file`.

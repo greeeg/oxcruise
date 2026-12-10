@@ -156,7 +156,7 @@ impl CliRunner {
     pub fn analyze_only(self, err: &mut dyn Write) -> Result<Analysis, CliRunResult> {
         let cli = self.parse(&mut std::io::sink(), err)?;
         let not_a_cruise = match cli.mode() {
-            Mode::Check => return self.analyze(&cli, err),
+            Mode::Check => return self.analyze(&cli, true, err),
             Mode::Init => "--init",
             Mode::Migrate => "--migrate",
             Mode::Rules => "--rules",
@@ -223,7 +223,8 @@ impl CliRunner {
             Err(e) => return fail(err, e),
         };
         let started = Instant::now();
-        let analysis = match self.analyze(args, err) {
+        let need_report_usage = matches!(format, OutputFormat::Json | OutputFormat::External(_));
+        let analysis = match self.analyze(args, need_report_usage, err) {
             Ok(a) => a,
             Err(result) => return result,
         };
@@ -388,7 +389,7 @@ impl CliRunner {
 
     /// Write all current violations to a baseline file.
     fn write_baseline(&self, args: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> CliRunResult {
-        let analysis = match self.analyze(args, err) {
+        let analysis = match self.analyze(args, false, err) {
             Ok(a) => a,
             Err(result) => return result,
         };
@@ -431,7 +432,7 @@ impl CliRunner {
 
     /// Write the architecture site. It shows the graph, so it does not gate: violations do not fail it.
     fn visualize(&self, args: &Cli, err: &mut dyn Write) -> CliRunResult {
-        let analysis = match self.analyze(args, err) {
+        let analysis = match self.analyze(args, true, err) {
             Ok(a) => a,
             Err(result) => return result,
         };
@@ -468,20 +469,29 @@ impl CliRunner {
     }
 
     /// Everything up to the report: config, graph, rules.
-    fn analyze(&self, args: &Cli, err: &mut dyn Write) -> Result<Analysis, CliRunResult> {
+    fn analyze(
+        &self,
+        args: &Cli,
+        need_report_usage: bool,
+        err: &mut dyn Write,
+    ) -> Result<Analysis, CliRunResult> {
         let cwd = match self.canonical_cwd(args) {
             Ok(c) => c,
             Err(e) => return Err(fail(err, e)),
         };
 
-        // Validate `--baseline` before loading config or crawling files so a missing or corrupt
-        // baseline fails fast with exit code 2.
+        let mut pre_errors: Vec<String> = vec![];
+
+        // Load `--baseline` up front, collecting any error alongside config/rule errors.
         let loaded_baseline = match args.baseline.as_deref() {
             Some(path) => {
                 let resolved = baseline::resolve_path(&cwd, path);
                 match Baseline::load(&resolved) {
                     Ok(b) => Some(b),
-                    Err(e) => return Err(fail(err, e)),
+                    Err(e) => {
+                        pre_errors.push(e);
+                        None
+                    }
                 }
             }
             None => None,
@@ -489,7 +499,13 @@ impl CliRunner {
 
         let loaded = match config_io::load(&cwd, args.config.as_deref(), self.js_loader.as_ref()) {
             Ok(l) => l,
-            Err(e) => return Err(fail(err, e)),
+            Err(e) => {
+                pre_errors.push(e.to_string());
+                for msg in pre_errors {
+                    let _ = writeln!(err, "error: {msg}");
+                }
+                return Err(CliRunResult::InvalidOptions);
+            }
         };
         for w in &loaded.warnings {
             let _ = writeln!(err, "warning: {w}");
@@ -497,10 +513,13 @@ impl CliRunner {
         let config = loaded.config;
 
         if !config.js_plugins.is_empty() && self.external_rules.is_none() {
-            return Err(fail(
-                err,
-                "`jsPlugins` need the npm package: run oxcruise through `npx oxcruise` (the standalone binary has no JS runtime)",
-            ));
+            pre_errors.push(
+                "`jsPlugins` need the npm package: run oxcruise through `npx oxcruise` (the standalone binary has no JS runtime)".into(),
+            );
+            for msg in pre_errors {
+                let _ = writeln!(err, "error: {msg}");
+            }
+            return Err(CliRunResult::InvalidOptions);
         }
 
         let plugins: Vec<PluginRef> = config
@@ -514,64 +533,77 @@ impl CliRunner {
         if let Some(rules) = &self.external_rules
             && let Err(e) = rules.load_plugins(&plugins, &cwd)
         {
-            return Err(fail(err, e));
+            pre_errors.push(e);
+            for msg in pre_errors {
+                let _ = writeln!(err, "error: {msg}");
+            }
+            return Err(CliRunResult::InvalidOptions);
         }
         let parsed_overrides = crate::args::parse_rule_overrides(&args.rule);
         let built_engine = Engine::new(&config, self.external_rules.clone());
+        let built_opts = options::build(&cwd, &config, args);
+
         let engine = match (built_engine, parsed_overrides) {
             (Ok(mut e), Ok(overrides)) => {
                 if let Err(errors) = e.apply_cli_overrides(args.production, &overrides) {
-                    for msg in errors {
-                        let _ = writeln!(err, "error: {msg}");
-                    }
-                    return Err(CliRunResult::InvalidOptions);
+                    pre_errors.extend(errors);
                 }
-                e
+                Some(e)
             }
             (engine_res, overrides_res) => {
                 if let Err(errors) = engine_res {
-                    for msg in errors {
-                        let _ = writeln!(err, "error: {msg}");
-                    }
+                    pre_errors.extend(errors);
                 }
                 if let Err(errors) = overrides_res {
-                    for msg in errors {
-                        let _ = writeln!(err, "error: {msg}");
-                    }
+                    pre_errors.extend(errors);
                 }
-                return Err(CliRunResult::InvalidOptions);
+                None
             }
         };
-        let mut opts = match options::build(&cwd, &config, args) {
-            Ok(o) => o,
-            Err(e) => return Err(fail(err, e)),
+        let opts = match built_opts {
+            Ok(o) => Some(o),
+            Err(errors) => {
+                pre_errors.extend(errors);
+                None
+            }
         };
+        if !pre_errors.is_empty() {
+            for msg in pre_errors {
+                let _ = writeln!(err, "error: {msg}");
+            }
+            return Err(CliRunResult::InvalidOptions);
+        }
+        let engine = engine.expect("no errors implies engine");
+        let mut opts = opts.expect("no errors implies opts");
         // symbols cost a second walk over every file, so they are extracted only when asked for
         // (`symbols`, `--symbols`), or when a rule or a plugin reads them
-        opts.extract.symbols = engine.wants_symbols()
-            || config.symbols
-            || args.symbols
-            || self
-                .external_rules
-                .as_ref()
-                .is_some_and(|x| x.needs_symbols());
+        let plugins_need_symbols = self
+            .external_rules
+            .as_ref()
+            .is_some_and(|x| x.needs_symbols());
+        let need_report_usage = need_report_usage || plugins_need_symbols;
+        opts.extract.symbols =
+            engine.wants_symbols() || config.symbols || args.symbols || plugins_need_symbols;
         // what is used depends on the manifests (entry points), whichever rules are on
         opts.manifests = engine.wants_manifests() || opts.extract.symbols;
         opts.manifest_peers = engine.wants_peers();
         opts.manifest_tool_configs = engine.wants_tool_configs() || opts.extract.symbols;
+        opts.manifest_tool_config_entries =
+            engine.wants_tool_config_entries() || opts.extract.symbols;
         opts.file_tree = engine.wants_file_tree();
         let symbols = opts.extract.symbols;
         let output = match cruise(&opts) {
             Ok(o) => o,
             Err(e) => return Err(fail(err, e)),
         };
-        let run = engine.run(
+        let run = engine.run_for_report(
             &output.graph,
             &cwd,
             &output.workspace,
             &output.manifests,
             output.file_tree.as_ref(),
             symbols,
+            need_report_usage,
         );
         if !run.fatal.is_empty() {
             for f in &run.fatal {
@@ -600,9 +632,9 @@ impl CliRunner {
         for w in &run.warnings {
             let _ = writeln!(err, "warning: {w}");
         }
-        let usage = run
-            .usage
-            .or_else(|| symbols.then(|| ExportUsage::empty(output.graph.module_count())));
+        let usage = run.usage.or_else(|| {
+            (symbols && need_report_usage).then(|| ExportUsage::empty(output.graph.module_count()))
+        });
         Ok(Analysis {
             cwd,
             graph: output.graph,

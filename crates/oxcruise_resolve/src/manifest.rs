@@ -13,6 +13,16 @@ impl DepNameSet {
     pub fn contains(&self, name: &str) -> bool {
         self.0.contains(name)
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    pub fn into_sorted_vec(self) -> Vec<String> {
+        let mut out: Vec<String> = self.0.into_iter().collect();
+        out.sort();
+        out
+    }
 }
 
 impl<'de> Deserialize<'de> for DepNameSet {
@@ -81,55 +91,108 @@ impl Manifest {
     /// cross-manifest cache; prefer [`crate::Resolver::declared_manifest`] when a resolver is
     /// available).
     pub fn declared(&self, root: &Path, peers: bool) -> DeclaredManifest {
-        self.declared_inner(root, peers, None, None).0
+        self.declared_inner(root, peers, false, None, None, None).0
     }
 
-    /// Like [`Manifest::declared`], also using `workspace` and `cache` for installed-package
-    /// metadata and returning the parsed `package.json` JSON value so callers do not re-read it.
+    /// Like [`Manifest::declared`], also using `workspace`, `cache`, and optional pre-resolved
+    /// installed-package metadata, and optionally returning the parsed `package.json` JSON value
+    /// when `need_doc` is true.
     pub(crate) fn declared_inner(
         &self,
         root: &Path,
         peers: bool,
+        need_doc: bool,
         workspace: Option<&crate::Workspace>,
         cache: Option<&ManifestCache>,
+        preloaded: Option<&PreloadedInstalled>,
     ) -> (DeclaredManifest, Option<serde_json::Value>) {
         let path = self.dir.join("package.json");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let doc = serde_json::from_str::<serde_json::Value>(&text).ok();
-        let lines = LineIndex::new(&text);
-        let mut deps: Vec<DeclaredDep> = scan_dependency_members(&text)
-            .into_iter()
-            .map(|(section, name, start, end)| {
-                let info = if peers {
-                    installed_package_info(&self.dir, &name, workspace, cache)
-                } else {
-                    InstalledMeta::default()
-                };
-                DeclaredDep {
-                    peers: info.peers,
-                    bins: info.bins,
-                    installed: info.found,
-                    loc: lines.loc(start as u32),
-                    range: (start as u32, end as u32),
-                    section,
-                    name,
-                }
-            })
-            .collect();
+        self.declared_from_text(&text, root, peers, need_doc, workspace, cache, preloaded)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn declared_from_text(
+        &self,
+        text: &str,
+        root: &Path,
+        peers: bool,
+        need_doc: bool,
+        workspace: Option<&crate::Workspace>,
+        cache: Option<&ManifestCache>,
+        preloaded: Option<&PreloadedInstalled>,
+    ) -> (DeclaredManifest, Option<serde_json::Value>) {
+        let path = self.dir.join("package.json");
+        let scanned = scan_dependency_members(text);
+        let mut deps: Vec<DeclaredDep> = if scanned.is_empty() {
+            vec![]
+        } else {
+            let lines = LineIndex::new(text);
+            scanned
+                .into_iter()
+                .map(|(section, name, start, end)| {
+                    let info = if peers {
+                        if let Some(pre) = preloaded {
+                            pre.get(&self.dir, &name, root, workspace)
+                        } else {
+                            installed_package_info(&self.dir, &name, root, workspace, cache)
+                        }
+                    } else {
+                        InstalledMeta::default()
+                    };
+                    DeclaredDep {
+                        peers: info.peers,
+                        bins: info.bins,
+                        installed: info.found,
+                        loc: lines.loc(start as u32),
+                        range: (start as u32, end as u32),
+                        section,
+                        name,
+                    }
+                })
+                .collect()
+        };
         deps.sort_by_key(|d| d.range.0);
         let mut declared: Vec<String> = deps.iter().map(|d| d.name.clone()).collect();
         declared.sort();
         declared.dedup();
-        let (out_dir, root_dir) = tsconfig_dirs(&self.dir);
-        let script_uses = if peers {
-            doc.as_ref()
-                .map(scripts_from_doc)
-                .map(|s| crate::scripts::extract_script_uses(&s))
-                .unwrap_or_default()
+
+        let (entry_files, script_uses, doc) = if need_doc {
+            let doc = serde_json::from_str::<serde_json::Value>(text).ok();
+            let entry_files = doc.as_ref().map(entry_files_from_doc).unwrap_or_default();
+            let script_uses = if peers {
+                doc.as_ref()
+                    .map(scripts_from_doc)
+                    .map(|s| crate::scripts::extract_script_uses(&s))
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            (entry_files, script_uses, doc)
         } else {
-            Default::default()
+            let extras = serde_json::from_str::<PkgExtras>(text).unwrap_or_default();
+            let entry_files = extras.into_entry_files();
+            let script_uses = if peers {
+                let scripts = serde_json::from_str::<PkgScripts>(text)
+                    .map(|s| s.scripts.0)
+                    .unwrap_or_default();
+                if scripts.is_empty() {
+                    Default::default()
+                } else {
+                    crate::scripts::extract_script_uses(&scripts)
+                }
+            } else {
+                Default::default()
+            };
+            (entry_files, script_uses, None)
         };
-        let entry_files = doc.as_ref().map(entry_files_from_doc).unwrap_or_default();
+
+        let (out_dir, root_dir) = if entry_files.is_empty() {
+            (None, None)
+        } else {
+            tsconfig_dirs(&self.dir, cache)
+        };
+
         let manifest = DeclaredManifest {
             rel_path: crate::relative_to(root, &path),
             rel_dir: crate::relative_to(root, &self.dir),
@@ -144,6 +207,15 @@ impl Manifest {
             tool_configs: vec![],
         };
         (manifest, doc)
+    }
+
+    /// Every dependency name declared in any dependency section of this manifest.
+    pub fn dep_names(&self) -> impl Iterator<Item = &str> {
+        self.dependencies
+            .iter()
+            .chain(self.dev_dependencies.iter())
+            .chain(self.peer_dependencies.iter())
+            .chain(self.optional_dependencies.iter())
     }
 
     /// The `npm*` kinds that `name` is declared under. Empty if undeclared.
@@ -170,11 +242,110 @@ impl Manifest {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct InstalledMeta {
-    peers: Vec<String>,
-    bins: Vec<String>,
-    found: bool,
+pub struct InstalledMeta {
+    pub(crate) peers: Vec<String>,
+    pub(crate) bins: Vec<String>,
+    pub(crate) found: bool,
 }
+
+/// Pre-resolved installed package metadata keyed by `package.json` path, built in parallel
+/// without hot-path lock contention for batch manifest attachment.
+#[derive(Default)]
+pub struct PreloadedInstalled {
+    by_pkg_json: FxHashMap<PathBuf, Option<InstalledMeta>>,
+}
+
+impl PreloadedInstalled {
+    /// Collect all unique candidate `package.json` paths for `(manifest_dir, dep_name)` pairs
+    /// (workspace packages + existing ancestor `node_modules` directories up to `root`).
+    pub fn candidate_paths(
+        requests: &[(&Path, &str)],
+        root: &Path,
+        workspace: &crate::Workspace,
+    ) -> Vec<(PathBuf, String)> {
+        let plain_root = crate::plain(root);
+        let mut existing_nm: FxHashMap<&Path, bool> = FxHashMap::default();
+        let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
+        let mut out = vec![];
+
+        for &(dir, name) in requests {
+            if let Some(idx) = workspace.by_name(name) {
+                let pkg_json = workspace.packages[idx].dir.join("package.json");
+                if seen.insert(pkg_json.clone()) {
+                    out.push((pkg_json, name.to_string()));
+                }
+                continue;
+            }
+            let under_root = dir.starts_with(plain_root.as_ref());
+            for ancestor in dir.ancestors() {
+                let has_nm = *existing_nm
+                    .entry(ancestor)
+                    .or_insert_with(|| ancestor.join("node_modules").is_dir());
+                if has_nm {
+                    let pkg_json = ancestor
+                        .join("node_modules")
+                        .join(name)
+                        .join("package.json");
+                    if seen.insert(pkg_json.clone()) {
+                        out.push((pkg_json, name.to_string()));
+                    }
+                }
+                if !under_root || ancestor == plain_root.as_ref() {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Read and parse a single candidate `package.json` (lock-free, suitable for rayon).
+    pub fn read_candidate(pkg_json: PathBuf, name: &str) -> (PathBuf, Option<InstalledMeta>) {
+        let meta = std::fs::read_to_string(&pkg_json)
+            .ok()
+            .map(|text| parse_installed_meta(&text, name));
+        (pkg_json, meta)
+    }
+
+    pub fn from_entries(entries: Vec<(PathBuf, Option<InstalledMeta>)>) -> Self {
+        Self {
+            by_pkg_json: entries.into_iter().collect(),
+        }
+    }
+
+    fn get(
+        &self,
+        dir: &Path,
+        name: &str,
+        root: &Path,
+        workspace: Option<&crate::Workspace>,
+    ) -> InstalledMeta {
+        if let Some(ws) = workspace
+            && let Some(idx) = ws.by_name(name)
+        {
+            let pkg_json = ws.packages[idx].dir.join("package.json");
+            if let Some(Some(meta)) = self.by_pkg_json.get(&pkg_json) {
+                return meta.clone();
+            }
+        }
+        let plain_root = crate::plain(root);
+        let under_root = dir.starts_with(plain_root.as_ref());
+        for ancestor in dir.ancestors() {
+            let pkg_json = ancestor
+                .join("node_modules")
+                .join(name)
+                .join("package.json");
+            if let Some(Some(meta)) = self.by_pkg_json.get(&pkg_json) {
+                return meta.clone();
+            }
+            if !under_root || ancestor == plain_root.as_ref() {
+                break;
+            }
+        }
+        InstalledMeta::default()
+    }
+}
+
+type TsconfigDirs = (Option<PathBuf>, Option<PathBuf>);
 
 /// `package.json` files by directory, shared by all worker threads.
 #[derive(Default)]
@@ -185,9 +356,20 @@ pub(crate) struct ManifestCache {
     /// Installed package metadata (`peerDependencies` + `bin`) keyed by resolved `package.json`.
     /// `None` negative-caches missing files so repeated ancestor walks do not re-stat them.
     installed: RwLock<FxHashMap<PathBuf, Option<Arc<InstalledMeta>>>>,
+    /// Memoized `(outDir, rootDir)` for normalized `tsconfig*.json` paths.
+    tsconfigs: RwLock<FxHashMap<PathBuf, TsconfigDirs>>,
 }
 
 impl ManifestCache {
+    /// Seed a manifest already read (e.g. during workspace discovery) so it is not re-read.
+    pub fn seed(&self, manifest: Manifest) {
+        let dir = manifest.dir.clone();
+        self.by_dir
+            .write()
+            .expect("poisoned")
+            .insert(dir, Some(Arc::new(manifest)));
+    }
+
     /// Manifest in `dir` itself (cached).
     pub fn at(&self, dir: &Path) -> Option<Arc<Manifest>> {
         if let Some(hit) = self.by_dir.read().expect("poisoned").get(dir) {
@@ -221,6 +403,204 @@ impl ManifestCache {
         }
         found
     }
+}
+
+/// Collects all string leaves from a JSON value without building a `serde_json::Value` tree.
+#[derive(Default)]
+struct EntryStrings(Vec<String>);
+
+impl<'de> Deserialize<'de> for EntryStrings {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = EntryStrings;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string, array, or object of entry paths")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(EntryStrings(vec![v.to_string()]))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(EntryStrings(vec![v]))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = vec![];
+                while let Some(part) = seq.next_element::<EntryStrings>()? {
+                    out.extend(part.0);
+                }
+                Ok(EntryStrings(out))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = vec![];
+                while let Some((_, part)) =
+                    map.next_entry::<serde::de::IgnoredAny, EntryStrings>()?
+                {
+                    out.extend(part.0);
+                }
+                Ok(EntryStrings(out))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(EntryStrings::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(EntryStrings::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(EntryStrings::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(EntryStrings::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(EntryStrings::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(EntryStrings::default())
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct PkgExtras {
+    #[serde(default)]
+    main: EntryStrings,
+    #[serde(default)]
+    module: EntryStrings,
+    #[serde(default)]
+    types: EntryStrings,
+    #[serde(default)]
+    typings: EntryStrings,
+    #[serde(default)]
+    source: EntryStrings,
+    #[serde(default)]
+    bin: EntryStrings,
+    #[serde(default)]
+    exports: EntryStrings,
+}
+
+impl PkgExtras {
+    fn into_entry_files(self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .main
+            .0
+            .into_iter()
+            .chain(self.module.0)
+            .chain(self.types.0)
+            .chain(self.typings.0)
+            .chain(self.source.0)
+            .chain(self.bin.0)
+            .chain(self.exports.0)
+            .filter(|s| !s.is_empty() && !s.contains("://") && !s.starts_with("../"))
+            .map(|s| s.trim_start_matches("./").to_string())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+#[derive(Default)]
+struct ScriptsMap(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for ScriptsMap {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ScriptsMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a scripts object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = vec![];
+                while let Some((k, v)) = map.next_entry::<String, Option<StringOrIgnore>>()? {
+                    if let Some(StringOrIgnore(Some(s))) = v {
+                        out.push((k, s));
+                    }
+                }
+                Ok(ScriptsMap(out))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ScriptsMap::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ScriptsMap::default())
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+struct StringOrIgnore(Option<String>);
+
+impl<'de> Deserialize<'de> for StringOrIgnore {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StringOrIgnore;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string or ignored JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StringOrIgnore(Some(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StringOrIgnore(Some(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StringOrIgnore(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StringOrIgnore(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StringOrIgnore(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StringOrIgnore(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StringOrIgnore(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StringOrIgnore(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(StringOrIgnore(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(StringOrIgnore(None))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct PkgScripts {
+    #[serde(default)]
+    scripts: ScriptsMap,
 }
 
 /// The files a package.json publishes: `main`, `module`, `types`, `bin`, `exports`, ...
@@ -264,8 +644,8 @@ fn scripts_from_doc(doc: &serde_json::Value) -> Vec<(String, String)> {
 /// to `dir`. A relative `extends` (a path or a list of them) is followed; `extends` that name a
 /// package are not. Each path is taken relative to the file that declares it, as TypeScript does,
 /// so one that leads out of `dir` is of no use here and is dropped.
-fn tsconfig_dirs(dir: &Path) -> (Option<String>, Option<String>) {
-    let (out, root) = tsconfig_options(&dir.join("tsconfig.json"), 0);
+fn tsconfig_dirs(dir: &Path, cache: Option<&ManifestCache>) -> (Option<String>, Option<String>) {
+    let (out, root) = tsconfig_options(&dir.join("tsconfig.json"), 0, cache);
     let relative = |p: Option<PathBuf>| {
         let p = p?.strip_prefix(normalize(dir)).ok()?.to_path_buf();
         let parts: Vec<_> = p
@@ -281,14 +661,38 @@ fn tsconfig_dirs(dir: &Path) -> (Option<String>, Option<String>) {
 const MAX_EXTENDS_DEPTH: u8 = 8;
 
 /// `(outDir, rootDir)` declared by `file` or the configs it extends, as normalized paths.
-fn tsconfig_options(file: &Path, depth: u8) -> (Option<PathBuf>, Option<PathBuf>) {
-    let Ok(text) = std::fs::read_to_string(file) else {
+fn tsconfig_options(
+    file: &Path,
+    depth: u8,
+    cache: Option<&ManifestCache>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let key = normalize(file);
+    if let Some(cache) = cache
+        && let Some(hit) = cache.tsconfigs.read().expect("poisoned").get(&key)
+    {
+        return hit.clone();
+    }
+    let Ok(text) = std::fs::read_to_string(&key) else {
+        if let Some(cache) = cache {
+            cache
+                .tsconfigs
+                .write()
+                .expect("poisoned")
+                .insert(key, (None, None));
+        }
         return (None, None);
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&strip_jsonc(&text)) else {
+        if let Some(cache) = cache {
+            cache
+                .tsconfigs
+                .write()
+                .expect("poisoned")
+                .insert(key, (None, None));
+        }
         return (None, None);
     };
-    let base = file.parent().unwrap_or(Path::new(""));
+    let base = key.parent().unwrap_or(Path::new(""));
     let (mut out_dir, mut root_dir) = (None, None);
     // the child wins over what it extends, and a later entry over an earlier one
     if depth < MAX_EXTENDS_DEPTH {
@@ -301,7 +705,7 @@ fn tsconfig_options(file: &Path, depth: u8) -> (Option<PathBuf>, Option<PathBuf>
             let Some(path) = extended_config(base, spec) else {
                 continue;
             };
-            let (o, r) = tsconfig_options(&path, depth + 1);
+            let (o, r) = tsconfig_options(&path, depth + 1, cache);
             out_dir = o.or(out_dir);
             root_dir = r.or(root_dir);
         }
@@ -310,7 +714,15 @@ fn tsconfig_options(file: &Path, depth: u8) -> (Option<PathBuf>, Option<PathBuf>
         let v = doc.get("compilerOptions")?.get(key)?.as_str()?;
         Some(normalize(&base.join(v)))
     };
-    (own("outDir").or(out_dir), own("rootDir").or(root_dir))
+    let result = (own("outDir").or(out_dir), own("rootDir").or(root_dir));
+    if let Some(cache) = cache {
+        cache
+            .tsconfigs
+            .write()
+            .expect("poisoned")
+            .insert(key, result.clone());
+    }
+    result
 }
 
 /// The file a relative `extends` of a config in `base` names; `None` for a package name.
@@ -345,14 +757,25 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Peer dependencies and `bin` commands of the installed package `name`, found from `dir`
-/// upwards in `node_modules` (falling back to a matching workspace package).
+/// Peer dependencies and `bin` commands of the installed package `name`, checking a matching
+/// workspace package first and then walking `node_modules` from `dir` up to `root`.
 fn installed_package_info(
     dir: &Path,
     name: &str,
+    root: &Path,
     workspace: Option<&crate::Workspace>,
     cache: Option<&ManifestCache>,
 ) -> InstalledMeta {
+    if let Some(ws) = workspace
+        && let Some(idx) = ws.by_name(name)
+    {
+        let pkg_json = ws.packages[idx].dir.join("package.json");
+        if let Some(meta) = read_installed_meta(&pkg_json, name, cache) {
+            return (*meta).clone();
+        }
+    }
+    let plain_root = crate::plain(root);
+    let under_root = dir.starts_with(plain_root.as_ref());
     for ancestor in dir.ancestors() {
         let pkg_json = ancestor
             .join("node_modules")
@@ -361,13 +784,8 @@ fn installed_package_info(
         if let Some(meta) = read_installed_meta(&pkg_json, name, cache) {
             return (*meta).clone();
         }
-    }
-    if let Some(ws) = workspace
-        && let Some(idx) = ws.by_name(name)
-    {
-        let pkg_json = ws.packages[idx].dir.join("package.json");
-        if let Some(meta) = read_installed_meta(&pkg_json, name, cache) {
-            return (*meta).clone();
+        if !under_root || ancestor == plain_root.as_ref() {
+            break;
         }
     }
     InstalledMeta::default()
@@ -401,13 +819,12 @@ fn parse_installed_meta(text: &str, name: &str) -> InstalledMeta {
     #[serde(rename_all = "camelCase")]
     struct InstalledPkg {
         #[serde(default)]
-        peer_dependencies: FxHashMap<String, serde_json::Value>,
+        peer_dependencies: DepNameSet,
         #[serde(default)]
         bin: Option<serde_json::Value>,
     }
     let parsed = serde_json::from_str::<InstalledPkg>(text).unwrap_or_default();
-    let mut peers: Vec<String> = parsed.peer_dependencies.into_keys().collect();
-    peers.sort();
+    let peers = parsed.peer_dependencies.into_sorted_vec();
     let mut bins = vec![];
     match parsed.bin {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
@@ -506,12 +923,19 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
 fn read_string(text: &str, i: usize) -> Option<(String, usize)> {
     let b = text.as_bytes();
     let mut j = i + 1;
+    let mut has_escape = false;
     while j < b.len() {
         match b[j] {
-            b'\\' => j += 2,
+            b'\\' => {
+                has_escape = true;
+                j += 2;
+            }
             b'"' => {
-                let raw = &text[i..=j];
-                let value = serde_json::from_str::<String>(raw).ok()?;
+                let value = if has_escape {
+                    serde_json::from_str::<String>(&text[i..=j]).ok()?
+                } else {
+                    text[i + 1..j].to_string()
+                };
                 return Some((value, j + 1));
             }
             _ => j += 1,
@@ -580,7 +1004,7 @@ mod tests {
     }
 
     fn dirs(d: &tempfile::TempDir, package: &str) -> (Option<String>, Option<String>) {
-        tsconfig_dirs(&d.path().join(package))
+        tsconfig_dirs(&d.path().join(package), None)
     }
 
     fn some(s: &str) -> Option<String> {
@@ -744,7 +1168,7 @@ mod tests {
         let ws = crate::Workspace::discover(d.path());
         let cache = ManifestCache::default();
         let m = Manifest::read(d.path()).unwrap();
-        let (decl, _) = m.declared_inner(d.path(), true, Some(&ws), Some(&cache));
+        let (decl, _) = m.declared_inner(d.path(), true, false, Some(&ws), Some(&cache), None);
         assert_eq!(decl.script_bins, ["cli", "tsc", "ws-cli"]);
 
         let by_name = |name: &str| decl.deps.iter().find(|dep| dep.name == name).unwrap();
@@ -766,7 +1190,8 @@ mod tests {
 
         // Memoization: removing the file on disk still returns the cached metadata.
         std::fs::remove_file(d.path().join("node_modules/typescript/package.json")).unwrap();
-        let cached = installed_package_info(d.path(), "typescript", Some(&ws), Some(&cache));
+        let cached =
+            installed_package_info(d.path(), "typescript", d.path(), Some(&ws), Some(&cache));
         assert_eq!(cached.bins, ["tsc", "tsserver"]);
         assert!(cached.found);
 
@@ -778,13 +1203,78 @@ mod tests {
             r#"{ "name": "uninstalled-pkg", "bin": "./cli.js" }"#,
         )
         .unwrap();
-        let cached_miss =
-            installed_package_info(d.path(), "uninstalled-pkg", Some(&ws), Some(&cache));
+        let cached_miss = installed_package_info(
+            d.path(),
+            "uninstalled-pkg",
+            d.path(),
+            Some(&ws),
+            Some(&cache),
+        );
         assert!(!cached_miss.found);
 
         // With `peers = false`, script parsing is skipped.
-        let (no_peers, _) = m.declared_inner(d.path(), false, Some(&ws), Some(&cache));
+        let (no_peers, _) = m.declared_inner(d.path(), false, false, Some(&ws), Some(&cache), None);
         assert!(no_peers.script_bins.is_empty());
         assert!(no_peers.script_packages.is_empty());
+    }
+
+    #[test]
+    fn installed_package_info_prefers_workspace_and_stops_at_root() {
+        let d = tree(&[
+            (
+                "node_modules/above-root/package.json",
+                r#"{ "name": "above-root", "bin": "./a.js" }"#,
+            ),
+            ("repo/package.json", r#"{ "workspaces": ["packages/*"] }"#),
+            (
+                "repo/node_modules/ws-pkg/package.json",
+                r#"{ "name": "ws-pkg", "bin": { "from-nm": "./nm.js" } }"#,
+            ),
+            (
+                "repo/packages/ws-pkg/package.json",
+                r#"{ "name": "ws-pkg", "bin": { "from-ws": "./ws.js" } }"#,
+            ),
+            ("repo/packages/app/package.json", r#"{ "name": "app" }"#),
+        ]);
+        let repo = d.path().join("repo");
+        let app = repo.join("packages/app");
+        let ws = crate::Workspace::discover(&repo);
+        let cache = ManifestCache::default();
+
+        // Workspace package is checked before node_modules.
+        let ws_meta = installed_package_info(&app, "ws-pkg", &repo, Some(&ws), Some(&cache));
+        assert_eq!(ws_meta.bins, ["from-ws"]);
+        assert!(ws_meta.found);
+
+        // Ancestor walk stops at `repo` and does not inspect `d.path()/node_modules`.
+        let above = installed_package_info(&app, "above-root", &repo, Some(&ws), Some(&cache));
+        assert!(!above.found);
+    }
+
+    #[test]
+    fn tsconfig_cache_reuses_shared_base() {
+        let d = tree(&[
+            (
+                "tsconfig.base.json",
+                r#"{ "compilerOptions": { "outDir": "app/dist" } }"#,
+            ),
+            (
+                "app/tsconfig.json",
+                r#"{ "extends": "../tsconfig.base.json" }"#,
+            ),
+            (
+                "other/tsconfig.json",
+                r#"{ "extends": "../tsconfig.base.json" }"#,
+            ),
+        ]);
+        let cache = ManifestCache::default();
+        assert_eq!(
+            tsconfig_dirs(&d.path().join("app"), Some(&cache)),
+            (some("dist"), None)
+        );
+        // Overwriting the shared base still resolves via the cache for another package.
+        std::fs::write(d.path().join("tsconfig.base.json"), "{}").unwrap();
+        let (out, _) = tsconfig_options(&d.path().join("other/tsconfig.json"), 0, Some(&cache));
+        assert_eq!(out, Some(normalize(&d.path().join("app/dist"))));
     }
 }

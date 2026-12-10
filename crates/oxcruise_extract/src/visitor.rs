@@ -175,13 +175,24 @@ pub(crate) fn collect_ast(
     first: BlockStart,
     b: &mut FactsBuilder<'_>,
 ) {
+    collect_ast_stmts(&program.body, offset, first, b);
+}
+
+pub(crate) fn collect_ast_stmts(
+    stmts: &[Statement<'_>],
+    offset: u32,
+    first: BlockStart,
+    b: &mut FactsBuilder<'_>,
+) {
     if !b.opts.symbols {
         let mut v = DepsVisitor {
             b,
             offset,
             stmt_start: None,
         };
-        v.visit_program(program);
+        for st in stmts {
+            v.visit_statement(st);
+        }
         return;
     }
     let symbols = Symbols::new(first, b);
@@ -191,8 +202,10 @@ pub(crate) fn collect_ast(
         stmt_start: None,
         symbols,
     };
-    v.visit_program(program);
-    v.symbols.apply(program, offset, b);
+    for st in stmts {
+        v.visit_statement(st);
+    }
+    v.symbols.apply(stmts, offset, b);
 }
 
 /// Where the imports and exports of the block being parsed begin in the builder: single-file
@@ -247,7 +260,7 @@ impl Symbols {
     }
 
     /// Write what was learned into the facts.
-    fn apply(self, program: &Program<'_>, offset: u32, b: &mut FactsBuilder<'_>) {
+    fn apply(self, stmts: &[Statement<'_>], offset: u32, b: &mut FactsBuilder<'_>) {
         let BlockStart { imports, exports } = self.first;
         for (i, f) in b.imports.iter_mut().enumerate().skip(imports) {
             if self.opaque.contains(&i) {
@@ -281,7 +294,11 @@ impl Symbols {
                     .map(|(s, end)| (s + offset, end + offset)),
             };
         }
-        let mut members = declared_members(program, offset, b);
+        let has_local_exports = b.exports[exports..].iter().any(|e| e.local.is_some());
+        if !has_local_exports {
+            return;
+        }
+        let mut members = declared_members(stmts, offset, &self.export_locals, b);
         for e in &mut b.exports[exports..] {
             if let Some(local) = &e.local {
                 e.used_in_file |= self.referenced.contains(local);
@@ -295,64 +312,59 @@ impl Symbols {
 
 /// Members of top-level enums and namespaces by the name they are declared with.
 fn declared_members(
-    program: &Program<'_>,
+    stmts: &[Statement<'_>],
     offset: u32,
+    export_locals: &FxHashSet<String>,
     b: &FactsBuilder<'_>,
 ) -> FxHashMap<String, Vec<ExportMember>> {
-    let li = b.line_index();
-    let member = |name: &str, kind: MemberKind, start: u32| ExportMember {
-        name: name.to_string(),
-        kind,
-        loc: li.loc(start + offset),
-    };
     let mut out: FxHashMap<String, Vec<ExportMember>> = FxHashMap::default();
-    let enum_members = |e: &TSEnumDeclaration<'_>| -> Vec<ExportMember> {
-        e.body
-            .members
-            .iter()
-            .filter_map(|m| match &m.id {
-                TSEnumMemberName::Identifier(i) => {
-                    Some(member(&i.name, MemberKind::Enum, m.span.start))
-                }
-                TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => s
-                    .value
-                    .as_str()
-                    .map(|v| member(v, MemberKind::Enum, m.span.start)),
-                TSEnumMemberName::ComputedTemplateString(_) => None,
-            })
-            .collect()
-    };
-    let namespace_members = |n: &TSNamespaceDeclaration<'_>| -> Vec<ExportMember> {
-        let TSNamespaceDeclarationBody::TSModuleBlock(block) = &n.body else {
-            return vec![];
-        };
-        let mut list = vec![];
-        for st in &block.body {
-            if let Statement::ExportDeclaration(x) = st {
-                list.extend(
-                    declaration_names(&x.declaration)
-                        .into_iter()
-                        .map(|(name, start)| member(name, MemberKind::Namespace, start)),
-                );
-            }
-        }
-        list
-    };
-    for st in &program.body {
+    let mut li: Option<&oxcruise_core::LineIndex> = None;
+    for st in stmts {
         let decl = match st {
             Statement::ExportDeclaration(x) => Some(&x.declaration),
             _ => st.as_declaration(),
         };
         match decl {
-            Some(Declaration::TSEnumDeclaration(e)) => {
-                out.entry(e.id.name.to_string())
-                    .or_default()
-                    .extend(enum_members(e));
+            Some(Declaration::TSEnumDeclaration(e))
+                if export_locals.contains(e.id.name.as_str()) =>
+            {
+                let li = *li.get_or_insert_with(|| b.line_index());
+                let list = e.body.members.iter().filter_map(|m| match &m.id {
+                    TSEnumMemberName::Identifier(i) => Some(ExportMember {
+                        name: i.name.to_string(),
+                        kind: MemberKind::Enum,
+                        loc: li.loc(m.span.start + offset),
+                    }),
+                    TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => {
+                        s.value.as_str().map(|v| ExportMember {
+                            name: v.to_string(),
+                            kind: MemberKind::Enum,
+                            loc: li.loc(m.span.start + offset),
+                        })
+                    }
+                    TSEnumMemberName::ComputedTemplateString(_) => None,
+                });
+                out.entry(e.id.name.to_string()).or_default().extend(list);
             }
-            Some(Declaration::TSNamespaceDeclaration(n)) => {
-                out.entry(n.id.name.to_string())
-                    .or_default()
-                    .extend(namespace_members(n));
+            Some(Declaration::TSNamespaceDeclaration(n))
+                if export_locals.contains(n.id.name.as_str()) =>
+            {
+                let TSNamespaceDeclarationBody::TSModuleBlock(block) = &n.body else {
+                    continue;
+                };
+                let li = *li.get_or_insert_with(|| b.line_index());
+                let entry = out.entry(n.id.name.to_string()).or_default();
+                for inner in &block.body {
+                    if let Statement::ExportDeclaration(x) = inner {
+                        entry.extend(declaration_names(&x.declaration).into_iter().map(
+                            |(name, start)| ExportMember {
+                                name: name.to_string(),
+                                kind: MemberKind::Namespace,
+                                loc: li.loc(start + offset),
+                            },
+                        ));
+                    }
+                }
             }
             _ => {}
         }
@@ -703,7 +715,9 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
         if let Some(i) = self.symbols.import_of(&it.name) {
             self.symbols.opaque.insert(i);
-        } else if self.symbols.export_locals.contains(it.name.as_str()) {
+        } else if self.symbols.export_locals.contains(it.name.as_str())
+            && !self.symbols.referenced.contains(it.name.as_str())
+        {
             self.symbols.referenced.insert(it.name.to_string());
         }
     }

@@ -129,6 +129,16 @@ impl ExternalRules for Host {
             .map_err(|e| format!("loading plugin `{spec}`: {}", js_err(e)))?;
             let plugin: LoadedPlugin = serde_json::from_str(&reply)
                 .map_err(|e| format!("plugin `{spec}` returned invalid metadata: {e}"))?;
+            let mut glob_errs = vec![];
+            if let Err(e) = oxcruise_rules::validate_entry_globs(&plugin.entries) {
+                glob_errs.push(format!("plugin `{spec}`: invalid `entries` glob: {e}"));
+            }
+            if let Err(e) = oxcruise_rules::validate_entry_globs(&plugin.dev_entries) {
+                glob_errs.push(format!("plugin `{spec}`: invalid `devEntries` glob: {e}"));
+            }
+            if !glob_errs.is_empty() {
+                return Err(glob_errs.join("\n"));
+            }
             self.plugins.lock().expect("poisoned").push(plugin);
         }
         Ok(())

@@ -23,12 +23,15 @@ A package counts as used when a module that the `package.json` governs imports i
 The `package.json` that governs a module is the nearest one above the module.
 The subpath of the import does not matter. These packages also count as used:
 
-* Packages whose binaries run in `package.json` `scripts`, or that runtime flags preload (for example `node -r dotenv/config`).
-* Packages that supported tool configuration files reference, when `conventions` allows that tool.
+* Packages whose binaries run in `package.json` `scripts`, or that runtime flags preload (`node -r`, `--require`, `--import`, `--loader`).
+  The parser handles `&&`, `||`, `;`, `|`, subshells, env prefixes, and wrappers such as `npx`, `pnpm exec`, `cross-env`, and `dotenv`.
+* Packages that [tool configuration files](/reference/rules#tool-configuration-files) reference, when `conventions` allows that tool.
+* Packages that a workspace package uses from a hoisted ancestor `package.json` through `scripts` or tool configuration files.
 * `@types/x` follows `x`.
 * `@types/node` follows any built-in module.
 * The peer dependencies of a used package.
 
+In `production` mode, the rule skips `devDependencies`, ignores test and dev-entry imports, and ignores tool configuration file packages.
 Packages loaded through dynamic scripts or unsupported tools are not visible.
 Add those packages to `ignore`.
 The rule skips a `package.json` that governs no module of the graph.
@@ -42,14 +45,28 @@ The rule skips a `package.json` that governs no module of the graph.
   In `production` mode, the rule ignores their dependencies.
 * `sections`: the `package.json` sections to check.
   The default is `dependencies`, `peerDependencies` and `optionalDependencies`.
-  Most `devDependencies` are tools that no module imports.
+  Add `"devDependencies"` to check dev dependencies too.
 * `ignore`: globs of package names to skip.
-* `conventions`: packages that a tool loads by name or through its tool configuration file count as used.
+* `conventions`: packages that a tool loads by [convention](/reference/rules#conventions) or through its [tool configuration file](/reference/rules#tool-configuration-files) count as used.
   For example `@vitest/*` next to `vitest`, or `jest-environment-jsdom` in `jest.config.ts`.
   The default is `true` (all conventions). Use `false` to disable them, or a list of names to keep only those conventions.
 
 A violation of this rule is in a `package.json`, and a comment cannot suppress it there.
 Use `ignore` instead.
+
+## Example
+
+```json
+{
+  "rules": {
+    "unused-packages": {
+      "level": "warn",
+      "sections": ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"],
+      "ignore": ["tailwindcss"]
+    }
+  }
+}
+```
 
 ## Fix
 
@@ -60,9 +77,25 @@ This rule is fixable. `oxcruise --fix` removes the entry from the `package.json`
 ```json
 {
   "rules": {
-    "unused-packages": "error"
+    "unused-packages": {
+      "level": "error",
+      "rules": {
+        "unused-packages": {
+          "level": "warn",
+          "sections": [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies"
+          ],
+          "ignore": [
+            "tailwindcss"
+          ]
+        }
+      }
+    }
   }
 }
 ```
 
-To set options, use an object: the `level`, then the options of the rule.
+The object has the `level` first, then the options of the rule.

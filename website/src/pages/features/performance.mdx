@@ -1,0 +1,99 @@
+---
+title: "Performance"
+description: "How Oxcruise stays fast on large JS and TS repositories, with benchmark results."
+---
+
+# Performance
+
+Oxcruise validates large JavaScript and TypeScript repositories in fractions of a second.
+This page explains the design choices behind that speed and lists benchmark results.
+
+## Architecture
+
+Oxcruise avoids lock contention and unnecessary allocations across every stage of a run:
+
+* **Parallel discovery.** Worker threads read, parse, extract, and resolve modules across all CPU cores. One graph thread owns the visited set.
+* **Facts, not ASTs.** Each worker reuses a single oxc arena and resets it after each module. Oxcruise keeps only compact dependency and export facts.
+* **Frozen CSR graph.** After discovery, Oxcruise sorts modules by path and builds a compact compressed-sparse-row graph. Rules work on integer IDs and bitsets.
+* **Opt-in analyses.** Each rule declares the analyses it needs. Oxcruise computes cycles, dependents, file trees, `package.json` metadata, and export symbols only when a rule requests them.
+* **Linear export liveness.** Oxcruise resolves used exports in one forward worklist pass over the graph instead of walking importers once per export.
+* **Batched plugins.** JS plugins receive the finished graph once in a flat binary buffer instead of one callback per module.
+* **Streaming JSON.** The `json` reporter writes directly from the graph without building an intermediate copy of every module and dependency.
+
+## Benchmark results
+
+Measured on an 11-core Apple M3 Pro (macOS), Node v22.13.1, release build (`cargo build --release -p oxcruise`), dependency-cruiser 18.7.0, and Knip 6.55.0.
+All end-to-end tests use deterministic synthetic repositories.
+
+### Against dependency-cruiser
+
+Both tools run one cycle rule (`circular-dependencies` / `no-circular`, runtime cycles only) on synthetic JS repositories and output JSON.
+Values show the best wall time of 3 runs (1 run at 20,000 modules and above) and peak RSS memory.
+
+| Target | Oxcruise (time / peak RSS) | dependency-cruiser 18.7.0 | Speedup |
+| --- | --- | --- | --- |
+| 1,000 modules (JS) | 0.03 s / 16 MB | 1.82 s / 149 MB | 58x |
+| 5,000 modules (JS) | 0.12 s / 38 MB | 38.98 s / 351 MB | 335x |
+| 20,000 modules (JS, 1 run) | 0.47 s / 109 MB | > 150.00 s (timeout) / 877 MB | > 318x |
+| 50,000 modules (JS, 1 run) | 2.07 s / 234 MB | not run | |
+| 100,000 modules (JS, 1 run) | 3.86 s / 469 MB | not run | |
+
+See [Compare with dependency-cruiser](/compare/dependency-cruiser) for feature differences.
+
+### Against Knip
+
+Both tools run aligned dead-code rules on synthetic TypeScript repositories with `src/index.ts`, `tsconfig.json`, `package.json` scripts, barrel re-exports, unused exports, unused types, unused enum members, and unreachable modules.
+Oxcruise runs `unused-modules`, `unused-exports`, and `unused-packages` across all four dependency sections.
+Knip runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
+Values show the best wall time of 3 runs and peak RSS memory.
+
+| Target | Oxcruise (time / peak RSS) | Knip 6.55.0 | Speedup |
+| --- | --- | --- | --- |
+| 1,000 modules (TS) | 0.03 s / 24 MB | 0.46 s / 137 MB | 13x |
+| 1,000 modules (TS, `--production`) | 0.03 s / 24 MB | 0.47 s / 136 MB | 14x |
+| 5,000 modules (TS) | 0.12 s / 60 MB | 0.88 s / 267 MB | 7x |
+| 5,000 modules (TS, `--production`) | 0.13 s / 63 MB | 0.87 s / 272 MB | 7x |
+| 20,000 modules (TS) | 0.53 s / 177 MB | 2.27 s / 744 MB | 4x |
+| 20,000 modules (TS, `--production`) | 0.53 s / 176 MB | 2.26 s / 733 MB | 4x |
+
+See [Compare with Knip](/compare/knip) for design and feature differences.
+
+### Micro-benchmarks
+
+Criterion measurements on single-file extraction and a 50,000-module, 300,000-dependency synthetic graph:
+
+| Benchmark | Time |
+| --- | --- |
+| Extract one TS module, 10 dependencies (6 KB) | 30.9 µs (~195 MiB/s) |
+| Extract one TS module, 100 dependencies (60 KB) | 301 µs (~203 MiB/s) |
+| Extract one TS module, 400 dependencies (250 KB) | 1.60 ms (~155 MiB/s) |
+| Extract one MDX module, 20 dependencies | 7.92 µs (~336 MiB/s) |
+| Extract one MDX module, prose only | 1.66 µs (~1.36 GiB/s) |
+| Extract one MDX module, mixed prose and ESM | 11.3 µs (~206 MiB/s) |
+| Freeze graph (sort and CSR) | 5.26 ms |
+| Tarjan SCC | 2.07 ms |
+| BFS reachability from one module | 707 µs |
+| `circular-dependencies` (default limit 100 per component) | 11.5 ms |
+| Export usage (`unused-exports` analysis) | 121 ms |
+| File tree build | 2.22 ms |
+| `folder-structure` (`require` and `allow` with capture) | 10.2 ms |
+| `visibility` with `folders` | 1.37 ms |
+| `circular-dependencies` with `folders` | 5.27 ms |
+
+## Reproduce locally
+
+Build the release binary and run the benchmark scripts from the repository root:
+
+```sh
+cargo build --release -p oxcruise
+
+# Against dependency-cruiser
+node tasks/benchmark/dependency-cruiser.mjs
+
+# Against Knip
+npm install --prefix tasks/benchmark
+node tasks/benchmark/knip.mjs
+
+# Criterion micro-benchmarks
+cargo bench --workspace
+```

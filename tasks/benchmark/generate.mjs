@@ -1,21 +1,29 @@
 // Deterministic synthetic repositories for benchmarking.
 //
-//   node generate.mjs <dir> <modules> [--ts]
+//   node generate.mjs <dir> <modules> [--ts] [--unused]
 //
-// Modules are spread over folders; each imports ~6 others (mostly lower-numbered, so the graph is
-// nearly a DAG like real code), a few import type-only, a few lazily, and a handful form cycles. `.js` ESM is readable by
-// dependency-cruiser without extra parsers; `--ts` writes TypeScript for oxcruise only.
+// Default mode: modules are spread over folders; each imports ~6 others (mostly lower-numbered, so
+// the graph is nearly a DAG like real code), a few import type-only, a few lazily, and a handful
+// form cycles. `.js` ESM is readable by dependency-cruiser without extra parsers; `--ts` writes
+// TypeScript.
+//
+// `--unused` mode (intended with `--ts`): generates a realistic dead-code TypeScript repository
+// with an explicit `src/index.ts` entry point, `tsconfig.json`, `package.json` (used + unused
+// dependencies/devDependencies and `scripts`), value/type/enum exports, barrel re-exports, ~10%
+// unused exports, ~5% unreachable modules, and `*.test.ts` files for `--production` comparisons.
 
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const [dir, countArg, ...flags] = process.argv.slice(2);
 if (!dir || !countArg) {
-  console.error("usage: node generate.mjs <dir> <modules> [--ts]");
+  console.error("usage: node generate.mjs <dir> <modules> [--ts] [--unused]");
   process.exit(2);
 }
 const count = Number(countArg);
-const ext = flags.includes("--ts") ? "ts" : "js";
+const isTs = flags.includes("--ts");
+const unusedMode = flags.includes("--unused");
+const ext = isTs || unusedMode ? "ts" : "js";
 
 // mulberry32: small, fast, seedable
 let seed = 0x9e3779b9;
@@ -27,50 +35,215 @@ const rand = () => {
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 };
 
-const perFolder = 25;
-const folders = Math.ceil(count / perFolder);
-const path = (i) =>
-  `pkg${Math.floor(i / (perFolder * 20))}/feature${Math.floor(i / perFolder) % 20}/m${i}.${ext}`;
-
-rmSync(dir, { recursive: true, force: true });
-mkdirSync(dir, { recursive: true });
-writeFileSync(
-  join(dir, "package.json"),
-  JSON.stringify({ name: "synthetic", private: true, dependencies: { lodash: "4" } }),
-);
-
-for (let i = 0; i < count; i++) {
-  const lines = [];
-  const imports = 4 + Math.floor(rand() * 5);
-  const seen = new Set();
-  for (let k = 0; k < imports; k++) {
-    // Like real code: imports mostly point "down" to lower-numbered modules (80% nearby, 20% anywhere
-    // below), and about 1 in 200 points back "up", which closes a cycle.
-    const down = rand() < 0.8 ? i - 1 - Math.floor(rand() * 40) : Math.floor(rand() * i);
-    const up = i + 1 + Math.floor(rand() * 40);
-    const target = Math.max(0, Math.min(count - 1, rand() < 0.005 ? up : down));
-    if (target === i || seen.has(target)) continue;
-    seen.add(target);
-    let rel = relative(dirname(path(i)), path(target)).replace(/\.ts$/, "");
-    if (!rel.startsWith(".")) rel = `./${rel}`;
-    const r = rand();
-    if (r < 0.1 && ext === "ts") lines.push(`import type { v${target} } from "${rel}";`);
-    else if (r < 0.15) lines.push(`const lazy${target} = () => import("${rel}");`);
-    else lines.push(`import { v${target} } from "${rel}";`);
-  }
-  if (i % 7 === 0) lines.push('import fs from "node:fs";');
-  if (i % 11 === 0) lines.push('import _ from "lodash";');
-  lines.push(`export const v${i} = ${i};`);
-  const file = join(dir, path(i));
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, lines.join("\n") + "\n");
-}
-console.log(`${count} modules in ${folders} folders -> ${dir}`);
-
 function relative(from, to) {
   const a = from.split("/");
   const b = to.split("/");
   let i = 0;
   while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++;
   return [...a.slice(i).map(() => ".."), ...b.slice(i)].join("/");
+}
+
+if (unusedMode) {
+  generateUnusedRepo();
+} else {
+  generateGraphRepo();
+}
+
+function generateGraphRepo() {
+  const perFolder = 25;
+  const folders = Math.ceil(count / perFolder);
+  const path = (i) =>
+    `pkg${Math.floor(i / (perFolder * 20))}/feature${Math.floor(i / perFolder) % 20}/m${i}.${ext}`;
+
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({ name: "synthetic", private: true, dependencies: { lodash: "4" } }),
+  );
+
+  for (let i = 0; i < count; i++) {
+    const lines = [];
+    const imports = 4 + Math.floor(rand() * 5);
+    const seen = new Set();
+    for (let k = 0; k < imports; k++) {
+      // Like real code: imports mostly point "down" to lower-numbered modules (80% nearby, 20% anywhere
+      // below), and about 1 in 200 points back "up", which closes a cycle.
+      const down = rand() < 0.8 ? i - 1 - Math.floor(rand() * 40) : Math.floor(rand() * i);
+      const up = i + 1 + Math.floor(rand() * 40);
+      const target = Math.max(0, Math.min(count - 1, rand() < 0.005 ? up : down));
+      if (target === i || seen.has(target)) continue;
+      seen.add(target);
+      let rel = relative(dirname(path(i)), path(target)).replace(/\.ts$/, "");
+      if (!rel.startsWith(".")) rel = `./${rel}`;
+      const r = rand();
+      if (r < 0.1 && ext === "ts") lines.push(`import type { v${target} } from "${rel}";`);
+      else if (r < 0.15) lines.push(`const lazy${target} = () => import("${rel}");`);
+      else lines.push(`import { v${target} } from "${rel}";`);
+    }
+    if (i % 7 === 0) lines.push('import fs from "node:fs";');
+    if (i % 11 === 0) lines.push('import _ from "lodash";');
+    lines.push(`export const v${i} = ${i};`);
+    const file = join(dir, path(i));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, lines.join("\n") + "\n");
+  }
+  console.log(`${count} modules in ${folders} folders -> ${dir}`);
+}
+
+function generateUnusedRepo() {
+  const perFolder = 25;
+  const deadCount = Math.max(1, Math.floor(count * 0.05));
+  const testCount = Math.max(1, Math.floor(count * 0.05));
+  const liveCount = Math.max(1, count - deadCount - testCount);
+  const folderOf = (i) =>
+    `src/pkg${Math.floor(i / (perFolder * 20))}/feature${Math.floor(i / perFolder) % 20}`;
+  const modPath = (i) => `${folderOf(i)}/m${i}.ts`;
+
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify(
+      {
+        name: "synthetic-unused",
+        private: true,
+        main: "src/index.ts",
+        scripts: {
+          build: "tsc --noEmit",
+        },
+        dependencies: {
+          lodash: "4.17.21",
+          "unused-prod-pkg": "1.0.0",
+        },
+        devDependencies: {
+          typescript: "5.8.0",
+          vitest: "3.0.0",
+          "unused-dev-pkg": "1.0.0",
+        },
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: "ES2022",
+          module: "ESNext",
+          moduleResolution: "Bundler",
+          strict: true,
+          noEmit: true,
+        },
+        include: ["src"],
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+
+  // Track which folders exist so each folder can have a barrel (`index.ts`) re-exporting its live modules.
+  const folderMembers = new Map();
+  for (let i = 0; i < liveCount; i++) {
+    const f = folderOf(i);
+    if (!folderMembers.has(f)) folderMembers.set(f, []);
+    folderMembers.get(f).push(i);
+  }
+
+  // Generate live modules (0 .. liveCount - 1)
+  for (let i = 0; i < liveCount; i++) {
+    const lines = [];
+    const refs = [];
+    const imports = 3 + Math.floor(rand() * 4);
+    const seen = new Set();
+    for (let k = 0; k < imports; k++) {
+      const target =
+        rand() < 0.8 ? i - 1 - Math.floor(rand() * 30) : Math.floor(rand() * Math.max(1, i));
+      if (target < 0 || target >= i || seen.has(target)) continue;
+      seen.add(target);
+      let rel = relative(dirname(modPath(i)), modPath(target)).replace(/\.ts$/, "");
+      if (!rel.startsWith(".")) rel = `./${rel}`;
+      if (target % 5 === 0) {
+        lines.push(`import { v${target}, E${target} } from "${rel}";`);
+        refs.push(`v${target}`, `E${target}.Used`);
+      } else if (rand() < 0.25) {
+        lines.push(`import type { T${target} } from "${rel}";`);
+        lines.push(`type LocalT${target} = T${target};`);
+      } else {
+        lines.push(`import { v${target} } from "${rel}";`);
+        refs.push(`v${target}`);
+      }
+    }
+    if (i % 13 === 0) {
+      lines.push('import _ from "lodash";');
+      refs.push("Boolean(_)");
+    }
+    lines.push(`export type T${i} = { id: number };`);
+    lines.push(`export const v${i} = [${refs.join(", ")}].length + ${i};`);
+    if (i % 5 === 0) {
+      lines.push(`export enum E${i} { Used = 1, Unused = 2 }`);
+    }
+    // ~10% intentionally unused exports (never imported anywhere)
+    if (i % 10 === 0) {
+      lines.push(`export const deadExport${i} = ${i};`);
+    }
+    // Export used only by a test file (caught in --production mode)
+    if (i < testCount) {
+      lines.push(`export const testOnly${i} = ${i};`);
+    }
+    const file = join(dir, modPath(i));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, lines.join("\n") + "\n");
+  }
+
+  // Generate folder barrels and `src/index.ts` entry point so all live modules are reachable
+  const barrelImports = [];
+  const barrelRefs = [];
+  let bIdx = 0;
+  for (const [folder, members] of folderMembers.entries()) {
+    const barrelLines = [];
+    const picked = [];
+    for (const m of members) {
+      if (m % 4 === 0) {
+        barrelLines.push(`export * from "./m${m}";`);
+      } else {
+        barrelLines.push(`export { v${m} } from "./m${m}";`);
+      }
+      picked.push(`v${m}`);
+    }
+    writeFileSync(join(dir, folder, "index.ts"), barrelLines.join("\n") + "\n");
+    const relFromSrc = `./${folder.slice("src/".length)}/index`;
+    const sample = picked.slice(0, 6);
+    barrelImports.push(`import { ${sample.join(", ")} } from "${relFromSrc}";`);
+    barrelRefs.push(...sample);
+    bIdx++;
+  }
+  writeFileSync(
+    join(dir, "src/index.ts"),
+    [...barrelImports, `export const boot = [${barrelRefs.join(", ")}].length;`].join("\n") + "\n",
+  );
+
+  // Generate ~5% unreachable/dead modules
+  for (let d = 0; d < deadCount; d++) {
+    const idx = liveCount + d;
+    const file = join(dir, `src/dead/orphan${d}.ts`);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `export const orphan${idx} = ${idx};\n`);
+  }
+
+  // Generate ~5% test modules importing `testOnly{t}` from live modules
+  for (let t = 0; t < testCount; t++) {
+    const targetPath = modPath(t);
+    let rel = relative("src/tests", targetPath).replace(/\.ts$/, "");
+    if (!rel.startsWith(".")) rel = `./${rel}`;
+    const file = join(dir, `src/tests/t${t}.test.ts`);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `import { testOnly${t} } from "${rel}";\nconsole.log(testOnly${t});\n`);
+  }
+
+  console.log(
+    `${count} modules (${liveCount} live, ${deadCount} dead, ${testCount} tests, ${bIdx} barrels) -> ${dir}`,
+  );
 }

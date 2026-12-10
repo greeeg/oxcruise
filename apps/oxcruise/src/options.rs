@@ -8,7 +8,7 @@ use oxcruise_resolve::TsconfigMode;
 
 use crate::args::Cli;
 
-pub fn build(root: &Path, cfg: &OxcruiseConfig, args: &Cli) -> Result<CruiseOptions, String> {
+pub fn build(root: &Path, cfg: &OxcruiseConfig, args: &Cli) -> Result<CruiseOptions, Vec<String>> {
     let entries = if !args.paths.is_empty() {
         args.paths.clone()
     } else if !cfg.entries.is_empty() {
@@ -17,15 +17,24 @@ pub fn build(root: &Path, cfg: &OxcruiseConfig, args: &Cli) -> Result<CruiseOpti
         vec![".".to_string()]
     };
 
+    let mut errors = vec![];
     let mut o = CruiseOptions::new(root, entries);
     let ignore: Vec<&String> = cfg
         .ignore_patterns
         .iter()
         .chain(&args.ignore_pattern)
         .collect();
-    o.ignore = PathMatcher::new(&ignore).map_err(|e| format!("ignorePatterns: {e}"))?;
-    o.do_not_follow =
-        PathMatcher::new(&cfg.do_not_follow).map_err(|e| format!("doNotFollow: {e}"))?;
+    match PathMatcher::new(&ignore) {
+        Ok(m) => o.ignore = m,
+        Err(e) => errors.push(format!("ignorePatterns: {e}")),
+    }
+    match PathMatcher::new(&cfg.do_not_follow) {
+        Ok(m) => o.do_not_follow = m,
+        Err(e) => errors.push(format!("doNotFollow: {e}")),
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     o.max_depth = args.max_depth;
     o.threads = args.threads;
     o.extract.calls = cfg.calls.clone();

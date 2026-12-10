@@ -14,6 +14,8 @@ Oxcruise reads one config file for each run. This page shows how to share one co
 * Each module uses the `tsconfig.json` that is nearest to it, so `paths` and `baseUrl` work in each package.
 * Oxcruise classifies each dependency with the nearest `package.json` of the importing module.
 * A package name that matches a workspace package is an alias to that package.
+* In [`unused-packages`](/reference/rules/unused-packages), binaries and packages from `scripts` or [tool configuration files](/reference/rules#tool-configuration-files) walk up to the nearest ancestor `package.json` that declares them. Hoisted root dev dependencies then count as used.
+* Top-level `entries` control which workspace folders Oxcruise crawls; rule-level `entries` and `devEntries` control which modules count as production or dev entry points (skipped in `--production`).
 
 ## Run one check for the whole repository
 

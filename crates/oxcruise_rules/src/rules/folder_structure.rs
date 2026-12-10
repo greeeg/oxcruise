@@ -84,7 +84,7 @@ pub struct FolderStructureFolder {
     /// A glob that starts with `!` forbids a name. A list of only such globs allows every other name.
     pub allow: Option<Paths>,
     /// The case that the names of the files and folders directly in the folder must have.
-    /// The rule checks the name before its first `.`, so `Button.test.tsx` is checked as `Button`.
+    /// The rule checks the name before its first `.`, so it checks `Button.test.tsx` as `Button`.
     pub case: Option<Case>,
     /// Oxcruise shows this text instead of the generic message of the violations of this entry.
     pub message: Option<String>,

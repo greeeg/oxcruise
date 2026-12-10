@@ -1,0 +1,39 @@
+---
+title: "Compare with dependency-cruiser"
+description: "How Oxcruise compares with dependency-cruiser in design, features, and performance."
+---
+
+# Compare with dependency-cruiser
+
+Oxcruise is a Rust alternative to [dependency-cruiser](https://github.com/sverweij/dependency-cruiser) built on the [oxc](https://oxc.rs) toolchain.
+This page compares their design, features, and trade-offs.
+
+## Feature comparison
+
+| Area | Oxcruise | dependency-cruiser |
+| --- | --- | --- |
+| Language parsing | Built-in oxc parser for JS, TS, JSX, TSX, Vue, Svelte, Astro, and MDX with no peer dependencies | Acorn by default; needs `typescript`, `svelte`, or `vue-template-compiler` for extra languages |
+| Pattern syntax | Globs with `!` negation and `{name}` captures | Regular expressions with numbered `$1` backreferences |
+| Rule configuration | Built-in rules in four categories (`correctness`, `suspicious`, `style`, `restriction`), plus `forbid` | Custom rule objects (`forbidden`, `allowed`, `required`) |
+| Dead-code rules | Built-in `unused-exports`, `unused-modules`, and `unused-packages` with `--fix` and `--production` | Orphan modules and reachability only |
+| Ratcheting baseline | Built-in `--write-baseline`, `--baseline`, and `--fail-on-stale-baseline` | Known-violations baseline (`--ignore-known`) |
+| Visualization | Interactive static HTML site (`--visualize`) | Graphviz DOT, Mermaid, D2, and HTML reporters |
+| Plugins | TypeScript and JS plugins (`definePlugin`) over the finished graph | Custom reporters and JS config helpers |
+| Module resolution | Separate ESM (`import`) and CJS (`require`) resolution like Node.js | Merged condition resolution |
+| Speed (5,000 JS modules) | 0.12 s / 38 MB peak RSS | 38.98 s / 351 MB peak RSS |
+
+See [Performance](/features/performance) for full benchmark tables.
+
+## Where dependency-cruiser differs
+
+dependency-cruiser has features that Oxcruise does not implement:
+
+* **Metric and license conditions.** Rules such as `moreUnstable`, `license`, and `licenseNot` inspect instability metrics or package licenses.
+* **`allowed` and `required` rule sections.** Oxcruise models architecture rules with built-in rules (`layers`, `visibility`, `folder-structure`) and `forbid` rules.
+* **Diagram reporters.** dependency-cruiser outputs Graphviz DOT, Mermaid, and D2 text graphs directly. Oxcruise builds an interactive HTML explorer with `--visualize`.
+* **Regex rule conditions.** dependency-cruiser allows full regular expressions in `from` and `to`. Oxcruise uses linear-time globs so patterns stay readable and fast.
+
+## Moving to Oxcruise
+
+Run `npx oxcruise --migrate` to convert an existing `.dependency-cruiser.*` file to `oxcruise.config.ts`.
+Read [Migrate from dependency-cruiser](/guide/migrate-from-dependency-cruiser) for the full rule mapping and behavior differences.

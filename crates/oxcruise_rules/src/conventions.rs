@@ -11,26 +11,80 @@ use oxcruise_core::DeclaredManifest;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::pattern::{PathPatterns, Role};
+use crate::pattern::{Captures, PathPatterns, Role};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawConvention {
+    name: String,
+    when: Vec<String>,
+    #[serde(default)]
+    entries: Vec<String>,
+    #[serde(default)]
+    dev_entries: Vec<String>,
+    uses: Vec<String>,
+}
+
+#[derive(Debug)]
 pub struct Convention {
     pub name: String,
     /// Package names; active when the manifest declares any of them. Empty: always active.
     pub when: Vec<String>,
     /// Production entry globs relative to the manifest's directory.
-    #[serde(default)]
     pub entries: Vec<String>,
     /// Dev/support entry globs relative to the manifest's directory (skipped in `--production`).
-    #[serde(default)]
     pub dev_entries: Vec<String>,
     /// Package-name globs counted as used while the convention is active.
     pub uses: Vec<String>,
+    /// Pre-compiled production entry globs (matched against manifest-relative paths).
+    entry_patterns: PathPatterns,
+    /// Pre-compiled dev entry globs (matched against manifest-relative paths).
+    dev_entry_patterns: PathPatterns,
+    /// Pre-compiled package-name globs.
+    uses_patterns: PathPatterns,
+}
+
+impl Convention {
+    pub fn matches_entry(&self, rel_path: &str) -> bool {
+        !self.entry_patterns.is_empty()
+            && self.entry_patterns.is_match(rel_path, &Captures::default())
+    }
+
+    pub fn matches_dev_entry(&self, rel_path: &str) -> bool {
+        !self.dev_entry_patterns.is_empty()
+            && self
+                .dev_entry_patterns
+                .is_match(rel_path, &Captures::default())
+    }
+
+    pub fn matches_use(&self, pkg: &str) -> bool {
+        !self.uses_patterns.is_empty() && self.uses_patterns.is_match(pkg, &Captures::default())
+    }
 }
 
 static TABLE: LazyLock<Vec<Convention>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("conventions.json")).expect("conventions.json is valid")
+    let raw: Vec<RawConvention> =
+        serde_json::from_str(include_str!("conventions.json")).expect("conventions.json is valid");
+    raw.into_iter()
+        .map(|r| {
+            let entry_patterns = PathPatterns::new(&r.entries, Role::Referencing)
+                .unwrap_or_else(|e| panic!("convention {}: invalid entries: {e}", r.name));
+            let dev_entry_patterns = PathPatterns::new(&r.dev_entries, Role::Referencing)
+                .unwrap_or_else(|e| panic!("convention {}: invalid devEntries: {e}", r.name));
+            let uses_patterns = PathPatterns::new(&r.uses, Role::Referencing)
+                .unwrap_or_else(|e| panic!("convention {}: invalid uses: {e}", r.name));
+            Convention {
+                name: r.name,
+                when: r.when,
+                entries: r.entries,
+                dev_entries: r.dev_entries,
+                uses: r.uses,
+                entry_patterns,
+                dev_entry_patterns,
+                uses_patterns,
+            }
+        })
+        .collect()
 });
 
 /// Every convention.
@@ -68,19 +122,34 @@ impl ConventionFilter {
         }
     }
 
-    /// Unknown names are mistakes worth reporting.
+    /// Unknown names are mistakes worth reporting (all of them at once).
     pub fn validate(&self) -> Result<(), String> {
-        if let ConventionFilter::Only(names) = self
-            && let Some(bad) = names.iter().find(|n| !all().iter().any(|c| &c.name == *n))
-        {
-            return Err(format!(
-                "unknown convention `{bad}`; known: {}",
-                all()
+        if let ConventionFilter::Only(names) = self {
+            let bad: Vec<&str> = names
+                .iter()
+                .filter(|n| !all().iter().any(|c| &c.name == *n))
+                .map(String::as_str)
+                .collect();
+            if !bad.is_empty() {
+                let list = bad
                     .iter()
-                    .map(|c| c.name.as_str())
+                    .map(|b| format!("`{b}`"))
                     .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+                    .join(", ");
+                let label = if bad.len() == 1 {
+                    "unknown convention"
+                } else {
+                    "unknown conventions"
+                };
+                return Err(format!(
+                    "{label} {list}; known: {}",
+                    all()
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
         }
         Ok(())
     }
@@ -93,7 +162,10 @@ pub fn active<'a>(
 ) -> impl Iterator<Item = &'static Convention> + 'a {
     all().iter().filter(move |c| {
         filters.iter().any(|f| f.allows(&c.name))
-            && (c.when.is_empty() || c.when.iter().any(|w| manifest.declared.contains(w)))
+            && (c.when.is_empty()
+                || c.when
+                    .iter()
+                    .any(|w| manifest.declared.binary_search(w).is_ok()))
     })
 }
 
@@ -162,12 +234,15 @@ mod tests {
     }
 
     fn manifest(dir: &str, declared: &[&str]) -> DeclaredManifest {
+        let mut declared: Vec<String> = declared.iter().map(|s| s.to_string()).collect();
+        declared.sort();
+        declared.dedup();
         DeclaredManifest {
             rel_path: format!("{dir}/package.json"),
             rel_dir: dir.to_string(),
             name: None,
             deps: vec![],
-            declared: declared.iter().map(|s| s.to_string()).collect(),
+            declared,
             entry_files: vec![],
             out_dir: None,
             root_dir: None,

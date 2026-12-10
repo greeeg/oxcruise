@@ -69,13 +69,22 @@ pub fn config_json_schema() -> Value {
     root
 }
 
-/// The first paragraph of the "What it does" section of the docs of a rule.
+/// The first sentence of the "What it does" section of the docs of a rule.
 fn summary(docs: &str) -> String {
-    docs.split("### What it does")
-        .nth(1)
-        .and_then(|section| section.trim().split("\n\n").next())
-        .unwrap_or_default()
-        .replace('\n', " ")
+    let mut paragraph = Vec::new();
+    let mut lines = docs.lines().skip_while(|l| l.trim() != "### What it does");
+    lines.next();
+    for line in lines.skip_while(|l| l.trim().is_empty()) {
+        if line.trim().is_empty() || line.starts_with('#') {
+            break;
+        }
+        paragraph.push(line.trim());
+    }
+    let text = paragraph.join(" ");
+    match text.find(". ") {
+        Some(i) => text[..=i].to_string(),
+        None => text,
+    }
 }
 
 /// Object keys in alphabetical order, so the schema does not depend on the features that other

@@ -1,5 +1,6 @@
 ---
 source: apps/oxcruise/tests/cli.rs
+assertion_line: 562
 expression: o.stdout
 ---
 Validate and visualise JS/TS dependency graphs
@@ -35,7 +36,7 @@ Output Options:
       --fix              Apply the automatic fixes of `unused-exports` and `unused-packages`: remove an `export` keyword, a list entry or a `package.json` entry. Run again for the fixes that these changes unlock
       --quiet            Report errors only. Warnings still count for the warning limits
 
-Handle Warnings:
+Handle warnings:
       --max-warnings <N>  Exit with an error when there are more than N warnings
       --deny-warnings     Exit with an error when there are any warnings
 

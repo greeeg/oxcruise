@@ -24,6 +24,25 @@ import type {
   ViolationJson,
 } from "./plugins/types.ts";
 
+type AtLeastOne<T> = { [K in keyof T]-?: Pick<T, K> & Partial<Omit<T, K>> }[keyof T];
+type NonEmptyRuleOverride<V> = V extends string
+  ? V
+  : V extends Record<string, unknown>
+    ? keyof V extends never
+      ? never
+      : string extends keyof V
+        ? V
+        : AtLeastOne<V>
+    : V;
+
+/**
+ * Rule level or option overrides for `cruise()`. Like `Rules`, but rejects empty `{}` objects
+ * at compile time because `cruise()` requires a level or at least one option per entry.
+ */
+export type CruiseRules = {
+  [K in keyof Rules]?: NonEmptyRuleOverride<Exclude<Rules[K], undefined>>;
+};
+
 export interface CruiseOptions {
   /** Directory to run in (default: the current directory). */
   cwd?: string;
@@ -49,7 +68,7 @@ export interface CruiseOptions {
    * Unlike `rules` in a config file, an object without `level` keeps the rule's configured level
    * (rules that are `off` stay `off`), and passing a `level` overrides per-file `overrides` too.
    */
-  rules?: Rules;
+  rules?: CruiseRules;
   /**
    * Also extract exports and the names each import uses (default `false`: costs an extra walk over
    * every file). Needed for `ModuleHandle.exports`, `unusedExports()`, `importersOf()`, `isUsed()`
@@ -224,41 +243,40 @@ export class CruiseResult {
 export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult> {
   const args: string[] = [];
   const flag = (name: string, values: readonly string[] | undefined) =>
-    values?.forEach((v) => args.push(name, v));
-  if (options.cwd) args.push("--cwd", options.cwd);
-  if (options.config) args.push("--config", options.config);
-  if (options.baseline) args.push("--baseline", options.baseline);
-  if (options.maxDepth !== undefined) args.push("--max-depth", String(options.maxDepth));
-  if (options.threads !== undefined) args.push("--threads", String(options.threads));
+    values?.forEach((v) => args.push(`${name}=${v}`));
+  if (options.cwd !== undefined) args.push(`--cwd=${options.cwd}`);
+  if (options.config !== undefined) args.push(`--config=${options.config}`);
+  if (options.baseline !== undefined) args.push(`--baseline=${options.baseline}`);
+  if (options.maxDepth !== undefined) args.push(`--max-depth=${options.maxDepth}`);
+  if (options.threads !== undefined) args.push(`--threads=${options.threads}`);
   if (options.symbols) args.push("--symbols");
   if (options.production) args.push("--production");
   if (options.rules) {
-    const emptyRules: string[] = [];
+    const ruleErrors: string[] = [];
     for (const [name, entry] of Object.entries(options.rules)) {
       if (entry === undefined) continue;
       if (typeof entry === "string") {
-        args.push("--rule", `${name}=${entry}`);
+        args.push(`--rule=${name}=${entry}`);
+      } else if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+        ruleErrors.push(
+          `invalid rule override for \`${name}\`: expected a level (\`off\`, \`warn\`, \`error\`) or an options object`,
+        );
       } else {
         const entries = Object.entries(entry).filter(([, value]) => value !== undefined);
         if (entries.length === 0) {
-          emptyRules.push(name);
+          ruleErrors.push(
+            `empty rule override for \`${name}\`: pass a level (\`off\`, \`warn\`, \`error\`) or at least one option`,
+          );
           continue;
         }
         for (const [key, value] of entries) {
-          if (key === "level") args.push("--rule", `${name}=${String(value)}`);
-          else args.push("--rule", `${name}:${key}=${JSON.stringify(value)}`);
+          if (key === "level") args.push(`--rule=${name}=${String(value)}`);
+          else args.push(`--rule=${name}:${key}=${JSON.stringify(value)}`);
         }
       }
     }
-    if (emptyRules.length > 0) {
-      throw new Error(
-        emptyRules
-          .map(
-            (name) =>
-              `empty rule override for \`${name}\`: pass a level (\`off\`, \`warn\`, \`error\`) or at least one option`,
-          )
-          .join("\n"),
-      );
+    if (ruleErrors.length > 0) {
+      throw new Error(ruleErrors.join("\n"));
     }
   }
   flag("--ignore-pattern", options.ignorePatterns);

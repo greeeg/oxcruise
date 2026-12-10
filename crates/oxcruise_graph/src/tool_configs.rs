@@ -16,10 +16,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 /// Statically discover tool config facts in `dir` (and embedded keys in `pkg_json`).
+/// When `discover_entries` is false, entry-only sources such as Vite HTML `<script src>` files
+/// are skipped.
 pub(crate) fn discover(
     dir: &Path,
     manifest: &DeclaredManifest,
     pkg_json: Option<&Value>,
+    discover_entries: bool,
     alloc: &mut Allocator,
 ) -> Vec<ToolConfigFact> {
     let mut by_conv: FxHashMap<String, (Vec<String>, Vec<String>)> = FxHashMap::default();
@@ -127,8 +130,9 @@ pub(crate) fn discover(
         }
     }
 
-    // Vite HTML `<script src>` entries.
-    let uses_vite = has_vite_config || manifest.declared.iter().any(|d| d == "vite");
+    // Vite HTML `<script src>` entries (only needed when entry points are requested).
+    let uses_vite =
+        discover_entries && (has_vite_config || manifest.declared.iter().any(|d| d == "vite"));
     if uses_vite {
         let mut html_files: FxHashSet<String> = FxHashSet::default();
         if let Some((vite_entries, _)) = by_conv.get_mut("vite") {

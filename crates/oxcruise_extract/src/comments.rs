@@ -5,8 +5,21 @@ use oxcruise_core::{DepKinds, ModuleSystem, Span};
 use crate::facts::{FactsBuilder, PendingSuppression, SuppressionKind};
 
 pub(crate) fn collect(program: &Program<'_>, text: &str, offset: u32, b: &mut FactsBuilder<'_>) {
+    collect_within(program, text, u32::MAX, offset, b);
+}
+
+pub(crate) fn collect_within(
+    program: &Program<'_>,
+    text: &str,
+    limit: u32,
+    offset: u32,
+    b: &mut FactsBuilder<'_>,
+) {
     let first_stmt = program.body.first().map(|s| s.span().start);
     for c in &program.comments {
+        if c.span.end > limit {
+            break;
+        }
         let content = c.content_span();
         let body = &text[content.start as usize..content.end as usize];
         let abs_start = c.span.start + offset;

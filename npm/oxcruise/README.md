@@ -2,7 +2,7 @@
   <img src="https://github.com/greeeg/oxcruise/blob/master/.github/assets/logo.png?raw=true" alt="oxcruise" width="240" />
 </p>
 
-Validate and visualise your JS/TS module graph. A [dependency-cruiser](https://github.com/sverweij/dependency-cruiser)
+Validate and visualize your JS/TS module graph. A [dependency-cruiser](https://github.com/sverweij/dependency-cruiser)
 alternative built on the [oxc](https://oxc.rs) toolchain.
 
 ```sh
@@ -28,7 +28,7 @@ dependencies, and orphan modules. When you need more, you add layers, `forbid` r
 ## Why
 
 - **Fast.** Reading, parsing, extracting and resolving run in parallel on every core, and cycles are found with one pass
-  over the whole graph. See the [benchmarks](https://github.com/greeeg/oxcruise/blob/master/tasks/benchmark/README.md).
+  over the whole graph. See [Performance](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/performance.mdx) and the [benchmarks](https://github.com/greeeg/oxcruise/blob/master/tasks/benchmark/README.md).
 - **One parser, no peer dependencies.** TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro and MDX, with exact `type-only` information.
   You do not install `typescript`.
 - **Monorepo-aware.** The nearest `tsconfig.json` per file, workspace packages and `#imports`.
@@ -36,8 +36,9 @@ dependencies, and orphan modules. When you need more, you add layers, `forbid` r
   `warn`), globs are the only pattern language, and cycles that exist only through `import type` are not reported.
 - **Rules that say what you mean.** Layers, folder visibility, folder structure, `{name}` captures and `!` negation in globs.
 - **Plugins in TypeScript** that see the finished graph, plugin reporters, and a programmatic API for architecture tests.
-- **Unused code.** Unused exports, dependencies and files, modelled on [Knip](https://knip.dev).
-- **A migration path.** `oxcruise --migrate` converts your `.dependency-cruiser.*` file and says what it could not carry over.
+- **Unused code.** Unused exports, dependencies and files, modeled on [Knip](https://knip.dev), with `devEntries`, `package.json` `scripts`, and static tool-config awareness. See [Compare with Knip](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/knip.mdx).
+- **Ratcheting baselines.** `--write-baseline`, `--baseline`, and `--fail-on-stale-baseline` let you adopt rules incrementally without blocking on existing violations.
+- **A migration path.** `oxcruise --migrate` converts your `.dependency-cruiser.*` file and says what it could not carry over. See [Compare with dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx).
 
 ## Quick start
 
@@ -56,6 +57,9 @@ Other things to try:
 
 ```sh
 npx oxcruise --visualize                          # an interactive architecture site in ./oxcruise-report
+npx oxcruise --write-baseline .oxcruise-baseline.json  # snapshot current violations
+npx oxcruise --baseline .oxcruise-baseline.json --fail-on-stale-baseline
+npx oxcruise --rule unused-exports:types=false    # override a rule level or option from the CLI
 npx oxcruise -f github                            # annotations in GitHub Actions
 npx oxcruise --rules                              # the built-in rules by category
 npx oxcruise --print-config                       # the config after defaults and `extends`
@@ -117,8 +121,8 @@ Run `npx oxcruise --rules` for the list on your version.
 | `style`       | off     | `folder-structure`                                                                                                            |
 | `restriction` | off     | `layers`, `visibility`, `optional-dependencies`, `peer-dependencies`                                                              |
 
-The unused-code rules need exports, so they cost an extra walk. They are on by default. Set them to `off` in `rules` to skip it, add `--production` to leave
-tests out, and `--fix` to apply the automatic repairs.
+Only `unused-exports` triggers the extra symbol walk (the other default rules skip it). Set `unused-exports` to `off` in `rules` to skip the symbol walk, add `--production` to leave
+tests and dev entries out, `--rule <spec>` to override rule levels or options from the CLI, and `--fix` to apply automatic repairs.
 See [Rules and categories](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/rules-and-categories.mdx) and the [rule reference](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/rules/index.mdx).
 
 ## Plugins and the API
@@ -166,8 +170,9 @@ on GitHub:
 
 - Guide: [Quickstart](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/quickstart.mdx), [Configuration](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/configuration.mdx),
   [Monorepos](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/monorepos.mdx)
-- Features: [Output formats](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/output-formats.mdx),
+- Features: [Performance](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/performance.mdx), [Output formats](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/output-formats.mdx),
   [Ignore code](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/ignore.mdx)
+- Compare: [dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx), [Knip](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/knip.mdx)
 - Reference: [CLI](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/cli.mdx), [config](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/config.mdx),
   [rules](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/rules/index.mdx)
 

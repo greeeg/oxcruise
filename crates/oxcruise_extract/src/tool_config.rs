@@ -185,7 +185,7 @@ fn eval_function_body(body: &FunctionBody<'_>, env: &FxHashMap<String, Value>, d
     if depth >= MAX_EVAL_DEPTH {
         return Value::Null;
     }
-    let mut local_env = env.clone();
+    let mut owned_env: Option<FxHashMap<String, Value>> = None;
     for stmt in &body.statements {
         match stmt {
             Statement::VariableDeclaration(decl) => {
@@ -193,21 +193,24 @@ fn eval_function_body(body: &FunctionBody<'_>, env: &FxHashMap<String, Value>, d
                     if let Some(init) = &d.init
                         && let Some(id) = d.id.get_binding_identifier()
                     {
-                        let val = eval_expr(init, &local_env, depth + 1);
+                        let current = owned_env.as_ref().unwrap_or(env);
+                        let val = eval_expr(init, current, depth + 1);
                         if !val.is_null() {
-                            local_env.insert(id.name.to_string(), val);
+                            owned_env
+                                .get_or_insert_with(|| env.clone())
+                                .insert(id.name.to_string(), val);
                         }
                     }
                 }
             }
             Statement::ExpressionStatement(e) if body.statements.len() == 1 => {
-                return eval_expr(&e.expression, &local_env, depth + 1);
+                return eval_expr(&e.expression, owned_env.as_ref().unwrap_or(env), depth + 1);
             }
             Statement::ReturnStatement(r) => {
                 return r
                     .argument
                     .as_ref()
-                    .map(|a| eval_expr(a, &local_env, depth + 1))
+                    .map(|a| eval_expr(a, owned_env.as_ref().unwrap_or(env), depth + 1))
                     .unwrap_or(Value::Null);
             }
             _ => {}
@@ -1165,26 +1168,29 @@ fn resolve_babel_shorthand(raw: &str, kind: &str) -> Option<String> {
     if raw.starts_with(['.', '/', '~', '$']) || raw.contains(':') {
         return None;
     }
-    let babel_prefix = format!("babel-{kind}-");
-    let short_prefix = format!("{kind}-");
+    let (babel_prefix, babel_exact, short_prefix) = match kind {
+        "preset" => ("babel-preset-", "babel-preset", "preset-"),
+        "plugin" => ("babel-plugin-", "babel-plugin", "plugin-"),
+        _ => return None,
+    };
     if let Some(rest) = raw.strip_prefix('@') {
         let Some((scope, name_and_sub)) = rest.split_once('/') else {
-            return Some(format!("@{rest}/babel-{kind}"));
+            return Some(format!("@{rest}/{babel_exact}"));
         };
         let name = name_and_sub.split('/').next().unwrap_or(name_and_sub);
         if scope == "babel" {
-            if name.starts_with(&short_prefix) || name.starts_with(&babel_prefix) {
+            if name.starts_with(short_prefix) || name.starts_with(babel_prefix) {
                 return Some(format!("@babel/{name}"));
             }
             return Some(format!("@babel/{short_prefix}{name}"));
         }
-        if name.starts_with(&babel_prefix) || name == format!("babel-{kind}") {
+        if name.starts_with(babel_prefix) || name == babel_exact {
             return Some(format!("@{scope}/{name}"));
         }
         return Some(format!("@{scope}/{babel_prefix}{name}"));
     }
     let first = raw.split('/').next().unwrap_or(raw);
-    if first.starts_with(&babel_prefix) {
+    if first.starts_with(babel_prefix) {
         Some(first.to_string())
     } else {
         Some(format!("{babel_prefix}{first}"))
@@ -1205,13 +1211,19 @@ pub fn extract_html_script_entries(
     vite_root: Option<&str>,
 ) -> Vec<String> {
     let mut entries = vec![];
-    let lower = html.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
+    let bytes = html.as_bytes();
     let mut pos = 0;
 
-    while let Some(rel) = lower[pos..].find("<script") {
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') {
         let tag_start = pos + rel;
         let after = tag_start + 7;
+        if bytes
+            .get(tag_start..after)
+            .is_none_or(|w| !w.eq_ignore_ascii_case(b"<script"))
+        {
+            pos = tag_start + 1;
+            continue;
+        }
         // Must be followed by whitespace, `>`, or `/`
         if bytes
             .get(after)
@@ -1220,7 +1232,7 @@ pub fn extract_html_script_entries(
             pos = after;
             continue;
         }
-        let Some(end_rel) = lower[after..].find('>') else {
+        let Some(end_rel) = bytes[after..].iter().position(|&b| b == b'>') else {
             break;
         };
         let tag_end = after + end_rel;

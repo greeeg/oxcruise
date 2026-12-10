@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use oxcruise_core::Violation;
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// A violation list split into what was repaired and what is left.
 pub struct Applied {
@@ -17,7 +17,8 @@ type Edits = Vec<(u32, u32, String)>;
 /// its edits overlaps an edit already accepted, its violation stays and a second run repairs it.
 /// Each file is written once.
 pub fn apply(root: &Path, violations: Vec<Violation>) -> Result<Applied, String> {
-    let mut accepted: HashMap<String, Edits> = HashMap::new();
+    // Accepted edits per file, kept sorted by start offset and non-overlapping.
+    let mut accepted: FxHashMap<String, Edits> = FxHashMap::default();
     let (mut remaining, mut fixed) = (vec![], vec![]);
     for (idx, v) in violations.into_iter().enumerate() {
         let Some(fix) = &v.fix else {
@@ -25,54 +26,61 @@ pub fn apply(root: &Path, violations: Vec<Violation>) -> Result<Applied, String>
             continue;
         };
         let taken = accepted.get(&fix.file);
-        let clashes = fix.edits.iter().enumerate().any(|(i, (s, e, _))| {
-            // against the edits of other fixes, and against the other edits of this one
-            let overlaps = |(s2, e2, _): &(u32, u32, String)| s < e2 && s2 < e;
-            taken.is_some_and(|t| t.iter().any(overlaps))
+        let clashes = fix.edits.iter().enumerate().any(|(i, &(s, e, _))| {
+            let overlaps_taken = taken.is_some_and(|t| {
+                let pos = t.partition_point(|&(s2, _, _)| s2 < e);
+                pos > 0 && s < t[pos - 1].1
+            });
+            overlaps_taken
                 || fix
                     .edits
                     .iter()
                     .enumerate()
-                    .any(|(j, other)| i != j && overlaps(other))
+                    .any(|(j, &(s2, e2, _))| i != j && s < e2 && s2 < e)
         });
         if clashes {
             remaining.push((idx, v));
         } else {
-            accepted
-                .entry(fix.file.clone())
-                .or_default()
-                .extend(fix.edits.iter().cloned());
+            let entry = accepted.entry(fix.file.clone()).or_default();
+            for edit in &fix.edits {
+                let pos = entry.partition_point(|&(s2, _, _)| s2 < edit.0);
+                entry.insert(pos, edit.clone());
+            }
             fixed.push((idx, v));
         }
     }
 
     let mut files: Vec<_> = accepted.into_iter().collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut skipped_files: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-    for (file, mut edits) in files {
+    let mut skipped_files: FxHashSet<String> = FxHashSet::default();
+    for (file, edits) in files {
         let path = root.join(&file);
-        let mut bytes = std::fs::read(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
-        // back to front, so earlier offsets stay valid
-        edits.sort_by_key(|(s, _, _)| std::cmp::Reverse(*s));
+        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
+        // Single forward pass over sorted, non-overlapping edits (O(S) instead of repeated splices).
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut cursor = 0usize;
         for (s, e, replacement) in edits {
             let (s, e) = (s as usize, e as usize);
             if e > bytes.len() {
                 return Err(format!("{file} changed since it was read; run again"));
             }
-            bytes.splice(s..e, replacement.into_bytes());
+            out.extend_from_slice(&bytes[cursor..s]);
+            out.extend_from_slice(replacement.as_bytes());
+            cursor = e;
         }
+        out.extend_from_slice(&bytes[cursor..]);
         // When `--baseline --fix` filters out a subset of `unused-packages` edits in a section
         // where every dependency was unused, applying only a subset can leave a stray/missing
         // comma. Verify the edited `package.json` still parses before writing it.
         if Path::new(&file)
             .file_name()
             .is_some_and(|n| n == "package.json")
-            && serde_json::from_slice::<serde_json::Value>(&bytes).is_err()
+            && serde_json::from_slice::<serde::de::IgnoredAny>(&out).is_err()
         {
             skipped_files.insert(file);
             continue;
         }
-        std::fs::write(&path, bytes).map_err(|e| format!("cannot write {file}: {e}"))?;
+        std::fs::write(&path, out).map_err(|e| format!("cannot write {file}: {e}"))?;
     }
     if !skipped_files.is_empty() {
         let mut kept_fixed = Vec::with_capacity(fixed.len());

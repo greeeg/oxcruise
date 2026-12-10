@@ -1,0 +1,53 @@
+---
+title: "Compare with Knip"
+description: "How Oxcruise compares with Knip for finding unused files, exports, and dependencies."
+---
+
+# Compare with Knip
+
+Oxcruise includes dead-code rules (`unused-modules`, `unused-exports`, and `unused-packages`) alongside its architecture rules.
+This page compares Oxcruise with [Knip](https://knip.dev).
+
+## Feature comparison
+
+| Area | Oxcruise | Knip |
+| --- | --- | --- |
+| Unused files | `unused-modules` | `files` |
+| Unused exports and types | `unused-exports` (`types: true` by default) | `exports`, `types` |
+| Enum and namespace members | `unused-exports` (`members: true` or `{ enum, namespace }`) | `enumMembers`, `namespaceMembers` |
+| Duplicate exports | `unused-exports` (`duplicates: "all" \| "aliases" \| "off"`) | `duplicates` |
+| Unused packages | `unused-packages` (opt in to `devDependencies` via `sections`) | `dependencies`, `devDependencies` |
+| Production mode | `--production` (`devEntries` and tests excluded) | `--production` |
+| Automatic fixes | `--fix` (top-level exports and `package.json` entries) | `--fix` (exports, types, dependencies, files) |
+| Architecture rules | Built-in cycles, layers, visibility, folder structure, `forbid`, and `--visualize` | Circular dependencies (`--cycles`) only |
+| Speed (5,000 TS modules) | 0.12 s / 60 MB peak RSS | 0.88 s / 267 MB peak RSS |
+
+See [Performance](/features/performance) for full benchmark tables.
+
+## How they differ under the hood
+
+Both tools parse JS and TS with oxc and resolve modules with `oxc_resolver`.
+Their analysis pipelines differ in two main ways:
+
+* **Whole-graph liveness.** Oxcruise computes export usage in one linear forward worklist pass over `(module, name)` marks. Knip walks importers per export.
+* **Tool integration.** Knip ships over 200 dynamic plugins that execute JavaScript tool configs. Oxcruise uses a static table of [conventions](/reference/rules#conventions) and static AST extraction for common [tool configuration files](/reference/rules#tool-configuration-files) (Vite, Jest, Vitest, Playwright, Storybook, and Babel). It also parses `package.json` `scripts` and accepts `definePlugin({ entries, devEntries })` for custom tools.
+
+## Concept mapping
+
+| Knip | Oxcruise |
+| --- | --- |
+| `entry` | `entries` and `devEntries` on `unused-modules` / `unused-exports` |
+| `project` | Top-level `entries` and `ignorePatterns` |
+| `ignoreDependencies` | `ignore` on `unused-packages` |
+| `ignoreExportsUsedInFile` | `ignoreExportsUsedInFile` on `unused-exports` |
+| `--production` | `--production` |
+| `--include` / `--exclude` | `rules` levels, `unused-exports` options (`types`, `members`, `duplicates`), and `--rule` |
+| Plugins | Built-in `conventions`, static tool-config extraction, and `definePlugin({ entries, devEntries })` |
+
+## What Oxcruise does not implement
+
+Oxcruise intentionally leaves out several Knip features to stay fast and side-effect-free:
+
+* **Class members.** Oxcruise tracks top-level exports, enum members, and namespace members, not unused methods or properties on classes.
+* **Executing JS tool configs.** Oxcruise evaluates supported config files statically from their AST and never runs arbitrary project code during analysis.
+* **Catalogs and JSDoc visibility tags.** Oxcruise does not track package manager catalogs or JSDoc `@public`/`@internal` tags.

@@ -43,8 +43,10 @@ const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "fail_on_stale_baseline",
 ];
 
-/// [`CHECK_ONLY`] without `--format`, which `--rules` takes (`-f json`).
-const CHECK_ONLY_BESIDES_FORMAT: &[&str] = &[
+/// [`CHECK_ONLY`] without `--format`, plus `--config` and `--cwd` (`--rules` lists built-ins only).
+const NOT_FOR_RULES: &[&str] = &[
+    "config",
+    "cwd",
     "paths",
     "quiet",
     "ignore_pattern",
@@ -106,7 +108,7 @@ pub struct Cli {
     )]
     pub visualize: Option<Option<PathBuf>>,
     /// List the built-in rules by category. Use `-f json` to print them as JSON
-    #[arg(long, help_heading = "Mode Options", conflicts_with_all = CHECK_ONLY_BESIDES_FORMAT)]
+    #[arg(long, help_heading = "Mode Options", conflicts_with_all = NOT_FOR_RULES)]
     pub rules: bool,
     /// Print the resolved config as JSON, with `extends` applied and the level of every category
     #[arg(long, help_heading = "Mode Options", conflicts_with_all = CHECK_ONLY)]
@@ -157,10 +159,10 @@ pub struct Cli {
     pub quiet: bool,
 
     /// Exit with an error when there are more than N warnings
-    #[arg(long, value_name = "N", help_heading = "Handle Warnings")]
+    #[arg(long, value_name = "N", help_heading = "Handle warnings")]
     pub max_warnings: Option<u32>,
     /// Exit with an error when there are any warnings
-    #[arg(long, help_heading = "Handle Warnings")]
+    #[arg(long, help_heading = "Handle warnings")]
     pub deny_warnings: bool,
 
     /// Ignore violations listed in FILE. Oxcruise reports only violations that are not in the baseline
@@ -311,7 +313,26 @@ mod tests {
     #[test]
     fn the_flag_lists_agree() {
         assert_eq!(CHECK_ONLY[0], "format");
-        assert_eq!(&CHECK_ONLY[1..], CHECK_ONLY_BESIDES_FORMAT);
+        assert_eq!(&NOT_FOR_RULES[..2], ["config", "cwd"]);
+        assert_eq!(&CHECK_ONLY[1..], &NOT_FOR_RULES[2..]);
+    }
+
+    #[test]
+    fn rules_mode_rejects_config_and_cwd_while_rule_flag_allows_them() {
+        assert!(Cli::try_parse_from(["oxcruise", "--rules", "-c", "oxcruise.json"]).is_err());
+        assert!(Cli::try_parse_from(["oxcruise", "--rules", "--cwd", "sub"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "oxcruise",
+                "-c",
+                "oxcruise.json",
+                "--cwd",
+                "sub",
+                "--rule",
+                "unused-exports=off",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

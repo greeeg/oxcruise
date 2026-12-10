@@ -84,10 +84,37 @@ function valueTable(variants) {
   return `| Value | Description |\n|---|---|\n${rows.join("\n")}\n`;
 }
 
+function collectRefs(s, out = new Set()) {
+  if (!s || typeof s !== "object") return out;
+  if (typeof s.$ref === "string") {
+    const name = refName(s);
+    if (name !== "Level" && !oneOrMany(defs[name])) out.add(name);
+  }
+  for (const v of Object.values(s)) {
+    if (Array.isArray(v)) v.forEach((item) => collectRefs(item, out));
+    else if (v && typeof v === "object") collectRefs(v, out);
+  }
+  return out;
+}
+
+function rulesTable(def) {
+  const rows = Object.entries(def.properties).map(([key, prop]) => {
+    const refs = [...collectRefs(prop)].sort();
+    const types =
+      refs.length > 0
+        ? `[${code("Level")}](#level) or object (${refs.map((r) => `[${code(r)}](#${slug(r)})`).join(", ")})`
+        : `[${code("Level")}](#level) or object`;
+    const text = describe(withRef(prop));
+    return `| [${code(key)}](/reference/rules/${key}) | ${cell(types)} | ${cell(text)} |`;
+  });
+  return `| Rule | Type | Description |\n|---|---|---|\n${rows.join("\n")}\n`;
+}
+
 function definition(name, def) {
   let text = `### ${name}\n\n`;
   if (def.description) text += `${describe(def)}\n\n`;
-  if (def.properties) text += propertyTable(def);
+  if (name === "Rules" && def.properties) text += rulesTable(def);
+  else if (def.properties) text += propertyTable(def);
   else if (def.oneOf) text += valueTable(def.oneOf);
   else if (def.enum) text += `Allowed values: ${typeOf(def)}.\n`;
   else if (def.anyOf) {

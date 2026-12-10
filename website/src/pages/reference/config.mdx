@@ -26,7 +26,7 @@ Names of functions whose first string argument is a dependency, for example `jes
 
 ## categories
 
-Type: object of [`Level`](#level), by name.
+Type: `object`.
 
 The level of each category of built-in rules. The categories are `correctness`, `suspicious`, `style` and `restriction`. The default is `correctness: error, suspicious: warn`.
 
@@ -150,7 +150,7 @@ One entry of `folders`: the folders it matches and the checks for each of them.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `allow` | `string` or a list |  | Globs of the names that the files and folders directly in the folder can have. A glob that starts with `!` forbids a name. A list of only such globs allows every other name. |
-| `case` | [`Case`](#case) |  | The case that the names of the files and folders directly in the folder must have. The rule checks the name before its first `.`, so `Button.test.tsx` is checked as `Button`. |
+| `case` | [`Case`](#case) |  | The case that the names of the files and folders directly in the folder must have. The rule checks the name before its first `.`, so it checks `Button.test.tsx` as `Button`. |
 | `message` | `string` |  | Oxcruise shows this text instead of the generic message of the violations of this entry. |
 | `path` (required) | `string` or a list |  | Globs of the folders to check. `{name}` captures a path segment, and `require` and `allow` can use the capture. A glob matches only the folder it names. A glob can also match a file. Then the checks apply to the folder of the file. |
 | `require` | `string` or a list |  | Globs of the files and folders that must be in the folder. A glob is relative to the folder and can contain `/`. Each glob needs a match. |
@@ -209,7 +209,7 @@ What a module is. The names are the ones the config (`to.kind`), the JSON and pl
 | `"local"` | A file of the project, parsed. |
 | `"package"` | A file inside `node_modules`: resolved, not parsed. |
 | `"builtin"` | A Node.js built-in module. |
-| `"unresolved"` | An import that could not be resolved. |
+| `"unresolved"` | An import that oxcruise cannot resolve. |
 
 ### Override
 
@@ -256,25 +256,25 @@ One of:
 
 The built-in and plugin rules, by name. A rule listed here wins over its category.
 
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `circular-dependencies` | [`Level`](#level) or `object` |  | Reports dependencies that are part of a circular chain of imports. The message shows the shortest cycle through each dependency. |
-| `cross-package-relative-dependencies` | [`Level`](#level) or `object` |  | Reports relative imports that reach into another workspace package, for example `../other-package/src/x`. |
-| `dependencies-on-tests` | [`Level`](#level) or `object` |  | Reports a non-test module that imports a test file or a test directory. Test files match `*.test.*` or `*.spec.*`. Test directories are `test`, `tests`, `__tests__` and `__mocks__`. |
-| `deprecated-dependencies` | [`Level`](#level) or `object` |  | Reports imports of deprecated Node.js built-in modules and deprecated npm packages. |
-| `dev-dependencies-in-production` | [`Level`](#level) or `object` |  | Reports a production module that imports a package from `devDependencies` only. |
-| `duplicate-packages` | [`Level`](#level) or `object` |  | Reports a package that more than one `package.json` section declares, for example both `dependencies` and `devDependencies`. The rule ignores type-only imports. |
-| `folder-structure` | [`Level`](#level) or `object` |  | Checks the shape of the file tree: the files that a folder must have, the names that it can have, and the case of its names. The rule looks at all files in the entry folders, not only at modules. For the folders above the entry folders, such as the root folder, it knows their own files and folders, but not what is inside the other folders. It does not check those other folders. |
-| `layers` | [`Level`](#level) or `object` |  | Enforces a layered architecture: a layer can import only the layers that `allow` lists for it. The rule checks dependencies on local modules. Packages and built-in modules have no layer. |
-| `optional-dependencies` | [`Level`](#level) or `object` |  | Reports use of optional dependencies. An install can skip an optional dependency, so the package may not exist at runtime. |
-| `orphan-modules` | [`Level`](#level) or `object` |  | Reports modules that no other module imports and that import no module. |
-| `peer-dependencies` | [`Level`](#level) or `object` |  | Reports use of peer dependencies. The consuming project must provide a peer dependency. |
-| `undeclared-packages` | [`Level`](#level) or `object` |  | Reports imports of installed npm packages that no `package.json` section declares. |
-| `unresolved-dependencies` | [`Level`](#level) or `object` |  | Reports an import that oxcruise cannot resolve to a file or a package. |
-| `unused-exports` | [`Level`](#level) or `object` |  | Reports exports that no other module imports. The rule also reports: |
-| `unused-modules` | [`Level`](#level) or `object` |  | Reports source modules that no path from an entry point reaches. |
-| `unused-packages` | [`Level`](#level) or `object` |  | Reports a package that a `package.json` declares and that nothing uses. |
-| `visibility` | [`Level`](#level) or `object` |  | Restricts what a folder shows to the code outside it. A module inside a folder can import every module in that folder. A module outside it can import only the modules that the folder makes visible. The rule checks dependencies on local modules. |
+| Rule | Type | Description |
+|---|---|---|
+| [`circular-dependencies`](/reference/rules/circular-dependencies) | [`Level`](#level) or object ([`CircularFolder`](#circularfolder)) | Reports dependencies that are part of a circular chain of imports. |
+| [`cross-package-relative-dependencies`](/reference/rules/cross-package-relative-dependencies) | [`Level`](#level) or object | Reports relative imports that reach into another workspace package, for example `../other-package/src/x`. |
+| [`dependencies-on-tests`](/reference/rules/dependencies-on-tests) | [`Level`](#level) or object | Reports a non-test module that imports a test file or a test directory. |
+| [`deprecated-dependencies`](/reference/rules/deprecated-dependencies) | [`Level`](#level) or object | Reports imports of deprecated Node.js built-in modules and deprecated npm packages. |
+| [`dev-dependencies-in-production`](/reference/rules/dev-dependencies-in-production) | [`Level`](#level) or object | Reports a production module that imports a package from `devDependencies` only. |
+| [`duplicate-packages`](/reference/rules/duplicate-packages) | [`Level`](#level) or object | Reports a package that more than one `package.json` section declares, for example both `dependencies` and `devDependencies`. |
+| [`folder-structure`](/reference/rules/folder-structure) | [`Level`](#level) or object ([`FolderStructureFolder`](#folderstructurefolder)) | Checks the shape of the file tree: the files that a folder must have, the names that it can have, and the case of its names. |
+| [`layers`](/reference/rules/layers) | [`Level`](#level) or object | Enforces a layered architecture: a layer can import only the layers that `allow` lists for it. |
+| [`optional-dependencies`](/reference/rules/optional-dependencies) | [`Level`](#level) or object | Reports use of optional dependencies. |
+| [`orphan-modules`](/reference/rules/orphan-modules) | [`Level`](#level) or object | Reports modules that no other module imports and that import no module. |
+| [`peer-dependencies`](/reference/rules/peer-dependencies) | [`Level`](#level) or object | Reports use of peer dependencies. |
+| [`undeclared-packages`](/reference/rules/undeclared-packages) | [`Level`](#level) or object | Reports imports of installed npm packages that no `package.json` section declares. |
+| [`unresolved-dependencies`](/reference/rules/unresolved-dependencies) | [`Level`](#level) or object | Reports an import that oxcruise cannot resolve to a file or a package. |
+| [`unused-exports`](/reference/rules/unused-exports) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter), [`DuplicateExports`](#duplicateexports), [`MemberFilter`](#memberfilter)) | Reports exports that no other module imports. |
+| [`unused-modules`](/reference/rules/unused-modules) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter)) | Reports source modules that no path from an entry point reaches. |
+| [`unused-packages`](/reference/rules/unused-packages) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter), [`DepSectionName`](#depsectionname)) | Reports a package that a `package.json` declares and that nothing uses. |
+| [`visibility`](/reference/rules/visibility) | [`Level`](#level) or object ([`VisibilityFolder`](#visibilityfolder)) | Restricts what a folder shows to the code outside it. |
 
 ### ToCondition
 

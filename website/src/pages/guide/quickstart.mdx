@@ -36,7 +36,7 @@ The command exits with one of these codes:
 | Code | Meaning                                                                                                                  |
 | ---- | ------------------------------------------------------------------------------------------------------------------------ |
 | `0`  | The run found no errors.                                                                                                 |
-| `1`  | The run found errors. Warnings also give `1` when you use `--deny-warnings`, or `--max-warnings` and there are too many. |
+| `1`  | The run found errors. Warnings also give `1` with `--deny-warnings` or `--max-warnings`, and stale entries give `1` with `--fail-on-stale-baseline`. |
 | `2`  | The invocation or the config file is bad.                                                                                |
 
 ## Write a config file
@@ -109,6 +109,22 @@ jobs:
       - run: npx oxcruise -f github
 ```
 
+### Ratchet existing violations with a baseline
+
+Adopt rules on an existing codebase without fixing every old violation first:
+
+```sh
+npx oxcruise --write-baseline oxcruise-baseline.json
+```
+
+Commit `oxcruise-baseline.json` and check against it in CI:
+
+```sh
+npx oxcruise -f github --baseline oxcruise-baseline.json --fail-on-stale-baseline
+```
+
+See [Baseline](/features/ignore#baseline) for details.
+
 ### A Git hook
 
 A check reads the whole graph, so run it for the project and not for single files.
@@ -160,8 +176,9 @@ The `json` format has these top-level keys:
 | `version`    | The version of the format.                                                               |
 | `modules`    | Each module, with its dependencies and dependents.                                       |
 | `violations` | Each violation, with `rule`, `level`, `kind`, `from`, `to`, `line`, `col` and `message`. |
-| `summary`    | The counts of errors, warnings, suppressed violations, modules and dependencies.         |
-| `warnings`   | An empty list. Warnings about the config go to stderr.                                   |
+| `summary` | The counts of errors, warnings, suppressed violations, baselined violations, modules and dependencies. |
+| `warnings` | An empty list. Warnings about the config go to stderr. |
+| `staleBaseline` | Sorted `--baseline` entries that no longer match a violation. Absent when empty. |
 
 The `long` format adds the documentation of each rule to the default output.
 An agent can also write an architecture test. See [Programmatic API](/features/programmatic-api).
