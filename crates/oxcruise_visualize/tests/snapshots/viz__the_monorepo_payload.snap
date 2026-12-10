@@ -10,6 +10,7 @@ expression: data
     "error": 7,
     "warn": 3,
     "suppressed": 1,
+    "baselined": 0,
     "totalModules": 21,
     "totalDependencies": 24
   },

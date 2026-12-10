@@ -17,11 +17,31 @@ const CHECK_ONLY: &[&str] = &[
     "max_depth",
     "max_warnings",
     "deny_warnings",
+    "baseline",
+    "fail_on_stale_baseline",
     "threads",
 ];
 
 /// Flags that a check has but `--visualize` refuses: it writes a site, it does not report or gate.
-const NOT_FOR_VISUALIZE: &[&str] = &["format", "fix", "quiet", "max_warnings", "deny_warnings"];
+const NOT_FOR_VISUALIZE: &[&str] = &[
+    "format",
+    "fix",
+    "quiet",
+    "max_warnings",
+    "deny_warnings",
+    "baseline",
+    "fail_on_stale_baseline",
+];
+
+/// Flags that a check has but `--write-baseline` refuses: it writes a baseline file, it does not report or gate.
+const NOT_FOR_WRITE_BASELINE: &[&str] = &[
+    "format",
+    "quiet",
+    "max_warnings",
+    "deny_warnings",
+    "baseline",
+    "fail_on_stale_baseline",
+];
 
 /// [`CHECK_ONLY`] without `--format`, which `--rules` takes (`-f json`).
 const CHECK_ONLY_BESIDES_FORMAT: &[&str] = &[
@@ -35,6 +55,8 @@ const CHECK_ONLY_BESIDES_FORMAT: &[&str] = &[
     "max_depth",
     "max_warnings",
     "deny_warnings",
+    "baseline",
+    "fail_on_stale_baseline",
     "threads",
 ];
 
@@ -45,7 +67,14 @@ const CHECK_ONLY_BESIDES_FORMAT: &[&str] = &[
     about = "Validate and visualise JS/TS dependency graphs",
     group(
         ArgGroup::new("mode")
-            .args(["init", "migrate", "rules", "print_config", "visualize"])
+            .args([
+                "init",
+                "migrate",
+                "rules",
+                "print_config",
+                "visualize",
+                "write_baseline",
+            ])
             .multiple(false)
     )
 )]
@@ -134,6 +163,21 @@ pub struct Cli {
     #[arg(long, help_heading = "Handle Warnings")]
     pub deny_warnings: bool,
 
+    /// Ignore violations listed in FILE. Oxcruise reports only violations that are not in the baseline
+    #[arg(long, value_name = "FILE", help_heading = "Baseline Options")]
+    pub baseline: Option<PathBuf>,
+    /// Write all current violations to FILE as a baseline, and overwrite FILE if it exists
+    #[arg(
+        long,
+        value_name = "FILE",
+        help_heading = "Baseline Options",
+        conflicts_with_all = NOT_FOR_WRITE_BASELINE
+    )]
+    pub write_baseline: Option<PathBuf>,
+    /// Exit with an error when the baseline contains entries that no longer match a violation. Requires `--baseline`
+    #[arg(long, help_heading = "Baseline Options", requires = "baseline")]
+    pub fail_on_stale_baseline: bool,
+
     /// The number of worker threads. The default is all cores
     #[arg(long, value_name = "N", help_heading = "Runtime Options")]
     pub threads: Option<usize>,
@@ -150,6 +194,7 @@ pub enum Mode {
     Rules,
     PrintConfig,
     Visualize,
+    WriteBaseline,
     Check,
 }
 
@@ -165,6 +210,8 @@ impl Cli {
             Mode::PrintConfig
         } else if self.visualize.is_some() {
             Mode::Visualize
+        } else if self.write_baseline.is_some() {
+            Mode::WriteBaseline
         } else {
             Mode::Check
         }
@@ -265,6 +312,44 @@ mod tests {
     fn the_flag_lists_agree() {
         assert_eq!(CHECK_ONLY[0], "format");
         assert_eq!(&CHECK_ONLY[1..], CHECK_ONLY_BESIDES_FORMAT);
+    }
+
+    #[test]
+    fn baseline_flag_conflicts_and_requirements() {
+        // `--fail-on-stale-baseline` requires `--baseline`
+        assert!(Cli::try_parse_from(["oxcruise", "--fail-on-stale-baseline"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "oxcruise",
+                "--baseline",
+                "base.json",
+                "--fail-on-stale-baseline",
+            ])
+            .is_ok()
+        );
+        // `--baseline` and `--write-baseline` conflict
+        assert!(
+            Cli::try_parse_from([
+                "oxcruise",
+                "--baseline",
+                "a.json",
+                "--write-baseline",
+                "b.json",
+            ])
+            .is_err()
+        );
+        // `--write-baseline` conflicts with other modes and reporting/gating flags
+        assert!(Cli::try_parse_from(["oxcruise", "--write-baseline", "b.json", "--init"]).is_err());
+        assert!(
+            Cli::try_parse_from(["oxcruise", "--write-baseline", "b.json", "-f", "json"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["oxcruise", "--write-baseline", "b.json", "--quiet"]).is_err()
+        );
+        // `--write-baseline` with `--fix` is allowed
+        let cli = Cli::try_parse_from(["oxcruise", "--write-baseline", "b.json", "--fix"]).unwrap();
+        assert_eq!(cli.mode(), Mode::WriteBaseline);
+        assert!(cli.fix);
     }
 
     #[test]

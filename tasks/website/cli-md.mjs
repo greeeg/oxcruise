@@ -55,15 +55,16 @@ ${usage.replace("Usage: ", "")}
 \`\`\`
 
 A mode flag replaces the check. Use one mode flag at a time.
-The mode flags refuse the flags that only make sense for a check, such as \`--fix\`, \`--quiet\` and \`--threads\`.
-The \`--rules\` flag also accepts \`-f\`.
+The \`--write-baseline\` flag is also a mode flag.
+Most mode flags refuse check flags such as \`--fix\`, \`--quiet\` and \`--threads\`.
+The \`--rules\` flag accepts \`-f\`, \`--visualize\` accepts input flags and \`--threads\`, and \`--write-baseline\` accepts input flags, \`--fix\` and \`--threads\`.
 
 The exit code is:
 
 | Code | Meaning |
 |---|---|
 | \`0\` | The run has no errors. Warnings do not change the code. |
-| \`1\` | The run has errors. The code is also \`1\` when \`--deny-warnings\` finds a warning, or when \`--max-warnings\` finds too many. |
+| \`1\` | The run has errors. The code is also \`1\` when \`--deny-warnings\` finds a warning, when \`--max-warnings\` finds too many, or when \`--fail-on-stale-baseline\` finds stale entries. |
 | \`2\` | The invocation or the config is not valid. |
 
 `;

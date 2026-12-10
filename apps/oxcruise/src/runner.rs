@@ -15,6 +15,7 @@ use oxcruise_report::{
 use oxcruise_rules::{Engine, ExternalRules, PluginRef, builtin_rules};
 
 use crate::args::{Cli, Mode};
+use crate::baseline::{self, Baseline};
 use crate::result::CliRunResult;
 use crate::{config_io, init, migrate, options, rules_list};
 
@@ -23,9 +24,13 @@ pub struct Analysis {
     pub cwd: PathBuf,
     pub graph: oxcruise_core::Graph,
     pub workspace: Vec<oxcruise_resolve::WorkspacePackage>,
-    /// Sorted, with suppressed violations removed.
+    /// Sorted, with suppressed and baselined violations removed.
     pub violations: Vec<oxcruise_core::Violation>,
     pub suppressed: usize,
+    /// How many violations matched `--baseline` and were hidden.
+    pub baselined: usize,
+    /// Sorted `--baseline` entries that matched no violation in this run.
+    pub stale_baseline: Vec<String>,
     /// Which exports are used, when symbols were extracted.
     pub usage: Option<ExportUsage>,
     /// All-edges strongly connected components, when already computed during the run.
@@ -141,6 +146,7 @@ impl CliRunner {
             },
             Mode::PrintConfig => self.print_config(&cli, out, err),
             Mode::Visualize => self.visualize(&cli, err),
+            Mode::WriteBaseline => self.write_baseline(&cli, out, err),
             Mode::Check => self.check(&cli, out, err),
         }
     }
@@ -156,6 +162,7 @@ impl CliRunner {
             Mode::Rules => "--rules",
             Mode::PrintConfig => "--print-config",
             Mode::Visualize => "--visualize",
+            Mode::WriteBaseline => "--write-baseline",
         };
         Err(fail(err, format!("`{not_a_cruise}` is not a cruise")))
     }
@@ -226,6 +233,8 @@ impl CliRunner {
             workspace,
             violations,
             suppressed,
+            baselined,
+            stale_baseline,
             usage,
             scc_all,
             errors,
@@ -277,8 +286,10 @@ impl CliRunner {
                 error: errors,
                 warn: warnings,
                 suppressed,
+                baselined,
             },
             warnings: &[],
+            stale_baseline: &stale_baseline,
             scc_all: scc_all.as_ref(),
             symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
         };
@@ -304,12 +315,48 @@ impl CliRunner {
             return fail(err, e);
         }
         if format == OutputFormat::Human || format == OutputFormat::Long {
+            if !stale_baseline.is_empty() && !args.fail_on_stale_baseline {
+                let plural = if stale_baseline.len() == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                };
+                let _ = writeln!(
+                    err,
+                    "{} stale baseline {plural}; run `--write-baseline {}` to update",
+                    stale_baseline.len(),
+                    args.baseline
+                        .as_deref()
+                        .expect("stale requires baseline")
+                        .display(),
+                );
+            }
             let _ = writeln!(
                 err,
                 "finished in {:.0?} on {} thread(s)",
                 started.elapsed(),
                 threads(args.threads)
             );
+        }
+
+        if args.fail_on_stale_baseline && !stale_baseline.is_empty() {
+            let plural = if stale_baseline.len() == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            let _ = writeln!(
+                err,
+                "error: {} stale baseline {plural} (run `--write-baseline {}` to update):",
+                stale_baseline.len(),
+                args.baseline
+                    .as_deref()
+                    .expect("stale requires baseline")
+                    .display(),
+            );
+            for key in &stale_baseline {
+                let _ = writeln!(err, "  {key}");
+            }
         }
 
         if errors > 0 {
@@ -331,6 +378,54 @@ impl CliRunner {
             );
             return CliRunResult::MaxWarningsExceeded { warnings, max };
         }
+        if args.fail_on_stale_baseline && !stale_baseline.is_empty() {
+            return CliRunResult::StaleBaseline {
+                stale: stale_baseline.len(),
+            };
+        }
+        CliRunResult::Success
+    }
+
+    /// Write all current violations to a baseline file.
+    fn write_baseline(&self, args: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> CliRunResult {
+        let analysis = match self.analyze(args, err) {
+            Ok(a) => a,
+            Err(result) => return result,
+        };
+        let Analysis {
+            cwd,
+            graph,
+            violations,
+            ..
+        } = analysis;
+        let violations = if args.fix {
+            match crate::fix::apply(&cwd, violations) {
+                Ok(applied) => {
+                    if !applied.fixed.is_empty() {
+                        let _ = writeln!(
+                            err,
+                            "fixed {} problem(s); run again to see what that unlocked",
+                            applied.fixed.len()
+                        );
+                    }
+                    applied.remaining
+                }
+                Err(e) => return fail(err, e),
+            }
+        } else {
+            violations
+        };
+        let target_arg = args
+            .write_baseline
+            .as_deref()
+            .expect("WriteBaseline requires --write-baseline");
+        let target = baseline::resolve_path(&cwd, target_arg);
+        let count = match Baseline::write(&target, &graph, &violations) {
+            Ok(n) => n,
+            Err(e) => return fail(err, e),
+        };
+        let plural = if count == 1 { "entry" } else { "entries" };
+        let _ = writeln!(out, "wrote {} ({count} {plural})", target.display());
         CliRunResult::Success
     }
 
@@ -349,6 +444,7 @@ impl CliRunner {
                 error: analysis.errors,
                 warn: analysis.warnings,
                 suppressed: analysis.suppressed,
+                baselined: analysis.baselined,
             },
             analysis.scc_all.as_ref(),
             analysis.usage.as_ref(),
@@ -376,6 +472,19 @@ impl CliRunner {
         let cwd = match self.canonical_cwd(args) {
             Ok(c) => c,
             Err(e) => return Err(fail(err, e)),
+        };
+
+        // Validate `--baseline` before loading config or crawling files so a missing or corrupt
+        // baseline fails fast with exit code 2.
+        let loaded_baseline = match args.baseline.as_deref() {
+            Some(path) => {
+                let resolved = baseline::resolve_path(&cwd, path);
+                match Baseline::load(&resolved) {
+                    Ok(b) => Some(b),
+                    Err(e) => return Err(fail(err, e)),
+                }
+            }
+            None => None,
         };
 
         let loaded = match config_io::load(&cwd, args.config.as_deref(), self.js_loader.as_ref()) {
@@ -470,9 +579,22 @@ impl CliRunner {
             }
             return Err(CliRunResult::InvalidOptions);
         }
+        let (violations, baselined, stale_baseline) = match loaded_baseline {
+            Some(b) => {
+                let applied = b.apply(&output.graph, run.violations);
+                (applied.remaining, applied.baselined, applied.stale)
+            }
+            None => (run.violations, 0, vec![]),
+        };
         let (errors, warnings) = (
-            run.count(oxcruise_core::ViolationLevel::Error),
-            run.count(oxcruise_core::ViolationLevel::Warn),
+            violations
+                .iter()
+                .filter(|v| v.level == ViolationLevel::Error)
+                .count(),
+            violations
+                .iter()
+                .filter(|v| v.level == ViolationLevel::Warn)
+                .count(),
         );
         // problems with the config itself (a forbid rule that matches nothing) go to stderr
         for w in &run.warnings {
@@ -485,8 +607,10 @@ impl CliRunner {
             cwd,
             graph: output.graph,
             workspace: output.workspace,
-            violations: run.violations,
+            violations,
             suppressed: run.suppressed,
+            baselined,
+            stale_baseline,
             usage,
             scc_all: run.scc_all,
             errors,

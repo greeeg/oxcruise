@@ -684,6 +684,7 @@ impl Engine {
                                         loc: edge.loc,
                                         path: vec![],
                                         subject: Subject::Module,
+                                        detail: None,
                                         fix: None,
                                     }
                                 }

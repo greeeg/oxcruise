@@ -442,6 +442,16 @@ impl CircularDependencies {
             let mut names: Vec<&str> = cycle.iter().map(|&f| map.names[f as usize]).collect();
             names.push(names[0]);
             let message = format!("circular dependency between folders: {}", names.join(" → "));
+            names.pop();
+            let start = names
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, name)| **name)
+                .map_or(0, |(i, _)| i);
+            names.rotate_left(start);
+            names.push(names[0]);
+            let detail: std::borrow::Cow<'static, str> =
+                std::borrow::Cow::Owned(format!("folders:{}", names.join("->")));
             // Every dependency of the cycle reports it, as for modules, so a comment on any one
             // of them silences the whole cycle. `to` is empty: a pair of folders has no one target.
             for &e in &vias {
@@ -456,6 +466,7 @@ impl CircularDependencies {
                     loc: edge.loc,
                     path: path.clone(),
                     subject: oxcruise_core::Subject::Module,
+                    detail: Some(detail.clone()),
                     fix: None,
                 });
             }

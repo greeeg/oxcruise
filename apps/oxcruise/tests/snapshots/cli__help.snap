@@ -39,6 +39,11 @@ Handle Warnings:
       --max-warnings <N>  Exit with an error when there are more than N warnings
       --deny-warnings     Exit with an error when there are any warnings
 
+Baseline Options:
+      --baseline <FILE>         Ignore violations listed in FILE. Oxcruise reports only violations that are not in the baseline
+      --write-baseline <FILE>   Write all current violations to FILE as a baseline, and overwrite FILE if it exists
+      --fail-on-stale-baseline  Exit with an error when the baseline contains entries that no longer match a violation. Requires `--baseline`
+
 Runtime Options:
       --threads <N>  The number of worker threads. The default is all cores
       --cwd <DIR>    Run as if the command started in DIR

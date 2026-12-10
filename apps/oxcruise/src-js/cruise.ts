@@ -31,6 +31,8 @@ export interface CruiseOptions {
   paths?: string[];
   /** Config file; default: discovered in `cwd`. */
   config?: string;
+  /** Path to a baseline file (the CLI's `--baseline`). Violations listed in it are left out of `violations` and counted in `summary.baselined`. */
+  baseline?: string;
   /** Globs of modules to leave out of the graph, on top of the config's `ignorePatterns`. */
   ignorePatterns?: string[];
   /** Follow dependencies at most this many hops from the entries. Deeper modules are not in the graph, so no rule sees them either. */
@@ -61,6 +63,7 @@ export interface CruiseOptions {
 interface Report {
   violations: ViolationJson[];
   summary: CruiseResultJson["summary"];
+  staleBaseline?: string[];
 }
 
 export class ModuleHandle {
@@ -153,6 +156,8 @@ export class CruiseResult {
   readonly graph: Graph;
   readonly violations: readonly ViolationJson[];
   readonly summary: CruiseResultJson["summary"];
+  /** Sorted `baseline` entries that matched no violation in this run. */
+  readonly staleBaseline: readonly string[];
   private readonly handles: (ModuleHandle | undefined)[];
   private all: readonly ModuleHandle[] | undefined;
   private byModule: Map<string, ViolationJson[]> | undefined;
@@ -161,6 +166,7 @@ export class CruiseResult {
     this.graph = graph;
     this.violations = report.violations;
     this.summary = report.summary;
+    this.staleBaseline = report.staleBaseline ?? [];
     this.handles = new Array(graph.modules.length);
   }
 
@@ -221,6 +227,7 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
     values?.forEach((v) => args.push(name, v));
   if (options.cwd) args.push("--cwd", options.cwd);
   if (options.config) args.push("--config", options.config);
+  if (options.baseline) args.push("--baseline", options.baseline);
   if (options.maxDepth !== undefined) args.push("--max-depth", String(options.maxDepth));
   if (options.threads !== undefined) args.push("--threads", String(options.threads));
   if (options.symbols) args.push("--symbols");

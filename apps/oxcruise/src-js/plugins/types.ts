@@ -170,11 +170,14 @@ export interface CruiseResultJson {
     error: number;
     warn: number;
     suppressed: number;
+    baselined: number;
     /** The entries of `modules`; unresolved specifiers are not counted. */
     totalModules: number;
     totalDependencies: number;
   };
   warnings: string[];
+  /** Sorted `--baseline` entries that matched no violation in this run. Present when non-empty. */
+  staleBaseline?: string[];
 }
 
 export interface ModuleJson {

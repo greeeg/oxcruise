@@ -372,6 +372,7 @@ impl Rule for UnusedExports {
                     i,
                     None,
                     format!("`{first}` and `{}` export the same binding", x.name),
+                    Some(std::borrow::Cow::Owned(format!("{}={first}", x.name))),
                     false,
                 );
             }
@@ -393,7 +394,7 @@ impl Rule for UnusedExports {
                 } else {
                     format!("unused {what} `{}`", x.name)
                 };
-                cx.report_export(m, i, None, message, true);
+                cx.report_export(m, i, None, message, None, true);
             } else if self.config.members.is_any_enabled() {
                 for member in &x.members {
                     if self.config.members.checks(member.kind)
@@ -404,6 +405,10 @@ impl Rule for UnusedExports {
                             i,
                             Some(member.loc),
                             format!("unused member `{}.{}`", x.name, member.name),
+                            Some(std::borrow::Cow::Owned(format!(
+                                "{}.{}",
+                                x.name, member.name
+                            ))),
                             false,
                         );
                     }

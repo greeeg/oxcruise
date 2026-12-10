@@ -171,6 +171,9 @@ fn render_parts<'a>(
     if s.suppressed > 0 {
         writeln!(out, "  {} suppressed by comments", s.suppressed)?;
     }
+    if s.baselined > 0 {
+        writeln!(out, "  {} hidden by baseline", s.baselined)?;
+    }
     Ok(())
 }
 

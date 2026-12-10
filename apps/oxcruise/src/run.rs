@@ -148,8 +148,10 @@ pub async fn run_cruise(
                                 error: a.errors,
                                 warn: a.warnings,
                                 suppressed: a.suppressed,
+                                baselined: a.baselined,
                             },
                         ),
+                        "staleBaseline": a.stale_baseline,
                     })
                     .to_string(),
                 ),

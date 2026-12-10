@@ -1033,3 +1033,80 @@ fn visibility_on_a_large_graph_checks_dependencies_in_parallel() {
     let t = visibility_folders(json!([{ "path": "src/features/{f}", "public": "index.ts" }]));
     t.pass(&lines);
 }
+
+#[test]
+fn baseline_keys_populate_detail_for_multi_finding_rules() {
+    // unused-exports: plain export, enum member, and duplicate export
+    let t = Tester::rule("unused-exports", Value::Null);
+    let g = t.graph(&[
+        "main.ts -> lib.ts [names=used,E.A,foo]",
+        "main.ts [exports=run]",
+        "lib.ts [exports=used,unused,E{A+B},foo,bar@foo]",
+    ]);
+    let r = t.run_graph(&g);
+    let mut keys: Vec<String> = r.violations.iter().map(|v| v.baseline_key(&g)).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "unused-exports:lib.ts:E.B",
+            "unused-exports:lib.ts:bar",
+            "unused-exports:lib.ts:bar=foo",
+            "unused-exports:lib.ts:unused",
+        ]
+    );
+
+    // unused-packages: section + package name in detail (distinct across sections)
+    let t = Tester::rule("unused-packages", Value::Null).with_manifest(
+        "",
+        &[
+            ("dependencies", "used"),
+            ("dependencies", "lodash"),
+            ("optionalDependencies", "lodash"),
+            ("dependencies", "@scope/pkg"),
+        ],
+    );
+    let g = t.graph(&["src/index.ts -> node_modules/used/index.js as used [npm]"]);
+    let r = t.run_graph(&g);
+    let mut keys: Vec<String> = r.violations.iter().map(|v| v.baseline_key(&g)).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "unused-packages:package.json:dependencies:@scope/pkg",
+            "unused-packages:package.json:dependencies:lodash",
+            "unused-packages:package.json:optionalDependencies:lodash",
+        ]
+    );
+
+    // folder-structure: require / allow / case in detail
+    let t = folders(json!([
+        { "path": "src/ui/{u}", "require": "index.ts", "allow": "*.ts", "case": "kebab-case" }
+    ]))
+    .with_files(&["src/ui/a/BadFile.css"]);
+    let g = t.graph(&["src/ui/a/ok.ts"]);
+    let r = t.run_graph(&g);
+    let mut keys: Vec<String> = r.violations.iter().map(|v| v.baseline_key(&g)).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "folder-structure:src/ui/a/BadFile.css:allow",
+            "folder-structure:src/ui/a/BadFile.css:case",
+            "folder-structure:src/ui/a/index.ts:require",
+        ]
+    );
+
+    // circular-dependencies between folders: canonical folder cycle in detail
+    let t = folder_cycles(json!({}));
+    let g = t.graph(&[
+        "src/features/b/x.ts -> src/features/a/y.ts",
+        "src/features/a/z.ts -> src/features/b/w.ts",
+    ]);
+    let r = t.run_graph(&g);
+    let keys: Vec<String> = r.violations.iter().map(|v| v.baseline_key(&g)).collect();
+    assert_eq!(
+        keys,
+        vec!["circular-dependencies:folders:src/features/a->src/features/b->src/features/a"]
+    );
+}
