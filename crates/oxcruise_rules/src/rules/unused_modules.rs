@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use oxcruise_core::{ModuleId, ModuleKind};
 use oxcruise_graph::analyses::{BitSet, Reach};
@@ -19,12 +19,18 @@ const DEFAULT_IGNORE: &[&str] = &["**/.*", "**/*.d.ts", "**/*.config.*"];
 pub struct UnusedModulesConfig {
     /// Globs of entry points, on top of the ones oxcruise finds (`package.json` entry files, the
     /// conventions of the tools you use, `index`, `main` and `cli` files, plugins).
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub entries: Vec<String>,
     /// Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry
     /// points in a normal run, and `production` mode skips them.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub dev_entries: Vec<String>,
     /// Globs of modules that are never reported, on top of the defaults
     /// (`**/.*`, `**/*.d.ts`, `**/*.config.*`).
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub ignore: Vec<String>,
     /// Which tool conventions and tool configuration files count as entry points: `true` (all, the
     /// default), `false`, or names.
@@ -33,6 +39,8 @@ pub struct UnusedModulesConfig {
     /// module that only they use is reported.
     pub production: bool,
     /// Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub test: Vec<String>,
 }
 
@@ -52,7 +60,7 @@ declare_rule! {
     ///
     /// * the files that `package.json` publishes (`main`, `module`, `types`, `bin` and `exports`)
     /// * `index`, `main` and `cli` files
-    /// * the files that the tools in `package.json` load by convention or through supported tool configuration files
+    /// * the files that the tools in `package.json` load by [convention](/reference/rules#conventions) or through [tool configuration files](/reference/rules#tool-configuration-files)
     /// * the entry points of plugins
     /// * the modules that the `entries` and `devEntries` options list
     ///
@@ -69,19 +77,34 @@ declare_rule! {
     /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
     ///   They are entry points in a normal run, and `production` mode skips them.
     /// * `ignore`: globs of modules to skip. These globs add to dotfiles, declaration files and `*.config.*`.
-    /// * `conventions`: `false`, or a list of names, to use only some tool conventions and tool configuration files.
+    /// * `conventions`: `false`, or a list of names, to use only some tool [conventions](/reference/rules#conventions) and [tool configuration files](/reference/rules#tool-configuration-files).
+    ///
+    /// ### Example
+    ///
+    /// ```json
+    /// {
+    ///   "rules": {
+    ///     "unused-modules": {
+    ///       "level": "warn",
+    ///       "entries": ["src/index.ts"],
+    ///       "devEntries": ["scripts/*.ts"],
+    ///       "ignore": ["src/generated/**"]
+    ///     }
+    ///   }
+    /// }
+    /// ```
     UnusedModules, category = suspicious, version = "0.1.0", config = UnusedModulesConfig
 }
 
 #[derive(Debug, Default)]
 pub struct UnusedModules {
-    entries: Option<PathPatterns>,
-    dev_entries: Option<PathPatterns>,
-    ignore: Option<PathPatterns>,
+    entries: Option<Arc<PathPatterns>>,
+    dev_entries: Option<Arc<PathPatterns>>,
+    ignore: Option<Arc<PathPatterns>>,
     conventions: ConventionFilter,
     production: bool,
     /// Test modules, in production mode.
-    test: Option<PathPatterns>,
+    test: Option<Arc<PathPatterns>>,
     /// The modules that can be reached, from the first module checked.
     reached: OnceLock<Option<BitSet>>,
     /// Modules excluded in production mode (tests, convention/plugin dev entries, `devEntries`).
@@ -89,15 +112,31 @@ pub struct UnusedModules {
 }
 
 impl UnusedModules {
+    /// Fresh per-run copy sharing the compiled globs with empty `OnceLock` caches.
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            dev_entries: self.dev_entries.clone(),
+            ignore: self.ignore.clone(),
+            conventions: self.conventions.clone(),
+            production: self.production,
+            test: self.test.clone(),
+            reached: OnceLock::new(),
+            non_prod: OnceLock::new(),
+        }
+    }
+
     fn is_test(&self, path: &str) -> bool {
-        self.test.as_ref().is_some_and(|t| is_test_module(path, t))
+        self.test
+            .as_deref()
+            .is_some_and(|t| is_test_module(path, t))
     }
 
     fn non_prod(&self, cx: &RuleCtx<'_>) -> &BitSet {
         self.non_prod.get_or_init(|| {
             let g = cx.graph();
             let none = Captures::default();
-            let dev_entries = self.dev_entries.as_ref().filter(|p| !p.is_empty());
+            let dev_entries = self.dev_entries.as_deref().filter(|p| !p.is_empty());
             let mut set = cx.entries().dev_declared.clone();
             for m in g.module_ids() {
                 if set.contains(m.idx()) {
@@ -182,14 +221,17 @@ impl Rule for UnusedModules {
             .chain(c.ignore)
             .collect();
         Ok(Self {
-            entries: Some(PathPatterns::new(&c.entries, Role::Referencing)?),
-            dev_entries: Some(PathPatterns::new(&c.dev_entries, Role::Referencing)?),
-            ignore: Some(PathPatterns::new(&ignore, Role::Referencing)?),
+            entries: Some(Arc::new(PathPatterns::new(&c.entries, Role::Referencing)?)),
+            dev_entries: Some(Arc::new(PathPatterns::new(
+                &c.dev_entries,
+                Role::Referencing,
+            )?)),
+            ignore: Some(Arc::new(PathPatterns::new(&ignore, Role::Referencing)?)),
             conventions: c.conventions,
             production: c.production,
             test: c
                 .production
-                .then(|| PathPatterns::new(&c.test, Role::Referencing))
+                .then(|| PathPatterns::new(&c.test, Role::Referencing).map(Arc::new))
                 .transpose()?,
             reached: OnceLock::new(),
             non_prod: OnceLock::new(),
@@ -201,7 +243,11 @@ impl Rule for UnusedModules {
     }
 
     fn requirements(&self) -> Analyses {
-        Analyses::ENTRIES | Analyses::MANIFESTS
+        let mut req = Analyses::ENTRIES | Analyses::MANIFESTS;
+        if self.conventions.is_enabled() {
+            req |= Analyses::TOOL_CONFIGS | Analyses::TOOL_CONFIG_ENTRIES;
+        }
+        req
     }
 
     fn conventions(&self) -> ConventionFilter {

@@ -83,6 +83,12 @@ export default defineConfig({
 Every key that takes globs accepts one string or a list of strings.
 A `!` at the start of a glob negates it.
 
+### Top-level `entries` vs rule `entries` and `devEntries`
+
+Top-level `entries` control where graph discovery starts.
+Rule-level `entries` and `devEntries` on [`unused-modules`](/reference/rules/unused-modules), [`unused-exports`](/reference/rules/unused-exports), and [`unused-packages`](/reference/rules/unused-packages) mark which discovered modules are public entry points or dev entry points.
+In `--production` mode, those rules skip `devEntries` and test modules.
+
 ## Resolve imports
 
 Each module uses the `tsconfig.json` that is nearest to it. Set `resolve.tsconfig` to use one tsconfig for all modules.

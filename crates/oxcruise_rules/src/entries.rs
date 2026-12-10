@@ -106,8 +106,8 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
         }
     }
 
-    let mut prod_tool_globs: Vec<String> = vec![];
-    let mut dev_tool_globs: Vec<String> = vec![];
+    let mut global_prod_tool_globs: Vec<String> = vec![];
+    let mut global_dev_tool_globs: Vec<String> = vec![];
 
     for (i, manifest) in inputs.manifests.iter().enumerate() {
         let owned = &owned_by[i];
@@ -138,43 +138,34 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
                 }
             }
         }
-        // what the tools of the package load, and files named like programs
+        // what the tools of the package load (pre-compiled patterns), and files named like programs
         let active: Vec<_> = conventions::active(manifest, inputs.conventions).collect();
-        let prefix = if manifest.rel_dir.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", manifest.rel_dir)
-        };
-        let program = format!("{prefix}{{src/,}}{{index,main,cli}}.*");
-        if let Ok(p) = conventions::entry_patterns(manifest, &active)
-            && !p.is_empty()
-        {
-            for &m in owned {
-                let module = graph.module(m);
-                if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
-                    declared.insert(m.idx());
-                }
+        let prod_convs: Vec<_> = active
+            .iter()
+            .copied()
+            .filter(|c| !c.entries.is_empty())
+            .collect();
+        let dev_convs: Vec<_> = active
+            .iter()
+            .copied()
+            .filter(|c| !c.dev_entries.is_empty())
+            .collect();
+        let rel_dir = manifest.rel_dir.as_str();
+        for &m in owned {
+            let module = graph.module(m);
+            let Some(rel) = strip_rel_dir(&module.path, rel_dir) else {
+                continue;
+            };
+            if is_program_entry(rel) || prod_convs.iter().any(|c| c.matches_entry(rel)) {
+                declared.insert(m.idx());
             }
-        }
-        if let Ok(p) = conventions::dev_entry_patterns(manifest, &active)
-            && !p.is_empty()
-        {
-            for &m in owned {
-                let module = graph.module(m);
-                if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
-                    dev_declared.insert(m.idx());
-                }
-            }
-        }
-        if let Ok(p) = PathPatterns::new(&[program], Role::Referencing) {
-            for &m in owned {
-                let module = graph.module(m);
-                if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
-                    declared.insert(m.idx());
-                }
+            if dev_convs.iter().any(|c| c.matches_dev_entry(rel)) {
+                dev_declared.insert(m.idx());
             }
         }
         // entries discovered statically from tool configuration files
+        let mut local_prod_globs: Vec<String> = vec![];
+        let mut local_dev_globs: Vec<String> = vec![];
         for tc in &manifest.tool_configs {
             if !inputs.conventions.iter().any(|f| f.allows(&tc.convention)) {
                 continue;
@@ -186,10 +177,21 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
                     continue;
                 }
                 if is_glob_pattern(&full) {
-                    if is_prod {
-                        prod_tool_globs.push(full);
+                    let stays_local = !entry.starts_with("..")
+                        && (rel_dir.is_empty()
+                            || full
+                                .strip_prefix(rel_dir)
+                                .is_some_and(|r| r.starts_with('/')));
+                    if stays_local {
+                        if is_prod {
+                            local_prod_globs.push(full);
+                        } else {
+                            local_dev_globs.push(full);
+                        }
+                    } else if is_prod {
+                        global_prod_tool_globs.push(full);
                     } else {
-                        dev_tool_globs.push(full);
+                        global_dev_tool_globs.push(full);
                     }
                 } else {
                     for candidate in tool_entry_candidates(&full) {
@@ -207,9 +209,27 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
                 }
             }
         }
+        if !local_prod_globs.is_empty()
+            && let Ok(p) = PathPatterns::new(&local_prod_globs, Role::Referencing)
+        {
+            for &m in owned {
+                if p.is_match(&graph.module(m).path, &none) {
+                    declared.insert(m.idx());
+                }
+            }
+        }
+        if !local_dev_globs.is_empty()
+            && let Ok(p) = PathPatterns::new(&local_dev_globs, Role::Referencing)
+        {
+            for &m in owned {
+                if p.is_match(&graph.module(m).path, &none) {
+                    dev_declared.insert(m.idx());
+                }
+            }
+        }
     }
-    if !prod_tool_globs.is_empty()
-        && let Ok(p) = PathPatterns::new(&prod_tool_globs, Role::Referencing)
+    if !global_prod_tool_globs.is_empty()
+        && let Ok(p) = PathPatterns::new(&global_prod_tool_globs, Role::Referencing)
     {
         for m in graph.module_ids() {
             let module = graph.module(m);
@@ -218,8 +238,8 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
             }
         }
     }
-    if !dev_tool_globs.is_empty()
-        && let Ok(p) = PathPatterns::new(&dev_tool_globs, Role::Referencing)
+    if !global_dev_tool_globs.is_empty()
+        && let Ok(p) = PathPatterns::new(&global_dev_tool_globs, Role::Referencing)
     {
         for m in graph.module_ids() {
             let module = graph.module(m);
@@ -233,6 +253,27 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
         declared,
         dev_declared,
     }
+}
+
+/// Strip `rel_dir/` from `path` to get the manifest-relative path.
+fn strip_rel_dir<'a>(path: &'a str, rel_dir: &str) -> Option<&'a str> {
+    if rel_dir.is_empty() {
+        Some(path)
+    } else {
+        path.strip_prefix(rel_dir)?.strip_prefix('/')
+    }
+}
+
+/// Matches `{src/,}{index,main,cli}.*` relative to a manifest directory without compiling a regex.
+fn is_program_entry(rel: &str) -> bool {
+    let file = rel.strip_prefix("src/").unwrap_or(rel);
+    if file.contains('/') {
+        return false;
+    }
+    let Some((stem, _)) = file.split_once('.') else {
+        return false;
+    };
+    matches!(stem, "index" | "main" | "cli")
 }
 
 /// Build output directories, tried when the tsconfig does not say where the build goes.

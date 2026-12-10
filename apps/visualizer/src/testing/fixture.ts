@@ -9,7 +9,14 @@ export function smallData(): VizData {
     version: 2,
     root: "/p",
     generatedAt: 0,
-    summary: { error: 1, warn: 1, suppressed: 0, totalModules: 5, totalDependencies: 5 },
+    summary: {
+      error: 1,
+      warn: 1,
+      suppressed: 0,
+      baselined: 0,
+      totalModules: 5,
+      totalDependencies: 5,
+    },
     symbols: false,
     // 0 root, 1 (external), 2 react, 3 src, 4 ui, 5 lib
     dirs: {
@@ -127,6 +134,7 @@ export function bigData(opts: {
       error: 0,
       warn: 0,
       suppressed: 0,
+      baselined: 0,
       totalModules: mDir.length,
       totalDependencies: from.length,
     },

@@ -661,4 +661,32 @@ describe("misc", () => {
     expect(filtered.summary.baselined).toBe(3);
     expect(filtered.staleBaseline).toEqual([]);
   });
+
+  test("invalid plugin entries/devEntries globs exit 2 with a clear error", async () => {
+    const dir = project({
+      "package.json": '{ "name": "p" }',
+      "plugin.mjs": 'export default { meta: { name: "acme" }, entries: ["src/[z-a]"] };\n',
+      "src/index.ts": "export const x = 1;\n",
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        jsPlugins: ["./plugin.mjs"],
+      }),
+    });
+    const r = await runCli(dir, []);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain("invalid `entries` glob");
+  });
+
+  test("cruise() forwards empty strings and hyphen-prefixed values and rejects null rule entries", async () => {
+    const dir = project({ "src/index.ts": "export const x = 1;\n" });
+    await expect(cruise({ cwd: dir, config: "" })).rejects.toThrow();
+    await expect(cruise({ cwd: dir, baseline: "-bad.json" })).rejects.toThrow(/does not exist/);
+    await expect(
+      cruise({
+        cwd: dir,
+        // @ts-expect-error runtime guard for null rule override
+        rules: { "unused-exports": null },
+      }),
+    ).rejects.toThrow(/invalid rule override/);
+  });
 });

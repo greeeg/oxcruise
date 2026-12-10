@@ -114,6 +114,23 @@ pub(crate) fn collect_parsed(
     comments::collect(&ret.program, text, offset, builder);
 }
 
+pub(crate) fn collect_parsed_prefix(
+    ret: &oxc_parser::ParserReturn<'_>,
+    text: &str,
+    cut: usize,
+    leading_stmts: usize,
+    offset: u32,
+    builder: &mut facts::FactsBuilder<'_>,
+) {
+    let first = visitor::BlockStart {
+        imports: builder.imports.len(),
+        exports: builder.exports.len(),
+    };
+    visitor::collect_module_record(&ret.module_record, offset, builder);
+    visitor::collect_ast_stmts(&ret.program.body[..leading_stmts], offset, first, builder);
+    comments::collect_within(&ret.program, &text[..cut], cut as u32, offset, builder);
+}
+
 pub(crate) fn shift(span: oxc_span::Span, offset: u32) -> Span {
     Span::new(span.start + offset, span.end + offset)
 }

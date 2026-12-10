@@ -50,6 +50,15 @@ fn no_rules_need_nothing() {
 fn tool_configs_follow_conventions_option() {
     let on = engine(json!({ "unused-modules": "error" }));
     assert!(on.wants_tool_configs());
+    assert!(on.wants_tool_config_entries());
+
+    let pkgs = engine(json!({ "unused-packages": "error" }));
+    assert!(pkgs.wants_tool_configs());
+    assert!(!pkgs.wants_tool_config_entries());
+
+    let pkgs_prod = engine(json!({ "unused-packages": { "level": "error", "production": true } }));
+    assert!(!pkgs_prod.wants_tool_configs());
+    assert!(!pkgs_prod.wants_tool_config_entries());
 
     let off = engine(json!({
         "unused-modules": { "level": "error", "conventions": false },
@@ -61,6 +70,81 @@ fn tool_configs_follow_conventions_option() {
         "unused-exports": { "level": "error", "conventions": [] },
     }));
     assert!(!empty.wants_tool_configs());
+}
+
+#[test]
+fn forbid_override_options_are_rejected_and_rule_globs_accept_single_string() {
+    let bad: OxcruiseConfig = serde_json::from_value(json!({
+        "forbid": [{ "name": "no-ui", "from": "src/**", "to": "ui/**" }],
+        "overrides": [{ "files": "src/**", "rules": { "no-ui": { "level": "warn", "extra": true } } }],
+    }))
+    .unwrap();
+    let errs = Engine::new(&bad, None).err().unwrap();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("forbid rule `no-ui` does not take options")),
+        "{errs:?}"
+    );
+
+    // Single-string globs are accepted on rule-level glob list fields.
+    let single: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": {
+            "unused-exports": {
+                "entries": "src/main.ts",
+                "devEntries": "scripts/*.ts",
+                "ignore": "**/*.gen.ts",
+                "test": "**/*.spec.ts"
+            },
+            "unused-modules": {
+                "entries": "src/main.ts",
+                "devEntries": "scripts/*.ts",
+                "ignore": "**/*.gen.ts",
+                "test": "**/*.spec.ts"
+            },
+            "unused-packages": {
+                "ignore": "lodash",
+                "devEntries": "scripts/*.ts",
+                "test": "**/*.spec.ts"
+            },
+            "dev-dependencies-in-production": {
+                "prod": "src/**",
+                "test": "**/*.spec.ts"
+            },
+            "circular-dependencies": { "ignore": "**/*.gen.ts" },
+            "orphan-modules": { "ignore": "**/*.gen.ts" },
+            "unresolved-dependencies": { "ignore": "virtual:*" }
+        }
+    }))
+    .unwrap();
+    assert!(Engine::new(&single, None).is_ok());
+}
+
+#[test]
+fn export_reporting_with_zero_line_omits_loc_instead_of_panicking() {
+    use oxcruise_core::{Export, ExportKind, Graph, Loc, Module, ModuleKind};
+
+    let mut m = Module::new("src/a.ts", ModuleKind::Local);
+    m.exports.push(Export {
+        name: "dead".into(),
+        kind: ExportKind::Local,
+        is_type: false,
+        from: None,
+        imported: None,
+        loc: Loc { line: 0, col: 0 },
+        suppressed: vec![],
+        members: vec![],
+        used_in_file: false,
+        duplicate_of: None,
+        fix: None,
+    });
+    let g = Graph::build(vec![m], vec![]);
+    let e = engine(json!({
+        "unused-exports": { "level": "error", "includeEntryExports": true }
+    }));
+    let res = e.run(&g, std::path::Path::new("/"), &[], &[], None, true);
+    assert_eq!(res.violations.len(), 1);
+    assert_eq!(res.violations[0].loc, None);
 }
 
 #[test]

@@ -11,8 +11,12 @@ use crate::pattern::{Captures, PathPatterns, Role};
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct DevDependenciesInProductionConfig {
     /// Globs of production code. Defaults to `src`, `app`, `lib` and `packages/*/src`.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub prod: Vec<String>,
     /// Globs of test code, exempt from the rule (on top of `*.test.*`, `*.spec.*` and test directories).
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub test: Vec<String>,
 }
 

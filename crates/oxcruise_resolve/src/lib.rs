@@ -10,7 +10,7 @@ mod scripts;
 mod workspace;
 
 pub use classify::{Resolved, Target};
-pub use manifest::{Manifest, scan_dependency_members};
+pub use manifest::{InstalledMeta, Manifest, PreloadedInstalled, scan_dependency_members};
 pub use options::{ResolveConfig, ResolveMode, TsconfigMode};
 pub use scripts::{ScriptUses, extract_script_uses};
 pub use workspace::{Workspace, WorkspacePackage};
@@ -33,7 +33,8 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(config: ResolveConfig) -> Self {
-        let workspace = Workspace::discover(&config.root);
+        let manifests = manifest::ManifestCache::default();
+        let workspace = Workspace::discover_seeded(&config.root, &manifests);
         let esm = OxcResolver::new(options::to_oxc(&config, ResolveMode::Esm));
         // Share the underlying filesystem, package.json, and tsconfig cache between ESM and CJS.
         let cjs = esm.clone_with_options(options::to_oxc(&config, ResolveMode::Cjs));
@@ -42,7 +43,7 @@ impl Resolver {
             cjs,
             plain_root: simplify_path(&config.root),
             config,
-            manifests: manifest::ManifestCache::default(),
+            manifests,
             workspace,
         }
     }
@@ -104,14 +105,43 @@ impl Resolver {
     }
 
     /// Build a [`oxcruise_core::DeclaredManifest`] using this resolver's workspace and
-    /// installed-package cache, also returning the parsed `package.json` JSON value.
+    /// installed-package cache, optionally returning the parsed `package.json` JSON value when
+    /// `need_doc` is true.
     pub fn declared_manifest(
         &self,
         manifest: &Manifest,
         root: &Path,
         peers: bool,
+        need_doc: bool,
     ) -> (oxcruise_core::DeclaredManifest, Option<serde_json::Value>) {
-        manifest.declared_inner(root, peers, Some(&self.workspace), Some(&self.manifests))
+        manifest.declared_inner(
+            root,
+            peers,
+            need_doc,
+            Some(&self.workspace),
+            Some(&self.manifests),
+            None,
+        )
+    }
+
+    /// Like [`Resolver::declared_manifest`], using lock-free pre-resolved installed-package
+    /// metadata.
+    pub fn declared_manifest_with_preloaded(
+        &self,
+        manifest: &Manifest,
+        root: &Path,
+        peers: bool,
+        need_doc: bool,
+        preloaded: Option<&PreloadedInstalled>,
+    ) -> (oxcruise_core::DeclaredManifest, Option<serde_json::Value>) {
+        manifest.declared_inner(
+            root,
+            peers,
+            need_doc,
+            Some(&self.workspace),
+            Some(&self.manifests),
+            preloaded,
+        )
     }
 
     /// Path relative to the cruise root, with `/` separators. Paths outside the

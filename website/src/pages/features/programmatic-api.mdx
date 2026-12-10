@@ -21,7 +21,7 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 | `cwd` | The folder to run in. The default is the current folder. |
 | `paths` | The entries. The default is `entries` from the config file, or `.`. |
 | `config` | The config file. The default is the file in `cwd`. |
-| `baseline` | Path to a baseline file, as for `--baseline`. Violations in the baseline are left out of `violations` and counted in `summary.baselined`. |
+| `baseline` | Path to a baseline file, as for `--baseline`. Oxcruise leaves baselined violations out of `violations` and counts them in `summary.baselined`. |
 | `ignorePatterns` | Globs of modules to leave out, in addition to the config file. |
 | `maxDepth` | Follow dependencies at most this many hops from the entries. |
 | `threads` | The number of worker threads. |
@@ -50,15 +50,20 @@ A module handle has `path`, `kind`, `dependencies`, `dependents` and `violations
 | `dependsOnTransitively(target)` | Does the module reach a module that matches `target` through other modules? |
 | `exports` | What the module exports. Needs `symbols: true`. |
 | `unusedExports()` | The exports that no module uses. Needs `symbols: true`. |
-| `isUsed(name)` | Does a module use the export `name`? Needs `symbols: true`. |
+| `isUsed(name)` | Does a module use the export `name`? Pass `"Enum.Member"` to check an enum or namespace member. Needs `symbols: true`. |
 | `importersOf(name)` | The modules that use the export `name`. Needs `symbols: true`. |
 
 ## Exports
 
 ```ts
-const graph = await cruise({ paths: ["src"], symbols: true });
+const graph = await cruise({
+  paths: ["src"],
+  symbols: true,
+  rules: { "unused-exports": { types: false } },
+});
 
 expect(graph.module("src/index.ts")!.unusedExports()).toEqual([]);
+expect(graph.module("src/status.ts")!.isUsed("Status.Active")).toBe(true);
 expect(
   graph.whoImports("src/db/client.ts", "query").every((m) => m.path.startsWith("src/repo/")),
 ).toBe(true);

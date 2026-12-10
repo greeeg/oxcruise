@@ -30,6 +30,8 @@ pub struct CircularDependenciesConfig {
     /// By default only cycles that exist at runtime are reported.
     pub include_type_only: bool,
     /// Globs of modules to leave out before looking for cycles, so no cycle goes through them.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub ignore: Vec<String>,
     /// How many dependencies of one strongly connected component are searched for their shortest
     /// cycle (default 100); `0` removes the limit. Several of them can share one cycle.

@@ -54,6 +54,21 @@ Oxcruise reserves the name `level`. No rule has an option with this name.
 
 Oxcruise checks the options of every rule. It stops with the name of the rule and the option when an option is not valid.
 
+## Override rules from the CLI
+
+Use `--rule` to change a rule level or option for one run without editing the config file.
+Repeat the flag to override more than one rule or option:
+
+```sh
+npx oxcruise --rule unused-exports=error --rule unused-exports:types=false
+npx oxcruise --rule 'unused-exports:members={"enum":false}' --rule unused-modules=off
+```
+
+* `<rule>=<level>` (or `<rule>:level=<level>`) changes the level of the rule across all per-file `overrides`.
+* `<rule>:<option>=<value>` sets one option. Bare values parse as booleans, numbers, or strings; values starting with `{`, `[`, or `"` parse as JSON.
+* Setting an option keeps the configured level of the rule. Rules that are `off` stay `off`.
+* Oxcruise applies `--production` after level overrides and before option overrides, so `--production --rule unused-exports:production=false` disables production mode for that rule.
+
 ## List the rules
 
 Run `npx oxcruise --rules` to list the built-in rules by category. Add `-f json` for JSON.

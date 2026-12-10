@@ -124,7 +124,7 @@
               "type": "null"
             }
           ],
-          "description": "The case that the names of the files and folders directly in the folder must have.\nThe rule checks the name before its first `.`, so `Button.test.tsx` is checked as `Button`."
+          "description": "The case that the names of the files and folders directly in the folder must have.\nThe rule checks the name before its first `.`, so it checks `Button.test.tsx` as `Button`."
         },
         "message": {
           "description": "Oxcruise shows this text instead of the generic message of the violations of this entry.",
@@ -274,7 +274,7 @@
         },
         {
           "const": "unresolved",
-          "description": "An import that could not be resolved.",
+          "description": "An import that oxcruise cannot resolve.",
           "type": "string"
         }
       ]
@@ -441,12 +441,9 @@
                   "type": "array"
                 },
                 "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of modules to leave out before looking for cycles, so no cycle goes through them.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of modules to leave out before looking for cycles, so no cycle goes through them."
                 },
                 "includeTypeOnly": {
                   "default": false,
@@ -470,7 +467,7 @@
               "type": "object"
             }
           ],
-          "description": "Reports dependencies that are part of a circular chain of imports. The message shows the shortest cycle through each dependency."
+          "description": "Reports dependencies that are part of a circular chain of imports."
         },
         "cross-package-relative-dependencies": {
           "anyOf": [
@@ -504,7 +501,7 @@
               "type": "object"
             }
           ],
-          "description": "Reports a non-test module that imports a test file or a test directory. Test files match `*.test.*` or `*.spec.*`. Test directories are `test`, `tests`, `__tests__` and `__mocks__`."
+          "description": "Reports a non-test module that imports a test file or a test directory."
         },
         "deprecated-dependencies": {
           "anyOf": [
@@ -535,20 +532,14 @@
                   "$ref": "#/$defs/Level"
                 },
                 "prod": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of production code. Defaults to `src`, `app`, `lib` and `packages/*/src`.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of production code. Defaults to `src`, `app`, `lib` and `packages/*/src`."
                 },
                 "test": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of test code, exempt from the rule (on top of `*.test.*`, `*.spec.*` and test directories).",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of test code, exempt from the rule (on top of `*.test.*`, `*.spec.*` and test directories)."
                 }
               },
               "type": "object"
@@ -571,7 +562,7 @@
               "type": "object"
             }
           ],
-          "description": "Reports a package that more than one `package.json` section declares, for example both `dependencies` and `devDependencies`. The rule ignores type-only imports."
+          "description": "Reports a package that more than one `package.json` section declares, for example both `dependencies` and `devDependencies`."
         },
         "folder-structure": {
           "anyOf": [
@@ -595,7 +586,7 @@
               "type": "object"
             }
           ],
-          "description": "Checks the shape of the file tree: the files that a folder must have, the names that it can have, and the case of its names. The rule looks at all files in the entry folders, not only at modules. For the folders above the entry folders, such as the root folder, it knows their own files and folders, but not what is inside the other folders. It does not check those other folders."
+          "description": "Checks the shape of the file tree: the files that a folder must have, the names that it can have, and the case of its names."
         },
         "layers": {
           "anyOf": [
@@ -631,7 +622,7 @@
               "type": "object"
             }
           ],
-          "description": "Enforces a layered architecture: a layer can import only the layers that `allow` lists for it. The rule checks dependencies on local modules. Packages and built-in modules have no layer."
+          "description": "Enforces a layered architecture: a layer can import only the layers that `allow` lists for it."
         },
         "optional-dependencies": {
           "anyOf": [
@@ -648,7 +639,7 @@
               "type": "object"
             }
           ],
-          "description": "Reports use of optional dependencies. An install can skip an optional dependency, so the package may not exist at runtime."
+          "description": "Reports use of optional dependencies."
         },
         "orphan-modules": {
           "anyOf": [
@@ -659,12 +650,9 @@
               "additionalProperties": false,
               "properties": {
                 "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/tsconfig*.json`, `**/*.config.*`).",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/tsconfig*.json`, `**/*.config.*`)."
                 },
                 "level": {
                   "$ref": "#/$defs/Level"
@@ -690,7 +678,7 @@
               "type": "object"
             }
           ],
-          "description": "Reports use of peer dependencies. The consuming project must provide a peer dependency."
+          "description": "Reports use of peer dependencies."
         },
         "undeclared-packages": {
           "anyOf": [
@@ -718,12 +706,9 @@
               "additionalProperties": false,
               "properties": {
                 "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of imports that are allowed to be unresolvable. An import is skipped when its\nspecifier (`virtual:icons`) or the importing module's path matches.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of imports that are allowed to be unresolvable. An import is skipped when its\nspecifier (`virtual:icons`) or the importing module's path matches."
                 },
                 "level": {
                   "$ref": "#/$defs/Level"
@@ -747,32 +732,23 @@
                   "description": "Which tool conventions and tool configuration files count as entry points: `true` (all, the\ndefault), `false`, or names."
                 },
                 "devEntries": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public\nmodules in a normal run, and `production` mode skips them.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public\nmodules in a normal run, and `production` mode skips them."
                 },
                 "duplicates": {
                   "$ref": "#/$defs/DuplicateExports",
                   "description": "Which duplicate exports of the same binding to report: `\"all\"` (default), `\"aliases\"`\n(skip `default` with one named export), or `\"off\"`."
                 },
                 "entries": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of modules whose exports are public API, on top of the entry points oxcruise finds:\nmodules nothing imports, and the files `package.json` points to.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of modules whose exports are public API, on top of the entry points oxcruise finds:\nmodules nothing imports, and the files `package.json` points to."
                 },
                 "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of modules that are never reported.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of modules that are never reported."
                 },
                 "ignoreExportsUsedInFile": {
                   "default": false,
@@ -797,12 +773,9 @@
                   "type": "boolean"
                 },
                 "test": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
                 },
                 "types": {
                   "default": true,
@@ -813,7 +786,7 @@
               "type": "object"
             }
           ],
-          "description": "Reports exports that no other module imports. The rule also reports:"
+          "description": "Reports exports that no other module imports."
         },
         "unused-modules": {
           "anyOf": [
@@ -828,28 +801,19 @@
                   "description": "Which tool conventions and tool configuration files count as entry points: `true` (all, the\ndefault), `false`, or names."
                 },
                 "devEntries": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry\npoints in a normal run, and `production` mode skips them.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry\npoints in a normal run, and `production` mode skips them."
                 },
                 "entries": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of entry points, on top of the ones oxcruise finds (`package.json` entry files, the\nconventions of the tools you use, `index`, `main` and `cli` files, plugins).",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of entry points, on top of the ones oxcruise finds (`package.json` entry files, the\nconventions of the tools you use, `index`, `main` and `cli` files, plugins)."
                 },
                 "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/*.config.*`).",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/*.config.*`)."
                 },
                 "level": {
                   "$ref": "#/$defs/Level"
@@ -860,12 +824,9 @@
                   "type": "boolean"
                 },
                 "test": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
                 }
               },
               "type": "object"
@@ -886,20 +847,14 @@
                   "description": "Whether packages loaded by tool conventions or tool configuration files count as used:\n`true` (all, the default), `false`, or the names of the conventions to use."
                 },
                 "devEntries": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their dependencies.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their dependencies."
                 },
                 "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of package names that are never reported.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of package names that are never reported."
                 },
                 "level": {
                   "$ref": "#/$defs/Level"
@@ -917,12 +872,9 @@
                   "type": "array"
                 },
                 "test": {
+                  "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
                 }
               },
               "type": "object"
@@ -952,7 +904,7 @@
               "type": "object"
             }
           ],
-          "description": "Restricts what a folder shows to the code outside it. A module inside a folder can import every module in that folder. A module outside it can import only the modules that the folder makes visible. The rule checks dependencies on local modules."
+          "description": "Restricts what a folder shows to the code outside it."
         }
       },
       "type": "object"
@@ -1101,11 +1053,23 @@
       "type": "array"
     },
     "categories": {
-      "additionalProperties": {
-        "$ref": "#/$defs/Level"
-      },
+      "additionalProperties": false,
       "default": {},
       "description": "The level of each category of built-in rules. The categories are `correctness`, `suspicious`,\n`style` and `restriction`. The default is `correctness: error, suspicious: warn`.",
+      "properties": {
+        "correctness": {
+          "$ref": "#/$defs/Level"
+        },
+        "restriction": {
+          "$ref": "#/$defs/Level"
+        },
+        "style": {
+          "$ref": "#/$defs/Level"
+        },
+        "suspicious": {
+          "$ref": "#/$defs/Level"
+        }
+      },
       "type": "object"
     },
     "doNotFollow": {

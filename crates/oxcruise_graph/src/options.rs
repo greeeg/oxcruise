@@ -28,6 +28,9 @@ pub struct CruiseOptions {
     /// Also discover entry points and packages from supported tool configuration files beside
     /// each `package.json` (`DeclaredManifest::tool_configs`). Needs `manifests`.
     pub manifest_tool_configs: bool,
+    /// Also scan entry-only tool sources (such as Vite `index.html` `<script src>`) when
+    /// `manifest_tool_configs` is set. Can be false when only tool packages are needed.
+    pub manifest_tool_config_entries: bool,
     /// Also record every file below the entry folders, source or not, and the folders above them
     /// one level deep (`CruiseOutput::file_tree`).
     pub file_tree: bool,
@@ -50,6 +53,7 @@ impl CruiseOptions {
             manifests: false,
             manifest_peers: false,
             manifest_tool_configs: false,
+            manifest_tool_config_entries: false,
             file_tree: false,
             threads: None,
         }

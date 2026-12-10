@@ -7,6 +7,7 @@ export interface VizData {
     error: number;
     warn: number;
     suppressed: number;
+    baselined: number;
     totalModules: number;
     totalDependencies: number;
   };

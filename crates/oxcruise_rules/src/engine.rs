@@ -23,6 +23,8 @@ use crate::registry::{RuleEnum, builtin_rules};
 struct Entry {
     level: Level,
     options: serde_json::Value,
+    /// Pre-compiled built-in rule for `options`, reused across `wanted()` and `run()`.
+    compiled: Option<Arc<RuleEnum>>,
 }
 
 /// The setting of a rule in `overrides[].rules`. Without a level, the override keeps the level
@@ -31,6 +33,8 @@ struct Entry {
 struct Override {
     level: Option<Level>,
     options: serde_json::Value,
+    /// Pre-compiled built-in rule for `options`, reused across `wanted()` and `run()`.
+    compiled: Option<Arc<RuleEnum>>,
 }
 
 enum Source {
@@ -105,12 +109,17 @@ fn entry_of(e: &RuleEntry) -> Entry {
     Entry {
         level: level.unwrap_or(Level::Error),
         options,
+        compiled: None,
     }
 }
 
 fn override_of(e: &RuleEntry) -> Override {
     let (level, options) = e.parts();
-    Override { level, options }
+    Override {
+        level,
+        options,
+        compiled: None,
+    }
 }
 
 impl Engine {
@@ -132,12 +141,16 @@ impl Engine {
         for info in builtin_rules() {
             let level = levels[&info.category];
             if level != Level::Off {
+                let compiled = RuleEnum::builtin(info.name, serde_json::Value::Null)
+                    .and_then(Result::ok)
+                    .map(Arc::new);
                 plans.push(Plan {
                     name: info.name.to_string(),
                     source: Source::Builtin,
                     base: Some(Entry {
                         level,
                         options: serde_json::Value::Null,
+                        compiled,
                     }),
                     overrides: vec![],
                 });
@@ -146,9 +159,12 @@ impl Engine {
 
         // ... then `rules`, which win over the category.
         for (name, entry) in &config.rules {
-            let entry = entry_of(entry);
+            let mut entry = entry_of(entry);
             let source = match RuleEnum::builtin(name, entry.options.clone()) {
-                Some(Ok(_)) => Source::Builtin,
+                Some(Ok(rule)) => {
+                    entry.compiled = Some(Arc::new(rule));
+                    Source::Builtin
+                }
                 Some(Err(e)) => {
                     errors.push(e);
                     continue;
@@ -196,6 +212,7 @@ impl Engine {
                     base: Some(Entry {
                         level: r.level,
                         options: serde_json::Value::Null,
+                        compiled: None,
                     }),
                     overrides: vec![],
                 }),
@@ -214,35 +231,53 @@ impl Engine {
                 }
             }
             for (name, entry) in &o.rules {
-                let entry = override_of(entry);
+                let mut entry = override_of(entry);
                 match plans.iter_mut().find(|p| &p.name == name) {
                     Some(plan) => {
                         match &plan.source {
                             Source::Builtin => {
-                                if let Some(Err(e)) = RuleEnum::builtin(name, entry.options.clone())
-                                {
-                                    errors.push(format!("overrides[{i}]: {e}"));
-                                    continue;
+                                match RuleEnum::builtin(name, entry.options.clone()) {
+                                    Some(Ok(rule)) => entry.compiled = Some(Arc::new(rule)),
+                                    Some(Err(e)) => {
+                                        errors.push(format!("overrides[{i}]: {e}"));
+                                        continue;
+                                    }
+                                    None => {}
                                 }
                             }
                             Source::External(_) => {
                                 errors.push(format!("overrides[{i}]: plugin rule `{name}` cannot be overridden per file yet"));
                                 continue;
                             }
-                            _ => {}
+                            Source::Declarative(_) => {
+                                if !entry.options.is_null() {
+                                    errors.push(format!(
+                                        "overrides[{i}]: forbid rule `{name}` does not take options"
+                                    ));
+                                    continue;
+                                }
+                            }
                         }
                         plan.overrides.push((i, entry));
                     }
                     None => {
                         // Rule only enabled inside this override.
                         match RuleEnum::builtin(name, entry.options.clone()) {
-                            Some(Ok(_)) => plans.push(Plan {
-                                name: name.clone(),
-                                source: Source::Builtin,
-                                base: None,
-                                overrides: vec![(i, entry)],
-                            }),
+                            Some(Ok(rule)) => {
+                                entry.compiled = Some(Arc::new(rule));
+                                plans.push(Plan {
+                                    name: name.clone(),
+                                    source: Source::Builtin,
+                                    base: None,
+                                    overrides: vec![(i, entry)],
+                                });
+                            }
                             Some(Err(e)) => errors.push(format!("overrides[{i}]: {e}")),
+                            None if external.as_ref().is_some_and(|x| x.rule_exists(name)) => {
+                                errors.push(format!(
+                                    "overrides[{i}]: plugin rule `{name}` cannot be overridden per file yet"
+                                ));
+                            }
                             None => errors
                                 .push(format!("overrides[{i}]: {}", unknown_rule_message(name))),
                         }
@@ -282,10 +317,18 @@ impl Engine {
             .iter_mut()
             .filter(|p| p.name == rule && matches!(p.source, Source::Builtin))
         {
-            plan.base.iter_mut().for_each(|e| patch(&mut e.options));
-            plan.overrides
-                .iter_mut()
-                .for_each(|(_, e)| patch(&mut e.options));
+            if let Some(e) = &mut plan.base {
+                patch(&mut e.options);
+                e.compiled = RuleEnum::builtin(&plan.name, e.options.clone())
+                    .and_then(Result::ok)
+                    .map(Arc::new);
+            }
+            for (_, e) in &mut plan.overrides {
+                patch(&mut e.options);
+                e.compiled = RuleEnum::builtin(&plan.name, e.options.clone())
+                    .and_then(Result::ok)
+                    .map(Arc::new);
+            }
         }
     }
 
@@ -322,22 +365,31 @@ impl Engine {
                 match &mut plan.base {
                     Some(base) => base.level = *level,
                     None => {
+                        let compiled = matches!(plan.source, Source::Builtin)
+                            .then(|| {
+                                RuleEnum::builtin(&plan.name, serde_json::Value::Null)
+                                    .and_then(Result::ok)
+                                    .map(Arc::new)
+                            })
+                            .flatten();
                         plan.base = Some(Entry {
                             level: *level,
                             options: serde_json::Value::Null,
+                            compiled,
                         });
                     }
                 }
                 for (_, o) in &mut plan.overrides {
                     o.level = Some(*level);
                 }
-            } else if RuleEnum::builtin(rule, serde_json::Value::Null).is_some() {
+            } else if let Some(Ok(compiled)) = RuleEnum::builtin(rule, serde_json::Value::Null) {
                 self.plans.push(Plan {
                     name: rule.clone(),
                     source: Source::Builtin,
                     base: Some(Entry {
                         level: *level,
                         options: serde_json::Value::Null,
+                        compiled: Some(Arc::new(compiled)),
                     }),
                     overrides: vec![],
                 });
@@ -350,6 +402,7 @@ impl Engine {
                     base: Some(Entry {
                         level: *level,
                         options: serde_json::Value::Null,
+                        compiled: None,
                     }),
                     overrides: vec![],
                 });
@@ -419,23 +472,29 @@ impl Engine {
             }
         }
 
-        // 4. Validate every modified built-in plan (base and all overrides), deduplicating
-        //    identical errors so one bad CLI option is not reported once per config override.
+        // 4. Validate and recompile every modified built-in plan (base and all overrides),
+        //    deduplicating identical errors so one bad CLI option is not reported once per override.
         for idx in dirty_plans {
-            let plan = &self.plans[idx];
+            let plan = &mut self.plans[idx];
             let mut seen_errs: Vec<String> = vec![];
-            if let Some(base) = &plan.base
-                && let Some(Err(e)) = RuleEnum::builtin(&plan.name, base.options.clone())
-            {
-                seen_errs.push(e.clone());
-                errors.push(e);
+            if let Some(base) = &mut plan.base {
+                match RuleEnum::builtin(&plan.name, base.options.clone()) {
+                    Some(Ok(rule)) => base.compiled = Some(Arc::new(rule)),
+                    Some(Err(e)) => {
+                        seen_errs.push(e.clone());
+                        errors.push(e);
+                    }
+                    None => {}
+                }
             }
-            for (oi, o) in &plan.overrides {
-                if let Some(Err(e)) = RuleEnum::builtin(&plan.name, o.options.clone())
-                    && !seen_errs.contains(&e)
-                {
-                    seen_errs.push(e.clone());
-                    errors.push(format!("overrides[{oi}]: {e}"));
+            for (oi, o) in &mut plan.overrides {
+                match RuleEnum::builtin(&plan.name, o.options.clone()) {
+                    Some(Ok(rule)) => o.compiled = Some(Arc::new(rule)),
+                    Some(Err(e)) if !seen_errs.contains(&e) => {
+                        seen_errs.push(e.clone());
+                        errors.push(format!("overrides[{oi}]: {e}"));
+                    }
+                    Some(Err(_)) | None => {}
                 }
             }
         }
@@ -464,21 +523,19 @@ impl Engine {
             let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
             let some_on = on(plan.base.as_ref().map(|b| b.level))
                 || plan.overrides.iter().any(|(_, o)| on(o.level));
-            let options = plan
+            let compiled = plan
                 .base
                 .iter()
                 .filter(|e| e.level != Level::Off)
-                .map(|e| &e.options)
+                .filter_map(|e| e.compiled.as_deref())
                 .chain(
                     plan.overrides
                         .iter()
                         .filter(|(_, o)| o.level.map_or(some_on, |l| l != Level::Off))
-                        .map(|(_, o)| &o.options),
+                        .filter_map(|(_, o)| o.compiled.as_deref()),
                 );
-            for options in options {
-                if let Some(Ok(rule)) = RuleEnum::builtin(&plan.name, options.clone()) {
-                    wanted |= rule.requirements();
-                }
+            for rule in compiled {
+                wanted |= rule.requirements();
             }
         }
         wanted
@@ -508,36 +565,12 @@ impl Engine {
 
     /// Whether `cruise` must inspect tool configuration files beside each `package.json`.
     pub fn wants_tool_configs(&self) -> bool {
-        for plan in &self.plans {
-            if !matches!(plan.source, Source::Builtin) {
-                continue;
-            }
-            let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
-            let some_on = on(plan.base.as_ref().map(|b| b.level))
-                || plan.overrides.iter().any(|(_, o)| on(o.level));
-            let options = plan
-                .base
-                .iter()
-                .filter(|e| e.level != Level::Off)
-                .map(|e| &e.options)
-                .chain(
-                    plan.overrides
-                        .iter()
-                        .filter(|(_, o)| o.level.map_or(some_on, |l| l != Level::Off))
-                        .map(|(_, o)| &o.options),
-                );
-            for options in options {
-                if let Some(Ok(rule)) = RuleEnum::builtin(&plan.name, options.clone())
-                    && rule
-                        .requirements()
-                        .intersects(Analyses::MANIFESTS | Analyses::ENTRIES | Analyses::DEP_PEERS)
-                    && rule.conventions().is_enabled()
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        self.wanted().contains(Analyses::TOOL_CONFIGS)
+    }
+
+    /// Whether `cruise` must also inspect entry-only tool sources (such as Vite `index.html`).
+    pub fn wants_tool_config_entries(&self) -> bool {
+        self.wanted().contains(Analyses::TOOL_CONFIG_ENTRIES)
     }
 
     /// Check `graph`. `file_tree` is every file of the project, for the rules that ask for it
@@ -551,6 +584,24 @@ impl Engine {
         manifests: &[DeclaredManifest],
         file_tree: Option<&FileTree>,
         symbols: bool,
+    ) -> RunResult {
+        self.run_for_report(
+            graph, root, workspace, manifests, file_tree, symbols, symbols,
+        )
+    }
+
+    /// Like [`Engine::run`], letting callers omit the shared `ExportUsage` pass when the report
+    /// does not need it and no plain `unused-exports` rule will reuse it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_for_report(
+        &self,
+        graph: &Graph,
+        root: &Path,
+        workspace: &[WorkspacePackage],
+        manifests: &[DeclaredManifest],
+        file_tree: Option<&FileTree>,
+        symbols: bool,
+        need_report_usage: bool,
     ) -> RunResult {
         let mut warnings = vec![];
         let mut fatal = vec![];
@@ -621,6 +672,8 @@ impl Engine {
             .collect();
         let plugin_entries = self.external.as_ref().map_or(vec![], |x| x.entries());
         let plugin_dev_entries = self.external.as_ref().map_or(vec![], |x| x.dev_entries());
+        let need_usage = symbols
+            && (need_report_usage || resolved.iter().any(|r| r.rule.is_plain_unused_exports()));
         let mut analyses = AnalysisCache::compute(
             graph,
             wanted,
@@ -630,7 +683,7 @@ impl Engine {
                 plugin_entries: &plugin_entries,
                 plugin_dev_entries: &plugin_dev_entries,
             },
-            symbols,
+            need_usage,
         );
         let shared = Shared {
             graph,
@@ -668,7 +721,8 @@ impl Engine {
                                 ExternalTarget::Export(m, i) => {
                                     let mut v =
                                         Violation::module(&spec.name, spec.level, m, f.message);
-                                    v.loc = Some(graph.module(m).exports[i as usize].loc);
+                                    let l = graph.module(m).exports[i as usize].loc;
+                                    v.loc = (l.line != 0).then_some(l);
                                     v.subject = Subject::Export(i);
                                     v
                                 }
@@ -739,17 +793,19 @@ impl Engine {
         override_sets: &[BitSet],
         out: &mut Vec<Resolved<'e>>,
     ) {
-        let make = |opts: &serde_json::Value| -> Option<RuleEnum> {
+        let make = |compiled: Option<&Arc<RuleEnum>>| -> Option<Arc<RuleEnum>> {
             match &plan.source {
-                Source::Builtin => RuleEnum::builtin(&plan.name, opts.clone()).and_then(Result::ok),
-                Source::Declarative(_) => run.map(|c| RuleEnum::Declarative(c.clone())),
+                Source::Builtin => compiled.map(RuleEnum::for_run),
+                Source::Declarative(_) => run.map(|c| Arc::new(RuleEnum::Declarative(c.clone()))),
                 Source::External(_) => None,
             }
         };
         if plan.overrides.is_empty() {
             let Some(base) = &plan.base else { return };
-            if let (Some(sev), Some(rule)) = (base.level.to_violation_level(), make(&base.options))
-            {
+            if let (Some(sev), Some(rule)) = (
+                base.level.to_violation_level(),
+                make(base.compiled.as_ref()),
+            ) {
                 out.push(Resolved {
                     name: plan.name.clone(),
                     rule,
@@ -779,13 +835,17 @@ impl Engine {
         }
         // A rule that checks paths needs a variant for every setting a path can have, also those
         // that no module has: a folder can match an override that no module matches. Whether the
-        // rule checks paths is read from a rule built from one of the settings.
+        // rule checks paths is read from a compiled rule of one of the settings.
         let path_rule = plan
             .base
             .iter()
-            .map(|b| &b.options)
-            .chain(plan.overrides.iter().map(|(_, o)| &o.options))
-            .find_map(make)
+            .filter_map(|b| b.compiled.as_deref())
+            .chain(
+                plan.overrides
+                    .iter()
+                    .filter_map(|(_, o)| o.compiled.as_deref()),
+            )
+            .next()
             .is_some_and(|r| r.requirements().contains(Analyses::FILE_TREE));
         if path_rule {
             for slot in 0..=plan.overrides.len() {
@@ -807,18 +867,21 @@ impl Engine {
         // Slots with the same effective setting become one rule.
         type Group<'p> = (
             ViolationLevel,
-            &'p serde_json::Value,
+            Option<&'p Arc<RuleEnum>>,
             BitSet,
             Vec<(usize, ViolationLevel)>,
         );
         let mut groups: BTreeMap<String, Group<'_>> = BTreeMap::new();
         for ((slot, level), set) in by_slot {
-            let options = match slot {
+            let (options, compiled) = match slot {
                 0 => match &plan.base {
-                    Some(b) => &b.options,
+                    Some(b) => (&b.options, b.compiled.as_ref()),
                     None => continue,
                 },
-                k => &plan.overrides[k - 1].1.options,
+                k => {
+                    let o = &plan.overrides[k - 1].1;
+                    (&o.options, o.compiled.as_ref())
+                }
             };
             let key = format!("{}|{options}", level.as_str());
             match groups.entry(key) {
@@ -827,12 +890,12 @@ impl Engine {
                     o.get_mut().3.push((slot, level));
                 }
                 std::collections::btree_map::Entry::Vacant(v) => {
-                    v.insert((level, options, set, vec![(slot, level)]));
+                    v.insert((level, compiled, set, vec![(slot, level)]));
                 }
             }
         }
-        for (_, (level, options, set, slots)) in groups {
-            if let Some(rule) = make(options) {
+        for (_, (level, compiled, set, slots)) in groups {
+            if let Some(rule) = make(compiled) {
                 out.push(Resolved {
                     name: plan.name.clone(),
                     rule,
@@ -920,7 +983,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 struct Resolved<'e> {
     name: String,
-    rule: RuleEnum,
+    rule: Arc<RuleEnum>,
     level: ViolationLevel,
     modules: Option<BitSet>,
     /// Set for a rule that reports paths, when `overrides` change its setting.

@@ -30,7 +30,7 @@ pub enum ModuleKind {
     Package,
     /// A Node.js built-in module.
     Builtin,
-    /// An import that could not be resolved.
+    /// An import that oxcruise cannot resolve.
     Unresolved,
 }
 

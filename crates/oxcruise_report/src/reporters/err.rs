@@ -198,7 +198,10 @@ fn snippet(
     let Some(text) = text else {
         return Ok(());
     };
-    let Some(src) = text.lines().nth(line as usize - 1) else {
+    let Some(line_idx) = (line as usize).checked_sub(1) else {
+        return Ok(());
+    };
+    let Some(src) = text.lines().nth(line_idx) else {
         return Ok(());
     };
     let gutter = line.to_string();
@@ -210,7 +213,7 @@ fn snippet(
         out,
         " {pad} {} {}{}",
         p.dim("|"),
-        " ".repeat(col as usize - 1),
+        " ".repeat((col as usize).saturating_sub(1)),
         p.level(v.level, &"^".repeat(len.max(1)))
     )
 }

@@ -22,3 +22,8 @@ pub use external::{
 };
 pub use meta::{Analyses, AnalysisCache, Category, Hooks, Rule, RuleCtx, RuleMeta};
 pub use registry::{RuleEnum, RuleInfo, builtin_rules};
+
+/// Validate glob patterns used for plugin `entries` / `devEntries`.
+pub fn validate_entry_globs(globs: &[String]) -> Result<(), String> {
+    pattern::PathPatterns::new(globs, pattern::Role::Referencing).map(|_| ())
+}

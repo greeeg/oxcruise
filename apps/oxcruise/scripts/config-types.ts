@@ -18,10 +18,19 @@ const compiled = await compile(schema, "OxcruiseConfig", {
 });
 // The properties of the built-in rules are optional, so the index signature that types the
 // plugin rules must accept `undefined` too (and doesn't need every built-in rule repeated).
-const ts = compiled.replace(
+let ts = compiled.replace(
   /(export interface Rules \{[\s\S]*?\n)  \[k: string\]:[\s\S]*?;\n\}/,
   "$1  [k: string]: RuleEntry | undefined;\n}",
 );
 if (ts === compiled) throw new Error("the `Rules` interface has no RuleEntry index signature");
+
+// `unreachableDefinitions: true` re-emits definitions already emitted from references as `*1`
+// duplicates (e.g. `AliasedPlugin1`, `MemberKinds1`). Strip those duplicates when the base
+// interface is already exported.
+ts = ts.replace(
+  /\/\*\*(?:(?!\*\/)[\s\S])*?via the `definition` "([A-Za-z0-9_]+)"\.(?:(?!\*\/)[\s\S])*?\*\/\nexport interface \1\d+ \{[\s\S]*?\n\}\n?/g,
+  (match, base: string) => (ts.includes(`export interface ${base} {`) ? "" : match),
+);
+
 writeFileSync(join(here, "../src-js/config.generated.ts"), ts);
 console.log("wrote src-js/config.generated.ts");

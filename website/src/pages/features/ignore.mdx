@@ -168,8 +168,13 @@ Code edits that shift line numbers do not break baseline matches.
 Keys cover all built-in rules, `forbid` rules and plugin rules.
 Keys omit the rule level, so raising a rule from `warn` to `error` keeps baselined violations hidden and fails on new ones.
 
-### Interaction with `--fix` and inline comments
+### Interaction with `--fix`, warnings, and inline comments
 
 * Inline ignore comments run before the baseline. A suppressed violation does not enter a baseline.
-* With `--baseline --fix`, Oxcruise fixes only new violations and leaves baselined code untouched.
+* Baselined warnings do not count toward `--deny-warnings` or `--max-warnings`, and `--quiet` hides only remaining warnings.
+* Without `--fail-on-stale-baseline`, stale entries print a hint to stderr and keep exit code `0`. With `--fail-on-stale-baseline`, stale entries list on stderr and exit with code `1`. A missing or invalid baseline file exits with code `2`.
+* `--write-baseline FILE` overwrites `FILE` if it exists, accepts input flags, `--rule`, `--fix`, and `--threads`, and refuses reporting and gating flags.
+* Oxcruise deduplicates duplicate keys on load, so git merge conflicts in `violations` resolve safely.
+* With `--baseline --fix`, Oxcruise fixes only new violations and leaves baselined code untouched. If a partial `unused-packages` fix leaves `package.json` invalid JSON, Oxcruise skips writing that file.
 * With `--write-baseline FILE --fix`, Oxcruise applies automatic fixes first and writes only the remaining violations to `FILE`.
+* Pass `baseline` to `cruise()` in the [programmatic API](/features/programmatic-api) to filter violations in tests.

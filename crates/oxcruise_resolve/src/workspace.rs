@@ -24,7 +24,18 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn discover(root: &Path) -> Workspace {
-        let patterns = workspace_patterns(root);
+        Self::discover_inner(root, None)
+    }
+
+    pub(crate) fn discover_seeded(
+        root: &Path,
+        cache: &crate::manifest::ManifestCache,
+    ) -> Workspace {
+        Self::discover_inner(root, Some(cache))
+    }
+
+    fn discover_inner(root: &Path, cache: Option<&crate::manifest::ManifestCache>) -> Workspace {
+        let patterns = workspace_patterns(root, cache);
         if patterns.is_empty() {
             return Workspace::default();
         }
@@ -59,8 +70,12 @@ impl Workspace {
                 continue;
             }
             if let Some(m) = Manifest::read(entry.path()) {
+                let name = m.name.clone().unwrap_or_else(|| rel.clone());
+                if let Some(c) = cache {
+                    c.seed(m);
+                }
                 packages.push(WorkspacePackage {
-                    name: m.name.unwrap_or_else(|| rel.clone()),
+                    name,
                     dir: entry.path().to_path_buf(),
                     rel_dir: rel,
                 });
@@ -90,10 +105,10 @@ impl Workspace {
     }
 }
 
-fn workspace_patterns(root: &Path) -> Vec<String> {
+fn workspace_patterns(root: &Path, cache: Option<&crate::manifest::ManifestCache>) -> Vec<String> {
     let mut out = vec![];
     if let Some(m) = Manifest::read(root) {
-        match m.workspaces {
+        match &m.workspaces {
             Some(serde_json::Value::Array(a)) => {
                 out.extend(a.iter().filter_map(|v| v.as_str().map(str::to_string)));
             }
@@ -103,6 +118,9 @@ fn workspace_patterns(root: &Path) -> Vec<String> {
                 }
             }
             _ => {}
+        }
+        if let Some(c) = cache {
+            c.seed(m);
         }
     }
     if let Ok(yaml) = std::fs::read_to_string(root.join("pnpm-workspace.yaml")) {

@@ -1,0 +1,9 @@
+{
+  "name": "oxcruise-benchmark",
+  "private": true,
+  "type": "module",
+  "description": "Isolated benchmark dependencies for oxcruise vs Knip",
+  "dependencies": {
+    "knip": "6.55.0"
+  }
+}

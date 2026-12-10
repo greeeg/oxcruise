@@ -106,6 +106,17 @@ impl Violation {
     /// Deterministic across thread counts and platforms, and independent of line/column
     /// numbers and `node_modules` package versions.
     pub fn baseline_key(&self, graph: &Graph) -> String {
+        let mut buf = String::new();
+        self.write_baseline_key(graph, &mut buf);
+        buf
+    }
+
+    /// Write [`Violation::baseline_key`] into `buf` (clearing it first), avoiding per-violation
+    /// heap allocations when matching against a baseline map.
+    pub fn write_baseline_key(&self, graph: &Graph, buf: &mut String) {
+        buf.clear();
+        buf.push_str(&self.rule);
+        buf.push(':');
         match &self.subject {
             Subject::Export(i) => {
                 let module = graph.module(self.from);
@@ -113,35 +124,45 @@ impl Violation {
                     .detail
                     .as_deref()
                     .unwrap_or_else(|| module.exports[*i as usize].name.as_str());
-                format!("{}:{}:{sym}", self.rule, module.path)
+                buf.push_str(&module.path);
+                buf.push(':');
+                buf.push_str(sym);
             }
-            Subject::File(path) | Subject::Path(path) => match &self.detail {
-                Some(d) => format!("{}:{path}:{d}", self.rule),
-                None => format!("{}:{path}", self.rule),
-            },
+            Subject::File(path) | Subject::Path(path) => {
+                buf.push_str(path);
+                if let Some(d) = &self.detail {
+                    buf.push(':');
+                    buf.push_str(d);
+                }
+            }
             Subject::Module => {
                 if let Some(d) = &self.detail {
-                    return format!("{}:{d}", self.rule);
+                    buf.push_str(d);
+                    return;
                 }
                 // Module cycle: canonicalize by rotating to the lexicographically smallest module
                 // and closing the loop back to the first module (distinguishes self-cycles `a->a`
-                // from module-level violations `a`).
+                // from module-level violations `a`). `ModuleId` is assigned in sorted path order
+                // by `Graph::build`, so comparing `ModuleId` compares paths with zero allocations.
                 if self.edge.is_some() && !self.path.is_empty() {
-                    let mut nodes: Vec<&str> = self
+                    let start = self
                         .path
                         .iter()
-                        .map(|s| graph.module(s.module).path.as_str())
-                        .collect();
-                    let start = nodes
-                        .iter()
                         .enumerate()
-                        .min_by_key(|(_, p)| **p)
+                        .min_by_key(|(_, s)| s.module)
                         .map_or(0, |(i, _)| i);
-                    nodes.rotate_left(start);
-                    nodes.push(nodes[0]);
-                    return format!("{}:{}", self.rule, nodes.join("->"));
+                    let len = self.path.len();
+                    for offset in 0..=len {
+                        if offset > 0 {
+                            buf.push_str("->");
+                        }
+                        let step = &self.path[(start + offset) % len];
+                        buf.push_str(&graph.module(step.module).path);
+                    }
+                    return;
                 }
                 let from = &graph.module(self.from).path;
+                buf.push_str(from);
                 if let Some(to_id) = self.to {
                     let to = graph.module(to_id);
                     let target = match (to.kind, self.edge) {
@@ -149,9 +170,9 @@ impl Violation {
                         (ModuleKind::Package, None) => strip_node_modules(&to.path),
                         _ => to.path.as_str(),
                     };
-                    return format!("{}:{from}->{target}", self.rule);
+                    buf.push_str("->");
+                    buf.push_str(target);
                 }
-                format!("{}:{from}", self.rule)
             }
         }
     }

@@ -57,7 +57,7 @@ ${usage.replace("Usage: ", "")}
 A mode flag replaces the check. Use one mode flag at a time.
 The \`--write-baseline\` flag is also a mode flag.
 Most mode flags refuse check flags such as \`--fix\`, \`--quiet\` and \`--threads\`.
-The \`--rules\` flag accepts \`-f\`, \`--visualize\` accepts input flags and \`--threads\`, and \`--write-baseline\` accepts input flags, \`--fix\` and \`--threads\`.
+The \`--rules\` flag accepts \`-f\`, \`--visualize\` accepts input flags, \`--rule\` and \`--threads\`, and \`--write-baseline\` accepts input flags, \`--rule\`, \`--fix\` and \`--threads\`.
 
 The exit code is:
 

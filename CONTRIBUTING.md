@@ -27,15 +27,15 @@ on the oxc toolchain: one parser, parallel everywhere, a modern config, and JS/T
 | Path | What lives there |
 |---|---|
 | `crates/oxcruise_core` | Data model: `Graph` (forward + reverse CSR, deterministic order), `Module`, `Edge`, `DepKinds` bitflags with depcruise's names, `Violation`, `ViolationLevel`, `LineIndex`. No I/O. |
-| `crates/oxcruise_extract` | One file → `FileFacts` (dependencies, suppression comments, export/import names). oxc parser + `ModuleRecord` + an AST visitor; SFC script-block splitter. |
-| `crates/oxcruise_resolve` | One shared `oxc_resolver` per module system (ESM `import` condition, CJS `require`), dependency classification, package.json section lookup, workspace discovery. |
-| `crates/oxcruise_graph` | The parallel runtime (discovery), path matcher, and analyses: Tarjan SCC, shortest cycle per edge, reachability, metrics, bitset. |
+| `crates/oxcruise_extract` | One file → `FileFacts` (dependencies, suppression comments, export/import names). oxc parser + `ModuleRecord` + AST visitors; SFC script-block splitter; `.mdx` ESM extractor (`mdx.rs`); static tool-config evaluator (`tool_config.rs`). |
+| `crates/oxcruise_resolve` | One shared `oxc_resolver` per module system (ESM `import` condition, CJS `require`), dependency classification, `package.json` section and `scripts` lookup (`scripts.rs`), workspace discovery. |
+| `crates/oxcruise_graph` | The parallel runtime (discovery), path matcher, tool-config discovery (`tool_configs.rs`), and analyses: Tarjan SCC, shortest cycle per edge, reachability, export usage, metrics, bitset. |
 | `crates/oxcruise_config` | `OxcruiseConfig` (serde + schemars, `deny_unknown_fields`), JSONC, `extends` (file paths), node-subprocess loader behind `JsConfigLoader`, the `migrate` importer for dependency-cruiser configs. |
 | `crates/oxcruise_macros` | `declare_rule!`: name, category, version, options type, docs from doc comments. |
-| `crates/oxcruise_rules` | `Rule` trait, built-in rules, registry, the declarative compiler (`forbid`/`allow`/`require`), the engine (overrides, suppression, ordering, dead rules), the napi-free `ExternalRules` trait. |
-| `crates/oxcruise_report` | `CruiseResult` model and the reporters. |
+| `crates/oxcruise_rules` | `Rule` trait, built-in rules, registry, the declarative compiler (`forbid`), the engine (overrides, suppression, ordering, dead rules), the napi-free `ExternalRules` trait. |
+| `crates/oxcruise_report` | `CruiseResult` model and the reporters (including zero-copy streaming JSON). |
 | `crates/oxcruise_visualize` | The compact data and the prebuilt site (`apps/visualizer`) of `--visualize`. |
-| `apps/oxcruise` | One crate that is both a binary and a `cdylib`. `CliRunner`, `CliRunResult`, and with the `napi` feature the addon entry points and the plugin host. `src-js/` is the Node side. |
+| `apps/oxcruise` | One crate that is both a binary and a `cdylib`. `CliRunner`, `CliRunResult`, `--baseline` (`baseline.rs`), `--fix` (`fix.rs`), and with the `napi` feature the addon entry points and the plugin host. `src-js/` is the Node side. |
 | `npm/oxcruise` | The published package; `npm/<triple>` are the `@oxcruise/binding-*` platform packages. |
 | `tasks/` | `conformance` (diff against dependency-cruiser), `benchmark`, `smoke` (npm pack), `website` (generators for the reference pages of the documentation site and its text checker). |
 
@@ -60,10 +60,11 @@ Analyses, only those some rule asked for: SCC (all edges / runtime-only), distin
       the frozen `FileTree` (files + folders, CSR children) for rules that check the tree
       │
 Rules: par_iter over modules and edges, per-task violation buffers (no locks)
-       + plugin rules: ONE batched call with the serialised graph
+       + plugin rules: ONE batched call with the serialized graph
        → inline suppressions → one violation per distinct cycle → sort (level, location)
+       → optional `--baseline` filter → optional `--fix`
       │
-CruiseResult ──▶ reporter ──▶ exit code (errors / --deny-warnings / --max-warnings)
+GraphReport / CruiseResult ──▶ reporter (zero-copy streaming JSON, human, github, text, external) ──▶ exit code (errors / --deny-warnings / --max-warnings / --fail-on-stale-baseline)
 ```
 
 Determinism: the frozen graph and the output are identical for any thread count (a test compares 1 vs 2 vs 8
@@ -178,7 +179,7 @@ website: [Configuration](website/src/pages/guide/configuration.mdx), [Monorepos]
 * **Overrides** change a rule's level and options for importing modules matching `files`. The engine runs one variant of
   the rule per distinct effective setting, limited to the modules it applies to. A whole-graph finding (`unused-packages`)
   belongs to the module it is reported on: the first module of the package that declares the dependency.
-* **CLI-only settings** (`--max-warnings`, `--deny-warnings`, `--max-depth`, `--ignore-pattern`, `--rule`, `--production`, `--fix`)
+* **CLI-only settings** (`--max-warnings`, `--deny-warnings`, `--max-depth`, `--ignore-pattern`, `--rule`, `--production`, `--symbols`, `--fix`, `--baseline`, `--write-baseline`, `--fail-on-stale-baseline`)
   are in the [CLI reference](website/src/pages/reference/cli.mdx). `--max-depth` leaves deeper modules out of the graph,
   so every output and rule leaves them out. `--fix` does not chase cascades: run again.
 * **Loading.** The standalone binary evaluates a TS or JS config by spawning `node`; the addon evaluates it in the host
@@ -215,8 +216,8 @@ written once into a flat `u32` little-endian buffer (layout documented in `graph
 an independent decoder); the JS side wraps sections in `Uint32Array` views and decodes strings lazily. The bit ↔ name
 table for `DepKinds` is generated into TypeScript from the Rust source, with a test that fails when it is stale.
 
-The buffer has two more sections for symbols (version 2): the exports of each module (name, flags, line, column, the
-module a re-export reads from and the name it reads) and the names each edge uses; the header says whether symbols
+The buffer has two more sections for symbols (version 3): the exports of each module (name, flags, line, column, the
+module a re-export reads from, the name it reads, and used members) and the names each edge uses; the header says whether symbols
 were extracted.
 
 The standalone binary has no JS runtime: with `jsPlugins` set it stops with "need the npm package", and TS/JS
@@ -234,8 +235,8 @@ included, whether or not a rule reports it; its `cycle` and `rules` are what the
 `summary.totalModules` counts the entries of `modules`, which leave out unresolved specifiers, and `dependents` leave out
 the module itself.
 
-`oxcruise [paths…]`, plus mode flags that replace it: `--init`, `--migrate[=FILE]`, `--rules` and `--print-config` (one at
-a time; `--init` and `--migrate` never overwrite, and no mode takes the flags of a check, except `--rules -f json`).
+`oxcruise [paths…]`, plus mode flags that replace it: `--init`, `--migrate[=FILE]`, `--rules`, `--print-config`, `--visualize[=DIR]` and `--write-baseline <FILE>` (one at
+a time; `--init` and `--migrate` never overwrite, and no mode takes the flags of a check, except `--rules -f json`, and `--visualize` / `--write-baseline` which accept check input/rule flags).
 Exit code 1 for errors, 2 for a bad invocation or config.
 
 ## Build and run
@@ -322,7 +323,7 @@ parts that a program can check.
 ## Performance changes
 
 oxcruise exists to be fast, so a change on the hot path needs numbers. Run `cargo bench` or
-`node tasks/benchmark/run.mjs` before and after, put the results in the pull request, and check that the output is
+`node tasks/benchmark/dependency-cruiser.mjs` / `node tasks/benchmark/knip.mjs` before and after, put the results in the pull request, and check that the output is
 identical (it must not depend on the thread count).
 
 ## Pull requests

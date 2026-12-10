@@ -76,6 +76,8 @@ impl Rule for UndeclaredPackages {
 pub struct UnresolvedDependenciesConfig {
     /// Globs of imports that are allowed to be unresolvable. An import is skipped when its
     /// specifier (`virtual:icons`) or the importing module's path matches.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub ignore: Vec<String>,
 }
 

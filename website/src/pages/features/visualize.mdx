@@ -1,6 +1,6 @@
 ---
 title: "Visualize the graph"
-description: "Write an interactive site with a map of your architecture, the neighbourhood of a module and a list of violations."
+description: "Write an interactive site with a map of your architecture, the neighborhood of a module and a list of violations."
 ---
 
 # Visualize the graph
@@ -28,7 +28,7 @@ Oxcruise replaces only its own four files: `index.html`, `app.js`, `app.css` and
 
 | View | What it shows |
 |---|---|
-| Graph | A map of one folder, or the neighbourhood of one module, with a folder tree. You go deeper one level at a time. |
+| Graph | A map of one folder, or the neighborhood of one module, with a folder tree. You go deeper one level at a time. |
 | Violations | All violations, grouped by rule. |
 
 ### Graph
@@ -58,12 +58,12 @@ Boxes are in rows from top to bottom by dependency level. The foundations, which
 Hover a box to see only its lines and the boxes they touch. Click a line to see what is behind it, for example `src/ui → lib · 14 imports (3 type-only)`.
 The panel lists the module pairs and groups them by the importing module.
 
-Click a folder box to show the map of that folder, or click a module box to show its neighbourhood. `Enter` does the same for the selection.
+Click a folder box to show the map of that folder, or click a module box to show its neighborhood. `Enter` does the same for the selection.
 Shift-click a box to select it and read its details without opening it.
 `Esc` and `Backspace` go up one level. The path above the picture and the folder tree do the same: click a part of the path, or a row of the tree.
 Each change of scope is a step of the browser history, so the Back button works too.
 
-#### Neighbourhood of a module
+#### Neighborhood of a module
 
 Click a module box in a map, or search for a module, to see where it fits.
 The module is in the middle. The modules that import it are in columns to the left, by hop distance, and the modules that it imports are in columns to the right.
@@ -71,7 +71,7 @@ The hop count (up to 3) and the direction are in the toolbar.
 
 * Inside a column, the modules sit in groups by folder, with the folder as a header. A column shows at most 30 modules; the rest is one `+N more in <folder>` row, and the panel lists them.
 * A column lists each package on its own row. With the **Packages** toggle off, a column folds them into one `N packages` row.
-* The graph draws only the lines between neighbouring columns and the lines that touch the middle module.
+* The graph draws only the lines between neighboring columns and the lines that touch the middle module.
 * A module that is both imported and importing, because of a cycle, has a red ring and sits on the imports side.
 * When you open a cycle from the Violations view, its modules form a chain in the middle. A red line joins the last to the first.
 
@@ -82,7 +82,7 @@ A chip in the toolbar counts them and shows them all again. The toggle **Type-on
 
 | Key | Action |
 |---|---|
-| `Enter`, `F` | Show the map of the selected folder, or the neighbourhood of the selected module. |
+| `Enter`, `F` | Show the map of the selected folder, or the neighborhood of the selected module. |
 | `Esc`, `Backspace`, `←` | Go up one level. |
 | `H` | Hide the selection, or show it again. |
 | `Ctrl+K`, `⌘K`, `/` | Search for a file or a folder. |
@@ -95,18 +95,18 @@ A chip in the toolbar counts them and shows them all again. The toggle **Type-on
 The panel of a folder has two tabs: what the folder depends on, and what uses it, grouped by the folder or module at the other end.
 Each line shows the importing module and the imported one. The panel of a module has the tabs **Imports** and **Imported by**, grouped by folder.
 Badges mark type-only imports, dynamic imports and imports in a cycle. A long list has a filter, and a button opens or closes every group.
-The tab you chose stays when you select another node.
+The tab you chose stays when you select another module.
 
 ### Violations
 
 Filter by level or by rule. Click a violation to open the module in the graph.
-For a cycle, the neighbourhood shows the modules of the cycle as a chain.
+For a cycle, the neighborhood shows the modules of the cycle as a chain.
 
 ## Search and links
 
 Click the search field in the header, or press `Ctrl+K` (`⌘K` on a Mac) or `/`, to search all file and folder paths. Type several words to narrow the search. Each word must be in the path. A match in the name ranks before a match in a folder.
 
-Move with `↑` and `↓`, and press `Enter` to open the result in the graph. A folder shows its map, and a file shows its neighbourhood. `Esc` clears the field, and then closes it.
+Move with `↑` and `↓`, and press `Enter` to open the result in the graph. A folder shows its map, and a file shows its neighborhood. `Esc` clears the field, and then closes it.
 
 The address of the page keeps the view, the focus, the hidden items and the selection. To share a view, copy the address.
 

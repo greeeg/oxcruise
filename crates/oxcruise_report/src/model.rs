@@ -270,6 +270,13 @@ fn edge_annotations(graph: &Graph, violations: &[Violation]) -> EdgeAnnotations 
 }
 
 impl CruiseResult {
+    /// Attach sorted stale baseline keys to this result.
+    #[must_use]
+    pub fn with_stale_baseline(mut self, stale_baseline: Vec<String>) -> Self {
+        self.stale_baseline = stale_baseline;
+        self
+    }
+
     /// Assemble the result of a run. `violations` must already be sorted and suppression-filtered;
     /// they may be fewer than `totals` counts (see [`Totals`]).
     pub fn build(

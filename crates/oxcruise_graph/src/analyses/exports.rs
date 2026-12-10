@@ -41,6 +41,15 @@ impl ExportUsage {
         self.all.contains(m.idx()) || self.used[m.idx()].contains_key(name)
     }
 
+    /// How export `name` of module `m` is used, or `None` if unused.
+    pub fn used_state(&self, m: ModuleId, name: &str) -> Option<&Use> {
+        if self.all.contains(m.idx()) {
+            Some(&Use::Whole)
+        } else {
+            self.used[m.idx()].get(name)
+        }
+    }
+
     /// Whether member `member` of export `name` is read. Members of an export that is used as a
     /// whole count as read.
     pub fn is_member_used(&self, m: ModuleId, name: &str, member: &str) -> bool {

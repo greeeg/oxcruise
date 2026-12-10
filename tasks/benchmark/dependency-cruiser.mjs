@@ -1,7 +1,7 @@
-// Wall time and peak memory: oxcruise vs dependency-cruiser on synthetic repos and on a real one.
+// Wall time and peak memory: oxcruise vs dependency-cruiser on synthetic JS repositories.
 //
 //   cargo build --release -p oxcruise
-//   node tasks/benchmark/run.mjs [--sizes 1000,5000,20000] [--runs 3] [--timeout 300] [--skip-depcruise]
+//   node tasks/benchmark/dependency-cruiser.mjs [--sizes 1000,5000,20000] [--runs 3] [--timeout 300] [--skip-depcruise]
 //
 // A command that exceeds --timeout seconds is killed and reported as "> N s" (its peak RSS is the
 // number reached so far).
@@ -9,7 +9,7 @@
 // Peak RSS comes from getrusage(RUSAGE_CHILDREN) via python3 (Linux/macOS). Prints a Markdown table.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,16 +27,21 @@ const depcruise = join(
   repo,
   "tasks/conformance/node_modules/dependency-cruiser/bin/dependency-cruiser.mjs",
 );
+const depcruisePkg = join(repo, "tasks/conformance/node_modules/dependency-cruiser/package.json");
 if (!existsSync(oxcruise)) {
   console.error("build first: cargo build --release -p oxcruise");
   process.exit(2);
 }
 const haveDepcruise = !skipDepcruise && existsSync(depcruise);
+const depcruiseVersion = existsSync(depcruisePkg)
+  ? JSON.parse(readFileSync(depcruisePkg, "utf8")).version
+  : "unknown";
 
 // Runs argv[1:], discards its stdout, forwards its stderr, then prints the child's peak RSS (KB on
-// Linux, bytes on macOS) as the last stderr line and exits with the child's status.
+// Linux, bytes on macOS) and wall time (excluding python3 start-up) as the last stderr line.
 const RUSAGE = `
-import os, resource, subprocess, sys
+import os, resource, subprocess, sys, time
+t0 = time.perf_counter()
 child = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 try:
     _, err = child.communicate(timeout=float(os.environ["BENCH_TIMEOUT"]))
@@ -45,32 +50,35 @@ except subprocess.TimeoutExpired:
     child.kill()
     _, err = child.communicate()
     code = 124
+elapsed = time.perf_counter() - t0
 sys.stderr.buffer.write(err)
 rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-sys.stderr.write("\\n%d\\n" % (rss // 1024 if sys.platform == "darwin" else rss))
+sys.stderr.write("\\n%d %.6f\\n" % (rss // 1024 if sys.platform == "darwin" else rss, elapsed))
 sys.exit(code)
 `;
+
+const python = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 
 /** Runs a command `runs` times; returns best wall time (s) and the largest peak RSS (MB). */
 function measure(cmd, args, cwd) {
   let best = Infinity;
   let rss = 0;
   for (let i = 0; i < runs; i++) {
-    const t0 = performance.now();
-    const r = spawnSync("python3", ["-c", RUSAGE, cmd, ...args], {
+    const r = spawnSync(python, ["-c", RUSAGE, cmd, ...args], {
       cwd,
       encoding: "utf8",
       maxBuffer: 1 << 30,
       env: { ...process.env, BENCH_TIMEOUT: String(timeout) },
     });
-    const secs = (performance.now() - t0) / 1000;
+    const [kbStr, secsStr] = (r.stderr ?? "").trim().split("\n").at(-1).split(" ");
+    const kb = Number(kbStr);
+    const secs = Number(secsStr);
     if (r.status === 124)
       return {
         secs: timeout,
-        mb: Number((r.stderr ?? "").trim().split("\n").at(-1)) / 1024,
+        mb: kb / 1024,
         timedOut: true,
       };
-    const kb = Number((r.stderr ?? "").trim().split("\n").at(-1));
     // exit 1 = rule violations found, which is a normal result for these runs
     if (r.status !== 0 && r.status !== 1)
       throw new Error(`${cmd} exited ${r.status}\n${r.stderr.slice(-500)}`);
@@ -82,12 +90,15 @@ function measure(cmd, args, cwd) {
 
 const rows = [];
 function bench(name, cwd, entries, modules) {
-  // the same rule set for both tools: no-circular, plus the graph itself (JSON output to a pipe)
+  // the same rule set for both tools: circular-dependencies, plus the graph itself (JSON output)
   const cfg = join(tmpdir(), "oxcruise-bench.dependency-cruiser.json");
-  execFileSync("node", [
-    "-e",
-    `require("fs").writeFileSync(${JSON.stringify(cfg)}, JSON.stringify({forbidden:[{name:"no-circular",severity:"error",from:{},to:{circular:true}}],options:{doNotFollow:{path:"node_modules"},tsPreCompilationDeps:false}}))`,
-  ]);
+  writeFileSync(
+    cfg,
+    JSON.stringify({
+      forbidden: [{ name: "no-circular", severity: "error", from: {}, to: { circular: true } }],
+      options: { doNotFollow: { path: "node_modules" }, tsPreCompilationDeps: false },
+    }),
+  );
   const oxCfg = join(tmpdir(), "oxcruise-bench.oxcruiserc.json");
   writeFileSync(
     oxCfg,
@@ -111,8 +122,6 @@ try {
     execFileSync("node", [join(here, "generate.mjs"), dir, String(n)], { stdio: "ignore" });
     bench(`synthetic ${n.toLocaleString("en")} modules (JS)`, dir, ["."], n);
   }
-  const real = join(repo, "tasks/conformance/.cache/dependency-cruiser");
-  if (existsSync(real)) bench("dependency-cruiser's own src/ (JS, real code)", real, ["src"], null);
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
@@ -120,9 +129,11 @@ try {
 const fmt = (m) =>
   m ? `${m.timedOut ? "> " : ""}${m.secs.toFixed(2)} s / ${m.mb.toFixed(0)} MB` : "n/a";
 console.log(
-  `\nbest of ${runs} runs, ${cpus().length} cores (${cpus()[0].model.trim()}), node ${process.version}\n`,
+  `\nbest of ${runs} runs, ${cpus().length} cores (${cpus()[0].model.trim()}), node ${process.version}, dependency-cruiser ${depcruiseVersion}\n`,
 );
-console.log("| target | oxcruise (time / peak RSS) | dependency-cruiser | speedup |");
+console.log(
+  `| target | oxcruise (time / peak RSS) | dependency-cruiser ${depcruiseVersion} | speedup |`,
+);
 console.log("|---|---|---|---|");
 for (const r of rows) {
   console.log(

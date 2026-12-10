@@ -167,20 +167,100 @@ fn scan_mdx_comment(
 }
 
 /// True if a column-0 line can start a top-level MDX ESM `import` or `export` statement.
+/// Validates the second token so Markdown prose such as `"export your data"` or
+/// `"import statements are hoisted"` skips `oxc_parser` completely.
 fn starts_esm_statement(line: &str) -> bool {
     if let Some(rest) = line.strip_prefix("import") {
-        return rest.is_empty()
-            || rest.starts_with([' ', '\t', '{', '*', '\'', '"'])
+        if rest.is_empty()
+            || rest.starts_with(['{', '*', '\'', '"'])
             || rest.starts_with("/*")
-            || rest.starts_with("//");
+            || rest.starts_with("//")
+        {
+            return true;
+        }
+        if !rest.starts_with([' ', '\t']) {
+            return false;
+        }
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty()
+            || trimmed.starts_with(['{', '*', '\'', '"'])
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with("//")
+        {
+            return true;
+        }
+        let (word, after_word) = split_js_ident(trimmed);
+        if word.is_empty() {
+            return false;
+        }
+        if matches!(word, "type" | "defer" | "source") {
+            return true;
+        }
+        let after = after_word.trim_start_matches([' ', '\t']);
+        return after.is_empty()
+            || after.starts_with([',', '='])
+            || after.starts_with("/*")
+            || after.starts_with("//")
+            || after
+                .strip_prefix("from")
+                .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t', '\'', '"', '/']));
     }
     if let Some(rest) = line.strip_prefix("export") {
-        return rest.is_empty()
-            || rest.starts_with([' ', '\t', '{', '*'])
+        if rest.is_empty()
+            || rest.starts_with(['{', '*'])
             || rest.starts_with("/*")
-            || rest.starts_with("//");
+            || rest.starts_with("//")
+        {
+            return true;
+        }
+        if !rest.starts_with([' ', '\t']) {
+            return false;
+        }
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty()
+            || trimmed.starts_with(['{', '*'])
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with("//")
+        {
+            return true;
+        }
+        let (word, _) = split_js_ident(trimmed);
+        return matches!(
+            word,
+            "default"
+                | "const"
+                | "let"
+                | "var"
+                | "function"
+                | "async"
+                | "class"
+                | "type"
+                | "interface"
+                | "enum"
+                | "abstract"
+                | "declare"
+                | "namespace"
+                | "module"
+                | "using"
+        );
     }
     false
+}
+
+fn split_js_ident(s: &str) -> (&str, &str) {
+    let mut end = 0;
+    for (i, ch) in s.char_indices() {
+        let ok = if i == 0 {
+            ch.is_alphabetic() || ch == '_' || ch == '$'
+        } else {
+            ch.is_alphanumeric() || ch == '_' || ch == '$'
+        };
+        if !ok {
+            break;
+        }
+        end = i + ch.len_utf8();
+    }
+    (&s[..end], &s[end..])
 }
 
 /// Scans forward from `from` until the start of the next blank line (or EOF).
@@ -301,6 +381,13 @@ fn handle_clean_parse(
     let last_esm_end = body[leading_esm - 1].span().end as usize;
     let next_stmt_start = body[leading_esm].span().start as usize;
     let cut = cut_preserving_trailing_comment(text, last_esm_end, next_stmt_start);
+    if !body[leading_esm..]
+        .iter()
+        .any(Statement::is_module_declaration)
+    {
+        crate::collect_parsed_prefix(ret, text, cut, leading_esm, block_start as u32, builder);
+        return block_start + cut;
+    }
     if collect_clean_esm_prefix(allocator, text, cut, block_start, builder) {
         return block_start + cut;
     }
@@ -388,6 +475,20 @@ fn try_prefix(
     let last_esm_end = body[leading_esm - 1].span().end as usize;
     let next_stmt_start = body[leading_esm].span().start as usize;
     let inner_cut = cut_preserving_trailing_comment(prefix, last_esm_end, next_stmt_start);
+    if !body[leading_esm..]
+        .iter()
+        .any(Statement::is_module_declaration)
+    {
+        crate::collect_parsed_prefix(
+            &ret,
+            prefix,
+            inner_cut,
+            leading_esm,
+            block_start as u32,
+            builder,
+        );
+        return Some(inner_cut);
+    }
     if collect_clean_esm_prefix(allocator, prefix, inner_cut, block_start, builder) {
         return Some(inner_cut);
     }

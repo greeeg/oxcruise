@@ -1,6 +1,6 @@
 use oxcruise_core::{DeclaredDep, DepKinds, DepSection, Fix, ModuleId, ModuleKind};
 use oxcruise_macros::declare_rule;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -16,6 +16,8 @@ pub struct UnusedPackagesConfig {
     /// `optionalDependencies`; `devDependencies` are mostly tools that are never imported).
     pub sections: Vec<DepSectionName>,
     /// Globs of package names that are never reported.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub ignore: Vec<String>,
     /// Whether packages loaded by tool conventions or tool configuration files count as used:
     /// `true` (all, the default), `false`, or the names of the conventions to use.
@@ -24,9 +26,13 @@ pub struct UnusedPackagesConfig {
     /// anything.
     pub production: bool,
     /// Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub test: Vec<String>,
     /// Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
     /// mode, the rule ignores their dependencies.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
     pub dev_entries: Vec<String>,
 }
 
@@ -82,12 +88,15 @@ declare_rule! {
     /// The `package.json` that governs a module is the nearest one above the module.
     /// The subpath of the import does not matter. These packages also count as used:
     ///
-    /// * Packages whose binaries run in `package.json` `scripts`, or that runtime flags preload (for example `node -r dotenv/config`).
-    /// * Packages that supported tool configuration files reference, when `conventions` allows that tool.
+    /// * Packages whose binaries run in `package.json` `scripts`, or that runtime flags preload (`node -r`, `--require`, `--import`, `--loader`).
+    ///   The parser handles `&&`, `||`, `;`, `|`, subshells, env prefixes, and wrappers such as `npx`, `pnpm exec`, `cross-env`, and `dotenv`.
+    /// * Packages that [tool configuration files](/reference/rules#tool-configuration-files) reference, when `conventions` allows that tool.
+    /// * Packages that a workspace package uses from a hoisted ancestor `package.json` through `scripts` or tool configuration files.
     /// * `@types/x` follows `x`.
     /// * `@types/node` follows any built-in module.
     /// * The peer dependencies of a used package.
     ///
+    /// In `production` mode, the rule skips `devDependencies`, ignores test and dev-entry imports, and ignores tool configuration file packages.
     /// Packages loaded through dynamic scripts or unsupported tools are not visible.
     /// Add those packages to `ignore`.
     /// The rule skips a `package.json` that governs no module of the graph.
@@ -101,14 +110,28 @@ declare_rule! {
     ///   In `production` mode, the rule ignores their dependencies.
     /// * `sections`: the `package.json` sections to check.
     ///   The default is `dependencies`, `peerDependencies` and `optionalDependencies`.
-    ///   Most `devDependencies` are tools that no module imports.
+    ///   Add `"devDependencies"` to check dev dependencies too.
     /// * `ignore`: globs of package names to skip.
-    /// * `conventions`: packages that a tool loads by name or through its tool configuration file count as used.
+    /// * `conventions`: packages that a tool loads by [convention](/reference/rules#conventions) or through its [tool configuration file](/reference/rules#tool-configuration-files) count as used.
     ///   For example `@vitest/*` next to `vitest`, or `jest-environment-jsdom` in `jest.config.ts`.
     ///   The default is `true` (all conventions). Use `false` to disable them, or a list of names to keep only those conventions.
     ///
     /// A violation of this rule is in a `package.json`, and a comment cannot suppress it there.
     /// Use `ignore` instead.
+    ///
+    /// ### Example
+    ///
+    /// ```json
+    /// {
+    ///   "rules": {
+    ///     "unused-packages": {
+    ///       "level": "warn",
+    ///       "sections": ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"],
+    ///       "ignore": ["tailwindcss"]
+    ///     }
+    ///   }
+    /// }
+    /// ```
     ///
     /// ### Fix
     ///
@@ -240,12 +263,13 @@ impl Rule for UnusedPackages {
     }
 
     fn requirements(&self) -> Analyses {
-        let base = Analyses::MANIFESTS | Analyses::DEP_PEERS;
+        let mut req = Analyses::MANIFESTS | Analyses::DEP_PEERS;
         if self.production {
-            base | Analyses::ENTRIES
-        } else {
-            base
+            req |= Analyses::ENTRIES;
+        } else if self.conventions.is_enabled() {
+            req |= Analyses::TOOL_CONFIGS;
         }
+        req
     }
 
     fn conventions(&self) -> ConventionFilter {
@@ -306,20 +330,42 @@ impl Rule for UnusedPackages {
             .iter()
             .map(|m| m.declared.iter().map(String::as_str).collect())
             .collect();
+        let any_script_bins = manifests.iter().any(|m| !m.script_bins.is_empty());
+        let bin_maps: Vec<FxHashMap<&str, Vec<&str>>> = if any_script_bins {
+            manifests
+                .iter()
+                .map(|m| {
+                    let mut map: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+                    for d in &m.deps {
+                        for b in &d.bins {
+                            map.entry(b.as_str()).or_default().push(d.name.as_str());
+                        }
+                        if !d.installed && !d.name.starts_with('@') {
+                            map.entry(d.name.as_str())
+                                .or_default()
+                                .push(d.name.as_str());
+                        }
+                    }
+                    map
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         for (i, manifest) in manifests.iter().enumerate() {
+            if manifest.script_bins.is_empty()
+                && manifest.script_packages.is_empty()
+                && (self.production || manifest.tool_configs.is_empty())
+            {
+                continue;
+            }
             let ancestors = ancestor_manifests(manifests, i);
             for bin in &manifest.script_bins {
                 for &anc in &ancestors {
-                    let mut matched = false;
-                    for d in &manifests[anc].deps {
-                        let provides = d.bins.iter().any(|b| b == bin)
-                            || (!d.installed && !d.name.starts_with('@') && d.name == *bin);
-                        if provides {
-                            used[anc].insert(d.name.as_str());
-                            matched = true;
+                    if let Some(providers) = bin_maps[anc].get(bin.as_str()) {
+                        for &name in providers {
+                            used[anc].insert(name);
                         }
-                    }
-                    if matched {
                         break;
                     }
                 }
@@ -344,36 +390,41 @@ impl Rule for UnusedPackages {
                 continue;
             };
             // `@types/x` follows `x`, and a used package brings the peers it needs
+            let mut dep_index: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+            for (idx, d) in manifest.deps.iter().enumerate() {
+                if !d.peers.is_empty() {
+                    dep_index.entry(d.name.as_str()).or_default().push(idx);
+                }
+            }
             let mut live: FxHashSet<&str> = used[i].clone();
             let mut queue: Vec<&str> = live.iter().copied().collect();
             while let Some(name) = queue.pop() {
-                for d in manifest.deps.iter().filter(|d| d.name == name) {
-                    for peer in &d.peers {
-                        if live.insert(peer) {
-                            queue.push(peer);
+                if let Some(indices) = dep_index.get(name) {
+                    for &idx in indices {
+                        for peer in &manifest.deps[idx].peers {
+                            if live.insert(peer) {
+                                queue.push(peer);
+                            }
                         }
                     }
                 }
             }
             let filters = [self.conventions.clone()];
-            let uses: Vec<String> = conventions::active(manifest, &filters)
-                .flat_map(|c| c.uses.iter().cloned())
+            let active_convs: Vec<_> = conventions::active(manifest, &filters)
+                .filter(|c| !c.uses.is_empty())
                 .collect();
-            let uses = PathPatterns::new(&uses, Role::Referencing).ok();
             let unused: Vec<bool> = manifest
                 .deps
                 .iter()
                 .map(|d| {
-                    !uses
-                        .as_ref()
-                        .is_some_and(|u| u.is_match(&d.name, &Captures::default()))
+                    !active_convs.iter().any(|c| c.matches_use(&d.name))
                         && self.sections.contains(&d.section)
                         && !live.contains(d.name.as_str())
                         && !types_target(&d.name).is_some_and(|t| live.contains(t.as_str()))
                         && !self
                             .ignore
                             .as_ref()
-                            .is_some_and(|ignore| ignore.is_match(&d.name, &Captures::default()))
+                            .is_some_and(|ignore| ignore.is_match(&d.name, &none))
                 })
                 .collect();
             let ranges = fix_ranges(&manifest.deps, &unused);

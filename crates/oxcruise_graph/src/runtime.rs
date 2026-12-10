@@ -18,7 +18,9 @@ use oxcruise_core::{
     ModuleSystem, UsedNames,
 };
 use oxcruise_extract::{ExportFact, ImportFact, RawDependency, UsedRefs, extract};
-use oxcruise_resolve::{Manifest, ResolveMode, Resolved, Resolver, Target, WorkspacePackage};
+use oxcruise_resolve::{
+    Manifest, PreloadedInstalled, ResolveMode, Resolved, Resolver, Target, WorkspacePackage,
+};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -67,7 +69,7 @@ pub fn cruise(opts: &CruiseOptions) -> Result<CruiseOutput, String> {
             tree.map(|t| t.join().expect("the file tree thread panicked")),
         )
     });
-    let mut output = freeze(opts, &resolver, discovered);
+    let mut output = freeze(opts, &resolver, &pool, discovered);
     output.file_tree = file_tree;
     Ok(output)
 }
@@ -467,7 +469,12 @@ impl Discoverer<'_> {
     }
 }
 
-fn freeze(opts: &CruiseOptions, resolver: &Resolver, mut d: Discovered) -> CruiseOutput {
+fn freeze(
+    opts: &CruiseOptions,
+    resolver: &Resolver,
+    pool: &rayon::ThreadPool,
+    mut d: Discovered,
+) -> CruiseOutput {
     let ws = resolver.workspace();
     let mut modules: Vec<Module> = Vec::with_capacity(d.nodes.len());
     let mut spec_nodes: FxHashMap<String, u32> = FxHashMap::default();
@@ -494,7 +501,7 @@ fn freeze(opts: &CruiseOptions, resolver: &Resolver, mut d: Discovered) -> Cruis
     }
 
     let manifests = if opts.manifests {
-        attach_manifests(opts, resolver, &d, &mut modules)
+        attach_manifests(opts, resolver, pool, &d, &mut modules)
     } else {
         vec![]
     };
@@ -606,43 +613,91 @@ fn export_of(e: ExportFact, from: Option<ModuleId>) -> Export {
 fn attach_manifests(
     opts: &CruiseOptions,
     resolver: &Resolver,
+    pool: &rayon::ThreadPool,
     d: &Discovered,
     modules: &mut [Module],
 ) -> Vec<DeclaredManifest> {
-    let mut by_dir: FxHashMap<PathBuf, Arc<Manifest>> = FxHashMap::default();
-    let mut owner: Vec<(usize, PathBuf)> = vec![];
+    let mut manifests_found: Vec<Arc<Manifest>> = vec![];
+    let mut dir_to_slot: FxHashMap<PathBuf, usize> = FxHashMap::default();
+    let mut manifest_of_dir: FxHashMap<&Path, Option<usize>> = FxHashMap::default();
+    let mut owner: Vec<(usize, usize)> = vec![];
+
     for (i, n) in d.nodes.iter().enumerate() {
         let NodeKey::Path(p) = &n.key else { continue };
         if n.kind != ModuleKind::Local {
             continue;
         }
-        if let Some(m) = p.parent().and_then(|dir| resolver.nearest_manifest(dir)) {
-            owner.push((i, m.dir.clone()));
-            by_dir.entry(m.dir.clone()).or_insert(m);
+        let Some(parent) = p.parent() else { continue };
+        let slot = *manifest_of_dir.entry(parent).or_insert_with(|| {
+            let m = resolver.nearest_manifest(parent)?;
+            if let Some(&existing) = dir_to_slot.get(&m.dir) {
+                return Some(existing);
+            }
+            let idx = manifests_found.len();
+            dir_to_slot.insert(m.dir.clone(), idx);
+            manifests_found.push(m);
+            Some(idx)
+        });
+        if let Some(slot) = slot {
+            owner.push((i, slot));
         }
     }
-    let mut dirs: Vec<&PathBuf> = by_dir.keys().collect();
-    dirs.sort();
-    let index: FxHashMap<&PathBuf, u32> = dirs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (*d, i as u32))
-        .collect();
-    for (node, dir) in &owner {
-        modules[*node].manifest = Some(index[dir]);
+
+    let mut order: Vec<usize> = (0..manifests_found.len()).collect();
+    order.sort_by(|&a, &b| manifests_found[a].dir.cmp(&manifests_found[b].dir));
+    let mut remap = vec![0u32; manifests_found.len()];
+    for (sorted_idx, &slot) in order.iter().enumerate() {
+        remap[slot] = sorted_idx as u32;
     }
-    // reading and scanning each file is independent; `collect` keeps the order of `dirs`
-    dirs.par_iter()
-        .map(|dir| {
-            let (mut decl, pkg_json) =
-                resolver.declared_manifest(&by_dir[*dir], &opts.root, opts.manifest_peers);
-            if opts.manifest_tool_configs {
-                decl.tool_configs = ALLOC.with(|a| {
-                    let mut alloc = a.borrow_mut();
-                    crate::tool_configs::discover(dir, &decl, pkg_json.as_ref(), &mut alloc)
-                });
-            }
-            decl
-        })
-        .collect()
+    for (node, slot) in owner {
+        modules[node].manifest = Some(remap[slot]);
+    }
+
+    let sorted_manifests: Vec<&Arc<Manifest>> =
+        order.iter().map(|&slot| &manifests_found[slot]).collect();
+
+    let preloaded = opts.manifest_peers.then(|| {
+        let requests: Vec<(&Path, &str)> = sorted_manifests
+            .iter()
+            .flat_map(|m| m.dep_names().map(move |name| (m.dir.as_path(), name)))
+            .collect();
+        let candidates =
+            PreloadedInstalled::candidate_paths(&requests, &opts.root, resolver.workspace());
+        let entries = pool.install(|| {
+            candidates
+                .into_par_iter()
+                .map(|(pkg_json, name)| PreloadedInstalled::read_candidate(pkg_json, &name))
+                .collect()
+        });
+        PreloadedInstalled::from_entries(entries)
+    });
+
+    // reading and scanning each file is independent; `collect` keeps the order of `sorted_manifests`
+    pool.install(|| {
+        sorted_manifests
+            .par_iter()
+            .map(|m| {
+                let (mut decl, pkg_json) = resolver.declared_manifest_with_preloaded(
+                    m,
+                    &opts.root,
+                    opts.manifest_peers,
+                    opts.manifest_tool_configs,
+                    preloaded.as_ref(),
+                );
+                if opts.manifest_tool_configs {
+                    decl.tool_configs = ALLOC.with(|a| {
+                        let mut alloc = a.borrow_mut();
+                        crate::tool_configs::discover(
+                            &m.dir,
+                            &decl,
+                            pkg_json.as_ref(),
+                            opts.manifest_tool_config_entries,
+                            &mut alloc,
+                        )
+                    });
+                }
+                decl
+            })
+            .collect()
+    })
 }

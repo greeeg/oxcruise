@@ -43,14 +43,23 @@ pub fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
 impl Baseline {
     /// Read and validate a baseline file.
     pub fn load(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Err(format!("baseline file {} does not exist", path.display()));
-        }
-        if !path.is_file() {
-            return Err(format!("baseline path {} is not a file", path.display()));
-        }
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read baseline file {}: {e}", path.display()))?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                return Err(match e.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        format!("baseline file {} does not exist", path.display())
+                    }
+                    std::io::ErrorKind::IsADirectory => {
+                        format!("baseline path {} is not a file", path.display())
+                    }
+                    _ if path.is_dir() => {
+                        format!("baseline path {} is not a file", path.display())
+                    }
+                    _ => format!("cannot read baseline file {}: {e}", path.display()),
+                });
+            }
+        };
         let file: BaselineFile = serde_json::from_str(&text)
             .map_err(|e| format!("invalid baseline file {}: {e}", path.display()))?;
         if file.version != BASELINE_VERSION {
@@ -102,9 +111,10 @@ impl Baseline {
     pub fn apply(mut self, graph: &Graph, violations: Vec<Violation>) -> Applied {
         let mut remaining = Vec::with_capacity(violations.len());
         let mut baselined = 0;
+        let mut key_buf = String::new();
         for v in violations {
-            let key = v.baseline_key(graph);
-            if let Some(matched) = self.keys.get_mut(&key) {
+            v.write_baseline_key(graph, &mut key_buf);
+            if let Some(matched) = self.keys.get_mut(key_buf.as_str()) {
                 *matched = true;
                 baselined += 1;
             } else {

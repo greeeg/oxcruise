@@ -84,6 +84,23 @@ macro_rules! register_rules {
                     RuleEnum::Declarative(_) => {}
                 }
             }
+
+            /// Return an `Arc<RuleEnum>` ready for one `Engine::run`. Stateless rules are shared
+            /// directly; rules with per-run `OnceLock` caches get a cheap fresh copy sharing their
+            /// compiled globs.
+            pub(crate) fn for_run(self: &Arc<Self>) -> Arc<Self> {
+                match self.as_ref() {
+                    RuleEnum::UnusedExports(r) => Arc::new(RuleEnum::UnusedExports(r.fresh())),
+                    RuleEnum::UnusedModules(r) => Arc::new(RuleEnum::UnusedModules(r.fresh())),
+                    _ => Arc::clone(self),
+                }
+            }
+
+            /// Whether this is an `unused-exports` rule with default usage options that will reuse
+            /// the run's shared `AnalysisCache::usage`.
+            pub(crate) fn is_plain_unused_exports(&self) -> bool {
+                matches!(self, RuleEnum::UnusedExports(r) if r.is_plain())
+            }
         }
 
         /// The JSON schema of the options of every built-in rule, sorted by name. `None` for a rule
