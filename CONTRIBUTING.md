@@ -145,7 +145,7 @@ JSDoc visibility tags.
 
 * Two `oxc_resolver` instances share config: ESM (`import`, `node`, `default`) and CJS (`require`, ...). A
   dependency written with `require()`/`import =` uses the CJS one, everything else the ESM one, like Node. This is
-  a deliberate difference from dependency-cruiser, which merges the conditions (see [Migrate from dependency-cruiser](website/src/pages/guide/migrate-from-dependency-cruiser.mdx#what-behaves-differently)).
+  a deliberate difference from dependency-cruiser, which merges the conditions (see [Compare with dependency-cruiser](website/src/pages/compare/dependency-cruiser.mdx#how-they-differ)).
 * Extensions are explicit and ordered source-first, declaration files last, so a package with no `main` resolves to
   `index.js`, not `index.d.ts`. They are never inferred from installed tooling (#988).
 * `resolve.conditions: ["source"]` puts the `source` condition first so workspace packages resolve to source, not `dist`.

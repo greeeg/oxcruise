@@ -6,7 +6,7 @@ const repo = "https://github.com/greeeg/oxcruise";
 export default defineConfig({
   title: "Oxcruise",
   description:
-    "Validate and visualize your JS/TS module graph. Fast, with a small config and plugins in TypeScript.",
+    "Zero-config architecture rules, unused code detection, and graph visualization. Built on oxc.",
   logoUrl: { light: "/logo-light.png", dark: "/logo-dark.png" },
   iconUrl: "/icon.png",
   head: { link: [{ rel: "apple-touch-icon", href: "/apple-touch-icon.png" }] },
@@ -35,7 +35,6 @@ export default defineConfig({
         { text: "Quickstart", link: "/guide/quickstart" },
         { text: "Configuration", link: "/guide/configuration" },
         { text: "Monorepos and nested configs", link: "/guide/monorepos" },
-        { text: "Migrate from dependency-cruiser", link: "/guide/migrate-from-dependency-cruiser" },
       ],
     },
     {

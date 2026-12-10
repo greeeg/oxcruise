@@ -2,8 +2,7 @@
   <img src="https://github.com/greeeg/oxcruise/blob/master/.github/assets/logo.png?raw=true" alt="oxcruise" width="240" />
 </p>
 
-Validate and visualize your JS/TS module graph. A [dependency-cruiser](https://github.com/sverweij/dependency-cruiser)
-alternative built on the [oxc](https://oxc.rs) toolchain.
+Zero-config architecture rules, unused code detection, and graph visualization. Built on [oxc](https://oxc.rs).
 
 ```sh
 npx oxcruise src
@@ -114,12 +113,12 @@ for every key.
 
 Run `npx oxcruise --rules` for the list on your version.
 
-| Category      | Default | Rules                                                                                                                         |
-| ------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Category      | Default | Rules                                                                                                                                                                       |
+| ------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `correctness` | error   | `circular-dependencies`, `unresolved-dependencies`, `undeclared-packages`, `dev-dependencies-in-production`, `dependencies-on-tests`, `cross-package-relative-dependencies` |
-| `suspicious`  | warn    | `orphan-modules`, `duplicate-packages`, `deprecated-dependencies`, `unused-exports`, `unused-packages`, `unused-modules`                                                                            |
-| `style`       | off     | `folder-structure`                                                                                                            |
-| `restriction` | off     | `layers`, `visibility`, `optional-dependencies`, `peer-dependencies`                                                              |
+| `suspicious`  | warn    | `orphan-modules`, `duplicate-packages`, `deprecated-dependencies`, `unused-exports`, `unused-packages`, `unused-modules`                                                    |
+| `style`       | off     | `folder-structure`                                                                                                                                                          |
+| `restriction` | off     | `layers`, `visibility`, `optional-dependencies`, `peer-dependencies`                                                                                                        |
 
 Only `unused-exports` triggers the extra symbol walk (the other default rules skip it). Set `unused-exports` to `off` in `rules` to skip the symbol walk, add `--production` to leave
 tests and dev entries out, `--rule <spec>` to override rule levels or options from the CLI, and `--fix` to apply automatic repairs.
@@ -160,7 +159,7 @@ See [JS plugins](https://github.com/greeeg/oxcruise/blob/master/website/src/page
 ## Coming from dependency-cruiser
 
 Run `npx oxcruise --migrate`. It reads your `.dependency-cruiser.*` file, writes `oxcruise.config.ts`, and lists what it could
-not convert. [Migrate from dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/migrate-from-dependency-cruiser.mdx) explains the mapping and lists
+not convert. [Compare with dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx#migrating-from-dependency-cruiser) explains the mapping and lists
 where Oxcruise behaves differently (it is tested against dependency-cruiser 18.7).
 
 ## Documentation

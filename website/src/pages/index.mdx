@@ -1,18 +1,18 @@
 ---
 title: "Overview"
-description: "Oxcruise checks and draws the module graph of a JS or TS project."
+description: "Zero-config architecture rules, unused code detection, and graph visualization. Built on oxc."
 ---
 
 # Oxcruise
 
-Oxcruise validates and visualizes your JS/TS module graph. A [dependency-cruiser](https://github.com/sverweij/dependency-cruiser) alternative built on the [oxc](https://oxc.rs) toolchain.
+Zero-config architecture rules, unused code detection, and graph visualization. Built on [oxc](https://oxc.rs).
 
 ```sh
 # Requires Node.js 22.18 or later
 npx oxcruise src
 ```
 
-When a rule finds a violation, Oxcruise shows the source line, the dependency and the rule.
+When a rule finds a violation, Oxcruise shows the source line, the dependency, and the rule.
 
 ```text
 error[circular-dependencies]: circular dependency: packages/app/src/cycle-a.ts → packages/app/src/cycle-b.ts → packages/app/src/cycle-a.ts
@@ -30,7 +30,7 @@ error[circular-dependencies]: circular dependency: packages/app/src/cycle-a.ts �
 
 ## See your architecture
 
-The `--visualize` mode writes an interactive site with a map of your modules, a dependency graph and a list of violations.
+The `--visualize` mode writes an interactive site with a map of your modules, a dependency graph, and a list of violations.
 
 ```sh
 npx oxcruise --visualize
@@ -40,23 +40,22 @@ npx oxcruise --visualize
 
 ## Why use Oxcruise
 
-- **Fast.** Oxcruise reads, parses, extracts and resolves files in parallel on every core. It searches for cycles in each group of modules that import each other. See [Performance](/features/performance).
-- **One parser.** It supports TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro and MDX. It knows exactly which imports are type-only. You do not install `typescript`.
-- **Monorepo aware.** Each module uses its nearest `tsconfig.json`. Oxcruise finds workspace packages and `#imports`.
-- **Good defaults.** Rules are in categories. The `correctness` category is on as `error`, and the `suspicious` category is on as `warn`.
-- **A small config.** A glob is the only pattern language. A `forbid` rule says what you mean, with `{name}` captures and `!` negation.
-- **Plugins in TypeScript.** A plugin sees the finished graph. A plugin can also add a reporter.
-- **Unused code.** Rules find unused exports, dependencies and files, as [Knip](https://knip.dev) does. See [Compare with Knip](/compare/knip).
-- **A map of your code.** The `--visualize` mode writes a static site that you can open in a browser. It needs no server.
-- **A migration path.** The `oxcruise --migrate` command converts a dependency-cruiser config file. See [Compare with dependency-cruiser](/compare/dependency-cruiser).
+- **Fast.** Oxcruise reads, parses, extracts, and resolves modules in parallel on every core. See [Performance](/features/performance).
+- **One parser, no peer dependencies.** It parses TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro, and MDX with exact `type-only` information. You do not install `typescript`.
+- **Architecture rules.** Built-in categories catch cycles, unresolved imports, and package mistakes out of the box. Add `layers`, `visibility`, `folder-structure`, and `forbid` rules with globs, `{name}` captures, and `!` negation.
+- **Unused code detection.** Rules find unused exports, modules, and packages, with `--production`, `--fix`, `package.json` `scripts`, and static tool-config awareness. See [Compare with Knip](/compare/knip).
+- **Interactive architecture maps.** The `--visualize` mode writes a static site that opens in a browser without a server. See [Visualize the graph](/features/visualize).
+- **Monorepo aware.** Each module uses its nearest `tsconfig.json`. Oxcruise resolves workspace packages and `#imports`.
+- **Incremental adoption.** Ratcheting baselines (`--write-baseline`, `--baseline`, and `--fail-on-stale-baseline`) and inline ignore comments let you enable rules without blocking on existing violations. See [Ignore code](/features/ignore).
+- **Plugins and programmatic API.** TypeScript plugins inspect the finished graph to add custom rules or reporters, and `cruise()` exposes the graph for architecture tests.
+- **Migration from dependency-cruiser.** Run `npx oxcruise --migrate` to convert an existing `.dependency-cruiser.*` config file. See [Compare with dependency-cruiser](/compare/dependency-cruiser#migrating-from-dependency-cruiser).
 
 ## Where to go next
 
 - New to Oxcruise? Start with the [Quickstart](/guide/quickstart).
-- To change the rules, read [Configuration](/guide/configuration) and [Rules and categories](/features/rules-and-categories).
+- To configure rules and categories, read [Configuration](/guide/configuration) and [Rules and categories](/features/rules-and-categories).
+- To apply repairs or adopt rules incrementally, read [Automatic fixes](/features/automatic-fixes) and [Ignore code](/features/ignore).
 - To draw the graph, read [Visualize the graph](/features/visualize).
 - To inspect benchmarks, read [Performance](/features/performance).
-- To compare tools, read [Compare with dependency-cruiser](/compare/dependency-cruiser) and [Compare with Knip](/compare/knip).
-- To run Oxcruise in CI, read [Using Oxcruise in CI](/guide/quickstart#using-oxcruise-in-ci).
-- To move from dependency-cruiser, read [Migrate from dependency-cruiser](/guide/migrate-from-dependency-cruiser).
-- For every flag, key and rule, see the [CLI](/reference/cli), [config](/reference/config) and [rules](/reference/rules) references.
+- To compare or migrate from other tools, read [Compare with dependency-cruiser](/compare/dependency-cruiser) and [Compare with Knip](/compare/knip).
+- For every flag, key, and rule, see the [CLI](/reference/cli), [config](/reference/config), and [rules](/reference/rules) references.
