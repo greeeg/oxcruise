@@ -394,7 +394,11 @@ impl Rule for UnusedPackages {
                         d.name,
                         d.section.as_str()
                     ),
-                    Some(d.name.clone()),
+                    Some(std::borrow::Cow::Owned(format!(
+                        "{}:{}",
+                        d.section.as_str(),
+                        d.name
+                    ))),
                     fix,
                 );
             }

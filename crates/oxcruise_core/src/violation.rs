@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{EdgeId, Graph, Loc, ModuleId, ModuleKind};
@@ -54,7 +56,7 @@ pub struct Violation {
     /// target (for example enum/namespace member name, package name, folder-structure check kind,
     /// or canonical folder cycle). Used by [`Violation::baseline_key`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    pub detail: Option<Cow<'static, str>>,
     #[serde(default)]
     pub fix: Option<Fix>,
 }
@@ -439,13 +441,16 @@ mod tests {
         // 10. Subject::File (unused-packages)
         let mut v = Violation::module("unused-packages", ViolationLevel::Error, ma, "u".into());
         v.subject = Subject::File("package.json".into());
-        v.detail = Some("lodash".into());
-        assert_eq!(v.baseline_key(&g), "unused-packages:package.json:lodash");
+        v.detail = Some(Cow::Borrowed("dependencies:lodash"));
+        assert_eq!(
+            v.baseline_key(&g),
+            "unused-packages:package.json:dependencies:lodash"
+        );
 
         // 11. Subject::Path (folder-structure)
         let mut v = Violation::module("folder-structure", ViolationLevel::Error, ma, "u".into());
         v.subject = Subject::Path("src/components/myWidget.tsx".into());
-        v.detail = Some("case".into());
+        v.detail = Some(Cow::Borrowed("case"));
         assert_eq!(
             v.baseline_key(&g),
             "folder-structure:src/components/myWidget.tsx:case"

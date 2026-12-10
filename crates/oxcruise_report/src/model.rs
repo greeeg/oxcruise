@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 /// 2: field names are camelCase; violations on exports and files have their own `kind`;
 /// `summary.totalModules` counts the entries of `modules`.
-pub const RESULT_VERSION: u32 = 3;
+/// 4: `summary.baselined` counts violations hidden by `--baseline`; `staleBaseline` lists stale
+/// baseline keys when `--baseline` is used.
+pub const RESULT_VERSION: u32 = 4;
 
 /// Whether the export `name` of a module is used.
 pub type ExportUsed<'a> = dyn Fn(ModuleId, &str) -> bool + 'a;
@@ -27,6 +29,9 @@ pub struct CruiseResult {
     pub violations: Vec<ViolationOut>,
     pub summary: Summary,
     pub warnings: Vec<String>,
+    /// Sorted `--baseline` entries that matched no violation in this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_baseline: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -189,6 +194,8 @@ pub struct Summary {
     pub error: usize,
     pub warn: usize,
     pub suppressed: usize,
+    #[serde(default)]
+    pub baselined: usize,
     pub total_modules: usize,
     pub total_dependencies: usize,
 }
@@ -199,6 +206,7 @@ pub struct Totals {
     pub error: usize,
     pub warn: usize,
     pub suppressed: usize,
+    pub baselined: usize,
 }
 
 impl Totals {
@@ -208,6 +216,7 @@ impl Totals {
             error: count(ViolationLevel::Error),
             warn: count(ViolationLevel::Warn),
             suppressed,
+            baselined: 0,
         }
     }
 }
@@ -221,6 +230,7 @@ pub struct GraphReport<'a> {
     pub violations: &'a [Violation],
     pub totals: Totals,
     pub warnings: &'a [String],
+    pub stale_baseline: &'a [String],
     pub scc_all: Option<&'a Scc>,
     pub symbols: Option<&'a ExportUsed<'a>>,
 }
@@ -383,6 +393,7 @@ impl CruiseResult {
             modules,
             violations: out,
             warnings,
+            stale_baseline: vec![],
         }
     }
 }
@@ -411,7 +422,12 @@ impl<'a> StreamedResult<'a> {
 impl Serialize for StreamedResult<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut st = s.serialize_struct("CruiseResult", 5)?;
+        let fields = if self.report.stale_baseline.is_empty() {
+            5
+        } else {
+            6
+        };
+        let mut st = s.serialize_struct("CruiseResult", fields)?;
         st.serialize_field("version", &RESULT_VERSION)?;
         st.serialize_field(
             "modules",
@@ -424,6 +440,9 @@ impl Serialize for StreamedResult<'_> {
         st.serialize_field("violations", &self.violations)?;
         st.serialize_field("summary", &self.summary)?;
         st.serialize_field("warnings", self.report.warnings)?;
+        if !self.report.stale_baseline.is_empty() {
+            st.serialize_field("staleBaseline", self.report.stale_baseline)?;
+        }
         st.end()
     }
 }
@@ -725,6 +744,7 @@ impl Summary {
             error: totals.error,
             warn: totals.warn,
             suppressed: totals.suppressed,
+            baselined: totals.baselined,
             // what `modules` lists: unresolved specifiers are leaves, not modules
             total_modules: graph
                 .module_ids()

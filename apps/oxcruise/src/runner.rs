@@ -286,8 +286,10 @@ impl CliRunner {
                 error: errors,
                 warn: warnings,
                 suppressed,
+                baselined,
             },
             warnings: &[],
+            stale_baseline: &stale_baseline,
             scc_all: scc_all.as_ref(),
             symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
         };
@@ -313,9 +315,6 @@ impl CliRunner {
             return fail(err, e);
         }
         if format == OutputFormat::Human || format == OutputFormat::Long {
-            if baselined > 0 {
-                let _ = writeln!(err, "{baselined} violation(s) hidden by baseline");
-            }
             if !stale_baseline.is_empty() && !args.fail_on_stale_baseline {
                 let plural = if stale_baseline.len() == 1 {
                     "entry"
@@ -445,6 +444,7 @@ impl CliRunner {
                 error: analysis.errors,
                 warn: analysis.warnings,
                 suppressed: analysis.suppressed,
+                baselined: analysis.baselined,
             },
             analysis.scc_all.as_ref(),
             analysis.usage.as_ref(),

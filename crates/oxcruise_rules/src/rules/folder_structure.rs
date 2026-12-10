@@ -442,7 +442,7 @@ impl Rule for FolderStructure {
         found.sort_unstable();
         found.dedup();
         for (path, kind, message) in found {
-            cx.report_path(&path, Some(kind.to_string()), message);
+            cx.report_path(&path, Some(std::borrow::Cow::Borrowed(kind)), message);
         }
     }
 }

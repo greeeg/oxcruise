@@ -21,7 +21,7 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 | `cwd` | The folder to run in. The default is the current folder. |
 | `paths` | The entries. The default is `entries` from the config file, or `.`. |
 | `config` | The config file. The default is the file in `cwd`. |
-| `baseline` | Path to a baseline file, as for `--baseline`. Violations in the baseline are left out of `violations` and `summary`. |
+| `baseline` | Path to a baseline file, as for `--baseline`. Violations in the baseline are left out of `violations` and counted in `summary.baselined`. |
 | `ignorePatterns` | Globs of modules to leave out, in addition to the config file. |
 | `maxDepth` | Follow dependencies at most this many hops from the entries. |
 | `threads` | The number of worker threads. |
@@ -35,6 +35,7 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 |---|---|
 | `graph` | The whole graph, as plugin rules see it. |
 | `violations`, `summary` | What the rules reported, and the counts. |
+| `staleBaseline` | Sorted `baseline` entries that no longer match a violation. Empty when none are stale or no baseline is set. |
 | `modules` | A handle for each module. It does not include modules that Oxcruise cannot resolve. |
 | `module(path)` | The handle of one module. |
 | `modulesMatching(glob)` | Handles of the local modules that match the glob. |

@@ -132,7 +132,7 @@ Oxcruise hides every violation in the baseline and reports only new ones.
 npx oxcruise --write-baseline oxcruise-baseline.json
 ```
 
-2. Commit `oxcruise-baseline.json` and pass `--baseline` in CI:
+2. Commit `oxcruise-baseline.json`. Pass `--baseline` in CI:
 
 ```sh
 npx oxcruise --baseline oxcruise-baseline.json
@@ -160,7 +160,7 @@ Code edits that shift line numbers do not break baseline matches.
     "unused-exports:src/utils.ts:formatDate",
     "unused-exports:src/types.ts:Status.Pending",
     "unused-modules:src/legacy/old.ts",
-    "unused-packages:package.json:lodash"
+    "unused-packages:package.json:dependencies:lodash"
   ]
 }
 ```

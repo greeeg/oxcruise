@@ -1,10 +1,9 @@
 //! Reading, writing and applying violation baselines (`--baseline` / `--write-baseline`).
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use oxcruise_core::{Graph, Violation};
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 pub const BASELINE_VERSION: u32 = 1;
@@ -16,10 +15,10 @@ struct BaselineFile {
     violations: Vec<String>,
 }
 
-/// Loaded baseline keys.
+/// Loaded baseline keys (mapped to whether each entry matched at least one violation).
 #[derive(Debug, Clone, Default)]
 pub struct Baseline {
-    keys: BTreeSet<String>,
+    keys: FxHashMap<String, bool>,
 }
 
 /// Result of filtering a run's violations against a [`Baseline`].
@@ -44,8 +43,11 @@ pub fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
 impl Baseline {
     /// Read and validate a baseline file.
     pub fn load(path: &Path) -> Result<Self, String> {
-        if !path.is_file() {
+        if !path.exists() {
             return Err(format!("baseline file {} does not exist", path.display()));
+        }
+        if !path.is_file() {
+            return Err(format!("baseline path {} is not a file", path.display()));
         }
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read baseline file {}: {e}", path.display()))?;
@@ -58,19 +60,25 @@ impl Baseline {
                 path.display()
             ));
         }
-        Ok(Self {
-            keys: file.violations.into_iter().collect(),
-        })
+        let mut keys =
+            FxHashMap::with_capacity_and_hasher(file.violations.len(), Default::default());
+        for key in file.violations {
+            keys.insert(key, false);
+        }
+        Ok(Self { keys })
     }
 
     /// Write a sorted, deduplicated baseline file from `violations`. Returns the number of
     /// unique entries written.
     pub fn write(path: &Path, graph: &Graph, violations: &[Violation]) -> Result<usize, String> {
-        let keys: BTreeSet<String> = violations.iter().map(|v| v.baseline_key(graph)).collect();
+        let mut keys: Vec<String> = Vec::with_capacity(violations.len());
+        keys.extend(violations.iter().map(|v| v.baseline_key(graph)));
+        keys.sort_unstable();
+        keys.dedup();
         let count = keys.len();
         let file = BaselineFile {
             version: BASELINE_VERSION,
-            violations: keys.into_iter().collect(),
+            violations: keys,
         };
         let mut json = serde_json::to_string_pretty(&file)
             .map_err(|e| format!("cannot serialize baseline: {e}"))?;
@@ -91,25 +99,24 @@ impl Baseline {
     }
 
     /// Filter `violations` against this baseline.
-    pub fn apply(&self, graph: &Graph, violations: Vec<Violation>) -> Applied {
-        let mut matched: FxHashSet<&str> = FxHashSet::default();
+    pub fn apply(mut self, graph: &Graph, violations: Vec<Violation>) -> Applied {
         let mut remaining = Vec::with_capacity(violations.len());
         let mut baselined = 0;
         for v in violations {
             let key = v.baseline_key(graph);
-            if let Some(stored) = self.keys.get(&key) {
-                matched.insert(stored.as_str());
+            if let Some(matched) = self.keys.get_mut(&key) {
+                *matched = true;
                 baselined += 1;
             } else {
                 remaining.push(v);
             }
         }
-        let stale = self
+        let mut stale: Vec<String> = self
             .keys
-            .iter()
-            .filter(|k| !matched.contains(k.as_str()))
-            .cloned()
+            .into_iter()
+            .filter_map(|(k, matched)| (!matched).then_some(k))
             .collect();
+        stale.sort_unstable();
         Applied {
             remaining,
             baselined,
@@ -146,6 +153,9 @@ mod tests {
 
         let err = Baseline::load(&dir.path().join("missing.json")).unwrap_err();
         assert!(err.contains("does not exist"), "{err}");
+
+        let err = Baseline::load(dir.path()).unwrap_err();
+        assert!(err.contains("is not a file"), "{err}");
 
         let bad_json = dir.path().join("bad.json");
         std::fs::write(&bad_json, "{ not json").unwrap();
@@ -219,8 +229,8 @@ mod tests {
 
         let baseline = Baseline {
             keys: [
-                "unused-modules:src/a.ts".to_string(),
-                "unused-modules:src/c.ts".to_string(),
+                ("unused-modules:src/a.ts".to_string(), false),
+                ("unused-modules:src/c.ts".to_string(), false),
             ]
             .into_iter()
             .collect(),

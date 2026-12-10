@@ -658,5 +658,7 @@ describe("misc", () => {
     const filtered = await cruise({ cwd: dir, baseline: "oxcruise-baseline.json" });
     expect(filtered.violations).toEqual([]);
     expect(filtered.summary.error).toBe(0);
+    expect(filtered.summary.baselined).toBe(3);
+    expect(filtered.staleBaseline).toEqual([]);
   });
 });

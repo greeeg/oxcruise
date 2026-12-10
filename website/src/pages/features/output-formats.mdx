@@ -43,11 +43,12 @@ The `json` format is the complete result of a run. Its keys are in camelCase.
 
 | Key | Content |
 |---|---|
-| `version` | The version of the format. The current version is `3`. |
+| `version` | The version of the format. The current version is `4`. |
 | `modules` | Each module with its `path`, `kind`, `dependencies` and `dependents`. |
 | `violations` | Each violation. See below. |
-| `summary` | `error`, `warn`, `suppressed`, `totalModules` and `totalDependencies`. |
+| `summary` | `error`, `warn`, `suppressed`, `baselined`, `totalModules` and `totalDependencies`. |
 | `warnings` | Always an empty list. Oxcruise writes warnings about the config to stderr, as `warning: ...`. |
+| `staleBaseline` | Sorted `--baseline` keys that no longer match a violation. Absent when empty. |
 
 A module `kind` is `local`, `package` or `builtin`. A dependency on a module that Oxcruise cannot resolve has the `toKind` `unresolved`, and the list has no entry for that module.
 

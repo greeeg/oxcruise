@@ -1435,7 +1435,7 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
             "unused-exports:src/lib.ts:bar=foo",
             "unused-exports:src/lib.ts:deadExport",
             "unused-modules:src/orphan.ts",
-            "unused-packages:package.json:unused-pkg",
+            "unused-packages:package.json:dependencies:unused-pkg",
         ]
     );
 
@@ -1451,9 +1451,9 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
     );
     assert_eq!(pass.result, CliRunResult::Success, "{}", pass.stderr);
     assert!(
-        pass.stderr.contains("10 violation(s) hidden by baseline"),
+        pass.stdout.contains("10 hidden by baseline"),
         "{}",
-        pass.stderr
+        pass.stdout
     );
 
     // 3. Shifting line/column numbers does not break baseline matching
@@ -1486,7 +1486,7 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
     assert_eq!(with_new.result.code(), 1);
     assert_eq!(with_new.stderr, "");
     let parsed: serde_json::Value = serde_json::from_str(&with_new.stdout).unwrap();
-    assert_eq!(parsed["version"], 3);
+    assert_eq!(parsed["version"], 4);
     assert_eq!(parsed["summary"]["error"], 1);
     assert_eq!(parsed["summary"]["warn"], 0);
     let reported_froms: Vec<&str> = parsed["violations"]
@@ -1512,13 +1512,15 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
         stale_ok.stderr
     );
 
-    // With --fail-on-stale-baseline: exits 1 and lists exact stale keys
+    // With --fail-on-stale-baseline: exits 1, lists stale keys on stderr, and exposes them in JSON
     let stale_fail = run_in(
         d.path(),
         &[
             "--baseline",
             "oxcruise-baseline.json",
             "--fail-on-stale-baseline",
+            "-f",
+            "json",
         ],
     );
     assert_eq!(stale_fail.result, CliRunResult::StaleBaseline { stale: 1 });
@@ -1527,6 +1529,12 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
         stale_fail.stderr.contains("unused-modules:src/orphan.ts"),
         "{}",
         stale_fail.stderr
+    );
+    let stale_json: serde_json::Value = serde_json::from_str(&stale_fail.stdout).unwrap();
+    assert_eq!(stale_json["summary"]["baselined"], 9);
+    assert_eq!(
+        stale_json["staleBaseline"],
+        serde_json::json!(["unused-modules:src/orphan.ts"])
     );
 
     // With BOTH a new violation AND stale entries under --fail-on-stale-baseline: both reported
@@ -1570,7 +1578,7 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
     assert_eq!(clean_json.result, CliRunResult::Success);
     assert_eq!(clean_json.stderr, "");
     let parsed: serde_json::Value = serde_json::from_str(&clean_json.stdout).unwrap();
-    assert_eq!(parsed["version"], 3);
+    assert_eq!(parsed["version"], 4);
     assert_eq!(parsed["summary"]["error"], 0);
     assert_eq!(parsed["summary"]["warn"], 0);
     assert!(parsed["violations"].as_array().unwrap().is_empty());
@@ -1678,7 +1686,7 @@ fn baseline_with_fix_only_fixes_new_violations_and_protects_package_json() {
             "version": 1,
             "violations": [
                 "unused-exports:src/lib.ts:legacyUnused",
-                "unused-packages:package.json:unused-b"
+                "unused-packages:package.json:dependencies:unused-b"
             ]
         })
         .to_string(),

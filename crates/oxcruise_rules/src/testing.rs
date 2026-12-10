@@ -132,11 +132,15 @@ impl Tester {
                 Some((host, peer)) => (host, Some(peer)),
                 None => (*name, None),
             };
-            match declared.iter_mut().find(|d| d.name == name) {
+            let sec = section(s);
+            match declared
+                .iter_mut()
+                .find(|d| d.name == name && d.section == sec)
+            {
                 Some(d) => d.peers.extend(peer.map(str::to_string)),
                 None => declared.push(DeclaredDep {
                     name: name.to_string(),
-                    section: section(s),
+                    section: sec,
                     loc: Loc {
                         line: i as u32 + 2,
                         col: 5,

@@ -3,7 +3,7 @@ source: crates/oxcruise_report/tests/reporters.rs
 expression: "rendered(\"json\", &plain())"
 ---
 {
-  "version": 3,
+  "version": 4,
   "modules": [
     {
       "path": "fs",
@@ -776,6 +776,7 @@ expression: "rendered(\"json\", &plain())"
     "error": 7,
     "warn": 3,
     "suppressed": 1,
+    "baselined": 0,
     "totalModules": 21,
     "totalDependencies": 24
   },

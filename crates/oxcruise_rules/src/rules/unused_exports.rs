@@ -372,7 +372,7 @@ impl Rule for UnusedExports {
                     i,
                     None,
                     format!("`{first}` and `{}` export the same binding", x.name),
-                    Some(format!("{}={first}", x.name)),
+                    Some(std::borrow::Cow::Owned(format!("{}={first}", x.name))),
                     false,
                 );
             }
@@ -405,7 +405,10 @@ impl Rule for UnusedExports {
                             i,
                             Some(member.loc),
                             format!("unused member `{}.{}`", x.name, member.name),
-                            Some(format!("{}.{}", x.name, member.name)),
+                            Some(std::borrow::Cow::Owned(format!(
+                                "{}.{}",
+                                x.name, member.name
+                            ))),
                             false,
                         );
                     }

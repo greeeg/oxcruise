@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Mutex;
@@ -283,7 +284,7 @@ impl<'a> RuleCtx<'a> {
         export: usize,
         loc: Option<Loc>,
         message: impl Into<String>,
-        detail: Option<String>,
+        detail: Option<Cow<'static, str>>,
         fixable: bool,
     ) {
         let module = self.module(m);
@@ -308,7 +309,7 @@ impl<'a> RuleCtx<'a> {
         file: &str,
         loc: Loc,
         message: impl Into<String>,
-        detail: Option<String>,
+        detail: Option<Cow<'static, str>>,
         fix: Option<Fix>,
     ) {
         let mut v = Violation::module(self.rule, self.level, from, message.into());
@@ -323,7 +324,12 @@ impl<'a> RuleCtx<'a> {
     /// is relative to the root. It is anchored to the first module at or after `path` in path
     /// order, which only orders it, and `overrides[].files` scope it by `path`. Nothing is
     /// reported when the graph has no module to anchor it to.
-    pub fn report_path(&self, path: &str, detail: Option<String>, message: impl Into<String>) {
+    pub fn report_path(
+        &self,
+        path: &str,
+        detail: Option<Cow<'static, str>>,
+        message: impl Into<String>,
+    ) {
         let g = self.graph();
         let n = g.module_count();
         if n == 0 {

@@ -3,7 +3,7 @@ source: apps/oxcruise/tests/cli.rs
 expression: json.stdout
 ---
 {
-  "version": 3,
+  "version": 4,
   "modules": [
     {
       "path": "src/components/Button/Button.stories.tsx",
@@ -142,6 +142,7 @@ expression: json.stdout
     "error": 6,
     "warn": 0,
     "suppressed": 0,
+    "baselined": 0,
     "totalModules": 11,
     "totalDependencies": 0
   },

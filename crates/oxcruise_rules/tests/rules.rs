@@ -1056,12 +1056,13 @@ fn baseline_keys_populate_detail_for_multi_finding_rules() {
         ]
     );
 
-    // unused-packages: package name in detail
+    // unused-packages: section + package name in detail (distinct across sections)
     let t = Tester::rule("unused-packages", Value::Null).with_manifest(
         "",
         &[
             ("dependencies", "used"),
             ("dependencies", "lodash"),
+            ("optionalDependencies", "lodash"),
             ("dependencies", "@scope/pkg"),
         ],
     );
@@ -1072,8 +1073,9 @@ fn baseline_keys_populate_detail_for_multi_finding_rules() {
     assert_eq!(
         keys,
         vec![
-            "unused-packages:package.json:@scope/pkg",
-            "unused-packages:package.json:lodash",
+            "unused-packages:package.json:dependencies:@scope/pkg",
+            "unused-packages:package.json:dependencies:lodash",
+            "unused-packages:package.json:optionalDependencies:lodash",
         ]
     );
 

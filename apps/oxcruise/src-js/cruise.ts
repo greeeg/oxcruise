@@ -31,7 +31,7 @@ export interface CruiseOptions {
   paths?: string[];
   /** Config file; default: discovered in `cwd`. */
   config?: string;
-  /** Path to a baseline file (the CLI's `--baseline`). Violations listed in it are left out of `violations` and `summary`. */
+  /** Path to a baseline file (the CLI's `--baseline`). Violations listed in it are left out of `violations` and counted in `summary.baselined`. */
   baseline?: string;
   /** Globs of modules to leave out of the graph, on top of the config's `ignorePatterns`. */
   ignorePatterns?: string[];
@@ -63,6 +63,7 @@ export interface CruiseOptions {
 interface Report {
   violations: ViolationJson[];
   summary: CruiseResultJson["summary"];
+  staleBaseline?: string[];
 }
 
 export class ModuleHandle {
@@ -155,6 +156,8 @@ export class CruiseResult {
   readonly graph: Graph;
   readonly violations: readonly ViolationJson[];
   readonly summary: CruiseResultJson["summary"];
+  /** Sorted `baseline` entries that matched no violation in this run. */
+  readonly staleBaseline: readonly string[];
   private readonly handles: (ModuleHandle | undefined)[];
   private all: readonly ModuleHandle[] | undefined;
   private byModule: Map<string, ViolationJson[]> | undefined;
@@ -163,6 +166,7 @@ export class CruiseResult {
     this.graph = graph;
     this.violations = report.violations;
     this.summary = report.summary;
+    this.staleBaseline = report.staleBaseline ?? [];
     this.handles = new Array(graph.modules.length);
   }
 
