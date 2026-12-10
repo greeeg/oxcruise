@@ -712,3 +712,210 @@ fn conventions_split_production_and_dev_entries() {
     assert!(vocs_prod.contains("src/VocsHelper.ts"), "{vocs_prod}");
     assert!(!vocs_prod.contains("vocs.config.ts"), "{vocs_prod}");
 }
+
+#[test]
+fn unused_packages_respects_script_bins_preloads_peers_types_and_hoisting() {
+    let sections = json!({ "sections": ["dependencies", "devDependencies"] });
+
+    // Script binaries mark packages (plus their peers and @types/*); installed package with no
+    // `bin` does not match by name, whereas an uninstalled unscoped package falls back to its name.
+    let fail = deps(sections.clone())
+        .with_manifest(
+            "",
+            &[
+                ("devDependencies", "typescript>tslib"),
+                ("devDependencies", "tslib"),
+                ("devDependencies", "dotenv"),
+                ("devDependencies", "@types/dotenv"),
+                ("devDependencies", "no-bin-pkg"),
+                ("devDependencies", "uninstalled-cli"),
+                ("devDependencies", "really-unused"),
+            ],
+        )
+        .with_bins("", "typescript", &["tsc", "tsserver"])
+        .with_bins("", "no-bin-pkg", &[])
+        .with_scripts(
+            "",
+            &[
+                ("build", "tsc --noEmit && uninstalled-cli run"),
+                ("dev", "node -r dotenv/config src/index.ts && no-bin-pkg"),
+            ],
+        )
+        .fail(&["src/index.ts"]);
+    assert!(
+        fail.contains("`no-bin-pkg` is in `devDependencies` but nothing uses it"),
+        "{fail}"
+    );
+    assert!(
+        fail.contains("`really-unused` is in `devDependencies` but nothing uses it"),
+        "{fail}"
+    );
+    assert!(!fail.contains("typescript"), "{fail}");
+    assert!(!fail.contains("tslib"), "{fail}");
+    assert!(!fail.contains("dotenv"), "{fail}");
+    assert!(!fail.contains("uninstalled-cli"), "{fail}");
+
+    // Monorepo ancestor hoisting: workspace script marks hoisted root dep, while a dep declared
+    // directly in the workspace only marks the workspace's own manifest.
+    let mono_fail = deps(sections)
+        .with_manifest(
+            "",
+            &[
+                ("devDependencies", "typescript"),
+                ("devDependencies", "vitest"),
+            ],
+        )
+        .with_bins("", "typescript", &["tsc"])
+        .with_bins("", "vitest", &["vitest"])
+        .with_manifest("packages/a", &[("devDependencies", "vitest")])
+        .with_bins("packages/a", "vitest", &["vitest"])
+        .with_scripts("packages/a", &[("check", "tsc --noEmit && vitest run")])
+        .fail(&["src/root.ts", "packages/a/src/a.ts"]);
+    // `typescript` in root is used by `packages/a`'s script; `vitest` in root is NOT used because
+    // `packages/a` declares its own `vitest`.
+    assert!(
+        mono_fail.contains("package.json:3:5: `vitest`"),
+        "{mono_fail}"
+    );
+    assert!(!mono_fail.contains("typescript"), "{mono_fail}");
+    assert!(
+        !mono_fail.contains("packages/a/package.json"),
+        "{mono_fail}"
+    );
+}
+
+#[test]
+fn unused_packages_respects_tool_config_packages_and_conventions_filter() {
+    let base = |opts: Value| {
+        deps(opts)
+            .with_manifest(
+                "",
+                &[
+                    ("devDependencies", "jest-environment-jsdom"),
+                    ("devDependencies", "@babel/preset-env"),
+                ],
+            )
+            .with_tool_config("", "jest", &[], &["jest-environment-jsdom"])
+            .with_tool_config("", "babel", &[], &["@babel/preset-env"])
+    };
+
+    // Default conventions: true -> both packages count as used.
+    base(json!({ "sections": ["devDependencies"] })).pass(&["src/index.ts"]);
+
+    // conventions: ["jest"] -> only jest-environment-jsdom counts as used.
+    let only_jest = base(json!({
+        "sections": ["devDependencies"],
+        "conventions": ["jest"]
+    }))
+    .fail(&["src/index.ts"]);
+    assert!(only_jest.contains("@babel/preset-env"), "{only_jest}");
+    assert!(!only_jest.contains("jest-environment-jsdom"), "{only_jest}");
+
+    // conventions: false -> neither counts as used.
+    let off = base(json!({
+        "sections": ["devDependencies"],
+        "conventions": false
+    }))
+    .fail(&["src/index.ts"]);
+    assert!(off.contains("jest-environment-jsdom"), "{off}");
+    assert!(off.contains("@babel/preset-env"), "{off}");
+}
+
+#[test]
+fn tool_config_entries_feed_unused_modules_and_unused_exports() {
+    let setup = |tester: Tester| {
+        tester
+            .with_manifest("", &[("devDependencies", "jest")])
+            .with_tool_config(
+                "",
+                "jest",
+                &[
+                    "src/exact.ts",
+                    "src/setupTests",
+                    "src/setupDir",
+                    "e2e/**/*.e2e.ts",
+                ],
+                &[],
+            )
+    };
+
+    let graph_lines = [
+        "src/index.ts",
+        "src/exact.ts -> src/from-exact.ts",
+        "src/setupTests.ts -> src/from-extless.ts",
+        "src/setupDir/index.ts -> src/from-dir.ts",
+        "e2e/login.e2e.ts -> src/from-glob.ts",
+        "src/dead.ts",
+    ];
+
+    // All 4 entry forms (exact, extensionless, directory index, glob) keep their reachable
+    // modules alive; `src/dead.ts` is still reported.
+    let mod_fail = setup(files(Value::Null)).fail(&graph_lines);
+    assert!(mod_fail.contains("src/dead.ts"), "{mod_fail}");
+    for alive in [
+        "src/exact.ts",
+        "src/from-exact.ts",
+        "src/setupTests.ts",
+        "src/from-extless.ts",
+        "src/setupDir/index.ts",
+        "src/from-dir.ts",
+        "e2e/login.e2e.ts",
+        "src/from-glob.ts",
+    ] {
+        assert!(
+            !mod_fail.contains(alive),
+            "should be alive: {alive}\n{mod_fail}"
+        );
+    }
+
+    // With `conventions: false`, tool config entries are ignored.
+    let mod_off = setup(files(json!({ "conventions": false }))).fail(&graph_lines);
+    assert!(mod_off.contains("src/exact.ts"), "{mod_off}");
+    assert!(mod_off.contains("src/setupTests.ts"), "{mod_off}");
+
+    // `unused-exports`: exports on tool-config entry points are public API (even when imported).
+    let exp_lines = [
+        "src/index.ts -> src/exact.ts [names=used]",
+        "src/exact.ts [exports=used,publicApi]",
+    ];
+    setup(exports(Value::Null)).pass(&exp_lines);
+    let exp_off = setup(exports(json!({ "conventions": false }))).fail(&exp_lines);
+    assert!(exp_off.contains("publicApi"), "{exp_off}");
+}
+
+#[test]
+fn tool_config_entries_and_packages_respect_production_mode() {
+    // Vite entries are production entries; Jest/Storybook/etc. entries are dev entries skipped
+    // in `--production`.
+    let graph_lines = [
+        "src/app.ts -> src/prod-helper.ts",
+        "src/setupTests.ts -> src/test-only-helper.ts",
+        "src/Button.stories.tsx -> src/story-only-helper.ts",
+    ];
+    let with_configs = |tester: Tester| {
+        tester
+            .with_manifest("", &[("dependencies", "allure-playwright")])
+            .with_tool_config("", "vite", &["src/app.ts"], &[])
+            .with_tool_config("", "jest", &["src/setupTests.ts"], &[])
+            .with_tool_config("", "storybook", &["src/**/*.stories.tsx"], &[])
+            .with_tool_config("", "playwright", &[], &["allure-playwright"])
+    };
+
+    // Normal mode: everything is reachable from vite + jest + storybook entries.
+    with_configs(files(Value::Null)).pass(&graph_lines);
+
+    // Production mode: vite entry + prod-helper stay alive; test-only-helper and
+    // story-only-helper are reported as unused modules (while dev entries themselves are skipped).
+    let prod_mod = with_configs(files(json!({ "production": true }))).fail(&graph_lines);
+    assert!(prod_mod.contains("src/test-only-helper.ts"), "{prod_mod}");
+    assert!(prod_mod.contains("src/story-only-helper.ts"), "{prod_mod}");
+    assert!(!prod_mod.contains("src/app.ts"), "{prod_mod}");
+    assert!(!prod_mod.contains("src/prod-helper.ts"), "{prod_mod}");
+    assert!(!prod_mod.contains("src/setupTests.ts"), "{prod_mod}");
+    assert!(!prod_mod.contains("src/Button.stories.tsx"), "{prod_mod}");
+
+    // Production mode in unused-packages: a dev-tool config package listed in `dependencies` is
+    // reported as unused in production.
+    let prod_pkg = with_configs(deps(json!({ "production": true }))).fail(&["src/app.ts"]);
+    assert!(prod_pkg.contains("allure-playwright"), "{prod_pkg}");
+}

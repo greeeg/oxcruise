@@ -6,11 +6,13 @@
 mod classify;
 mod manifest;
 mod options;
+mod scripts;
 mod workspace;
 
 pub use classify::{Resolved, Target};
 pub use manifest::{Manifest, scan_dependency_members};
 pub use options::{ResolveConfig, ResolveMode, TsconfigMode};
+pub use scripts::{ScriptUses, extract_script_uses};
 pub use workspace::{Workspace, WorkspacePackage};
 
 use std::borrow::Cow;
@@ -99,6 +101,17 @@ impl Resolver {
     /// The same lookup that classifies `npm-*` dependencies, so the two always agree.
     pub fn nearest_manifest(&self, dir: &Path) -> Option<std::sync::Arc<Manifest>> {
         self.manifests.nearest(dir)
+    }
+
+    /// Build a [`oxcruise_core::DeclaredManifest`] using this resolver's workspace and
+    /// installed-package cache, also returning the parsed `package.json` JSON value.
+    pub fn declared_manifest(
+        &self,
+        manifest: &Manifest,
+        root: &Path,
+        peers: bool,
+    ) -> (oxcruise_core::DeclaredManifest, Option<serde_json::Value>) {
+        manifest.declared_inner(root, peers, Some(&self.workspace), Some(&self.manifests))
     }
 
     /// Path relative to the cruise root, with `/` separators. Paths outside the

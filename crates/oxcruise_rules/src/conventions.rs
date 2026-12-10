@@ -61,6 +61,13 @@ impl ConventionFilter {
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            ConventionFilter::Switch(on) => *on,
+            ConventionFilter::Only(names) => !names.is_empty(),
+        }
+    }
+
     /// Unknown names are mistakes worth reporting.
     pub fn validate(&self) -> Result<(), String> {
         if let ConventionFilter::Only(names) = self
@@ -164,6 +171,9 @@ mod tests {
             entry_files: vec![],
             out_dir: None,
             root_dir: None,
+            script_bins: vec![],
+            script_packages: vec![],
+            tool_configs: vec![],
         }
     }
 

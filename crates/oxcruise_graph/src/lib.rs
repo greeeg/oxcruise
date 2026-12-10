@@ -4,6 +4,7 @@ pub mod analyses;
 mod matcher;
 mod options;
 mod runtime;
+mod tool_configs;
 mod walk;
 
 pub use matcher::PathMatcher;

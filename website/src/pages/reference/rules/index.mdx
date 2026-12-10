@@ -50,7 +50,7 @@ Default level: `warn`.
 * [`orphan-modules`](/reference/rules/orphan-modules): Reports modules that no other module imports and that import no module.
 * [`unused-exports`](/reference/rules/unused-exports): Reports exports that no other module imports.
 * [`unused-modules`](/reference/rules/unused-modules): Reports source modules that no path from an entry point reaches.
-* [`unused-packages`](/reference/rules/unused-packages): Reports a package that a `package.json` declares and that none of its modules imports.
+* [`unused-packages`](/reference/rules/unused-packages): Reports a package that a `package.json` declares and that nothing uses.
 
 ## Style
 
@@ -111,3 +111,20 @@ When a convention lists no packages, it is always active.
 | vocs | `vocs` | `docs/pages/**`<br />`src/pages/**` | `vocs.config.*` | – |
 | vitepress | `vitepress` | `.vitepress/theme/**`<br />`docs/.vitepress/theme/**` | `.vitepress/config.*`<br />`docs/.vitepress/config.*` | – |
 | expo | `expo` | `app/**` | `app.config.*`<br />`metro.config.*` | `expo-*`<br />`@expo/*` |
+
+### Tool configuration files
+
+Oxcruise also reads the configuration files of these tools statically without running JavaScript.
+This discovery runs whenever a supported file exists beside a `package.json`, even if a workspace root declares the tool.
+In JS and TS configuration files, static `import`, `export` and `require` statements also mark packages as used.
+The `conventions` option controls this discovery together with the table above.
+Only Vite entries are production entry points; the others are dev entry points that `--production` skips.
+
+| Convention | Files read | Entry points | Packages used |
+|---|---|---|---|
+| vite | `vite.config.*`<br />`index.html` and custom HTML inputs | `build.rollupOptions.input`, `build.rolldownOptions.input`, `build.lib.entry`, HTML `<script src>` | Packages loaded by `vite.config.*` |
+| jest | `jest.config.*`<br />`package.json#jest` | Relative and `<rootDir>` paths in setup, transform, environment, reporters, serializers, `moduleNameMapper` (including inline `projects` objects) | Bare package names in those fields, `testEnvironment: "jsdom"` |
+| vitest | `vitest.config.*`<br />`vitest.workspace.*`<br />`vite.config.*#test` | Relative paths in `setupFiles`, `globalSetup`, `environment`, `reporters`, `runner`, `sequence.sequencer`, `snapshotSerializers`, `coverage.customProviderModule` (including inline `projects`/`workspace` objects) | Bare package names in those fields, `environment`, `coverage.provider`, `browser.provider` |
+| playwright | `playwright.config.*` | `globalSetup`, `globalTeardown`, `testDir`, `projects[].testDir`, relative `reporter` paths | Custom `reporter` packages |
+| storybook | `.storybook/main.*` | `stories`, relative `addons`, `framework` and `core.builder` paths | `addons`, `framework`, `core.builder` |
+| babel | `babel.config.*`<br />`.babelrc*`<br />`package.json#babel` | Relative `presets`, `plugins` and `extends` paths (including `env` and `overrides`) | `presets`, `plugins` (with Babel shorthand resolution) and `extends` |

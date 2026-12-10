@@ -245,7 +245,7 @@ The built-in and plugin rules, by name. A rule listed here wins over its categor
 | `unresolved-dependencies` | [`Level`](#level) or `object` |  | Reports an import that oxcruise cannot resolve to a file or a package. |
 | `unused-exports` | [`Level`](#level) or `object` |  | Reports exports that no other module imports. The rule also reports: |
 | `unused-modules` | [`Level`](#level) or `object` |  | Reports source modules that no path from an entry point reaches. |
-| `unused-packages` | [`Level`](#level) or `object` |  | Reports a package that a `package.json` declares and that none of its modules imports. |
+| `unused-packages` | [`Level`](#level) or `object` |  | Reports a package that a `package.json` declares and that nothing uses. |
 | `visibility` | [`Level`](#level) or `object` |  | Restricts what a folder shows to the code outside it. A module inside a folder can import every module in that folder. A module outside it can import only the modules that the folder makes visible. The rule checks dependencies on local modules. |
 
 ### ToCondition

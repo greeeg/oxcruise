@@ -104,6 +104,23 @@ pub struct DeclaredDep {
     pub range: (u32, u32),
     /// Peer dependencies of the installed package, which count as used when it is.
     pub peers: Vec<String>,
+    /// Binary command names from the installed package's `bin` field.
+    #[serde(default)]
+    pub bins: Vec<String>,
+    /// Whether the package's `package.json` was found in `node_modules` or the workspace.
+    #[serde(default)]
+    pub installed: bool,
+}
+
+/// Entry points and packages discovered statically from a tool configuration file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolConfigFact {
+    /// Convention name in `conventions.json` (for example `"vite"`, `"jest"`).
+    pub convention: String,
+    /// File paths or globs relative to the manifest's directory (no leading `./`).
+    pub entries: Vec<String>,
+    /// Package names referenced by the tool configuration.
+    pub packages: Vec<String>,
 }
 
 /// One `package.json` that owns modules of the graph.
@@ -123,4 +140,36 @@ pub struct DeclaredManifest {
     /// `outDir` and `rootDir` of the `tsconfig.json` next to it, to map those files back to source.
     pub out_dir: Option<String>,
     pub root_dir: Option<String>,
+    /// Binary command names invoked in this manifest's `scripts`.
+    #[serde(default)]
+    pub script_bins: Vec<String>,
+    /// Package names loaded via script flags (for example `node -r dotenv/config`).
+    #[serde(default)]
+    pub script_packages: Vec<String>,
+    /// Entries and packages extracted from tool config files beside this manifest.
+    #[serde(default)]
+    pub tool_configs: Vec<ToolConfigFact>,
+}
+
+/// Extract bare npm package name (`@scope/pkg/sub` -> `@scope/pkg`, `pkg/sub` -> `pkg`).
+pub fn bare_package_name(spec: &str) -> Option<String> {
+    let spec = spec.trim();
+    if spec.is_empty()
+        || spec.starts_with(['.', '/', '~', '$', '#', '-'])
+        || spec.contains(':')
+        || spec.contains('\\')
+    {
+        return None;
+    }
+    if let Some(rest) = spec.strip_prefix('@') {
+        let (scope, after) = rest.split_once('/')?;
+        let pkg = after.split('/').next().unwrap_or(after);
+        if scope.is_empty() || pkg.is_empty() {
+            return None;
+        }
+        Some(format!("@{scope}/{pkg}"))
+    } else {
+        let pkg = spec.split('/').next().unwrap_or(spec);
+        (!pkg.is_empty()).then(|| pkg.to_string())
+    }
 }

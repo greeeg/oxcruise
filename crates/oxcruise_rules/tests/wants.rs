@@ -42,6 +42,25 @@ fn no_rules_need_nothing() {
     let none = engine(json!({}));
     assert!(!none.wants_symbols());
     assert!(!none.wants_manifests());
+    assert!(!none.wants_peers());
+    assert!(!none.wants_tool_configs());
+}
+
+#[test]
+fn tool_configs_follow_conventions_option() {
+    let on = engine(json!({ "unused-modules": "error" }));
+    assert!(on.wants_tool_configs());
+
+    let off = engine(json!({
+        "unused-modules": { "level": "error", "conventions": false },
+        "unused-packages": { "level": "error", "conventions": false },
+    }));
+    assert!(!off.wants_tool_configs());
+
+    let empty = engine(json!({
+        "unused-exports": { "level": "error", "conventions": [] },
+    }));
+    assert!(!empty.wants_tool_configs());
 }
 
 #[test]

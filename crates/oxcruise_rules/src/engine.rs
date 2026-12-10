@@ -339,9 +339,44 @@ impl Engine {
         self.wanted().contains(Analyses::FILE_TREE)
     }
 
-    /// Whether `cruise` must also read the peer dependencies of the declared packages.
+    /// Whether `cruise` must also read installed package metadata (`peers`, `bins`) and
+    /// `package.json` `scripts`.
     pub fn wants_peers(&self) -> bool {
         self.wanted().contains(Analyses::DEP_PEERS)
+    }
+
+    /// Whether `cruise` must inspect tool configuration files beside each `package.json`.
+    pub fn wants_tool_configs(&self) -> bool {
+        for plan in &self.plans {
+            if !matches!(plan.source, Source::Builtin) {
+                continue;
+            }
+            let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
+            let some_on = on(plan.base.as_ref().map(|b| b.level))
+                || plan.overrides.iter().any(|(_, o)| on(o.level));
+            let options = plan
+                .base
+                .iter()
+                .filter(|e| e.level != Level::Off)
+                .map(|e| &e.options)
+                .chain(
+                    plan.overrides
+                        .iter()
+                        .filter(|(_, o)| o.level.map_or(some_on, |l| l != Level::Off))
+                        .map(|(_, o)| &o.options),
+                );
+            for options in options {
+                if let Some(Ok(rule)) = RuleEnum::builtin(&plan.name, options.clone())
+                    && rule
+                        .requirements()
+                        .intersects(Analyses::MANIFESTS | Analyses::ENTRIES | Analyses::DEP_PEERS)
+                    && rule.conventions().is_enabled()
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Check `graph`. `file_tree` is every file of the project, for the rules that ask for it

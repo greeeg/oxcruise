@@ -76,24 +76,44 @@ impl Manifest {
     }
 
     /// What this manifest declares, with the position of each entry in the file.
-    /// With `peers`, the peer dependencies of each dependency are read from the installed
-    /// packages in `node_modules` (nearest ancestor first); it costs a lookup per dependency.
+    /// With `peers`, installed package metadata (`peerDependencies`, `bin`, `installed`) and
+    /// `package.json` `scripts` are also populated (reading `node_modules` without a workspace or
+    /// cross-manifest cache; prefer [`crate::Resolver::declared_manifest`] when a resolver is
+    /// available).
     pub fn declared(&self, root: &Path, peers: bool) -> DeclaredManifest {
+        self.declared_inner(root, peers, None, None).0
+    }
+
+    /// Like [`Manifest::declared`], also using `workspace` and `cache` for installed-package
+    /// metadata and returning the parsed `package.json` JSON value so callers do not re-read it.
+    pub(crate) fn declared_inner(
+        &self,
+        root: &Path,
+        peers: bool,
+        workspace: Option<&crate::Workspace>,
+        cache: Option<&ManifestCache>,
+    ) -> (DeclaredManifest, Option<serde_json::Value>) {
         let path = self.dir.join("package.json");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let doc = serde_json::from_str::<serde_json::Value>(&text).ok();
         let lines = LineIndex::new(&text);
         let mut deps: Vec<DeclaredDep> = scan_dependency_members(&text)
             .into_iter()
-            .map(|(section, name, start, end)| DeclaredDep {
-                peers: if peers {
-                    installed_peers(&self.dir, &name)
+            .map(|(section, name, start, end)| {
+                let info = if peers {
+                    installed_package_info(&self.dir, &name, workspace, cache)
                 } else {
-                    vec![]
-                },
-                loc: lines.loc(start as u32),
-                range: (start as u32, end as u32),
-                section,
-                name,
+                    InstalledMeta::default()
+                };
+                DeclaredDep {
+                    peers: info.peers,
+                    bins: info.bins,
+                    installed: info.found,
+                    loc: lines.loc(start as u32),
+                    range: (start as u32, end as u32),
+                    section,
+                    name,
+                }
             })
             .collect();
         deps.sort_by_key(|d| d.range.0);
@@ -101,16 +121,29 @@ impl Manifest {
         declared.sort();
         declared.dedup();
         let (out_dir, root_dir) = tsconfig_dirs(&self.dir);
-        DeclaredManifest {
+        let script_uses = if peers {
+            doc.as_ref()
+                .map(scripts_from_doc)
+                .map(|s| crate::scripts::extract_script_uses(&s))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let entry_files = doc.as_ref().map(entry_files_from_doc).unwrap_or_default();
+        let manifest = DeclaredManifest {
             rel_path: crate::relative_to(root, &path),
             rel_dir: crate::relative_to(root, &self.dir),
             name: self.name.clone(),
             deps,
             declared,
-            entry_files: entry_files(&text),
+            entry_files,
             out_dir,
             root_dir,
-        }
+            script_bins: script_uses.bins,
+            script_packages: script_uses.packages,
+            tool_configs: vec![],
+        };
+        (manifest, doc)
     }
 
     /// The `npm*` kinds that `name` is declared under. Empty if undeclared.
@@ -136,12 +169,22 @@ impl Manifest {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct InstalledMeta {
+    peers: Vec<String>,
+    bins: Vec<String>,
+    found: bool,
+}
+
 /// `package.json` files by directory, shared by all worker threads.
 #[derive(Default)]
 pub(crate) struct ManifestCache {
     by_dir: RwLock<FxHashMap<PathBuf, Option<Arc<Manifest>>>>,
     /// `nearest` answers, so a repeated lookup is one read lock instead of one per ancestor.
     nearest: RwLock<FxHashMap<PathBuf, Option<Arc<Manifest>>>>,
+    /// Installed package metadata (`peerDependencies` + `bin`) keyed by resolved `package.json`.
+    /// `None` negative-caches missing files so repeated ancestor walks do not re-stat them.
+    installed: RwLock<FxHashMap<PathBuf, Option<Arc<InstalledMeta>>>>,
 }
 
 impl ManifestCache {
@@ -181,7 +224,7 @@ impl ManifestCache {
 }
 
 /// The files a package.json publishes: `main`, `module`, `types`, `bin`, `exports`, ...
-fn entry_files(text: &str) -> Vec<String> {
+fn entry_files_from_doc(doc: &serde_json::Value) -> Vec<String> {
     fn collect(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) => out.push(s.clone()),
@@ -190,9 +233,6 @@ fn entry_files(text: &str) -> Vec<String> {
             _ => {}
         }
     }
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) else {
-        return vec![];
-    };
     let mut raw = vec![];
     for key in [
         "main", "module", "types", "typings", "source", "bin", "exports",
@@ -209,6 +249,15 @@ fn entry_files(text: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+fn scripts_from_doc(doc: &serde_json::Value) -> Vec<(String, String)> {
+    let Some(obj) = doc.get("scripts").and_then(|v| v.as_object()) else {
+        return vec![];
+    };
+    obj.iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+        .collect()
 }
 
 /// `compilerOptions.outDir` and `rootDir` of the tsconfig.json in `dir`, as plain paths relative
@@ -296,26 +345,93 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Peer dependencies of the installed package `name`, found from `dir` upwards.
-fn installed_peers(dir: &Path, name: &str) -> Vec<String> {
+/// Peer dependencies and `bin` commands of the installed package `name`, found from `dir`
+/// upwards in `node_modules` (falling back to a matching workspace package).
+fn installed_package_info(
+    dir: &Path,
+    name: &str,
+    workspace: Option<&crate::Workspace>,
+    cache: Option<&ManifestCache>,
+) -> InstalledMeta {
+    for ancestor in dir.ancestors() {
+        let pkg_json = ancestor
+            .join("node_modules")
+            .join(name)
+            .join("package.json");
+        if let Some(meta) = read_installed_meta(&pkg_json, name, cache) {
+            return (*meta).clone();
+        }
+    }
+    if let Some(ws) = workspace
+        && let Some(idx) = ws.by_name(name)
+    {
+        let pkg_json = ws.packages[idx].dir.join("package.json");
+        if let Some(meta) = read_installed_meta(&pkg_json, name, cache) {
+            return (*meta).clone();
+        }
+    }
+    InstalledMeta::default()
+}
+
+fn read_installed_meta(
+    pkg_json: &Path,
+    name: &str,
+    cache: Option<&ManifestCache>,
+) -> Option<Arc<InstalledMeta>> {
+    if let Some(cache) = cache
+        && let Some(hit) = cache.installed.read().expect("poisoned").get(pkg_json)
+    {
+        return hit.clone();
+    }
+    let meta = std::fs::read_to_string(pkg_json)
+        .ok()
+        .map(|text| Arc::new(parse_installed_meta(&text, name)));
+    if let Some(cache) = cache {
+        cache
+            .installed
+            .write()
+            .expect("poisoned")
+            .insert(pkg_json.to_path_buf(), meta.clone());
+    }
+    meta
+}
+
+fn parse_installed_meta(text: &str, name: &str) -> InstalledMeta {
     #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase")]
-    struct Peers {
+    struct InstalledPkg {
         #[serde(default)]
         peer_dependencies: FxHashMap<String, serde_json::Value>,
+        #[serde(default)]
+        bin: Option<serde_json::Value>,
     }
-    let Some(text) = dir.ancestors().find_map(|d| {
-        std::fs::read_to_string(d.join("node_modules").join(name).join("package.json")).ok()
-    }) else {
-        return vec![];
-    };
-    let mut peers: Vec<String> = serde_json::from_str::<Peers>(&text)
-        .unwrap_or_default()
-        .peer_dependencies
-        .into_keys()
-        .collect();
+    let parsed = serde_json::from_str::<InstalledPkg>(text).unwrap_or_default();
+    let mut peers: Vec<String> = parsed.peer_dependencies.into_keys().collect();
     peers.sort();
-    peers
+    let mut bins = vec![];
+    match parsed.bin {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+            let unscoped = name.rsplit('/').next().unwrap_or(name);
+            if !unscoped.is_empty() {
+                bins.push(unscoped.to_string());
+            }
+        }
+        Some(serde_json::Value::Object(map)) => {
+            for (k, v) in map {
+                if !k.is_empty() && v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    bins.push(k);
+                }
+            }
+            bins.sort();
+            bins.dedup();
+        }
+        _ => {}
+    }
+    InstalledMeta {
+        peers,
+        bins,
+        found: true,
+    }
 }
 
 /// `(section, package name, start, end)` of every `"name": "range"` member of the dependency
@@ -589,5 +705,86 @@ mod tests {
         assert!(scan_dependency_members("").is_empty());
         assert!(scan_dependency_members("[]").is_empty());
         let _ = scan_dependency_members(r#"{"dependencies": {"a": "#);
+    }
+
+    #[test]
+    fn installed_package_info_reads_string_and_object_bins_and_memoizes() {
+        let d = tree(&[
+            (
+                "package.json",
+                r#"{
+                  "workspaces": ["packages/*"],
+                  "devDependencies": {
+                    "typescript": "5",
+                    "@scope/cli": "1",
+                    "no-bin-pkg": "1",
+                    "ws-tool": "workspace:*",
+                    "uninstalled-pkg": "1"
+                  },
+                  "scripts": { "check": "tsc --noEmit && cli && ws-cli" }
+                }"#,
+            ),
+            (
+                "node_modules/typescript/package.json",
+                r#"{ "name": "typescript", "bin": { "tsc": "./bin/tsc", "tsserver": "./bin/tsserver" } }"#,
+            ),
+            (
+                "node_modules/@scope/cli/package.json",
+                r#"{ "name": "@scope/cli", "bin": "./cli.js", "peerDependencies": { "react": "*" } }"#,
+            ),
+            (
+                "node_modules/no-bin-pkg/package.json",
+                r#"{ "name": "no-bin-pkg" }"#,
+            ),
+            (
+                "packages/ws-tool/package.json",
+                r#"{ "name": "ws-tool", "bin": { "ws-cli": "./bin.js" } }"#,
+            ),
+        ]);
+        let ws = crate::Workspace::discover(d.path());
+        let cache = ManifestCache::default();
+        let m = Manifest::read(d.path()).unwrap();
+        let (decl, _) = m.declared_inner(d.path(), true, Some(&ws), Some(&cache));
+        assert_eq!(decl.script_bins, ["cli", "tsc", "ws-cli"]);
+
+        let by_name = |name: &str| decl.deps.iter().find(|dep| dep.name == name).unwrap();
+        assert_eq!(by_name("typescript").bins, ["tsc", "tsserver"]);
+        assert!(by_name("typescript").installed);
+
+        assert_eq!(by_name("@scope/cli").bins, ["cli"]);
+        assert_eq!(by_name("@scope/cli").peers, ["react"]);
+        assert!(by_name("@scope/cli").installed);
+
+        assert!(by_name("no-bin-pkg").bins.is_empty());
+        assert!(by_name("no-bin-pkg").installed);
+
+        assert_eq!(by_name("ws-tool").bins, ["ws-cli"]);
+        assert!(by_name("ws-tool").installed);
+
+        assert!(by_name("uninstalled-pkg").bins.is_empty());
+        assert!(!by_name("uninstalled-pkg").installed);
+
+        // Memoization: removing the file on disk still returns the cached metadata.
+        std::fs::remove_file(d.path().join("node_modules/typescript/package.json")).unwrap();
+        let cached = installed_package_info(d.path(), "typescript", Some(&ws), Some(&cache));
+        assert_eq!(cached.bins, ["tsc", "tsserver"]);
+        assert!(cached.found);
+
+        // Negative-caching: creating a previously missing package.json still returns the cached miss.
+        let missing_dir = d.path().join("node_modules/uninstalled-pkg");
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        std::fs::write(
+            missing_dir.join("package.json"),
+            r#"{ "name": "uninstalled-pkg", "bin": "./cli.js" }"#,
+        )
+        .unwrap();
+        let cached_miss =
+            installed_package_info(d.path(), "uninstalled-pkg", Some(&ws), Some(&cache));
+        assert!(!cached_miss.found);
+
+        // With `peers = false`, script parsing is skipped.
+        let (no_peers, _) = m.declared_inner(d.path(), false, Some(&ws), Some(&cache));
+        assert!(no_peers.script_bins.is_empty());
+        assert!(no_peers.script_packages.is_empty());
     }
 }

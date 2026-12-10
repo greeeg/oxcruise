@@ -30,7 +30,8 @@ pub struct UnusedExportsConfig {
     pub members: bool,
     /// Globs of modules that are never reported.
     pub ignore: Vec<String>,
-    /// Which tool conventions count as entry points: `true` (all, the default), `false`, or names.
+    /// Which tool conventions and tool configuration files count as entry points: `true` (all, the
+    /// default), `false`, or names.
     pub conventions: ConventionFilter,
     /// Production mode: tests and dev entries neither are entry points nor use anything, so an
     /// export used only by them is reported.
@@ -81,7 +82,7 @@ declare_rule! {
     ///
     /// * modules that no other module imports
     /// * the files that `package.json` lists as entry points
-    /// * the files that the tools you use load by convention
+    /// * the files that the tools you use load by convention or through supported tool configuration files
     /// * the modules that the `entries` and `devEntries` options list
     ///
     /// ### Options
@@ -92,7 +93,7 @@ declare_rule! {
     /// * `entries`: globs of more public modules.
     /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
     ///   They are public in a normal run, and `production` mode skips them.
-    /// * `conventions`: `false`, or a list of names, to use only some tool conventions.
+    /// * `conventions`: `false`, or a list of names, to use only some tool conventions and tool configuration files.
     /// * `includeEntryExports`: also check the exports of entry points.
     /// * `ignoreExportsUsedInFile`: skip an export that its own file uses.
     /// * `types`: set to `false` to skip unused types and interfaces.

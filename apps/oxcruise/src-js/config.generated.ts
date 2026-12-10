@@ -396,7 +396,8 @@ export interface Rules {
     | Level
     | {
         /**
-         * Which tool conventions count as entry points: `true` (all, the default), `false`, or names.
+         * Which tool conventions and tool configuration files count as entry points: `true` (all, the
+         * default), `false`, or names.
          */
         conventions?: boolean | string[];
         /**
@@ -447,7 +448,8 @@ export interface Rules {
     | Level
     | {
         /**
-         * Which tool conventions count as entry points: `true` (all, the default), `false`, or names.
+         * Which tool conventions and tool configuration files count as entry points: `true` (all, the
+         * default), `false`, or names.
          */
         conventions?: boolean | string[];
         /**
@@ -477,14 +479,14 @@ export interface Rules {
         test?: string[];
       };
   /**
-   * Reports a package that a `package.json` declares and that none of its modules imports.
+   * Reports a package that a `package.json` declares and that nothing uses.
    */
   "unused-packages"?:
     | Level
     | {
         /**
-         * Whether packages that the tools you use load by name count as used (`@vitest/*` with
-         * `vitest`): `true` (all, the default), `false`, or the names of the conventions to use.
+         * Whether packages loaded by tool conventions or tool configuration files count as used:
+         * `true` (all, the default), `false`, or the names of the conventions to use.
          */
         conventions?: boolean | string[];
         /**

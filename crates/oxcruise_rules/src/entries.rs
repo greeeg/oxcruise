@@ -106,6 +106,9 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
         }
     }
 
+    let mut prod_tool_globs: Vec<String> = vec![];
+    let mut dev_tool_globs: Vec<String> = vec![];
+
     for (i, manifest) in inputs.manifests.iter().enumerate() {
         let owned = &owned_by[i];
         // the files the package publishes
@@ -169,6 +172,59 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
                 if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
                     declared.insert(m.idx());
                 }
+            }
+        }
+        // entries discovered statically from tool configuration files
+        for tc in &manifest.tool_configs {
+            if !inputs.conventions.iter().any(|f| f.allows(&tc.convention)) {
+                continue;
+            }
+            let is_prod = is_prod_tool_config(&tc.convention);
+            for entry in &tc.entries {
+                let full = join_rel_dir(&manifest.rel_dir, entry);
+                if full.is_empty() {
+                    continue;
+                }
+                if is_glob_pattern(&full) {
+                    if is_prod {
+                        prod_tool_globs.push(full);
+                    } else {
+                        dev_tool_globs.push(full);
+                    }
+                } else {
+                    for candidate in tool_entry_candidates(&full) {
+                        if let Some(m) = graph.find(&candidate)
+                            && graph.module(m).kind == ModuleKind::Local
+                        {
+                            if is_prod {
+                                declared.insert(m.idx());
+                            } else {
+                                dev_declared.insert(m.idx());
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !prod_tool_globs.is_empty()
+        && let Ok(p) = PathPatterns::new(&prod_tool_globs, Role::Referencing)
+    {
+        for m in graph.module_ids() {
+            let module = graph.module(m);
+            if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
+                declared.insert(m.idx());
+            }
+        }
+    }
+    if !dev_tool_globs.is_empty()
+        && let Ok(p) = PathPatterns::new(&dev_tool_globs, Role::Referencing)
+    {
+        for m in graph.module_ids() {
+            let module = graph.module(m);
+            if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
+                dev_declared.insert(m.idx());
             }
         }
     }
@@ -239,6 +295,65 @@ fn with_source_extensions(path: &str) -> Vec<String> {
     out
 }
 
+const TOOL_EXTS: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"];
+
+/// Only Vite build/HTML entries are production entries; test runners, Storybook and Babel
+/// config entries are dev/support entries skipped in `--production` mode.
+fn is_prod_tool_config(convention: &str) -> bool {
+    convention == "vite"
+}
+
+fn is_glob_pattern(s: &str) -> bool {
+    s.contains(['*', '?', '{', '['])
+}
+
+/// Join `rel_dir` and `entry` and normalize `.`/`..` segments.
+fn join_rel_dir(rel_dir: &str, entry: &str) -> String {
+    let raw = if rel_dir.is_empty() {
+        entry.to_string()
+    } else {
+        format!("{rel_dir}/{entry}")
+    };
+    let mut parts: Vec<&str> = vec![];
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Candidate module paths for a concrete entry from a tool config: exact path, TS/JS source
+/// extension swap, extensionless file (`src/setup` -> `src/setup.ts`), and directory index
+/// (`src/setup` -> `src/setup/index.ts`).
+fn tool_entry_candidates(path: &str) -> Vec<String> {
+    let mut out = with_source_extensions(path);
+    let has_known_ext = TOOL_EXTS.iter().any(|ext| path.ends_with(ext));
+    if !has_known_ext {
+        for ext in TOOL_EXTS {
+            let c = format!("{path}{ext}");
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        for ext in TOOL_EXTS {
+            let c = format!("{path}/index{ext}");
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +368,9 @@ mod tests {
             entry_files: entries.iter().map(|s| s.to_string()).collect(),
             out_dir: dirs.0.map(Into::into),
             root_dir: dirs.1.map(Into::into),
+            script_bins: vec![],
+            script_packages: vec![],
+            tool_configs: vec![],
         }
     }
 

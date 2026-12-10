@@ -4,8 +4,8 @@ expression: report(&o)
 ---
 exit: 1
 --- stdout
-::error file=package.json,line=6,col=5,title=unused-packages::`unused-dep` is in `dependencies` but no module imports it
-::error file=package.json,line=7,col=5,title=unused-packages::`other-unused` is in `dependencies` but no module imports it
+::error file=package.json,line=6,col=5,title=unused-packages::`unused-dep` is in `dependencies` but nothing uses it
+::error file=package.json,line=7,col=5,title=unused-packages::`other-unused` is in `dependencies` but nothing uses it
 ::error file=src/orphan.ts,title=unused-modules::this module cannot be reached from any entry point
 ::warning file=src/api.ts,line=5,col=20,title=unused-exports::unused export `renamed`
 ::warning file=src/util.ts,line=3,col=14,title=unused-exports::unused export `dead`

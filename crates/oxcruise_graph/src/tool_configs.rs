@@ -1,0 +1,237 @@
+//! Discover and statically inspect known tool configuration files beside each `package.json`.
+//!
+//! Runs once per manifest directory inside `attach_manifests` (only when
+//! `opts.manifest_tool_configs` is set).
+
+use std::path::Path;
+
+use oxc_allocator::Allocator;
+use oxcruise_core::{DeclaredManifest, ToolConfigFact, strip_jsonc};
+use oxcruise_extract::tool_config::{
+    JsConfigEval, eval_js_config, extract_babel_config, extract_html_script_entries,
+    extract_jest_config, extract_playwright_config, extract_storybook_config, extract_vite_config,
+    extract_vitest_config, vite_root,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde_json::Value;
+
+/// Statically discover tool config facts in `dir` (and embedded keys in `pkg_json`).
+pub(crate) fn discover(
+    dir: &Path,
+    manifest: &DeclaredManifest,
+    pkg_json: Option<&Value>,
+    alloc: &mut Allocator,
+) -> Vec<ToolConfigFact> {
+    let mut by_conv: FxHashMap<String, (Vec<String>, Vec<String>)> = FxHashMap::default();
+    let mut push_fact = |fact: ToolConfigFact| {
+        if fact.entries.is_empty() && fact.packages.is_empty() {
+            return;
+        }
+        let slot = by_conv.entry(fact.convention).or_default();
+        slot.0.extend(fact.entries);
+        slot.1.extend(fact.packages);
+    };
+
+    let mut has_vite_config = false;
+    let mut detected_vite_root: Option<String> = None;
+    let mut has_storybook_dir = false;
+
+    // Single read_dir, sorted by filename for determinism.
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+
+    for name in &names {
+        if name == ".storybook" {
+            has_storybook_dir = true;
+            continue;
+        }
+        let Some(kind) = classify_config_file(name) else {
+            continue;
+        };
+        let path = dir.join(name);
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let eval = if is_json_config(name) {
+            let value = serde_json::from_str::<Value>(&strip_jsonc(&source)).unwrap_or(Value::Null);
+            JsConfigEval {
+                value,
+                imports: vec![],
+            }
+        } else {
+            alloc.reset();
+            eval_js_config(&path, &source, alloc)
+        };
+        match kind {
+            ConfigKind::Vite => {
+                has_vite_config = true;
+                if detected_vite_root.is_none() {
+                    detected_vite_root = vite_root(&eval.value);
+                }
+                push_fact(extract_vite_config(&eval.value, &eval.imports));
+                if eval.value.get("test").is_some() {
+                    push_fact(extract_vitest_config(&eval.value, &[]));
+                }
+            }
+            ConfigKind::Vitest => {
+                push_fact(extract_vitest_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::Jest => {
+                push_fact(extract_jest_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::Playwright => {
+                push_fact(extract_playwright_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::Babel => {
+                push_fact(extract_babel_config(&eval.value, &eval.imports));
+            }
+        }
+    }
+
+    // `.storybook/main.*`
+    if has_storybook_dir {
+        let sb_dir = dir.join(".storybook");
+        let mut sb_names: Vec<String> = std::fs::read_dir(&sb_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        sb_names.sort();
+        for name in &sb_names {
+            if is_js_config_stem(name, "main") {
+                let path = sb_dir.join(name);
+                if let Ok(source) = std::fs::read_to_string(&path) {
+                    alloc.reset();
+                    let eval = eval_js_config(&path, &source, alloc);
+                    push_fact(extract_storybook_config(&eval.value, &eval.imports));
+                }
+            }
+        }
+    }
+
+    // Embedded `package.json` keys (`jest`, `babel`).
+    if let Some(pkg) = pkg_json {
+        if let Some(jest) = pkg.get("jest").filter(|v| v.is_object()) {
+            push_fact(extract_jest_config(jest, &[]));
+        }
+        if let Some(babel) = pkg.get("babel").filter(|v| v.is_object()) {
+            push_fact(extract_babel_config(babel, &[]));
+        }
+    }
+
+    // Vite HTML `<script src>` entries.
+    let uses_vite = has_vite_config || manifest.declared.iter().any(|d| d == "vite");
+    if uses_vite {
+        let mut html_files: FxHashSet<String> = FxHashSet::default();
+        if let Some((vite_entries, _)) = by_conv.get_mut("vite") {
+            vite_entries.retain(|e| {
+                if e.ends_with(".html") {
+                    html_files.insert(e.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let default_html = match &detected_vite_root {
+            Some(r) => format!("{r}/index.html"),
+            None => "index.html".to_string(),
+        };
+        html_files.insert(default_html);
+
+        let mut html_sorted: Vec<String> = html_files.into_iter().collect();
+        html_sorted.sort();
+        let mut html_entries = vec![];
+        for rel_html in html_sorted {
+            let full = dir.join(&rel_html);
+            if let Ok(html) = std::fs::read_to_string(&full) {
+                let html_rel_dir = rel_html.rsplit_once('/').map_or("", |(parent, _)| parent);
+                html_entries.extend(extract_html_script_entries(
+                    &html,
+                    html_rel_dir,
+                    detected_vite_root.as_deref(),
+                ));
+            }
+        }
+        if !html_entries.is_empty() {
+            let slot = by_conv.entry("vite".to_string()).or_default();
+            slot.0.extend(html_entries);
+        }
+    }
+
+    let mut out: Vec<ToolConfigFact> = by_conv
+        .into_iter()
+        .filter_map(|(convention, (mut entries, mut packages))| {
+            entries.sort();
+            entries.dedup();
+            packages.sort();
+            packages.dedup();
+            if entries.is_empty() && packages.is_empty() {
+                return None;
+            }
+            Some(ToolConfigFact {
+                convention,
+                entries,
+                packages,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.convention.cmp(&b.convention));
+    out
+}
+
+#[derive(Clone, Copy)]
+enum ConfigKind {
+    Vite,
+    Vitest,
+    Jest,
+    Playwright,
+    Babel,
+}
+
+fn classify_config_file(name: &str) -> Option<ConfigKind> {
+    if is_js_config_stem(name, "vite.config") {
+        Some(ConfigKind::Vite)
+    } else if is_js_config_stem(name, "vitest.config")
+        || is_js_or_json_config_stem(name, "vitest.workspace")
+    {
+        Some(ConfigKind::Vitest)
+    } else if is_js_or_json_config_stem(name, "jest.config") {
+        Some(ConfigKind::Jest)
+    } else if is_js_config_stem(name, "playwright.config") {
+        Some(ConfigKind::Playwright)
+    } else if is_js_or_json_config_stem(name, "babel.config")
+        || name == ".babelrc"
+        || is_js_or_json_config_stem(name, ".babelrc")
+    {
+        Some(ConfigKind::Babel)
+    } else {
+        None
+    }
+}
+
+fn is_js_config_stem(name: &str, stem: &str) -> bool {
+    let Some(ext) = name.strip_prefix(stem).and_then(|s| s.strip_prefix('.')) else {
+        return false;
+    };
+    matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts")
+}
+
+fn is_js_or_json_config_stem(name: &str, stem: &str) -> bool {
+    let Some(ext) = name.strip_prefix(stem).and_then(|s| s.strip_prefix('.')) else {
+        return false;
+    };
+    matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "json")
+}
+
+fn is_json_config(name: &str) -> bool {
+    name == ".babelrc" || name.ends_with(".json")
+}

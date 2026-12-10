@@ -17,8 +17,8 @@ pub struct UnusedPackagesConfig {
     pub sections: Vec<DepSectionName>,
     /// Globs of package names that are never reported.
     pub ignore: Vec<String>,
-    /// Whether packages that the tools you use load by name count as used (`@vitest/*` with
-    /// `vitest`): `true` (all, the default), `false`, or the names of the conventions to use.
+    /// Whether packages loaded by tool conventions or tool configuration files count as used:
+    /// `true` (all, the default), `false`, or the names of the conventions to use.
     pub conventions: ConventionFilter,
     /// Production mode: `devDependencies` are not checked and tests and dev entries do not use
     /// anything.
@@ -70,7 +70,7 @@ impl Default for UnusedPackagesConfig {
 declare_rule! {
     /// ### What it does
     ///
-    /// Reports a package that a `package.json` declares and that none of its modules imports.
+    /// Reports a package that a `package.json` declares and that nothing uses.
     ///
     /// ### Why is this bad?
     ///
@@ -82,13 +82,14 @@ declare_rule! {
     /// The `package.json` that governs a module is the nearest one above the module.
     /// The subpath of the import does not matter. These packages also count as used:
     ///
+    /// * Packages whose binaries run in `package.json` `scripts`, or that runtime flags preload (for example `node -r dotenv/config`).
+    /// * Packages that supported tool configuration files reference, when `conventions` allows that tool.
     /// * `@types/x` follows `x`.
     /// * `@types/node` follows any built-in module.
     /// * The peer dependencies of a used package.
     ///
-    /// The rule does not see two kinds of use. A script can only run a package, for example a CLI.
-    /// The configuration of a tool can load a package.
-    /// Add these packages to `ignore`.
+    /// Packages loaded through dynamic scripts or unsupported tools are not visible.
+    /// Add those packages to `ignore`.
     /// The rule skips a `package.json` that governs no module of the graph.
     ///
     /// ### Options
@@ -102,8 +103,8 @@ declare_rule! {
     ///   The default is `dependencies`, `peerDependencies` and `optionalDependencies`.
     ///   Most `devDependencies` are tools that no module imports.
     /// * `ignore`: globs of package names to skip.
-    /// * `conventions`: packages that a tool loads by name count as used when the same `package.json` lists the tool.
-    ///   For example `@vitest/*` next to `vitest`, and `*-loader` next to `webpack`.
+    /// * `conventions`: packages that a tool loads by name or through its tool configuration file count as used.
+    ///   For example `@vitest/*` next to `vitest`, or `jest-environment-jsdom` in `jest.config.ts`.
     ///   The default is `true` (all conventions). Use `false` to disable them, or a list of names to keep only those conventions.
     ///
     /// A violation of this rule is in a `package.json`, and a comment cannot suppress it there.
@@ -175,6 +176,39 @@ fn types_target(name: &str) -> Option<String> {
         Some((scope, pkg)) => format!("@{scope}/{pkg}"),
         None => rest.to_string(),
     })
+}
+
+/// Indices of `manifests` that are `i` or an ancestor directory of `i`, nearest first.
+fn ancestor_manifests(manifests: &[oxcruise_core::DeclaredManifest], i: usize) -> Vec<usize> {
+    let dir = &manifests[i].rel_dir;
+    let mut anc: Vec<usize> = manifests
+        .iter()
+        .enumerate()
+        .filter(|&(j, m)| {
+            j == i
+                || m.rel_dir.is_empty()
+                || (!dir.is_empty()
+                    && dir.starts_with(m.rel_dir.as_str())
+                    && dir.as_bytes().get(m.rel_dir.len()) == Some(&b'/'))
+        })
+        .map(|(j, _)| j)
+        .collect();
+    anc.sort_by(|&a, &b| manifests[b].rel_dir.len().cmp(&manifests[a].rel_dir.len()));
+    anc
+}
+
+fn mark_package_in_ancestors<'a>(
+    declared_sets: &[FxHashSet<&str>],
+    ancestors: &[usize],
+    pkg: &'a str,
+    used: &mut [FxHashSet<&'a str>],
+) {
+    for &anc in ancestors {
+        if declared_sets[anc].contains(pkg) {
+            used[anc].insert(pkg);
+            break;
+        }
+    }
 }
 
 impl Rule for UnusedPackages {
@@ -265,6 +299,46 @@ impl Rule for UnusedPackages {
             }
         }
 
+        // Mark packages used by `package.json` scripts and supported tool configuration files
+        // (walking up to the nearest ancestor manifest when a workspace package relies on a
+        // hoisted dependency).
+        let declared_sets: Vec<FxHashSet<&str>> = manifests
+            .iter()
+            .map(|m| m.declared.iter().map(String::as_str).collect())
+            .collect();
+        for (i, manifest) in manifests.iter().enumerate() {
+            let ancestors = ancestor_manifests(manifests, i);
+            for bin in &manifest.script_bins {
+                for &anc in &ancestors {
+                    let mut matched = false;
+                    for d in &manifests[anc].deps {
+                        let provides = d.bins.iter().any(|b| b == bin)
+                            || (!d.installed && !d.name.starts_with('@') && d.name == *bin);
+                        if provides {
+                            used[anc].insert(d.name.as_str());
+                            matched = true;
+                        }
+                    }
+                    if matched {
+                        break;
+                    }
+                }
+            }
+            for pkg in &manifest.script_packages {
+                mark_package_in_ancestors(&declared_sets, &ancestors, pkg, &mut used);
+            }
+            if !self.production {
+                for tc in &manifest.tool_configs {
+                    if !self.conventions.allows(&tc.convention) {
+                        continue;
+                    }
+                    for pkg in &tc.packages {
+                        mark_package_in_ancestors(&declared_sets, &ancestors, pkg, &mut used);
+                    }
+                }
+            }
+        }
+
         for (i, manifest) in manifests.iter().enumerate() {
             let Some(first_module) = owner[i] else {
                 continue;
@@ -316,7 +390,7 @@ impl Rule for UnusedPackages {
                     &manifest.rel_path,
                     d.loc,
                     format!(
-                        "`{}` is in `{}` but no module imports it",
+                        "`{}` is in `{}` but nothing uses it",
                         d.name,
                         d.section.as_str()
                     ),
@@ -344,6 +418,8 @@ mod tests {
                 loc: Loc::default(),
                 range: (start as u32, end as u32),
                 peers: vec![],
+                bins: vec![],
+                installed: false,
             })
             .collect();
         assert_eq!(deps.len(), unused.len());

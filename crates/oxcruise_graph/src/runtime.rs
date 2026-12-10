@@ -633,6 +633,16 @@ fn attach_manifests(
     }
     // reading and scanning each file is independent; `collect` keeps the order of `dirs`
     dirs.par_iter()
-        .map(|dir| by_dir[*dir].declared(&opts.root, opts.manifest_peers))
+        .map(|dir| {
+            let (mut decl, pkg_json) =
+                resolver.declared_manifest(&by_dir[*dir], &opts.root, opts.manifest_peers);
+            if opts.manifest_tool_configs {
+                decl.tool_configs = ALLOC.with(|a| {
+                    let mut alloc = a.borrow_mut();
+                    crate::tool_configs::discover(dir, &decl, pkg_json.as_ref(), &mut alloc)
+                });
+            }
+            decl
+        })
         .collect()
 }

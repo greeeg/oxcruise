@@ -123,15 +123,22 @@ lists exports and names only then. Without it, nothing changes in speed or outpu
   source with the tsconfig `outDir`/`rootDir`, following relative `extends`; an `extends` that names a package is not
   followed), `index`/`main`/`cli` files, the **conventions** of the tools the
   package declares (`conventions.json`: tests, routes, configs, and the packages those tools load by name; the table is
-  in the [rules reference](website/src/pages/reference/rules/index.mdx#conventions)), plugin `entries` and `devEntries`, and modules marked `oxcruise-ignore-file`.
+  in the [rules reference](website/src/pages/reference/rules/index.mdx#conventions)), static entry points and packages
+  discovered from supported tool configuration files (`tool_config.rs` / `tool_configs.rs`: Vite, Jest, Vitest,
+  Playwright, Storybook and Babel), plugin `entries` and `devEntries`, and modules marked `oxcruise-ignore-file`.
+* **`package.json` scripts** (`oxcruise_resolve/src/scripts.rs`) are parsed statically without running a shell; invoked
+  binaries are matched against each installed dependency's `bin` field (read once alongside `peerDependencies` and
+  memoized in `ManifestCache`), and preloaded packages (`node -r`/`--import`/`--loader`) count as used in
+  `unused-packages`.
 * Production mode (`--production`, or `production: true`) leaves tests and dev entries out as entries and as importers, and skips
   `devDependencies`. `--fix` applies the repairs the rules attach (drop `export`, drop a list entry, drop a
   `package.json` member); edits that overlap wait for the next run.
 
 Compared with [Knip](https://knip.dev) (which also uses oxc-parser and oxc-resolver since v6): the same two phases
 (build, then analyse) and the same notion of entries and `OPAQUE` imports, but liveness is linear instead of per
-export, and instead of 200+ plugins evaluating tool configs there is one small JSON table of conventions and
-`definePlugin({ entries })` for the rest. Not built: class members, catalogs, binaries, JSDoc visibility tags.
+export, and instead of 200+ plugins evaluating tool configs there is one small JSON table of conventions, static AST
+extraction for common tool configs, and `definePlugin({ entries })` for the rest. Not built: class members, catalogs,
+JSDoc visibility tags.
 
 ### Resolution and classification
 
