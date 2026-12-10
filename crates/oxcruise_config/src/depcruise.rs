@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use crate::regex_glob::{placeholders, regex_to_globs};
+use crate::regex_glob::{placeholders, regex_to_globs, regex_to_path_globs};
 use crate::{Category, ForbidRule, Kind, Level, OneOrMany, OxcruiseConfig, ToCondition, ToSpec};
 
 /// dependency-cruiser's recommended rule names and the oxcruise built-in that does the same job.
@@ -113,10 +113,15 @@ impl Importer {
     }
 
     /// Regexes to globs. `None` (after a warning) when one does not convert.
-    fn globs(&mut self, v: &Value, rule: &str) -> Option<Vec<String>> {
+    fn globs(&mut self, v: &Value, rule: &str, allow_neg_lookahead: bool) -> Option<Vec<String>> {
         let mut out = vec![];
         for re in strings(v) {
-            match regex_to_globs(&re) {
+            let res = if allow_neg_lookahead {
+                regex_to_path_globs(&re)
+            } else {
+                regex_to_globs(&re)
+            };
+            match res {
                 Ok(globs) => out.extend(globs),
                 Err(e) => {
                     self.warn(format!(
@@ -134,10 +139,14 @@ impl Importer {
     fn path_list(&mut self, o: &serde_json::Map<String, Value>, rule: &str) -> Option<Vec<String>> {
         let mut list = vec![];
         if let Some(p) = o.get("path") {
-            list.extend(self.globs(p, rule)?);
+            list.extend(self.globs(p, rule, true)?);
         }
         if let Some(p) = o.get("pathNot") {
-            list.extend(self.globs(p, rule)?.into_iter().map(|g| format!("!{g}")));
+            list.extend(
+                self.globs(p, rule, false)?
+                    .into_iter()
+                    .map(|g| format!("!{g}")),
+            );
         }
         Some(list)
     }
@@ -190,6 +199,67 @@ impl Importer {
                         cond.kind = Some(OneOrMany::One(Kind::Unresolved));
                     }
                     "reachable" if v.as_bool() == Some(true) => cond.reachable = Some(true),
+                    "dependencyTypes" => {
+                        let types = strings(v);
+                        let mut kinds = vec![];
+                        let mut has_type_only = false;
+                        let mut ok = !types.is_empty();
+                        for t in &types {
+                            match t.as_str() {
+                                "type-only" => has_type_only = true,
+                                "local" => push_unique(&mut kinds, Kind::Local),
+                                "npm" => push_unique(&mut kinds, Kind::Package),
+                                "core" => push_unique(&mut kinds, Kind::Builtin),
+                                "unknown" => push_unique(&mut kinds, Kind::Unresolved),
+                                _ => ok = false,
+                            }
+                        }
+                        if !ok || (has_type_only && !kinds.is_empty()) {
+                            unsupported.push("to.dependencyTypes".into());
+                        } else {
+                            if has_type_only {
+                                cond.type_only = Some(true);
+                            }
+                            if !kinds.is_empty() {
+                                cond.kind = Some(one_or_many(kinds));
+                            }
+                        }
+                    }
+                    "dependencyTypesNot" => {
+                        let types = strings(v);
+                        let mut excluded_kinds = vec![];
+                        let mut not_type_only = false;
+                        let mut ok = !types.is_empty();
+                        for t in &types {
+                            match t.as_str() {
+                                "type-only" => not_type_only = true,
+                                "local" => push_unique(&mut excluded_kinds, Kind::Local),
+                                "npm" => push_unique(&mut excluded_kinds, Kind::Package),
+                                "core" => push_unique(&mut excluded_kinds, Kind::Builtin),
+                                "unknown" => push_unique(&mut excluded_kinds, Kind::Unresolved),
+                                _ => ok = false,
+                            }
+                        }
+                        if !ok {
+                            unsupported.push("to.dependencyTypesNot".into());
+                        } else {
+                            if not_type_only {
+                                cond.type_only = Some(false);
+                            }
+                            if !excluded_kinds.is_empty() {
+                                let complement: Vec<Kind> =
+                                    [Kind::Local, Kind::Package, Kind::Builtin, Kind::Unresolved]
+                                        .into_iter()
+                                        .filter(|k| !excluded_kinds.contains(k))
+                                        .collect();
+                                if complement.is_empty() {
+                                    unsupported.push("to.dependencyTypesNot".into());
+                                } else {
+                                    cond.kind = Some(one_or_many(complement));
+                                }
+                            }
+                        }
+                    }
                     other => unsupported.push(format!("to.{other}")),
                 }
             }
@@ -290,10 +360,7 @@ impl Importer {
                     }
                 }
                 "exclude" => cfg.ignore_patterns.extend(self.option_globs(k, v)),
-                "includeOnly" => self.warn(
-                    "`options.includeOnly` was dropped: oxcruise has no include list. \
-                     Start from the right `entries` and list what to leave out in `ignorePatterns`",
-                ),
+                "includeOnly" => cfg.include_only.extend(self.option_globs(k, v)),
                 "maxDepth" => {
                     if num(v).is_some_and(|n| n > 0) {
                         self.warn("`options.maxDepth` was dropped: use the `--max-depth` flag");
@@ -377,18 +444,42 @@ impl Importer {
         }
     }
 
-    /// `exclude` and `doNotFollow` take a regex, an array, or `{ path }`.
+    /// `exclude`, `doNotFollow` and `includeOnly` take a regex, an array, or `{ path, pathNot }`.
     fn option_globs(&mut self, key: &str, v: &Value) -> Vec<String> {
         let mut out = vec![];
         for re in strings(v.get("path").unwrap_or(v)) {
-            match regex_to_globs(&re) {
+            match regex_to_path_globs(&re) {
                 Ok(globs) => out.extend(globs),
                 Err(e) => self.warn(format!(
                     "`options.{key}` entry dropped: the regex {e} does not convert to a glob. Add it by hand"
                 )),
             }
         }
+        if let Some(not) = v.get("pathNot") {
+            for re in strings(not) {
+                match regex_to_globs(&re) {
+                    Ok(globs) => out.extend(globs.into_iter().map(|g| format!("!{g}"))),
+                    Err(e) => self.warn(format!(
+                        "`options.{key}.pathNot` entry dropped: the regex {e} does not convert to a glob. Add it by hand"
+                    )),
+                }
+            }
+        }
         out
+    }
+}
+
+fn push_unique<T: PartialEq>(v: &mut Vec<T>, item: T) {
+    if !v.contains(&item) {
+        v.push(item);
+    }
+}
+
+fn one_or_many<T>(mut v: Vec<T>) -> OneOrMany<T> {
+    if v.len() == 1 {
+        OneOrMany::One(v.remove(0))
+    } else {
+        OneOrMany::Many(v)
     }
 }
 

@@ -334,9 +334,9 @@ impl<'s> FactsBuilder<'s> {
             if exports.len() > 1 {
                 #[derive(Hash, PartialEq, Eq)]
                 enum BindingKey<'a> {
-                    Local(&'a str),
-                    Reexport(&'a str, &'a str),
-                    Namespace(&'a str),
+                    Local(&'a str, bool),
+                    Reexport(&'a str, &'a str, bool),
+                    Namespace(&'a str, bool),
                 }
 
                 let mut first_of: FxHashMap<BindingKey<'_>, (Option<usize>, Option<usize>)> =
@@ -348,13 +348,16 @@ impl<'s> FactsBuilder<'s> {
                             .local
                             .as_deref()
                             .filter(|l| !l.starts_with('*'))
-                            .map(BindingKey::Local),
+                            .map(|l| BindingKey::Local(l, e.is_type)),
                         ExportKind::Reexport => e
                             .from
                             .as_deref()
                             .zip(e.imported.as_deref())
-                            .map(|(from, imp)| BindingKey::Reexport(from, imp)),
-                        ExportKind::Namespace => e.from.as_deref().map(BindingKey::Namespace),
+                            .map(|(from, imp)| BindingKey::Reexport(from, imp, e.is_type)),
+                        ExportKind::Namespace => e
+                            .from
+                            .as_deref()
+                            .map(|from| BindingKey::Namespace(from, e.is_type)),
                         ExportKind::Star => None,
                     };
                     if let Some(key) = key {

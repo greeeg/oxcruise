@@ -108,6 +108,7 @@ fn only_convertible_rules_survive() {
             "no-lazy-node-in-web",
             "no-unresolvable",
             "ui-never-reaches-db",
+            "lookahead",
         ]
     );
     // `recommended-strict` is the default categories with suspicious turned up
@@ -143,7 +144,6 @@ fn every_dropped_rule_is_named_in_a_warning() {
         "not-to-dev-dep",
         "only-via-index",
         "uses-license",
-        "lookahead",
         "capture-not-defined",
         "folder-rule",
     ] {
@@ -210,4 +210,82 @@ fn relative_extends_are_imported_and_layered() {
         .map(|r| r.name.as_str())
         .collect();
     assert_eq!(names, ["base-rule", "own"]);
+}
+
+#[test]
+fn dependency_types_path_not_and_include_only_are_converted() {
+    let v = serde_json::json!({
+        "forbidden": [
+            {
+                "name": "no-type-only-from-a",
+                "severity": "error",
+                "from": { "path": "(^src/|^lib/)" },
+                "to": { "path": "^src/(?!legacy/|shared/)", "dependencyTypes": ["type-only"] }
+            },
+            {
+                "name": "no-runtime-npm",
+                "severity": "warn",
+                "from": { "path": r"\.[tj]s$" },
+                "to": { "dependencyTypesNot": ["type-only", "local", "core", "unknown"] }
+            },
+            {
+                "name": "finer-dep-type-dropped",
+                "severity": "error",
+                "from": {},
+                "to": { "dependencyTypes": ["npm-dev"] }
+            }
+        ],
+        "options": {
+            "doNotFollow": { "path": "node_modules", "pathNot": "^node_modules/@myorg/" },
+            "includeOnly": { "path": "^src/", "pathNot": "[.]stories[.]ts$" }
+        }
+    });
+    let (cfg, warnings) = depcruise::import(&v);
+    assert_eq!(
+        cfg.do_not_follow,
+        ["**/*node_modules**", "!node_modules/@myorg/**"]
+    );
+    assert_eq!(cfg.include_only, ["src/**", "!**/*.stories.ts"]);
+    assert_eq!(cfg.forbid.len(), 2);
+    assert_eq!(cfg.forbid[0].name, "no-type-only-from-a");
+    assert_eq!(
+        cfg.forbid[0].from,
+        Some(oxcruise_config::OneOrMany::Many(vec![
+            "src/**".into(),
+            "lib/**".into()
+        ]))
+    );
+    assert_eq!(
+        cfg.forbid[0].to,
+        Some(oxcruise_config::ToSpec::Cond(
+            oxcruise_config::ToCondition {
+                path: Some(oxcruise_config::OneOrMany::Many(vec![
+                    "src/**".into(),
+                    "!src/legacy/**".into(),
+                    "!src/shared/**".into()
+                ])),
+                type_only: Some(true),
+                ..Default::default()
+            }
+        ))
+    );
+    assert_eq!(cfg.forbid[1].name, "no-runtime-npm");
+    assert_eq!(
+        cfg.forbid[1].to,
+        Some(oxcruise_config::ToSpec::Cond(
+            oxcruise_config::ToCondition {
+                kind: Some(oxcruise_config::OneOrMany::One(
+                    oxcruise_config::Kind::Package
+                )),
+                type_only: Some(false),
+                ..Default::default()
+            }
+        ))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("finer-dep-type-dropped") && w.contains("to.dependencyTypes")),
+        "{warnings:?}"
+    );
 }

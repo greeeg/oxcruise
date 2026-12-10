@@ -450,9 +450,11 @@ fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
     let mut out = String::from("^");
     let mut i = 0;
     let mut ends_with_globstar_dir = false;
+    let mut ends_with_wildcard = false;
     while i < chars.len() {
         let c = chars[i];
         ends_with_globstar_dir = false;
+        ends_with_wildcard = false;
         match c {
             '*' if chars.get(i + 1) == Some(&'*') => {
                 let at_seg_start = i == 0 || chars[i - 1] == '/';
@@ -463,18 +465,23 @@ fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
                     continue;
                 }
                 if i > 0 && chars[i - 1] == '/' && i + 2 == chars.len() {
-                    // trailing `/**`: the preceding `/` was already emitted, make it optional
-                    out.pop();
-                    out.push_str("(?:/.*)?");
+                    out.push_str(".*");
                     ends_with_globstar_dir = true;
                 } else {
                     out.push_str(".*");
+                    ends_with_wildcard = true;
                 }
                 i += 2;
                 continue;
             }
-            '*' => out.push_str("[^/]*"),
-            '?' => out.push_str("[^/]"),
+            '*' => {
+                out.push_str("[^/]*");
+                ends_with_wildcard = true;
+            }
+            '?' => {
+                out.push_str("[^/]");
+                ends_with_wildcard = true;
+            }
             '[' => {
                 if let Some(close) = chars[i..].iter().position(|&c| c == ']') {
                     let class: String = chars[i..=i + close].iter().collect();
@@ -497,9 +504,11 @@ fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
                         let alts: Vec<String> = inner
                             .split(',')
                             .map(|a| {
-                                glob_to_regex(a, false)
-                                    .trim_start_matches('^')
-                                    .trim_end_matches("(?:/.*)?$")
+                                let re = glob_regex(a, false, true);
+                                re.strip_prefix('^')
+                                    .unwrap_or(&re)
+                                    .strip_suffix('$')
+                                    .unwrap_or(&re)
                                     .to_string()
                             })
                             .collect();
@@ -519,7 +528,7 @@ fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
         }
         i += 1;
     }
-    if !ends_with_globstar_dir && !exact {
+    if !ends_with_globstar_dir && !ends_with_wildcard && !exact {
         out.push_str("(?:/.*)?");
     }
     out.push('$');
@@ -574,7 +583,6 @@ mod tests {
             "d/e/a.test.ts",
             "a/z.ts",
             "a/b/c/z.ts",
-            "x",
             "x/y/z",
         ] {
             assert!(p.is_match(yes, &none()), "{yes} should match");
@@ -583,6 +591,7 @@ mod tests {
             "src/deep/a.ts",
             "library/a.ts",
             "a/b/y.ts",
+            "x",
             "xx/y",
             "src/a.tsx",
         ] {
@@ -685,9 +694,9 @@ mod tests {
         assert!(!p.is_match("src/pages/a", &none()));
         // the ordinary form also matches below the folder
         assert!(pats(&["src/pages"], Role::Referencing).is_match("src/pages/a", &none()));
-        // `**` still reaches below, because the glob says so
+        // `**` still reaches below, because the glob says so (and `/**` requires `/`)
         let deep = exact(&["src/**"], Role::Referencing);
-        assert!(deep.is_match("src", &none()) && deep.is_match("src/a/b.ts", &none()));
+        assert!(!deep.is_match("src", &none()) && deep.is_match("src/a/b.ts", &none()));
         // captures and templates are exact too
         let c = exact(&["src/{f}"], Role::Capturing);
         assert_eq!(c.capture("src/a").unwrap()["f"], "a");

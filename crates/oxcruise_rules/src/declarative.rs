@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use oxcruise_config::{ForbidRule, Kind, OneOrMany, Relation, ToCondition, ToSpec};
-use oxcruise_core::{DepKinds, EdgeId, Module, ModuleId, ModuleKind};
-use oxcruise_graph::analyses::{BitSet, Reach, can_reach};
+use oxcruise_core::{DepKinds, EdgeId, Graph, Module, ModuleId, ModuleKind};
+use oxcruise_graph::analyses::{BitSet, Reach, can_reach, can_reach_runtime};
 
 use crate::meta::{Analyses, Hooks, RuleCtx};
 use crate::pattern::{Captures, PathPatterns, Role};
@@ -26,7 +26,6 @@ pub struct ForbidSpec {
 pub struct CompiledRule {
     spec: Arc<ForbidSpec>,
     from_hits: AtomicBool,
-    to_path_hits: AtomicBool,
     /// For `reachable` rules whose `to` does not refer to `from` captures: the modules that
     /// reach a target at all, which is the same for every `from`. Filled on first use.
     can_reach_target: OnceLock<Option<BitSet>>,
@@ -69,9 +68,9 @@ fn compile_to(spec: &Option<ToSpec>, rule: &str) -> Result<To, String> {
         }
         None => false,
     };
-    if reachable && (c.type_only.is_some() || c.dynamic.is_some() || c.relation.is_some()) {
+    if reachable && (c.type_only == Some(true) || c.dynamic.is_some() || c.relation.is_some()) {
         return Err(format!(
-            "rule `{rule}`: `reachable` can only be combined with `path` and `kind`"
+            "rule `{rule}`: `reachable` can only be combined with `path`, `kind`, and `typeOnly: false`"
         ));
     }
     Ok(To {
@@ -117,7 +116,6 @@ impl CompiledRule {
         Self {
             spec: spec.clone(),
             from_hits: AtomicBool::new(false),
-            to_path_hits: AtomicBool::new(false),
             can_reach_target: OnceLock::new(),
         }
     }
@@ -158,33 +156,18 @@ impl CompiledRule {
         let from = cx.module(edge.from);
         let t = &self.spec.to;
 
-        let cheap_matches = || {
-            t.dynamic
-                .is_none_or(|b| edge.kinds.contains(DepKinds::DYNAMIC_IMPORT) == b)
-                && t.type_only.is_none_or(|b| edge.is_type_only() == b)
-                && t.kinds
-                    .as_ref()
-                    .is_none_or(|kinds| kinds.contains(&to.kind))
-                && t.relation
-                    .as_ref()
-                    .is_none_or(|any| any.iter().any(|r| relation_holds(*r, from, to)))
-        };
+        let cheap_matches = t
+            .dynamic
+            .is_none_or(|b| edge.kinds.contains(DepKinds::DYNAMIC_IMPORT) == b)
+            && t.type_only.is_none_or(|b| edge.is_type_only() == b)
+            && t.kinds
+                .as_ref()
+                .is_none_or(|kinds| kinds.contains(&to.kind))
+            && t.relation
+                .as_ref()
+                .is_none_or(|any| any.iter().any(|r| relation_holds(*r, from, to)));
 
-        // Once `to.path` has matched at least once (dead-rule check satisfied), test O(1)
-        // predicates first so filtered-out edges never enter the regex engine.
-        if let Some(p) = &t.path {
-            if self.to_path_hits.load(Ordering::Relaxed) {
-                cheap_matches() && p.is_match(&to.path, caps)
-            } else {
-                if !p.is_match(&to.path, caps) {
-                    return false;
-                }
-                Self::hit(&self.to_path_hits);
-                cheap_matches()
-            }
-        } else {
-            cheap_matches()
-        }
+        cheap_matches && t.path.as_ref().is_none_or(|p| p.is_match(&to.path, caps))
     }
 
     // ---- entry points used by the engine ---------------------------------------------------
@@ -197,13 +180,16 @@ impl CompiledRule {
             return;
         }
         let edges = cx.graph().out_edge_ids(m);
-        if edges.len() == 0 {
+        if edges.len() == 0 && self.from_hits.load(Ordering::Relaxed) {
             return;
         }
         let Some(caps) = self.match_from(m, cx) else {
             return;
         };
         Self::hit(&self.from_hits);
+        if edges.len() == 0 {
+            return;
+        }
         for e in edges {
             if self.match_to(e, &caps, cx) {
                 cx.report_edge(e, self.message("forbidden dependency"));
@@ -249,7 +235,12 @@ impl CompiledRule {
                         targets.insert(i);
                     }
                 }
-                Some(can_reach(g, &targets))
+                let reached = if self.spec.to.type_only == Some(false) {
+                    can_reach_runtime(g, &targets)
+                } else {
+                    can_reach(g, &targets)
+                };
+                Some(reached)
             })
             .as_ref()
     }
@@ -272,7 +263,11 @@ impl CompiledRule {
                 Some(r) if r.reached.len() == g.module_count() => r,
                 _ => slot.insert(Reach::new(g.module_count())),
             };
-            reach.run_all(g, &[m]);
+            if self.spec.to.type_only == Some(false) {
+                reach.run_runtime(g, &[m]);
+            } else {
+                reach.run_all(g, &[m]);
+            }
             for t in reach
                 .reached
                 .iter()
@@ -283,7 +278,6 @@ impl CompiledRule {
                 if !self.is_target(to, &caps) {
                     continue;
                 }
-                Self::hit(&self.to_path_hits);
                 let msg = self
                     .spec
                     .message
@@ -307,18 +301,24 @@ impl CompiledRule {
     }
 
     /// Reasons this rule can never fire: a typo in a glob, or a path that does not exist.
-    pub fn dead_reasons(&self) -> Vec<String> {
+    pub fn dead_reasons(&self, graph: &Graph) -> Vec<String> {
         let mut out = vec![];
         if self.spec.from.is_some() && !self.from_hits.load(Ordering::Relaxed) {
             out.push(format!(
                 "rule `{}`: its `from` matched no module",
                 self.spec.name
             ));
-        } else if self.spec.to.path.is_some() && !self.to_path_hits.load(Ordering::Relaxed) {
-            out.push(format!(
-                "rule `{}`: its `to.path` matched no dependency of the modules matching `from`",
-                self.spec.name
-            ));
+        } else if let Some(p) = &self.spec.to.path
+            && !p.refers_to_captures()
+        {
+            let none = Captures::default();
+            let matched = graph.modules().iter().any(|m| p.is_match(&m.path, &none));
+            if !matched {
+                out.push(format!(
+                    "rule `{}`: its `to.path` matched no module",
+                    self.spec.name
+                ));
+            }
         }
         out
     }

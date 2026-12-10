@@ -11,7 +11,7 @@ import { defineConfig } from "oxcruise";
 
 export default defineConfig({
   "doNotFollow": [
-    "**/*node_modules*"
+    "**/*node_modules**"
   ],
   "forbid": [
     {
@@ -27,7 +27,7 @@ export default defineConfig({
     {
       "name": "not-in-prod",
       "level": "warn",
-      "from": "src*",
+      "from": "src**",
       "to": "**/*.spec.ts"
     }
   ]

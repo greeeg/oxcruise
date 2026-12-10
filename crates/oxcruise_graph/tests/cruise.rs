@@ -378,3 +378,72 @@ fn discovers_mdx_entries_resolves_extensionless_mdx_and_is_deterministic() {
         assert_eq!(expected, serialize(&run(n)), "{n} threads");
     }
 }
+
+#[test]
+fn parent_gitignore_is_honoured_when_walking_subdirectory() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".gitignore"), "ignored.ts\ngenerated/\n").unwrap();
+    std::fs::create_dir_all(root.join("apps/web/src/generated")).unwrap();
+    std::fs::write(root.join("apps/web/src/index.ts"), "export const ok = 1;\n").unwrap();
+    std::fs::write(
+        root.join("apps/web/src/ignored.ts"),
+        "export const no = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("apps/web/src/generated/out.ts"),
+        "export const no = 2;\n",
+    )
+    .unwrap();
+
+    // Walking subdirectory entry from repo root
+    let o1 = CruiseOptions::new(root.clone(), vec!["apps/web/src".into()]);
+    let g1 = cruise(&o1).unwrap().graph;
+    assert!(g1.find("apps/web/src/index.ts").is_some());
+    assert!(g1.find("apps/web/src/ignored.ts").is_none());
+    assert!(g1.find("apps/web/src/generated/out.ts").is_none());
+
+    // Running with root = apps/web (like --cwd apps/web)
+    let o2 = CruiseOptions::new(root.join("apps/web"), vec!["src".into()]);
+    let g2 = cruise(&o2).unwrap().graph;
+    assert!(g2.find("src/index.ts").is_some());
+    assert!(g2.find("src/ignored.ts").is_none());
+    assert!(g2.find("src/generated/out.ts").is_none());
+}
+
+#[test]
+fn non_source_local_assets_are_not_parsed_and_include_only_filters_graph() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("other")).unwrap();
+    std::fs::write(
+        root.join("src/index.ts"),
+        "import './logo.webp';\nimport './style.css';\nimport '../other/a';\n",
+    )
+    .unwrap();
+    // Invalid UTF-8 bytes in a binary asset: must never be read/parsed as source.
+    std::fs::write(root.join("src/logo.webp"), [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+    std::fs::write(root.join("src/style.css"), "body { color: red; }\n").unwrap();
+    std::fs::write(root.join("other/a.ts"), "export const a = 1;\n").unwrap();
+
+    let o = CruiseOptions::new(root.clone(), vec!["src".into()]);
+    let g = cruise(&o).unwrap().graph;
+    let webp = g.module(g.find("src/logo.webp").unwrap());
+    assert!(webp.not_followed);
+    assert_eq!(webp.parse_error, None);
+    let css = g.module(g.find("src/style.css").unwrap());
+    assert!(css.not_followed);
+    assert_eq!(css.parse_error, None);
+    assert!(g.find("other/a.ts").is_some());
+
+    // include_only keeps only matching modules (both walked and followed).
+    let mut o_inc = CruiseOptions::new(root, vec![".".into()]);
+    o_inc.include_only = oxcruise_graph::PathMatcher::new(&["src/**"]).unwrap();
+    let g_inc = cruise(&o_inc).unwrap().graph;
+    assert!(g_inc.find("src/index.ts").is_some());
+    assert!(g_inc.find("src/logo.webp").is_some());
+    assert!(g_inc.find("other/a.ts").is_none());
+}

@@ -7,11 +7,14 @@ expression: cfg
   "extends": [],
   "entries": [],
   "ignorePatterns": [
-    "dist*",
+    "dist**",
     "**/*.stories.tsx"
   ],
+  "includeOnly": [
+    "src**"
+  ],
   "doNotFollow": [
-    "**/*node_modules*",
+    "**/*node_modules**",
     "**/*.generated.ts"
   ],
   "categories": {
@@ -34,7 +37,7 @@ expression: cfg
       "message": null,
       "level": "error",
       "from": [
-        "src*",
+        "src**",
         "!**/*.spec.ts"
       ],
       "to": "**/*.spec.ts"
@@ -80,6 +83,16 @@ expression: cfg
         "relation": null,
         "reachable": true
       }
+    },
+    {
+      "name": "lookahead",
+      "message": null,
+      "level": "error",
+      "from": [
+        "**",
+        "!src**"
+      ],
+      "to": null
     }
   ],
   "overrides": [],

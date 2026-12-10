@@ -554,13 +554,16 @@ fn unused_exports_dev_entries() {
         "src/lib.ts [exports=prodUsed,devUsed]",
     ];
     // Normal run: dev entry's exports are public and exports it imports are used.
-    exports(json!({ "devEntries": ["scripts/**"] })).pass(&lines);
+    exports(json!({ "devEntries": ["scripts/**"] }))
+        .with_manifest("", &[])
+        .pass(&lines);
 
     // Production run: dev entry's own exports are skipped, and its imports do not keep src/ exports alive.
     let prod_fail = exports(json!({
         "production": true,
         "devEntries": ["scripts/**"]
     }))
+    .with_manifest("", &[])
     .fail(&lines);
     assert!(prod_fail.contains("devUsed"), "{prod_fail}");
     assert!(!prod_fail.contains("prodUsed"), "{prod_fail}");
@@ -1217,4 +1220,38 @@ fn apply_cli_overrides_handles_levels_options_production_and_errors() {
         .unwrap_err();
     assert_eq!(dedup_errs.len(), 1, "{dedup_errs:?}");
     assert!(!dedup_errs[0].starts_with("overrides["), "{dedup_errs:?}");
+}
+
+#[test]
+fn unused_exports_ignores_unreachable_consumers_and_modules() {
+    let lines = [
+        "src/index.ts -> src/lib.ts [names=live]",
+        "src/index.ts [exports=main]",
+        "src/lib.ts [exports=live,onlyUsedByDead]",
+        "src/dead.ts -> src/lib.ts [names=onlyUsedByDead]",
+        "src/dead.ts [exports=deadExport]",
+    ];
+    let fail = exports(json!({})).with_manifest("", &[]).fail(&lines);
+    assert!(fail.contains("onlyUsedByDead"), "{fail}");
+    assert!(!fail.contains("live"), "{fail}");
+    // Unreachable module's own exports are skipped (unused-modules's job).
+    assert!(!fail.contains("deadExport"), "{fail}");
+}
+
+#[test]
+fn wxt_convention_marks_entrypoints_and_config() {
+    let wxt_manifest = [
+        ("devDependencies", "wxt"),
+        ("dependencies", "@wxt-dev/auto-icons"),
+    ];
+    files(json!({ "production": true }))
+        .with_manifest("", &wxt_manifest)
+        .pass(&[
+            "entrypoints/popup/main.ts -> src/shared.ts",
+            "src/entrypoints/background.ts -> src/shared.ts",
+            "wxt.config.ts",
+        ]);
+    deps(json!({}))
+        .with_manifest("", &wxt_manifest)
+        .pass(&["entrypoints/popup/main.ts", "wxt.config.ts -> wxt [npm]"]);
 }

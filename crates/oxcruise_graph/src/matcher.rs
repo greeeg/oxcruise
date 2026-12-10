@@ -2,11 +2,11 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 /// Matches `/`-separated paths relative to the cruise root against many globs at once.
 ///
-/// Globs use `*` within a segment and `**` across segments. A glob also
-/// matches everything beneath a directory it matches, so `src/legacy` and
-/// `src/legacy/**` are equivalent. A leading `!` negates a glob, as in the rule patterns: a
-/// path matches when some positive glob matches and no negated one does, and a list of only
-/// negations means "everything except".
+/// Globs use `*` within a segment and `**` across segments. A bare directory glob like
+/// `src/legacy` also matches everything beneath it (`src/legacy/**`); a trailing `/**` matches
+/// only descendants and a trailing `*` or `?` matches only that segment. A leading `!` negates a
+/// glob, as in the rule patterns: a path matches when some positive glob matches and no negated
+/// one does, and a list of only negations means "everything except".
 #[derive(Debug, Clone)]
 pub struct PathMatcher {
     positive: GlobSet,
@@ -35,13 +35,10 @@ impl PathMatcher {
                 }
             };
             let g = g.strip_prefix("./").unwrap_or(g);
-            // `dir/**` also matches `dir` itself, like the rule patterns
-            let base = g.strip_suffix("/**").unwrap_or(g);
-            let pats = [
-                g.to_string(),
-                format!("{}/**", base.trim_end_matches('/')),
-                base.to_string(),
-            ];
+            let mut pats = vec![g.to_string()];
+            if !g.is_empty() && !g.ends_with("/**") && !ends_with_unescaped_wildcard(g) {
+                pats.push(format!("{}/**", g.trim_end_matches('/')));
+            }
             for pat in pats {
                 let glob = GlobBuilder::new(&pat)
                     .literal_separator(true)
@@ -69,6 +66,22 @@ impl PathMatcher {
             && (self.only_negations || self.positive.is_match(path))
             && !self.negative.is_match(path)
     }
+}
+
+fn ends_with_unescaped_wildcard(g: &str) -> bool {
+    let bytes = g.as_bytes();
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if last != b'*' && last != b'?' {
+        return false;
+    }
+    let backslashes = bytes[..bytes.len() - 1]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    backslashes % 2 == 0
 }
 
 #[cfg(test)]

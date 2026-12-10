@@ -418,3 +418,56 @@ fn output_is_sorted_errors_first() {
     let out = tester.fail(&["z.ts -> ./nope [unknown]", "a.ts"]);
     insta::assert_snapshot!("sorted", out);
 }
+
+#[test]
+fn reachable_with_type_only_false_skips_type_only_edges() {
+    let tester = t(json!({
+        "forbid": [{
+            "name": "no-runtime-db",
+            "from": "src/ui/**",
+            "to": { "path": "src/db/**", "reachable": true, "typeOnly": false }
+        }]
+    }));
+    // Purely type-only bridge: allowed.
+    tester.pass(&[
+        "src/ui/page.ts -> src/mid.ts [type-only]",
+        "src/mid.ts -> src/db/client.ts",
+    ]);
+    // Runtime path: reported.
+    let out = tester.fail(&[
+        "src/ui/page.ts -> src/mid.ts",
+        "src/mid.ts -> src/db/client.ts",
+    ]);
+    assert!(out.contains("no-runtime-db"), "{out}");
+
+    // reachable: true + typeOnly: true is still rejected.
+    let err = oxcruise_rules::Engine::new(
+        &serde_json::from_value(json!({
+            "forbid": [{
+                "name": "bad",
+                "from": "src/ui/**",
+                "to": { "path": "src/db/**", "reachable": true, "typeOnly": true }
+            }]
+        }))
+        .unwrap(),
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(err[0].contains("typeOnly: false"), "{err:?}");
+}
+
+#[test]
+fn passing_forbid_rules_zero_edge_from_and_off_rules_emit_no_dead_warnings() {
+    let tester = t(json!({
+        "forbid": [
+            // Passing rule: `from` exists (even with 0 edges) and `to.path` exists in the graph.
+            { "name": "no-ui-to-db", "from": "src/ui/**", "to": "src/db/**" },
+            // Off rule with typos: must not warn.
+            { "name": "disabled-typo", "level": "off", "from": "nope/**", "to": "also-nope/**" }
+        ]
+    }));
+    let r = tester.run(&["src/ui/leaf.ts", "src/db/client.ts"]);
+    assert!(r.violations.is_empty(), "{:?}", r.violations);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}

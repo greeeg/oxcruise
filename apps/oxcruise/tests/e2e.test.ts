@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { cruise } from "../src-js/cruise.ts";
+import { defineConfig } from "../src-js/package/define.ts";
 import { fixtures, project, root, runCli } from "./helpers.ts";
 
 const pluginProject = join(fixtures, "plugin-project");
@@ -249,8 +250,8 @@ describe("configs evaluated by the host Node", () => {
     expect(migrate.code).toBe(0);
     const written = readFileSync(join(dir, "oxcruise.config.ts"), "utf8");
     expect(written).toContain('"name": "no-lib"');
-    expect(written).toContain('"from": "src*"');
-    expect(written).toContain('"to": "lib*"');
+    expect(written).toContain('"from": "src**"');
+    expect(written).toContain('"to": "lib**"');
   });
 });
 
@@ -524,9 +525,10 @@ describe("misc", () => {
           "unused-packages": "error",
         },
       }),
-      "src/index.ts": `import { p } from "prod-pkg";\nexport const main = p;\n`,
+      "src/index.ts": `import { p } from "prod-pkg";\nimport { prodHelper } from "./lib";\nexport const main = p + prodHelper;\n`,
+      "src/lib.ts": `export const prodHelper = 1;\nexport const storyHelper = 2;\n`,
       "src/shared.ts": `export const helper = 1;\n`,
-      "src/stories/demo.ts": `import { helper } from "../shared";\nimport { s } from "story-pkg";\nexport const story = helper + s;\n`,
+      "src/stories/demo.ts": `import { helper } from "../shared";\nimport { storyHelper } from "../lib";\nimport { s } from "story-pkg";\nexport const story = helper + storyHelper + s;\n`,
     });
 
     const normal = await runCli(dir, ["-f", "json"]);
@@ -544,8 +546,17 @@ describe("misc", () => {
       prodViolations.some((v) => v.rule === "unused-modules" && v.from === "src/shared.ts"),
     ).toBe(true);
     expect(
-      prodViolations.some((v) => v.rule === "unused-exports" && v.from === "src/shared.ts"),
+      prodViolations.some(
+        (v) =>
+          v.rule === "unused-exports" &&
+          v.from === "src/lib.ts" &&
+          v.message.includes("storyHelper"),
+      ),
     ).toBe(true);
+    // Unreachable module's exports are skipped by unused-exports (unused-modules reports the file).
+    expect(
+      prodViolations.some((v) => v.rule === "unused-exports" && v.from === "src/shared.ts"),
+    ).toBe(false);
     expect(
       prodViolations.some((v) => v.rule === "unused-packages" && v.message.includes("story-pkg")),
     ).toBe(true);
@@ -688,5 +699,33 @@ describe("misc", () => {
         rules: { "unused-exports": null },
       }),
     ).rejects.toThrow(/invalid rule override/);
+  });
+
+  test("as const configs and CruiseOptions accept readonly arrays", () => {
+    const cfg = defineConfig({
+      entries: ["src"] as const,
+      ignorePatterns: ["dist/**"] as const,
+      includeOnly: ["src/**"] as const,
+      forbid: [
+        {
+          name: "no-ui-db",
+          from: ["src/ui/**"] as const,
+          to: { path: ["src/db/**"] as const, kind: ["local"] as const },
+        },
+      ] as const,
+    } as const);
+    expect(cfg.includeOnly).toEqual(["src/**"]);
+  });
+
+  test("loading a .ts config without type: module emits no MODULE_TYPELESS_PACKAGE_JSON warning", async () => {
+    const dir = project({
+      "package.json": '{ "name": "typeless-ts-config" }',
+      "oxcruise.config.ts": 'export default { entries: ["src"], includeOnly: ["src/**"] };\n',
+      "src/index.ts": "export const x = 1;\n",
+      "other/ignored.ts": "export const y = 2;\n",
+    });
+    const r = await runCli(dir, []);
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toContain("MODULE_TYPELESS_PACKAGE_JSON");
   });
 });

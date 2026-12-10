@@ -35,6 +35,7 @@ impl OxcruiseConfig {
             extends: vec![],
             entries: pick(&self.entries, &child.entries),
             ignore_patterns: pick(&self.ignore_patterns, &child.ignore_patterns),
+            include_only: pick(&self.include_only, &child.include_only),
             do_not_follow: pick(&self.do_not_follow, &child.do_not_follow),
             categories,
             rules,

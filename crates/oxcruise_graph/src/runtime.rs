@@ -255,7 +255,8 @@ fn discover(
     let mut initial: Vec<usize> = Vec::with_capacity(entries.len());
     for e in entries {
         let rel = resolver.relative(&e);
-        let not_followed = opts.do_not_follow.is_match(&rel);
+        let not_followed =
+            !oxcruise_extract::is_source_path(&e) || opts.do_not_follow.is_match(&rel);
         let idx = g.node(NodeKey::Path(e.clone()), ModuleKind::Local, rel);
         g.paths.insert(e, Some(idx));
         // doNotFollow also holds for entries: they are kept, but not explored.
@@ -422,7 +423,7 @@ impl Discoverer<'_> {
     /// Node for a resolved dependency, or `None` if the filters drop it.
     fn target_node(&mut self, r: &Resolved) -> Option<usize> {
         let opts = self.opts;
-        let keep = |rel: &str| !opts.ignore.is_match(rel);
+        let keep = |rel: &str| opts.keeps(rel);
         match &r.target {
             Target::Skip => None,
             Target::Core(name) => keep(name).then(|| {
@@ -443,7 +444,8 @@ impl Discoverer<'_> {
                     self.paths.insert(p.clone(), None);
                     return None;
                 }
-                let not_followed = opts.do_not_follow.is_match(&rel);
+                let not_followed =
+                    !oxcruise_extract::is_source_path(p) || opts.do_not_follow.is_match(&rel);
                 let i = self.node(NodeKey::Path(p.clone()), ModuleKind::Local, rel);
                 if not_followed {
                     self.nodes[i].not_followed = true;
@@ -518,7 +520,7 @@ fn freeze(
             let to = match (&res.target, target) {
                 (Target::Unresolved(_), _) => {
                     // Unresolved specifiers become leaf modules named after the specifier.
-                    if opts.ignore.is_match(&dep.specifier) {
+                    if !opts.keeps(&dep.specifier) {
                         continue;
                     }
                     *spec_nodes.entry(dep.specifier.clone()).or_insert_with(|| {
