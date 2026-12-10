@@ -374,6 +374,8 @@ impl Engine {
             }
         };
         let mut dirty_plans: Vec<usize> = vec![];
+        let mut inactive_options: BTreeMap<&str, serde_json::Map<String, serde_json::Value>> =
+            BTreeMap::new();
         for ov in overrides {
             let RuleOverride::Option { rule, key, value } = ov else {
                 continue;
@@ -402,27 +404,37 @@ impl Engine {
                     }
                 }
             } else {
-                let mut map = serde_json::Map::new();
-                map.insert(key.clone(), value.clone());
-                match RuleEnum::builtin(rule, serde_json::Value::Object(map)) {
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => errors.push(e),
-                    None if self.external.as_ref().is_some_and(|x| x.rule_exists(rule)) => {}
-                    None => errors.push(unknown_rule_message(rule)),
-                }
+                inactive_options
+                    .entry(rule.as_str())
+                    .or_default()
+                    .insert(key.clone(), value.clone());
+            }
+        }
+        for (rule, map) in inactive_options {
+            match RuleEnum::builtin(rule, serde_json::Value::Object(map)) {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => errors.push(e),
+                None if self.external.as_ref().is_some_and(|x| x.rule_exists(rule)) => {}
+                None => errors.push(unknown_rule_message(rule)),
             }
         }
 
-        // 4. Validate every modified built-in plan (base and all overrides).
+        // 4. Validate every modified built-in plan (base and all overrides), deduplicating
+        //    identical errors so one bad CLI option is not reported once per config override.
         for idx in dirty_plans {
             let plan = &self.plans[idx];
+            let mut seen_errs: Vec<String> = vec![];
             if let Some(base) = &plan.base
                 && let Some(Err(e)) = RuleEnum::builtin(&plan.name, base.options.clone())
             {
+                seen_errs.push(e.clone());
                 errors.push(e);
             }
             for (oi, o) in &plan.overrides {
-                if let Some(Err(e)) = RuleEnum::builtin(&plan.name, o.options.clone()) {
+                if let Some(Err(e)) = RuleEnum::builtin(&plan.name, o.options.clone())
+                    && !seen_errs.contains(&e)
+                {
+                    seen_errs.push(e.clone());
                     errors.push(format!("overrides[{oi}]: {e}"));
                 }
             }

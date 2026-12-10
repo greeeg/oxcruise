@@ -25,7 +25,7 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 | `maxDepth` | Follow dependencies at most this many hops from the entries. |
 | `threads` | The number of worker threads. |
 | `production` | Production mode, as for `--production`. |
-| `rules` | Rule level and option overrides, as for `--rule`. |
+| `rules` | Rule level and option overrides, as for `--rule`. Omitting `level` keeps the configured level, and a `level` overrides per-file `overrides`. |
 | `symbols` | Extract exports and the names that each import uses. |
 
 ## The result

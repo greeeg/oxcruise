@@ -582,5 +582,12 @@ describe("misc", () => {
       rules: { "unused-exports": "off" },
     });
     expect(off.violations).toEqual([]);
+
+    await expect(
+      cruise({
+        cwd: dir,
+        rules: { "no-such-rule": {} },
+      }),
+    ).rejects.toThrow(/empty rule override for `no-such-rule`/);
   });
 });

@@ -65,6 +65,13 @@ impl<'de> Deserialize<'de> for MemberFilter {
 }
 
 impl MemberFilter {
+    pub fn is_any_enabled(&self) -> bool {
+        match self {
+            MemberFilter::Switch(on) => *on,
+            MemberFilter::Kinds(k) => k.r#enum || k.namespace,
+        }
+    }
+
     pub fn checks(&self, kind: MemberKind) -> bool {
         match self {
             MemberFilter::Switch(on) => *on,
@@ -387,7 +394,7 @@ impl Rule for UnusedExports {
                     format!("unused {what} `{}`", x.name)
                 };
                 cx.report_export(m, i, None, message, true);
-            } else {
+            } else if self.config.members.is_any_enabled() {
                 for member in &x.members {
                     if self.config.members.checks(member.kind)
                         && !usage.is_member_used(m, &x.name, &member.name)

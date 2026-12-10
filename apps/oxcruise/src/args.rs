@@ -86,7 +86,9 @@ pub struct Cli {
     /// The config file to read. With `--init` or `--migrate`, the file to write
     #[arg(short, long, value_name = "FILE", help_heading = "Config Options")]
     pub config: Option<PathBuf>,
-    /// Change a rule level (`<rule>=<level>`) or option (`<rule>:<option>=<value>`). Repeat the flag for more rules
+    /// Override a rule level (`<rule>=<level>`) or option (`<rule>:<option>=<value>`).
+    /// Level overrides apply across all per-file `overrides`. Option values accept bare values or
+    /// JSON (`{"enum":false}`), and rules that are `off` stay `off`. Repeat the flag for more rules
     #[arg(long, value_name = "SPEC", help_heading = "Config Options")]
     pub rule: Vec<String>,
 
@@ -173,7 +175,13 @@ impl Cli {
 /// Collects all syntax errors and returns them together.
 pub fn parse_rule_overrides(specs: &[String]) -> Result<Vec<RuleOverride>, Vec<String>> {
     let parse_level = |rule: &str, raw: &str| -> Result<Level, String> {
-        serde_json::from_value(serde_json::Value::String(raw.to_string())).map_err(|_| {
+        let unquoted = if raw.starts_with('"') {
+            serde_json::from_str::<String>(raw).ok()
+        } else {
+            None
+        };
+        let candidate = unquoted.as_deref().unwrap_or(raw);
+        serde_json::from_value(serde_json::Value::String(candidate.to_string())).map_err(|_| {
             format!("invalid level `{raw}` for rule `{rule}`: expected `off`, `warn`, or `error`")
         })
     };
@@ -270,6 +278,8 @@ mod tests {
             r#"unused-exports:ignore=["src/gen/**"]"#,
             "acme/max-fan-out:max=10",
             r#"unused-exports:duplicates="off""#,
+            r#"unused-exports:level="warn""#,
+            r#"unused-modules="off""#,
         ]
         .into_iter()
         .map(String::from)
@@ -315,6 +325,14 @@ mod tests {
                     rule: "unused-exports".into(),
                     key: "duplicates".into(),
                     value: json!("off"),
+                },
+                RuleOverride::Level {
+                    rule: "unused-exports".into(),
+                    level: Level::Warn,
+                },
+                RuleOverride::Level {
+                    rule: "unused-modules".into(),
+                    level: Level::Off,
                 },
             ]
         );

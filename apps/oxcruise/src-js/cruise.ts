@@ -44,6 +44,8 @@ export interface CruiseOptions {
   /**
    * Rule level and option overrides, on top of the config file (the CLI's `--rule`).
    * For example `{ "unused-exports": { types: false } }` or `{ "unused-modules": "off" }`.
+   * Unlike `rules` in a config file, an object without `level` keeps the rule's configured level
+   * (rules that are `off` stay `off`), and passing a `level` overrides per-file `overrides` too.
    */
   rules?: Rules;
   /**
@@ -224,17 +226,32 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
   if (options.symbols) args.push("--symbols");
   if (options.production) args.push("--production");
   if (options.rules) {
+    const emptyRules: string[] = [];
     for (const [name, entry] of Object.entries(options.rules)) {
       if (entry === undefined) continue;
       if (typeof entry === "string") {
         args.push("--rule", `${name}=${entry}`);
       } else {
-        for (const [key, value] of Object.entries(entry)) {
-          if (value === undefined) continue;
+        const entries = Object.entries(entry).filter(([, value]) => value !== undefined);
+        if (entries.length === 0) {
+          emptyRules.push(name);
+          continue;
+        }
+        for (const [key, value] of entries) {
           if (key === "level") args.push("--rule", `${name}=${String(value)}`);
           else args.push("--rule", `${name}:${key}=${JSON.stringify(value)}`);
         }
       }
+    }
+    if (emptyRules.length > 0) {
+      throw new Error(
+        emptyRules
+          .map(
+            (name) =>
+              `empty rule override for \`${name}\`: pass a level (\`off\`, \`warn\`, \`error\`) or at least one option`,
+          )
+          .join("\n"),
+      );
     }
   }
   flag("--ignore-pattern", options.ignorePatterns);

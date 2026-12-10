@@ -1175,4 +1175,46 @@ fn apply_cli_overrides_handles_levels_options_production_and_errors() {
             .any(|e| e.contains("forbid rule `no-foo` does not take options")),
         "{errs:?}"
     );
+
+    // 6. Interdependent options on an inactive rule are validated together, and a bad CLI option on
+    //    a rule with config overrides is reported once rather than once per override.
+    let mut e_inactive = make_engine(base_cfg);
+    e_inactive
+        .apply_cli_overrides(
+            false,
+            &[
+                RuleOverride::Option {
+                    rule: "layers".into(),
+                    key: "allow".into(),
+                    value: json!({ "a": ["b"] }),
+                },
+                RuleOverride::Option {
+                    rule: "layers".into(),
+                    key: "layers".into(),
+                    value: json!({ "a": ["src/a/**"], "b": ["src/b/**"] }),
+                },
+            ],
+        )
+        .unwrap();
+
+    let mut e_dedup = make_engine(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": "error" },
+        "overrides": [
+            { "files": ["src/a.ts"], "rules": { "unused-exports": "off" } },
+            { "files": ["src/b.ts"], "rules": { "unused-exports": { "types": true } } }
+        ]
+    }));
+    let dedup_errs = e_dedup
+        .apply_cli_overrides(
+            false,
+            &[RuleOverride::Option {
+                rule: "unused-exports".into(),
+                key: "types".into(),
+                value: json!("not-a-bool"),
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(dedup_errs.len(), 1, "{dedup_errs:?}");
+    assert!(!dedup_errs[0].starts_with("overrides["), "{dedup_errs:?}");
 }
