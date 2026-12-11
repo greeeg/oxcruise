@@ -1,0 +1,110 @@
+---
+title: "Compare with Fallow"
+description: "How Oxcruise compares with Fallow in features, performance, design, and migration."
+---
+
+# Compare with Fallow
+
+Oxcruise validates module graphs, finds unused code, and visualizes architecture.
+This page compares Oxcruise with [Fallow](https://fallow.tools) in features, performance, design, and migration.
+
+## Feature comparison
+
+| Area | Oxcruise | Fallow |
+| --- | --- | --- |
+| Architecture rules | `circular-dependencies`, `layers`, `visibility`, `folder-structure`, `forbid` with `{name}` captures and `to.reachable`, package hygiene rules | Circular dependencies, zone `boundaries` (`from`/`allow`), architecture presets (`layered`, `hexagonal`, `feature-sliced`, `bulletproof`), declarative rule packs |
+| Dead-code rules | `unused-modules`, `unused-exports` (values, types, enum and namespace members, duplicates), `unused-packages`, `--production` | Unused files, exports, types, enum and class members, dependencies, unlisted dependencies, `--production`, JSDoc visibility tags |
+| Duplication and complexity | Not built-in | Built-in `dupes` (strict, mild, weak, semantic) and `health` (cyclomatic/cognitive complexity, git-churn hotspots, health score) |
+| Framework and tool awareness | Static conventions, static AST extraction for common tool config files, `package.json` `scripts`, `definePlugin({ entries, devEntries })` | Over 90 built-in framework plugins |
+| Custom plugins and API | User-authored TS/JS plugins (`definePlugin`), custom reporters, programmatic `cruise()` API | Native NAPI bindings (`@fallow-cli/fallow-node`) and JSON output; no user-authored custom rule plugin API |
+| Languages | JS, TS, JSX, TSX, Vue, Svelte, Astro, MDX | JS, TS, JSX, TSX, Vue, Svelte, Astro, CSS (for duplication and styling) |
+| Automatic fixes | `--fix` (top-level exports and `package.json` entries) | `fallow fix` for safe unused code removal |
+| Incremental adoption | `--write-baseline`, `--baseline`, `--fail-on-stale-baseline`, `oxcruise-ignore-next-line` | `fallow audit` (git-diff PR gate), baselines, `fallow guard`, `fallow-ignore-*` |
+| Output and visualization | `default`, `long`, `json`, `github`, `text`, plugin reporters, interactive HTML explorer (`--visualize`) | Human, `json`, SARIF, GitHub/GitLab formats, `fallow viz`, VS Code tree views |
+| Editor and agent tools | CLI and programmatic API | LSP (`fallow-lsp`), VS Code extension, `fallow watch`, MCP server (`fallow-mcp`) |
+| License | MIT | MIT core CLI; enterprise cloud features use a signed JWT license |
+
+## Performance
+
+Both tools parse JS and TS with oxc, process modules in parallel with Rayon, and store the graph in flat contiguous arrays.
+The tables below show direct runs on an 11-core Apple M3 Pro (macOS) with `target/release/oxcruise` and native `fallow 3.56.0` on deterministic synthetic repositories.
+Values show the best wall time of 3 runs and peak RSS memory, with JSON output discarded.
+
+### Dead code (TypeScript)
+
+Oxcruise runs `unused-modules`, `unused-exports`, and `unused-packages` across all four dependency sections.
+Fallow runs `dead-code -f json -q` both cold (`--no-cache`) and with a warm incremental cache.
+At 1,000 modules, Oxcruise reports 1,318 violations (1,365 in `--production`) and Fallow reports 1,317 findings (1,365 in `--production`).
+
+| Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
+| --- | --- | --- | --- | --- |
+| 1,000 modules (TS) | 0.027 s / 23 MB | 0.046 s / 62 MB | 0.059 s / 60 MB | 1.7x |
+| 1,000 modules (TS, `--production`) | 0.028 s / 24 MB | 0.078 s / 74 MB | 0.101 s / 79 MB | 2.8x |
+| 5,000 modules (TS) | 0.095 s / 56 MB | 0.187 s / 160 MB | 0.233 s / 151 MB | 2.0x |
+| 5,000 modules (TS, `--production`) | 0.096 s / 58 MB | 0.309 s / 208 MB | 0.315 s / 201 MB | 3.2x |
+| 20,000 modules (TS) | 0.423 s / 167 MB | 0.880 s / 474 MB | 0.836 s / 412 MB | 2.1x |
+| 20,000 modules (TS, `--production`) | 0.427 s / 169 MB | 1.410 s / 622 MB | 1.383 s / 672 MB | 3.3x |
+
+### Circular dependencies (JavaScript)
+
+Oxcruise runs `circular-dependencies` only.
+Fallow runs `architecture --cycles -f json -q`.
+At 1,000 modules, Oxcruise reports 65 cycles and Fallow reports 70 cycles.
+
+| Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
+| --- | --- | --- | --- | --- |
+| 1,000 modules (JS) | 0.021 s / 15 MB | 0.036 s / 48 MB | 0.048 s / 47 MB | 1.7x |
+| 5,000 modules (JS) | 0.088 s / 35 MB | 0.127 s / 105 MB | 0.149 s / 109 MB | 1.5x |
+| 20,000 modules (JS) | 0.388 s / 95 MB | 0.557 s / 283 MB | 0.589 s / 305 MB | 1.4x |
+
+See [Performance](/features/performance) for architecture details and micro-benchmarks.
+
+## How they differ
+
+* **Architecture enforcement depth.** Oxcruise models custom architecture constraints with `forbid` rules (`{name}` captures, `!` negation, `to.reachable`, `to.dynamic`, `to.typeOnly`), `layers`, `visibility`, and `folder-structure`. Fallow focuses on zone boundaries and architecture presets.
+* **Custom extensibility.** Oxcruise lets you write custom rules and reporters in TypeScript with `definePlugin`, and query the graph in tests with `cruise()`. Fallow ships a wide set of built-in analyses instead of a user-authored rule plugin API.
+* **Scope of analysis.** Oxcruise focuses on the module dependency graph and dead-code liveness. Fallow adds duplication, complexity hotspots, git-churn metrics, feature flags, security candidates, and mutation testing.
+* **Opt-in analyses and memory.** Oxcruise skips symbol extraction when no enabled rule requests it. This keeps cold runs lean and lowers peak RSS by 2.7x to 3.7x on the synthetic benchmarks.
+* **Caching and editor tooling.** Fallow includes an incremental disk cache, `fallow watch`, an LSP server, a VS Code extension, and an MCP server. Oxcruise runs statelessly on each CLI invocation.
+
+## What Oxcruise does not implement
+
+Oxcruise intentionally leaves out several Fallow features to stay focused on the module graph:
+
+* **Duplication and complexity analysis.** Oxcruise does not detect code clones (`dupes`) or compute cyclomatic complexity, git-churn hotspots, or health scores (`health`).
+* **Type-aware symbol resolution.** Oxcruise stays purely syntactic and does not run a TypeScript type checker (`--type-aware`).
+* **Class members and JSDoc visibility tags.** Oxcruise tracks top-level exports, enum members, and namespace members, not unused class members or `@public`/`@internal` JSDoc tags.
+* **Large built-in framework plugin catalog.** Oxcruise uses static conventions and static AST extraction for common tool config files, and relies on `definePlugin({ entries, devEntries })` for custom frameworks.
+* **LSP, watch mode, and MCP server.** Oxcruise runs as a CLI and programmatic Node API without a resident language server or agent protocol server.
+
+## Config and concept mapping
+
+| Fallow | Oxcruise |
+| --- | --- |
+| `.fallowrc.json` / `fallow.toml` | `oxcruise.config.ts` or `.oxcruiserc.json` |
+| `fallow dead-code` | Default `suspicious` category (`unused-modules`, `unused-exports`, `unused-packages`) |
+| `fallow architecture --cycles` | `circular-dependencies` (`correctness` category) |
+| `boundaries` (`zones` and `rules`) | `layers`, `visibility`, and `forbid` rules |
+| `entry` | Top-level `entries`, plus `entries` and `devEntries` on unused-code rules |
+| `--production` | `--production` |
+| `fallow fix` | `--fix` |
+| `fallow viz` | `--visualize` |
+| `// fallow-ignore-next-line` | `// oxcruise-ignore-next-line <rule>` |
+| Baselines / `fallow audit` | `--write-baseline`, `--baseline`, and `--fail-on-stale-baseline` |
+
+## Migration
+
+Oxcruise does not include an automatic migrator for Fallow config files.
+Start with a zero-config run, then move your entries and boundary rules into `oxcruise.config.ts`:
+
+```sh
+npx oxcruise --init
+npx oxcruise
+npx oxcruise --production
+```
+
+1. Convert Fallow `boundaries.zones` and `boundaries.rules` into the built-in `layers` rule, `visibility` rule, or `forbid` rules.
+2. Add custom entry globs to `entries` or `devEntries` on `unused-modules` and `unused-exports` when your framework uses non-standard paths.
+3. Add `"devDependencies"` to `sections` on `unused-packages` to check dev dependencies as well as production dependencies.
+4. Replace `// fallow-ignore-next-line` comments with `// oxcruise-ignore-next-line <rule>` comments.
+5. Run `npx oxcruise --write-baseline .oxcruise-baseline.json` if you want to adopt Oxcruise incrementally without fixing existing violations first.

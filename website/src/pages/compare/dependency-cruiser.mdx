@@ -1,12 +1,12 @@
 ---
 title: "Compare with dependency-cruiser"
-description: "How Oxcruise compares with dependency-cruiser in design, features, performance, and migration."
+description: "How Oxcruise compares with dependency-cruiser in features, performance, design, and migration."
 ---
 
 # Compare with dependency-cruiser
 
 Oxcruise validates and visualizes JS/TS module graphs with built-in architecture rules, unused code detection, and `--visualize`.
-This page compares Oxcruise with [dependency-cruiser](https://github.com/sverweij/dependency-cruiser) and explains how to migrate an existing config file.
+This page compares Oxcruise with [dependency-cruiser](https://github.com/sverweij/dependency-cruiser) in features, performance, design, and migration.
 
 ## Feature comparison
 
@@ -20,9 +20,21 @@ This page compares Oxcruise with [dependency-cruiser](https://github.com/sverwei
 | Visualization | Interactive static HTML site (`--visualize`) | Graphviz DOT, Mermaid, D2, and HTML reporters |
 | Plugins | TypeScript and JS plugins (`definePlugin`) over the finished graph | Custom reporters and JS config helpers |
 | Module resolution | Separate ESM (`import`) and CJS (`require`) resolution like Node.js | Merged condition resolution |
-| Speed (5,000 JS modules) | 0.10 s / 37 MB peak RSS | 38.98 s / 351 MB peak RSS |
 
-See [Performance](/features/performance) for full benchmark tables.
+## Performance
+
+Both tools run one cycle rule (`circular-dependencies` / `no-circular`, runtime cycles only) on deterministic synthetic JS repositories on an 11-core Apple M3 Pro (macOS), with JSON output discarded.
+Values show the best wall time of 3 runs (1 run at 20,000 modules and above) and peak RSS memory.
+
+| Target | Oxcruise (time / peak RSS) | dependency-cruiser 18.7.0 | Speedup |
+| --- | --- | --- | --- |
+| 1,000 modules (JS) | 0.03 s / 16 MB | 1.82 s / 149 MB | 61x |
+| 5,000 modules (JS) | 0.10 s / 37 MB | 38.98 s / 351 MB | 390x |
+| 20,000 modules (JS) | 0.45 s / 100 MB | > 150.00 s (timeout) / 877 MB | > 333x |
+| 50,000 modules (JS, 1 run) | 2.02 s / 224 MB | not run | |
+| 100,000 modules (JS, 1 run) | 3.63 s / 463 MB | not run | |
+
+See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
 ## How they differ
 
@@ -122,7 +134,7 @@ Two of the rules default to `off`: `optional-dependencies` and `peer-dependencie
 Other regexes do not convert. Examples include `\d`, quantified classes such as `[a-z]+`, positive look-around, and quantified groups.
 Oxcruise drops the rule or the entry and names the regex.
 
-## Migrating from dependency-cruiser
+## Migration
 
 Oxcruise does not read `.dependency-cruiser.*` files in a check.
 The `oxcruise --migrate` command converts an existing config file and lists what it could not convert.
@@ -164,12 +176,12 @@ npx oxcruise src -f json > after.json
 Compare the modules and the dependencies in the two files.
 The `tasks/conformance` folder of the repository does this against dependency-cruiser 18.7. See [Conformance with dependency-cruiser](#conformance-with-dependency-cruiser).
 
-## Conformance with dependency-cruiser
+### Conformance with dependency-cruiser
 
 The repository has a conformance task that compares Oxcruise with dependency-cruiser 18.7.
 This section explains what the task checks, the current result, and the intentional differences.
 
-### What the task does
+#### What the task does
 
 Run `just conformance` (`tasks/conformance/run.ts`). For each target, the task:
 
@@ -193,7 +205,7 @@ A difference outside `tasks/conformance/deviations.json` fails the run.
 The targets include the test fixtures `es6`, `cjs`, `amd`, `exotic-require`, `donotfollow`, and `maxDepth` of dependency-cruiser.
 They also include its own `src/` and `tools/` with `bin/` as real code.
 
-### Current result
+#### Current result
 
 All targets pass conformance, with the documented differences below.
 
@@ -207,7 +219,7 @@ ok   depcruise-src    modules 229/271  edges 516/673  (+231 documented)
 ok   depcruise-tools  modules 253/301  edges 592/727  (+215 documented)
 ```
 
-### Intentional differences
+#### Intentional differences
 
 1. **Dual ESM and CJS packages** resolve by import syntax. The dependency exists in both tools. Only the file inside `node_modules` differs, for example `acorn.mjs` and `acorn.js`.
 2. **Merged syntax kinds.** `import` and `export … from` of the same module give `[export, import]`. dependency-cruiser keeps `[import]`.
@@ -218,7 +230,7 @@ ok   depcruise-tools  modules 253/301  edges 592/727  (+215 documented)
 6. **`exoticRequireStrings`** maps to `calls`, with one kind: `call`. Oxcruise counts a function in `calls` as an ES import unless the name starts with `require`.
    dependency-cruiser treats every exotic require string as a CommonJS require. The report shows `module-system-differs`.
 
-### Found by the conformance run
+#### Found by the conformance run
 
 The run found these bugs. Each one now has a regression test.
 
@@ -228,7 +240,7 @@ The run found these bugs. Each one now has a regression test.
 * A package without `main` resolved to `index.d.ts` and not to `index.js`.
 * `new URL(".", import.meta.url)` produced a dependency on a directory.
 
-### Not covered
+#### Not covered
 
 * The task skips the `ts`, `ts-types`, and `vue` fixtures. dependency-cruiser needs `typescript` and `@vue/compiler-sfc` to parse them, and the task does not install them.
 * Large third-party repositories, such as typescript-eslint and date-fns, do not run in the task because they need separate clones and installs.

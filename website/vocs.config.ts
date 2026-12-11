@@ -56,6 +56,7 @@ export default defineConfig({
       items: [
         { text: "dependency-cruiser", link: "/compare/dependency-cruiser" },
         { text: "Knip", link: "/compare/knip" },
+        { text: "Fallow", link: "/compare/fallow" },
       ],
     },
     {

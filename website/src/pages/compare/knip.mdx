@@ -1,18 +1,18 @@
 ---
 title: "Compare with Knip"
-description: "How Oxcruise compares with Knip in design, features, performance, and migration."
+description: "How Oxcruise compares with Knip in features, performance, design, and migration."
 ---
 
 # Compare with Knip
 
 Oxcruise includes unused code rules (`unused-modules`, `unused-exports`, and `unused-packages`) alongside its architecture rules and `--visualize`.
-This page compares Oxcruise with [Knip](https://knip.dev) and maps Knip concepts to Oxcruise.
+This page compares Oxcruise with [Knip](https://knip.dev) in features, performance, design, and migration.
 
 ## Feature comparison
 
 | Area | Oxcruise | Knip |
 | --- | --- | --- |
-| Unused files | `unused-modules` | `files` |
+| Unused modules | `unused-modules` | `files` |
 | Unused exports and types | `unused-exports` (`types: true` by default) | `exports`, `types` |
 | Enum and namespace members | `unused-exports` (`members: true` or `{ enum, namespace }`) | `enumMembers`, `namespaceMembers` |
 | Duplicate exports | `unused-exports` (`duplicates: "all" \| "aliases" \| "off"`) | `duplicates` |
@@ -20,9 +20,24 @@ This page compares Oxcruise with [Knip](https://knip.dev) and maps Knip concepts
 | Production mode | `--production` (`devEntries` and tests excluded) | `--production` |
 | Automatic fixes | `--fix` (top-level exports and `package.json` entries) | `--fix` (exports, types, dependencies, files) |
 | Architecture rules | Built-in cycles, layers, visibility, folder structure, `forbid`, and `--visualize` | Circular dependencies (`--cycles`) only |
-| Speed (5,000 TS modules) | 0.11 s / 60 MB peak RSS | 0.78 s / 269 MB peak RSS |
 
-See [Performance](/features/performance) for full benchmark tables.
+## Performance
+
+Both tools run aligned dead-code rules on deterministic synthetic TypeScript repositories on an 11-core Apple M3 Pro (macOS), with JSON output discarded.
+Oxcruise runs `unused-modules`, `unused-exports`, and `unused-packages` across all four dependency sections.
+Knip 6.55.0 runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
+Values show the best wall time of 3 runs and peak RSS memory.
+
+| Target | Oxcruise (time / peak RSS) | Knip 6.55.0 | Speedup |
+| --- | --- | --- | --- |
+| 1,000 modules (TS) | 0.03 s / 24 MB | 0.42 s / 138 MB | 13x |
+| 1,000 modules (TS, `--production`) | 0.03 s / 24 MB | 0.42 s / 138 MB | 13x |
+| 5,000 modules (TS) | 0.11 s / 60 MB | 0.78 s / 269 MB | 7x |
+| 5,000 modules (TS, `--production`) | 0.12 s / 62 MB | 0.76 s / 271 MB | 6x |
+| 20,000 modules (TS) | 0.50 s / 180 MB | 2.12 s / 746 MB | 4x |
+| 20,000 modules (TS, `--production`) | 0.50 s / 182 MB | 2.04 s / 735 MB | 4x |
+
+See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
 ## How they differ
 
@@ -52,7 +67,7 @@ Oxcruise intentionally leaves out several Knip features to stay fast and side-ef
 | `--include` / `--exclude` | `rules` levels, `unused-exports` options (`types`, `members`, `duplicates`), and `--rule` |
 | Plugins | Built-in `conventions`, static tool-config extraction, and `definePlugin({ entries, devEntries })` |
 
-## Migrating from Knip
+## Migration
 
 The `suspicious` category enables `unused-modules`, `unused-exports`, and `unused-packages` as warnings by default.
 Start with a zero-config run, then refine entries or rule options in `oxcruise.config.ts`:
@@ -63,6 +78,6 @@ npx oxcruise --production
 npx oxcruise --fix
 ```
 
-* Add extra entry patterns to `entries` or `devEntries` on `unused-modules` and `unused-exports` when a framework uses non-standard entry paths.
-* Add `"devDependencies"` to `sections` on `unused-packages` to check dev dependencies as well as production dependencies.
-* Use `definePlugin({ entries, devEntries })` when your repository relies on a custom tool config that Oxcruise does not extract statically. See [JS plugins](/features/js-plugins).
+1. Add extra entry patterns to `entries` or `devEntries` on `unused-modules` and `unused-exports` when a framework uses non-standard entry paths.
+2. Add `"devDependencies"` to `sections` on `unused-packages` to check dev dependencies as well as production dependencies.
+3. Use `definePlugin({ entries, devEntries })` when your repository relies on a custom tool config that Oxcruise does not extract statically. See [JS plugins](/features/js-plugins).

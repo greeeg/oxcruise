@@ -159,7 +159,7 @@ See [JS plugins](website/src/pages/features/js-plugins.mdx) and the [programmati
 ## Coming from dependency-cruiser
 
 Run `npx oxcruise --migrate`. It reads your `.dependency-cruiser.*` file, writes `oxcruise.config.ts`, and lists what it could
-not convert. [Compare with dependency-cruiser](website/src/pages/compare/dependency-cruiser.mdx#migrating-from-dependency-cruiser) explains the mapping and lists
+not convert. [Compare with dependency-cruiser](website/src/pages/compare/dependency-cruiser.mdx#migration) explains the mapping and lists
 where Oxcruise behaves differently (it is tested against dependency-cruiser 18.7).
 
 ## Documentation
@@ -171,7 +171,7 @@ The documentation site is at [oxcruise.dev](https://oxcruise.dev) (source in [`w
 - Features: [Performance](website/src/pages/features/performance.mdx), [Languages](website/src/pages/features/languages.mdx),
   [Output formats](website/src/pages/features/output-formats.mdx), [Ignore code](website/src/pages/features/ignore.mdx),
   [Automatic fixes](website/src/pages/features/automatic-fixes.mdx), [Visualize the graph](website/src/pages/features/visualize.mdx)
-- Compare: [dependency-cruiser](website/src/pages/compare/dependency-cruiser.mdx), [Knip](website/src/pages/compare/knip.mdx)
+- Compare: [dependency-cruiser](website/src/pages/compare/dependency-cruiser.mdx), [Knip](website/src/pages/compare/knip.mdx), [Fallow](website/src/pages/compare/fallow.mdx)
 - Reference: [CLI](website/src/pages/reference/cli.mdx), [config](website/src/pages/reference/config.mdx),
   [rules](website/src/pages/reference/rules/index.mdx)
 

@@ -159,7 +159,7 @@ See [JS plugins](https://github.com/greeeg/oxcruise/blob/master/website/src/page
 ## Coming from dependency-cruiser
 
 Run `npx oxcruise --migrate`. It reads your `.dependency-cruiser.*` file, writes `oxcruise.config.ts`, and lists what it could
-not convert. [Compare with dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx#migrating-from-dependency-cruiser) explains the mapping and lists
+not convert. [Compare with dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx#migration) explains the mapping and lists
 where Oxcruise behaves differently (it is tested against dependency-cruiser 18.7).
 
 ## Documentation
@@ -171,7 +171,7 @@ The documentation site is at [oxcruise.dev](https://oxcruise.dev) (source in [`w
 - Features: [Performance](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/performance.mdx), [Languages](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/languages.mdx),
   [Output formats](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/output-formats.mdx), [Ignore code](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/ignore.mdx),
   [Automatic fixes](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/automatic-fixes.mdx), [Visualize the graph](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/visualize.mdx)
-- Compare: [dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx), [Knip](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/knip.mdx)
+- Compare: [dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx), [Knip](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/knip.mdx), [Fallow](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/fallow.mdx)
 - Reference: [CLI](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/cli.mdx), [config](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/config.mdx),
   [rules](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/rules/index.mdx)
 

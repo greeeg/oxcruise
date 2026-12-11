@@ -48,7 +48,7 @@ npx oxcruise --visualize
 - **Monorepo aware.** Each module uses its nearest `tsconfig.json`. Oxcruise resolves workspace packages and `#imports`.
 - **Incremental adoption.** Ratcheting baselines (`--write-baseline`, `--baseline`, and `--fail-on-stale-baseline`) and inline ignore comments let you enable rules without blocking on existing violations. See [Ignore code](/features/ignore).
 - **Plugins and programmatic API.** TypeScript plugins inspect the finished graph to add custom rules or reporters, and `cruise()` exposes the graph for architecture tests.
-- **Migration from dependency-cruiser.** Run `npx oxcruise --migrate` to convert an existing `.dependency-cruiser.*` config file. See [Compare with dependency-cruiser](/compare/dependency-cruiser#migrating-from-dependency-cruiser).
+- **Migration from dependency-cruiser.** Run `npx oxcruise --migrate` to convert an existing `.dependency-cruiser.*` config file. See [Compare with dependency-cruiser](/compare/dependency-cruiser#migration).
 
 ## Where to go next
 
@@ -57,5 +57,5 @@ npx oxcruise --visualize
 - To apply repairs or adopt rules incrementally, read [Automatic fixes](/features/automatic-fixes) and [Ignore code](/features/ignore).
 - To draw the graph, read [Visualize the graph](/features/visualize).
 - To inspect benchmarks, read [Performance](/features/performance).
-- To compare or migrate from other tools, read [Compare with dependency-cruiser](/compare/dependency-cruiser) and [Compare with Knip](/compare/knip).
+- To compare or migrate from other tools, read [Compare with dependency-cruiser](/compare/dependency-cruiser), [Compare with Knip](/compare/knip), and [Compare with Fallow](/compare/fallow).
 - For every flag, key, and rule, see the [CLI](/reference/cli), [config](/reference/config), and [rules](/reference/rules) references.

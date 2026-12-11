@@ -2,8 +2,9 @@
   "name": "oxcruise-benchmark",
   "private": true,
   "type": "module",
-  "description": "Isolated benchmark dependencies for oxcruise vs Knip",
+  "description": "Isolated benchmark dependencies for oxcruise vs Knip and Fallow",
   "dependencies": {
+    "fallow": "3.56.0",
     "knip": "6.55.0"
   }
 }
