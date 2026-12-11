@@ -2,7 +2,9 @@
   <img src="https://github.com/greeeg/oxcruise/blob/master/.github/assets/logo.png?raw=true" alt="oxcruise" width="240" />
 </p>
 
-Zero-config architecture rules, unused code detection, and graph visualization. Built on [oxc](https://oxc.rs).
+Zero-config architecture rules, unused code detection, and graph visualization for JS/TS. Built on [oxc](https://oxc.rs).
+
+[Documentation](https://oxcruise.dev) · [Quick start](#quick-start) · [Built-in rules](#built-in-rules) · [Benchmarks](https://github.com/greeeg/oxcruise/blob/master/tasks/benchmark/README.md)
 
 ```sh
 npx oxcruise src
@@ -21,54 +23,45 @@ error[circular-dependencies]: circular dependency: src/a.ts → src/b.ts → src
 ✖ 1 problem (1 error, 0 warnings) in 24 modules, 31 dependencies
 ```
 
-It needs no config to start. The default rules catch circular imports, unresolvable imports, undeclared and dev-only
-dependencies, and orphan modules. When you need more, you add layers, `forbid` rules and plugins.
+Works out of the box with no config: catches circular imports, unresolved imports, undeclared/dev-only dependencies, and unused code. Add layers, `forbid` rules, and TypeScript plugins when you need them.
 
-## Why
+## Highlights
 
-- **Fast.** Reading, parsing, extracting and resolving run in parallel on every core, and cycles are found with one pass
-  over the whole graph. See [Performance](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/performance.mdx) and the [benchmarks](https://github.com/greeeg/oxcruise/blob/master/tasks/benchmark/README.md).
-- **One parser, no peer dependencies.** TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro and MDX, with exact `type-only` information.
-  You do not install `typescript`.
-- **Monorepo-aware.** The nearest `tsconfig.json` per file, workspace packages and `#imports`.
-- **Good defaults, few knobs.** Like oxlint, rules come in categories (`correctness` is on as `error`, `suspicious` as
-  `warn`), globs are the only pattern language, and cycles that exist only through `import type` are not reported.
-- **Rules that say what you mean.** Layers, folder visibility, folder structure, `{name}` captures and `!` negation in globs.
-- **Plugins in TypeScript** that see the finished graph, plugin reporters, and a programmatic API for architecture tests.
-- **Unused code.** Unused exports, dependencies and files, modeled on [Knip](https://knip.dev), with `devEntries`, `package.json` `scripts`, and static tool-config awareness. See [Compare with Knip](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/knip.mdx).
-- **Ratcheting baselines.** `--write-baseline`, `--baseline`, and `--fail-on-stale-baseline` let you adopt rules incrementally without blocking on existing violations.
-- **A migration path.** `oxcruise --migrate` converts your `.dependency-cruiser.*` file and says what it could not carry over. See [Compare with dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx).
+- **Fast.** Parallel read, parse, extract, and resolve across every core with linear-time graph analysis ([benchmarks](https://github.com/greeeg/oxcruise/blob/master/tasks/benchmark/README.md)).
+- **One parser, zero peer dependencies.** JS, TS, JSX, TSX, Vue, Svelte, Astro, and MDX with exact `type-only` tracking — no `typescript` required.
+- **Monorepo-aware.** Resolves workspace packages, `#imports`, and the nearest `tsconfig.json` per file.
+- **Sensible defaults.** Rules are grouped into categories (`correctness` as `error`, `suspicious` as `warn`), globs are the only pattern language, and type-only cycles are ignored.
+- **Expressive architecture rules.** Built-in layers, visibility, folder structure, and `forbid` rules with `{name}` captures and `!` negation.
+- **Unused code detection.** Finds unused exports, packages, and files with `package.json` `scripts` and tool-config awareness ([vs. Knip](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/knip.mdx)).
+- **Incremental adoption.** Ratcheting baselines (`--baseline`), automatic fixes (`--fix`), interactive graph visualization (`--visualize`), and TypeScript plugins.
 
 ## Quick start
 
-Oxcruise needs Node.js 22.18 or later.
+Requires Node.js 22.18+.
 
 ```sh
 npm install --save-dev oxcruise
-npx oxcruise                       # check the current folder with the default rules
-npx oxcruise src                   # start at src instead
-npx oxcruise --init                # write a starter oxcruise.config.ts
+npx oxcruise           # check the current directory
+npx oxcruise src       # check a specific entry
+npx oxcruise --init    # scaffold oxcruise.config.ts
 ```
 
-The command exits with `0` when there are no errors, `1` when there are errors, and `2` for a bad flag or config file.
-
-Other things to try:
+Common workflows:
 
 ```sh
-npx oxcruise --visualize                          # an interactive architecture site in ./oxcruise-report
-npx oxcruise --write-baseline .oxcruise-baseline.json  # snapshot current violations
-npx oxcruise --baseline .oxcruise-baseline.json --fail-on-stale-baseline
-npx oxcruise --rule unused-exports:types=false    # override a rule level or option from the CLI
-npx oxcruise -f github                            # annotations in GitHub Actions
-npx oxcruise --rules                              # the built-in rules by category
-npx oxcruise --print-config                       # the config after defaults and `extends`
+npx oxcruise --visualize                                  # interactive graph site in ./oxcruise-report
+npx oxcruise --write-baseline .oxcruise-baseline.json     # snapshot existing violations
+npx oxcruise --baseline .oxcruise-baseline.json           # fail only on new violations
+npx oxcruise --fix                                        # apply automatic fixes
+npx oxcruise -f github                                    # GitHub Actions annotations
+npx oxcruise --rules                                      # list built-in rules
 ```
 
-Add `--deny-warnings` or `--max-warnings <N>` to fail a CI run on warnings.
+Exits `0` when clean, `1` on errors (add `--deny-warnings` or `--max-warnings <N>` for warnings), and `2` on invalid input. See the [CLI reference](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/cli.mdx) for all flags.
 
 ## Configure
 
-Write the config in `oxcruise.config.ts`, or in `.oxcruiserc.json` (comments allowed, and a `$schema` for editors):
+Create `oxcruise.config.ts` or `.oxcruiserc.json` (JSONC with `$schema` support):
 
 ```ts
 // oxcruise.config.ts
@@ -76,10 +69,8 @@ import { defineConfig } from "oxcruise";
 
 export default defineConfig({
   entries: ["src"],
-  ignorePatterns: ["src/generated/**"], // .gitignore is always honoured
-  categories: { correctness: "error", suspicious: "warn" }, // this is the default
+  ignorePatterns: ["src/generated/**"], // .gitignore is honoured automatically
   rules: {
-    "circular-dependencies": "error",
     layers: {
       level: "error",
       layers: { ui: "src/ui/**", domain: "src/domain/**" },
@@ -99,19 +90,16 @@ export default defineConfig({
 });
 ```
 
-To silence one violation, say why in a comment:
+Silence a single violation inline:
 
 ```ts
-// oxcruise-ignore-next-line circular-dependencies -- the registry needs the plugin list
+// oxcruise-ignore-next-line circular-dependencies -- registry needs the plugin list
 import { plugins } from "./plugins";
 ```
 
-See [Configuration](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/configuration.mdx) and the [config reference](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/config.mdx)
-for every key.
+See [Configuration](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/configuration.mdx) and the [config reference](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/config.mdx).
 
 ## Built-in rules
-
-Run `npx oxcruise --rules` for the list on your version.
 
 | Category      | Default | Rules                                                                                                                                                                       |
 | ------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -120,13 +108,11 @@ Run `npx oxcruise --rules` for the list on your version.
 | `style`       | off     | `folder-structure`                                                                                                                                                          |
 | `restriction` | off     | `layers`, `visibility`, `optional-dependencies`, `peer-dependencies`                                                                                                        |
 
-Only `unused-exports` triggers the extra symbol walk (the other default rules skip it). Set `unused-exports` to `off` in `rules` to skip the symbol walk, add `--production` to leave
-tests and dev entries out, `--rule <spec>` to override rule levels or options from the CLI, and `--fix` to apply automatic repairs.
-See [Rules and categories](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/rules-and-categories.mdx) and the [rule reference](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/rules/index.mdx).
+Disable `unused-exports` to skip symbol extraction, or pass `--production` to exclude tests and dev entries. See the [rules reference](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/rules/index.mdx).
 
-## Plugins and the API
+## Plugins & programmatic API
 
-A plugin rule runs over the finished graph:
+Write TypeScript plugins that inspect the finished graph:
 
 ```ts
 import { definePlugin } from "oxcruise/plugin";
@@ -145,7 +131,7 @@ export default definePlugin({
 });
 ```
 
-The same graph is available from code, for architecture tests:
+Or query the graph directly in architecture tests:
 
 ```ts
 import { cruise } from "oxcruise";
@@ -156,22 +142,16 @@ expect(g.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 
 See [JS plugins](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/js-plugins.mdx) and the [programmatic API](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/programmatic-api.mdx).
 
-## Coming from dependency-cruiser
+## Coming from dependency-cruiser?
 
-Run `npx oxcruise --migrate`. It reads your `.dependency-cruiser.*` file, writes `oxcruise.config.ts`, and lists what it could
-not convert. [Compare with dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx#migration) explains the mapping and lists
-where Oxcruise behaves differently (it is tested against dependency-cruiser 18.7).
+Run `npx oxcruise --migrate` to convert your `.dependency-cruiser.*` file to `oxcruise.config.ts` and report anything that could not be mapped. See [Compare with dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx#migration).
 
 ## Documentation
 
-The documentation site is at [oxcruise.dev](https://oxcruise.dev) (source in [`website/`](https://github.com/greeeg/oxcruise/tree/master/website), built with [Vocs](https://vocs.dev)):
+Full docs live at [oxcruise.dev](https://oxcruise.dev) (source in [`website/`](https://github.com/greeeg/oxcruise/tree/master/website)):
 
-- Guide: [Quickstart](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/quickstart.mdx), [Configuration](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/configuration.mdx),
-  [Monorepos](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/monorepos.mdx)
-- Features: [Performance](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/performance.mdx), [Languages](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/languages.mdx),
-  [Output formats](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/output-formats.mdx), [Ignore code](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/ignore.mdx),
-  [Automatic fixes](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/automatic-fixes.mdx), [Visualize the graph](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/visualize.mdx)
-- Compare: [dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx), [Knip](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/knip.mdx), [Fallow](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/fallow.mdx)
-- Reference: [CLI](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/cli.mdx), [config](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/config.mdx),
-  [rules](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/rules/index.mdx)
+- **Guides:** [Quickstart](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/quickstart.mdx) · [Configuration](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/configuration.mdx) · [Monorepos](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/monorepos.mdx)
+- **Features:** [Performance](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/performance.mdx) · [Languages](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/languages.mdx) · [Output formats](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/output-formats.mdx) · [Ignore code](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/ignore.mdx) · [Automatic fixes](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/automatic-fixes.mdx) · [Visualize](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/features/visualize.mdx)
+- **Comparisons:** [dependency-cruiser](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/dependency-cruiser.mdx) · [Knip](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/knip.mdx) · [Fallow](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/compare/fallow.mdx)
+- **Reference:** [CLI](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/cli.mdx) · [Config](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/config.mdx) · [Rules](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/rules/index.mdx)
 
