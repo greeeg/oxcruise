@@ -1,6 +1,6 @@
 {
   "name": "@oxcruise/binding-linux-arm64-gnu",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Zero-config architecture rules, unused code detection, and graph visualization. Built on oxc.",
   "homepage": "https://github.com/greeeg/oxcruise#readme",
   "bugs": "https://github.com/greeeg/oxcruise/issues",
