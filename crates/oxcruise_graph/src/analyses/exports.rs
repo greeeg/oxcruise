@@ -413,7 +413,7 @@ mod tests {
                 to: ModuleId(to),
                 specifier: format!("./{to}"),
                 kinds: DepKinds::IMPORT | DepKinds::LOCAL,
-                module_system: ModuleSystem::Es6,
+                module_system: ModuleSystem::Esm,
                 loc: None,
                 suppressed: vec![],
                 used: if names == ["*"] {

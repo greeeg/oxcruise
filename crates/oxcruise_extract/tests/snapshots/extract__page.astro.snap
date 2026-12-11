@@ -9,7 +9,7 @@ expression: "run(\"page.astro\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 23,
         "end": 48
@@ -26,7 +26,7 @@ expression: "run(\"page.astro\")"
         "type-only",
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 77,
         "end": 86
@@ -42,7 +42,7 @@ expression: "run(\"page.astro\")"
       "kinds": [
         "dynamic-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 114,
         "end": 125
@@ -58,7 +58,7 @@ expression: "run(\"page.astro\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 155,
         "end": 165

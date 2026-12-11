@@ -9,7 +9,7 @@ expression: "run(\"jsx-file.jsx\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 18,
         "end": 25

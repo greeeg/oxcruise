@@ -208,6 +208,8 @@ pub struct ResolveSection {
     pub tsconfig: Option<String>,
     /// Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.
     /// For example, use `["source"]` to resolve workspace packages to their source.
+    #[serde(deserialize_with = "deserialize_paths")]
+    #[schemars(with = "OneOrMany<String>")]
     pub conditions: Vec<String>,
     /// Path aliases. For example `{ "~": "./src" }`.
     pub alias: BTreeMap<String, OneOrMany<String>>,
@@ -375,6 +377,8 @@ pub struct OxcruiseConfig {
     #[schemars(rename = "$schema")]
     pub schema: Option<String>,
     /// Paths to other config files. Their settings are the base, and this file changes them.
+    #[serde(deserialize_with = "deserialize_paths")]
+    #[schemars(with = "OneOrMany<String>")]
     pub extends: Vec<String>,
     /// Files, directories or globs where the graph starts. The default is `["."]`.
     #[serde(deserialize_with = "deserialize_paths")]
@@ -401,6 +405,8 @@ pub struct OxcruiseConfig {
     /// How oxcruise resolves imports.
     pub resolve: ResolveSection,
     /// Names of functions whose first string argument is a dependency, for example `jest.mock`.
+    #[serde(deserialize_with = "deserialize_paths")]
+    #[schemars(with = "OneOrMany<String>")]
     pub calls: Vec<String>,
     /// Extract exports and the names that each import uses, for `json` output and plugins.
     /// Rules that need them enable this option.
@@ -543,17 +549,22 @@ mod tests {
     #[test]
     fn every_glob_list_takes_one_glob() {
         let one: OxcruiseConfig = serde_json::from_str(
-            r#"{"entries":"src","ignorePatterns":"x/**","doNotFollow":"y/**",
+            r#"{"extends":"./base.json","entries":"src","ignorePatterns":"x/**","doNotFollow":"y/**",
+                "calls":"jest.mock","resolve":{"conditions":"source"},
                 "overrides":[{"files":"src/legacy/**","rules":{}}]}"#,
         )
         .unwrap();
         let many: OxcruiseConfig = serde_json::from_str(
-            r#"{"entries":["src"],"ignorePatterns":["x/**"],"doNotFollow":["y/**"],
+            r#"{"extends":["./base.json"],"entries":["src"],"ignorePatterns":["x/**"],"doNotFollow":["y/**"],
+                "calls":["jest.mock"],"resolve":{"conditions":["source"]},
                 "overrides":[{"files":["src/legacy/**"],"rules":{}}]}"#,
         )
         .unwrap();
         assert_eq!(one, many);
         assert_eq!(one.ignore_patterns, ["x/**"]);
+        assert_eq!(one.extends, ["./base.json"]);
+        assert_eq!(one.calls, ["jest.mock"]);
+        assert_eq!(one.resolve.conditions, ["source"]);
     }
 
     #[test]

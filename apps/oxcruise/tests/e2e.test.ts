@@ -44,7 +44,7 @@ describe("plugin rules through the CLI", () => {
     expect(o.stdout).toContain("fan-out 2 is greater than 1");
   });
 
-  test("a graph-level rule with before/graph/after hooks sees the cycles", async () => {
+  test("a graph-level rule sees the cycles", async () => {
     const dir = project({
       "src/a.ts": 'import "./b";\n',
       "src/b.ts": 'import "./a";\n',
@@ -85,7 +85,7 @@ describe("plugin rules through the CLI", () => {
 
   test('only plugins that declare `needs: ["symbols"]` get symbols', async () => {
     const rule = (name: string, needs: string) =>
-      `export default { meta: { name: "${name}" }, ${needs} rules: { r: { create(ctx) { return { after(g) { ctx.report({ module: g.modules[0], message: "symbols=" + g.symbols }); } }; } } } };\n`;
+      `export default { meta: { name: "${name}" }, ${needs} rules: { r: { create(ctx) { return { graph(g) { ctx.report({ module: g.modules[0], message: "symbols=" + g.symbols }); } }; } } } };\n`;
     const files = (needs: string) => ({
       "src/a.ts": "export const a = 1;\n",
       "plugin.mjs": rule("p", needs),
@@ -739,5 +739,22 @@ describe("misc", () => {
     expect(res.module("./missing")).toBeUndefined();
     expect(res.graph.module("./missing")?.kind).toBe("unresolved");
     expect(res.warnings.some((w) => w.includes("never-matches"))).toBe(true);
+  });
+
+  test("ModuleHandle exposes orphan, parseError, and ModuleHandle dependents", async () => {
+    const dir = project({
+      "src/a.ts": 'import "./b";\n',
+      "src/b.ts": "export const b = 1;\n",
+      "src/orphan.ts": "export const alone = 1;\n",
+      "src/broken.ts": "export const = ;\n",
+    });
+    const res = await cruise({ cwd: dir, entries: "src" });
+    expect(res.module("src/orphan.ts")?.orphan).toBe(true);
+    expect(res.module("src/a.ts")?.orphan).toBe(false);
+    expect(res.module("src/broken.ts")?.parseError).toBeTruthy();
+    const deps = res.module("src/b.ts")!.dependents;
+    expect(deps).toHaveLength(1);
+    expect(deps[0]!.path).toBe("src/a.ts");
+    expect(deps[0]!.dependsOn("src/b.ts")).toBe(true);
   });
 });

@@ -3,7 +3,7 @@ source: crates/oxcruise_report/tests/reporters.rs
 expression: "rendered(\"json\", &plain())"
 ---
 {
-  "version": 4,
+  "version": 5,
   "modules": [
     {
       "path": "fs",
@@ -91,7 +91,7 @@ expression: "rendered(\"json\", &plain())"
             "local",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 1,
           "col": 19,
           "circular": true,
@@ -139,7 +139,7 @@ expression: "rendered(\"json\", &plain())"
             "local",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 1,
           "col": 19,
           "circular": true,
@@ -187,7 +187,7 @@ expression: "rendered(\"json\", &plain())"
             "type-only",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 1,
           "col": 27,
           "circular": true
@@ -213,7 +213,7 @@ expression: "rendered(\"json\", &plain())"
             "unknown",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 11,
           "col": 22,
           "circular": false,
@@ -232,7 +232,7 @@ expression: "rendered(\"json\", &plain())"
             "core",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 9,
           "col": 16,
           "circular": false
@@ -245,7 +245,7 @@ expression: "rendered(\"json\", &plain())"
             "npm-optional",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 7,
           "col": 22,
           "circular": false
@@ -259,7 +259,7 @@ expression: "rendered(\"json\", &plain())"
             "deprecated",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 8,
           "col": 21,
           "circular": false,
@@ -282,7 +282,7 @@ expression: "rendered(\"json\", &plain())"
             "npm",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 4,
           "col": 15,
           "circular": false
@@ -295,7 +295,7 @@ expression: "rendered(\"json\", &plain())"
             "npm-peer",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 6,
           "col": 19,
           "circular": false
@@ -308,7 +308,7 @@ expression: "rendered(\"json\", &plain())"
             "npm-dev",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 5,
           "col": 22,
           "circular": false,
@@ -340,7 +340,7 @@ expression: "rendered(\"json\", &plain())"
             "local",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 13,
           "col": 19,
           "circular": false
@@ -356,7 +356,7 @@ expression: "rendered(\"json\", &plain())"
             "aliased-tsconfig-paths",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 2,
           "col": 24,
           "circular": false
@@ -371,7 +371,7 @@ expression: "rendered(\"json\", &plain())"
             "aliased-subpath-import",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 3,
           "col": 24,
           "circular": false
@@ -384,7 +384,7 @@ expression: "rendered(\"json\", &plain())"
             "local",
             "dynamic-import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 15,
           "col": 8,
           "circular": false
@@ -397,7 +397,7 @@ expression: "rendered(\"json\", &plain())"
             "local",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 1,
           "col": 22,
           "circular": false
@@ -412,7 +412,7 @@ expression: "rendered(\"json\", &plain())"
             "aliased-workspace",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 12,
           "col": 24,
           "circular": false
@@ -426,7 +426,7 @@ expression: "rendered(\"json\", &plain())"
             "deprecated",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 10,
           "col": 17,
           "circular": false,
@@ -486,7 +486,7 @@ expression: "rendered(\"json\", &plain())"
             "unknown",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 3,
           "col": 8,
           "circular": false,
@@ -505,7 +505,7 @@ expression: "rendered(\"json\", &plain())"
             "unknown",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 2,
           "col": 8,
           "circular": false
@@ -539,7 +539,7 @@ expression: "rendered(\"json\", &plain())"
             "local",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 1,
           "col": 19,
           "circular": false,
@@ -568,7 +568,7 @@ expression: "rendered(\"json\", &plain())"
             "local",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 1,
           "col": 24,
           "circular": true
@@ -594,7 +594,7 @@ expression: "rendered(\"json\", &plain())"
             "unknown",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 2,
           "col": 24,
           "circular": false,
@@ -616,7 +616,7 @@ expression: "rendered(\"json\", &plain())"
             "aliased-tsconfig-paths",
             "import"
           ],
-          "moduleSystem": "es6",
+          "moduleSystem": "esm",
           "line": 1,
           "col": 23,
           "circular": false
@@ -658,7 +658,7 @@ expression: "rendered(\"json\", &plain())"
       "line": 1,
       "col": 19,
       "message": "circular dependency: packages/app/src/cycle-a.ts → packages/app/src/cycle-b.ts → packages/app/src/cycle-a.ts",
-      "cycle": [
+      "path": [
         {
           "module": "packages/app/src/cycle-a.ts",
           "kinds": [

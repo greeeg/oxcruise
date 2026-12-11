@@ -9,7 +9,7 @@ expression: "run(\"url-worker.js\")"
       "kinds": [
         "url"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 18,
         "end": 31
@@ -25,7 +25,7 @@ expression: "run(\"url-worker.js\")"
       "kinds": [
         "url"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 72,
         "end": 82
@@ -42,7 +42,7 @@ expression: "run(\"url-worker.js\")"
         "url",
         "worker"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 131,
         "end": 144

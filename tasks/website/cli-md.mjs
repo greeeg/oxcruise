@@ -67,7 +67,7 @@ The exit code is:
 | Code | Meaning |
 |---|---|
 | \`0\` | The run has no errors. Warnings do not change the code. |
-| \`1\` | The run has errors. The code is also \`1\` when \`--deny-warnings\` finds a warning, when \`--max-warnings\` finds too many, or when \`--fail-on-stale-baseline\` finds stale entries. |
+| \`1\` | The run has errors. The code is also \`1\` when \`--max-warnings\` finds too many warnings, or when \`--fail-on-stale-baseline\` finds stale entries. |
 | \`2\` | The invocation or the config is not valid. |
 
 `;

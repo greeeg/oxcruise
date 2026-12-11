@@ -9,7 +9,7 @@ expression: "run(\"module.mts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 18,
         "end": 27
@@ -26,7 +26,7 @@ expression: "run(\"module.mts\")"
         "type-only",
         "export"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 52,
         "end": 61

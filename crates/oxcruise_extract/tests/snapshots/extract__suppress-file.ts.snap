@@ -9,7 +9,7 @@ expression: "run(\"suppress-file.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 55,
         "end": 60

@@ -154,7 +154,7 @@ fn config_alias() {
     let r = Resolver::new(cfg);
     let res = r.resolve(&app("index.ts"), "~/util", ResolveMode::Esm);
     assert_eq!(local_rel(&r, &res.target), "packages/app/src/util.ts");
-    assert!(res.kinds.contains(DepKinds::ALIASED_WEBPACK));
+    assert!(res.kinds.contains(DepKinds::ALIASED_CONFIG));
 }
 
 #[test]

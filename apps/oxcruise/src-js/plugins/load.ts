@@ -88,17 +88,13 @@ export function validatePlugin(value: unknown, source: string): PluginDefinition
       );
     }
   }
-  if (
-    p.entries !== undefined &&
-    !(Array.isArray(p.entries) && p.entries.every((e) => typeof e === "string"))
-  ) {
-    throw new Error(`${where}: \`entries\` must be an array of glob strings`);
+  const isGlobList = (v: unknown) =>
+    typeof v === "string" || (Array.isArray(v) && v.every((e) => typeof e === "string"));
+  if (p.entries !== undefined && !isGlobList(p.entries)) {
+    throw new Error(`${where}: \`entries\` must be a glob string or an array of glob strings`);
   }
-  if (
-    p.devEntries !== undefined &&
-    !(Array.isArray(p.devEntries) && p.devEntries.every((e) => typeof e === "string"))
-  ) {
-    throw new Error(`${where}: \`devEntries\` must be an array of glob strings`);
+  if (p.devEntries !== undefined && !isGlobList(p.devEntries)) {
+    throw new Error(`${where}: \`devEntries\` must be a glob string or an array of glob strings`);
   }
   if (p.needs !== undefined && !(Array.isArray(p.needs) && p.needs.every((n) => n === "symbols"))) {
     throw new Error(`${where}: \`needs\` must be an array of "symbols"`);
@@ -170,12 +166,14 @@ export async function loadPlugin(
     );
   }
   registry.plugins.set(name, { name, def, source });
+  const toList = (v: string | readonly string[] | undefined): string[] =>
+    v === undefined ? [] : typeof v === "string" ? [v] : [...v];
   return {
     name,
     rules: Object.keys(def.rules ?? {}),
     reporters: Object.keys(def.reporters ?? {}),
-    entries: def.entries ?? [],
-    devEntries: def.devEntries ?? [],
+    entries: toList(def.entries),
+    devEntries: toList(def.devEntries),
     symbols: (def.needs ?? []).includes("symbols"),
   };
 }

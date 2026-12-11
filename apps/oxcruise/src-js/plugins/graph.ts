@@ -15,10 +15,10 @@ import type {
 } from "./types.ts";
 
 const MAGIC = 0x5247584f;
-const VERSION = 4;
+const VERSION = 5;
 const NO_PACKAGE = 0xffffffff;
 const MODULE_KINDS: ModuleKind[] = ["local", "package", "builtin", "unresolved"];
-const MODULE_SYSTEMS: ModuleSystem[] = ["es6", "cjs", "amd", "tsd"];
+const MODULE_SYSTEMS: ModuleSystem[] = ["esm", "cjs", "amd", "tsd"];
 const HEADER_WORDS = 26;
 const NO_REF = 0xffffffff;
 const EXPORT_KINDS: ExportKind[] = ["local", "reexport", "star", "namespace"];
@@ -333,7 +333,7 @@ class DependencyFacade implements Dependency {
     return this.kindsCache;
   }
   get moduleSystem(): ModuleSystem {
-    return MODULE_SYSTEMS[(this.g.buf.edgeFlags(this.index) >>> 4) & 3] ?? "es6";
+    return MODULE_SYSTEMS[(this.g.buf.edgeFlags(this.index) >>> 4) & 3] ?? "esm";
   }
   get names(): "*" | readonly string[] {
     return this.g.buf.edgeUsesAll(this.index) ? "*" : this.g.buf.edgeNames(this.index);

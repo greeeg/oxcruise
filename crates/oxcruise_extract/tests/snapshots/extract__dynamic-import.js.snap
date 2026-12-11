@@ -9,7 +9,7 @@ expression: "run(\"dynamic-import.js\")"
       "kinds": [
         "dynamic-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 23,
         "end": 34
@@ -25,7 +25,7 @@ expression: "run(\"dynamic-import.js\")"
       "kinds": [
         "dynamic-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 60,
         "end": 80
@@ -41,7 +41,7 @@ expression: "run(\"dynamic-import.js\")"
       "kinds": [
         "dynamic-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 183,
         "end": 191

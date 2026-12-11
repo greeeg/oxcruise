@@ -10,7 +10,7 @@ expression: "run(\"type-only.ts\")"
         "type-only",
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 23,
         "end": 36
@@ -27,7 +27,7 @@ expression: "run(\"type-only.ts\")"
         "type-only",
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 69,
         "end": 89
@@ -43,7 +43,7 @@ expression: "run(\"type-only.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 117,
         "end": 126
@@ -60,7 +60,7 @@ expression: "run(\"type-only.ts\")"
         "type-only",
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 152,
         "end": 163
@@ -76,7 +76,7 @@ expression: "run(\"type-only.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 183,
         "end": 192
@@ -93,7 +93,7 @@ expression: "run(\"type-only.ts\")"
         "type-only",
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 217,
         "end": 226
@@ -110,7 +110,7 @@ expression: "run(\"type-only.ts\")"
         "type-only",
         "export"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 251,
         "end": 268
@@ -127,7 +127,7 @@ expression: "run(\"type-only.ts\")"
         "type-only",
         "export"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 301,
         "end": 325

@@ -171,7 +171,7 @@ Keys omit the rule level, so raising a rule from `warn` to `error` keeps baselin
 ### Interaction with `--fix`, warnings, and inline comments
 
 * Inline ignore comments run before the baseline. A suppressed violation does not enter a baseline.
-* Baselined warnings do not count toward `--deny-warnings` or `--max-warnings`, and `--quiet` hides only remaining warnings.
+* Baselined warnings do not count toward `--max-warnings`, and `--quiet` hides only remaining warnings.
 * Without `--fail-on-stale-baseline`, stale entries print a hint to stderr and keep exit code `0`. With `--fail-on-stale-baseline`, stale entries list on stderr and exit with code `1`. A missing or invalid baseline file exits with code `2`.
 * `--write-baseline FILE` overwrites `FILE` if it exists, accepts input flags, `--rule`, `--fix`, and `--threads`, and refuses reporting and gating flags.
 * Oxcruise deduplicates duplicate keys on load, so git merge conflicts in `violations` resolve safely.

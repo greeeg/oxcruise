@@ -215,7 +215,7 @@ fn aliased_kind(r: &Resolver, from_file: &Path, spec: &str) -> DepKinds {
         return base | DepKinds::ALIASED_SUBPATH_IMPORT;
     }
     if r.config().alias.iter().any(|(k, _)| alias_matches(k, spec)) {
-        return base | DepKinds::ALIASED_WEBPACK;
+        return base | DepKinds::ALIASED_CONFIG;
     }
     if let Some(name) = bare_package_name(spec)
         && r.workspace().by_name(&name).is_some()

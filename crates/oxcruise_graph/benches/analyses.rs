@@ -37,7 +37,7 @@ fn parts(n: usize) -> (Vec<Module>, Vec<Edge>) {
                     to: ModuleId(to as u32),
                     specifier: format!("./{k}"),
                     kinds: DepKinds::LOCAL | DepKinds::IMPORT,
-                    module_system: ModuleSystem::Es6,
+                    module_system: ModuleSystem::Esm,
                     loc: None,
                     suppressed: vec![],
                     used: oxcruise_core::UsedNames::All,

@@ -7,8 +7,6 @@ pub enum CliRunResult {
     Success,
     /// Error-level violations were found.
     FoundErrors { errors: usize },
-    /// `--deny-warnings` and there are warnings.
-    NoWarningsAllowed { warnings: usize },
     /// `--max-warnings N` exceeded.
     MaxWarningsExceeded { warnings: usize, max: u32 },
     /// `--fail-on-stale-baseline` and the baseline has entries that no longer match a violation.
@@ -28,7 +26,6 @@ impl CliRunResult {
         match self {
             Self::Success => 0,
             Self::FoundErrors { .. }
-            | Self::NoWarningsAllowed { .. }
             | Self::MaxWarningsExceeded { .. }
             | Self::StaleBaseline { .. } => 1,
             Self::InvalidOptions => 2,

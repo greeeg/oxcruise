@@ -428,7 +428,7 @@ impl Tester {
                 to: ModuleId(t),
                 specifier: specifier.to_string(),
                 kinds,
-                module_system: ModuleSystem::Es6,
+                module_system: ModuleSystem::Esm,
                 loc: Some(loc),
                 suppressed,
                 used,

@@ -20,7 +20,7 @@ The URL or path of the JSON schema, for editors.
 
 ## calls
 
-Type: list of `string`.
+Type: `string` or a list.
 
 Names of functions whose first string argument is a dependency, for example `jest.mock`.
 
@@ -51,7 +51,7 @@ Files, directories or globs where the graph starts. The default is `["."]`.
 
 ## extends
 
-Type: list of `string`.
+Type: `string` or a list.
 
 Paths to other config files. Their settings are the base, and this file changes them.
 
@@ -125,15 +125,17 @@ One entry of `folders`: the folders whose dependencies on each other the rule ch
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `message` | `string` |  | Oxcruise shows this text instead of the generic message. |
 | `path` (required) | `string` or a list |  | Globs of the folders. `{name}` captures a path segment. A module below a matching folder belongs to it. A glob matches only the folder it names. |
 
 ### ConventionFilter
 
-Which conventions a rule takes into account: `true` (all, the default), `false` (none) or the names of the ones to use.
+Which conventions a rule takes into account: `true` (all, the default), `false` (none), a single name, or the names of the ones to use.
 
 One of:
 
 * `boolean`
+* `string`
 * list of `string`
 
 ### DepSectionName
@@ -247,7 +249,7 @@ How oxcruise resolves imports.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `alias` | object of `string` or a list, by name |  | Path aliases. For example `{ "~": "./src" }`. |
-| `conditions` | list of `string` |  | Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`. For example, use `["source"]` to resolve workspace packages to their source. |
+| `conditions` | `string` or a list |  | Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`. For example, use `["source"]` to resolve workspace packages to their source. |
 | `tsconfig` | `string` |  | The tsconfig for every file. By default, each file uses the nearest tsconfig. |
 
 ### RuleEntry

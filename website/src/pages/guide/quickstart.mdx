@@ -36,7 +36,7 @@ The command exits with one of these codes:
 | Code | Meaning                                                                                                                  |
 | ---- | ------------------------------------------------------------------------------------------------------------------------ |
 | `0`  | The run found no errors.                                                                                                 |
-| `1`  | The run found errors. Warnings also give `1` with `--deny-warnings` or `--max-warnings`, and stale entries give `1` with `--fail-on-stale-baseline`. |
+| `1`  | The run found errors. Warnings also give `1` with `--max-warnings`, and stale entries give `1` with `--fail-on-stale-baseline`. |
 | `2`  | The invocation or the config file is bad.                                                                                |
 
 ## Write a config file
@@ -84,7 +84,7 @@ Run Oxcruise in CI to fail a build when a change breaks a rule.
 
 By default, warnings do not change the exit code. Two flags change this:
 
-- `--deny-warnings` makes any warning an error.
+- `--max-warnings 0` makes any warning an error.
 - `--max-warnings <N>` makes the run fail when there are more than `N` warnings.
 
 `--quiet` hides warnings from the output. They still count for the two limits.
@@ -134,7 +134,7 @@ This `lefthook.yml` runs Oxcruise before each push:
 pre-push:
   commands:
     oxcruise:
-      run: npx oxcruise --deny-warnings
+      run: npx oxcruise --max-warnings 0
 ```
 
 ### Save the graph as a site

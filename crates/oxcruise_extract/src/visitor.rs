@@ -64,7 +64,7 @@ pub(crate) fn collect_module_record(
             b.push_dep(
                 specifier.as_str(),
                 kinds,
-                ModuleSystem::Es6,
+                ModuleSystem::Esm,
                 shift(occ.span, offset),
                 occ.statement_span.start + offset,
             );
@@ -455,7 +455,7 @@ impl<'a> Visit<'a> for DepsVisitor<'_, '_> {
             self.push(
                 s,
                 DepKinds::DYNAMIC_IMPORT,
-                ModuleSystem::Es6,
+                ModuleSystem::Esm,
                 it.source.span(),
             );
         }
@@ -482,7 +482,7 @@ impl<'a> Visit<'a> for DepsVisitor<'_, '_> {
             self.push(
                 v,
                 DepKinds::TYPE_IMPORT | DepKinds::TYPE_ONLY,
-                ModuleSystem::Es6,
+                ModuleSystem::Esm,
                 it.source.span,
             );
         }
@@ -533,7 +533,7 @@ fn visit_call_deps(
             let ms = if name.starts_with("require") {
                 ModuleSystem::Cjs
             } else {
-                ModuleSystem::Es6
+                ModuleSystem::Esm
             };
             push_dep_at(b, offset, stmt_start, spec, DepKinds::CALL, ms, span);
         }
@@ -576,7 +576,7 @@ fn visit_new_deps(
             stmt_start,
             &relative(t),
             DepKinds::URL,
-            ModuleSystem::Es6,
+            ModuleSystem::Esm,
             span,
         );
     } else if matches!(&it.callee, Expression::Identifier(i) if i.name == "Worker" || i.name == "SharedWorker")
@@ -591,7 +591,7 @@ fn visit_new_deps(
             stmt_start,
             &relative(t),
             DepKinds::URL | DepKinds::WORKER,
-            ModuleSystem::Es6,
+            ModuleSystem::Esm,
             span,
         );
     }
@@ -822,7 +822,7 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
             self.push(
                 s,
                 DepKinds::DYNAMIC_IMPORT,
-                ModuleSystem::Es6,
+                ModuleSystem::Esm,
                 it.source.span(),
             );
         }
@@ -849,7 +849,7 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
             self.push(
                 v,
                 DepKinds::TYPE_IMPORT | DepKinds::TYPE_ONLY,
-                ModuleSystem::Es6,
+                ModuleSystem::Esm,
                 it.source.span,
             );
         }

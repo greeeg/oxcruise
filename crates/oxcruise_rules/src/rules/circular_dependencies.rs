@@ -26,6 +26,8 @@ pub struct CircularFolder {
     /// Globs of the folders. `{name}` captures a path segment. A module below a matching folder
     /// belongs to it. A glob matches only the folder it names.
     pub path: Paths,
+    /// Oxcruise shows this text instead of the generic message.
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
@@ -79,11 +81,12 @@ declare_rule! {
     ///
     /// ### Cycles between folders
     ///
-    /// * `folders`: a list of entries, each with a `path`. `{name}` in the `path` captures a path segment.
+    /// * `folders`: a list of entries, each with a `path` and an optional `message`. `{name}` in the `path` captures a path segment.
     ///   A glob that starts with `!` removes folders from the match.
     ///   The rule groups the modules below each matching folder.
     ///   A dependency between modules in two folders of one entry is a dependency between the folders.
     ///   A cycle between two or more folders of one entry is a violation.
+    ///   When `message` is set, Oxcruise shows it instead of the generic message.
     ///   The rule honors `includeTypeOnly`, `ignore` and `maxCyclesPerComponent`. It also reports the cycles between modules, as before.
     ///   To silence a folder cycle, put an `oxcruise-ignore-next-line circular-dependencies` comment above one dependency of the cycle.
     ///
@@ -108,9 +111,15 @@ struct Plan {
     omitted: Vec<(ModuleId, u32, u32)>,
 }
 
+#[derive(Debug)]
+struct FolderEntry {
+    path: FolderPath,
+    message: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct CircularDependencies {
-    folders: Arc<[FolderPath]>,
+    folders: Arc<[FolderEntry]>,
     include_type_only: bool,
     ignore: Option<Arc<PathPatterns>>,
     max_per_component: u32,
@@ -218,7 +227,10 @@ impl Rule for CircularDependencies {
         let mut errors = vec![];
         for (i, f) in c.folders.iter().enumerate() {
             match FolderPath::new(&f.path, &format!("folders[{i}]")) {
-                Ok(p) => folders.push(p),
+                Ok(path) => folders.push(FolderEntry {
+                    path,
+                    message: f.message.clone(),
+                }),
                 Err(e) => errors.push(e),
             }
         }
@@ -357,10 +369,10 @@ impl FolderGraph {
 }
 
 impl CircularDependencies {
-    fn folder_cycles(&self, cx: &RuleCtx<'_>, folder: &FolderPath, removed: Option<&BitSet>) {
+    fn folder_cycles(&self, cx: &RuleCtx<'_>, entry: &FolderEntry, removed: Option<&BitSet>) {
         let g = cx.graph();
         let mut map = FolderMap {
-            path: folder,
+            path: &entry.path,
             ids: FxHashMap::default(),
             names: vec![],
             memo: FxHashMap::default(),
@@ -474,7 +486,9 @@ impl CircularDependencies {
                 .collect();
             let mut names: Vec<&str> = cycle.iter().map(|&f| map.names[f as usize]).collect();
             names.push(names[0]);
-            let message = format!("circular dependency between folders: {}", names.join(" → "));
+            let message = entry.message.clone().unwrap_or_else(|| {
+                format!("circular dependency between folders: {}", names.join(" → "))
+            });
             names.pop();
             let start = names
                 .iter()

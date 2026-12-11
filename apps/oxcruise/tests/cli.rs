@@ -154,10 +154,6 @@ fn exit_codes() {
         "warnings alone pass"
     );
     assert!(matches!(
-        run_in(p, &["--deny-warnings"]).result,
-        CliRunResult::NoWarningsAllowed { warnings: 1 }
-    ));
-    assert!(matches!(
         run_in(p, &["--max-warnings", "0"]).result,
         CliRunResult::MaxWarningsExceeded {
             warnings: 1,
@@ -473,12 +469,11 @@ fn quiet_hides_warnings_but_keeps_limits() {
     assert!(!quiet.stdout.contains("orphan-modules"), "{}", quiet.stdout);
     // the warning is still counted
     assert!(matches!(
-        run_in(p, &["--quiet", "--deny-warnings"]).result,
-        CliRunResult::NoWarningsAllowed { warnings: 1 }
-    ));
-    assert!(matches!(
         run_in(p, &["--quiet", "--max-warnings", "0"]).result,
-        CliRunResult::MaxWarningsExceeded { .. }
+        CliRunResult::MaxWarningsExceeded {
+            warnings: 1,
+            max: 0
+        }
     ));
     // and so does the summary of the report
     let json = |args: &[&str]| -> serde_json::Value {
@@ -791,7 +786,7 @@ fn visualize_refuses_check_only_flags() {
         &["-f", "json"][..],
         &["--fix"],
         &["--quiet"],
-        &["--deny-warnings"],
+        &["--max-warnings", "0"],
     ] {
         let mut args = vec!["--visualize"];
         args.extend_from_slice(flag);
@@ -1439,14 +1434,15 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
         ]
     );
 
-    // 2. Check against baseline passes with exit 0 (even with --deny-warnings and --fail-on-stale-baseline)
+    // 2. Check against baseline passes with exit 0 (even with --max-warnings 0 and --fail-on-stale-baseline)
     let pass = run_in(
         d.path(),
         &[
             "--baseline",
             "oxcruise-baseline.json",
             "--fail-on-stale-baseline",
-            "--deny-warnings",
+            "--max-warnings",
+            "0",
         ],
     );
     assert_eq!(pass.result, CliRunResult::Success, "{}", pass.stderr);
@@ -1486,7 +1482,7 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
     assert_eq!(with_new.result.code(), 1);
     assert_eq!(with_new.stderr, "");
     let parsed: serde_json::Value = serde_json::from_str(&with_new.stdout).unwrap();
-    assert_eq!(parsed["version"], 4);
+    assert_eq!(parsed["version"], 5);
     assert_eq!(parsed["summary"]["error"], 1);
     assert_eq!(parsed["summary"]["warn"], 0);
     let reported_froms: Vec<&str> = parsed["violations"]
@@ -1578,7 +1574,7 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
     assert_eq!(clean_json.result, CliRunResult::Success);
     assert_eq!(clean_json.stderr, "");
     let parsed: serde_json::Value = serde_json::from_str(&clean_json.stdout).unwrap();
-    assert_eq!(parsed["version"], 4);
+    assert_eq!(parsed["version"], 5);
     assert_eq!(parsed["summary"]["error"], 0);
     assert_eq!(parsed["summary"]["warn"], 0);
     assert!(parsed["violations"].as_array().unwrap().is_empty());
@@ -1611,7 +1607,7 @@ fn baseline_interacts_cleanly_with_quiet_and_warning_limits() {
         CliRunResult::Success
     );
 
-    // Baselined warning does not trip --deny-warnings or --max-warnings 0,
+    // Baselined warning does not trip --max-warnings 0,
     // and --quiet does not mark baselined warnings as stale.
     let o = run_in(
         d.path(),
@@ -1619,7 +1615,6 @@ fn baseline_interacts_cleanly_with_quiet_and_warning_limits() {
             "--baseline",
             "base.json",
             "--quiet",
-            "--deny-warnings",
             "--max-warnings",
             "0",
             "--fail-on-stale-baseline",
@@ -1627,16 +1622,22 @@ fn baseline_interacts_cleanly_with_quiet_and_warning_limits() {
     );
     assert_eq!(o.result, CliRunResult::Success, "{}", o.stderr);
 
-    // Adding a second warning trips --deny-warnings and --max-warnings 0
+    // Adding a second warning trips --max-warnings 0
     std::fs::write(
         d.path().join("src/lib.ts"),
         "export const used = 1;\nexport const legacyWarn = 2;\nexport const newWarn = 3;\n",
     )
     .unwrap();
-    let denied = run_in(d.path(), &["--baseline", "base.json", "--deny-warnings"]);
+    let denied = run_in(
+        d.path(),
+        &["--baseline", "base.json", "--max-warnings", "0"],
+    );
     assert_eq!(
         denied.result,
-        CliRunResult::NoWarningsAllowed { warnings: 1 }
+        CliRunResult::MaxWarningsExceeded {
+            warnings: 1,
+            max: 0
+        }
     );
 }
 

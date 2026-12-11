@@ -16,7 +16,7 @@ fn build(n: usize, pairs: &[(usize, usize)]) -> Graph {
             to: ModuleId(b as u32),
             specifier: format!("./{i}"),
             kinds: DepKinds::LOCAL | DepKinds::IMPORT,
-            module_system: ModuleSystem::Es6,
+            module_system: ModuleSystem::Esm,
             loc: None,
             suppressed: vec![],
             used: oxcruise_core::UsedNames::All,

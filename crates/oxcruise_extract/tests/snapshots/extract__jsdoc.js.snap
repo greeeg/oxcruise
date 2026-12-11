@@ -11,7 +11,7 @@ expression: "run(\"jsdoc.js\")"
         "jsdoc",
         "jsdoc-import-tag"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 26,
         "end": 31
@@ -29,7 +29,7 @@ expression: "run(\"jsdoc.js\")"
         "jsdoc",
         "jsdoc-bracket-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 59,
         "end": 64
@@ -47,7 +47,7 @@ expression: "run(\"jsdoc.js\")"
         "jsdoc",
         "jsdoc-bracket-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 92,
         "end": 95

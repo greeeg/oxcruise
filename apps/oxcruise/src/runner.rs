@@ -373,13 +373,6 @@ impl CliRunner {
         if errors > 0 {
             return CliRunResult::FoundErrors { errors };
         }
-        if args.deny_warnings && warnings > 0 {
-            let _ = writeln!(
-                err,
-                "error: found {warnings} warning(s) and --deny-warnings is set"
-            );
-            return CliRunResult::NoWarningsAllowed { warnings };
-        }
         if let Some(max) = args.max_warnings
             && warnings > max as usize
         {

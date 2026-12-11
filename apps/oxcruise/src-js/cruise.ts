@@ -1,6 +1,6 @@
 // Programmatic API: run a cruise and ask questions about the result, e.g. in an architecture test.
 //
-//   const g = await cruise({ cwd, paths: ["src"] });
+//   const g = await cruise({ cwd, entries: ["src"] });
 //   expect(g.module("src/ui/x.ts")?.dependsOn("src/db/**")).toBe(false);
 //
 // With `symbols: true` it also answers questions about exports:
@@ -107,6 +107,12 @@ export class ModuleHandle {
   get notFollowed(): boolean {
     return this.module.notFollowed;
   }
+  get orphan(): boolean {
+    return this.module.orphan;
+  }
+  get parseError(): string | undefined {
+    return this.module.parseError;
+  }
   get dependentCount(): number {
     return this.module.dependentCount;
   }
@@ -116,8 +122,8 @@ export class ModuleHandle {
   get dependencies(): readonly Dependency[] {
     return this.module.dependencies;
   }
-  get dependents(): readonly Module[] {
-    return this.module.dependents;
+  get dependents(): readonly ModuleHandle[] {
+    return this.module.dependents.map((m) => this.result.handleOf(m));
   }
   get violations(): readonly ViolationJson[] {
     return this.result.violationsOf(this.path);

@@ -74,13 +74,12 @@ export type RuleEntry =
       [k: string]: unknown;
     };
 /**
- * Which conventions a rule takes into account: `true` (all, the default), `false` (none) or the
- * names of the ones to use.
+ * Which conventions a rule takes into account: `true` (all, the default), `false` (none), a single name, or the names of the ones to use.
  *
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "ConventionFilter".
  */
-export type ConventionFilter = boolean | readonly string[];
+export type ConventionFilter = boolean | string | readonly string[];
 /**
  * Which duplicate exports of the same binding `unused-exports` reports.
  *
@@ -108,7 +107,7 @@ export interface OxcruiseConfig {
   /**
    * Names of functions whose first string argument is a dependency, for example `jest.mock`.
    */
-  calls?: readonly string[];
+  calls?: string | readonly string[];
   /**
    * The level of each category of built-in rules. The categories are `correctness`, `suspicious`,
    * `style` and `restriction`. The default is `correctness: error, suspicious: warn`.
@@ -130,7 +129,7 @@ export interface OxcruiseConfig {
   /**
    * Paths to other config files. Their settings are the base, and this file changes them.
    */
-  extends?: readonly string[];
+  extends?: string | readonly string[];
   /**
    * Forbidden dependencies, written as rules.
    */
@@ -420,7 +419,7 @@ export interface Rules {
          * Which tool conventions and tool configuration files count as entry points: `true` (all, the
          * default), `false`, or names.
          */
-        conventions?: boolean | readonly string[];
+        conventions?: boolean | string | readonly string[];
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public
          * modules in a normal run, and `production` mode skips them.
@@ -478,7 +477,7 @@ export interface Rules {
          * Which tool conventions and tool configuration files count as entry points: `true` (all, the
          * default), `false`, or names.
          */
-        conventions?: boolean | readonly string[];
+        conventions?: boolean | string | readonly string[];
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry
          * points in a normal run, and `production` mode skips them.
@@ -515,7 +514,7 @@ export interface Rules {
          * Whether packages loaded by tool conventions or tool configuration files count as used:
          * `true` (all, the default), `false`, or the names of the conventions to use.
          */
-        conventions?: boolean | readonly string[];
+        conventions?: boolean | string | readonly string[];
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
          * mode, the rule ignores their dependencies.
@@ -562,6 +561,10 @@ export interface Rules {
  * via the `definition` "CircularFolder".
  */
 export interface CircularFolder {
+  /**
+   * Oxcruise shows this text instead of the generic message.
+   */
+  message?: string | null;
   /**
    * Globs of the folders. `{name}` captures a path segment. A module below a matching folder
    * belongs to it. A glob matches only the folder it names.
@@ -655,7 +658,7 @@ export interface ResolveSection {
    * Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.
    * For example, use `["source"]` to resolve workspace packages to their source.
    */
-  conditions?: readonly string[];
+  conditions?: string | readonly string[];
   /**
    * The tsconfig for every file. By default, each file uses the nearest tsconfig.
    */

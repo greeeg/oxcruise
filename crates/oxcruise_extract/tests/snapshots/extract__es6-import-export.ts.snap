@@ -9,7 +9,7 @@ expression: "run(\"es6-import-export.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 16,
         "end": 27
@@ -25,7 +25,7 @@ expression: "run(\"es6-import-export.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 49,
         "end": 62
@@ -41,7 +41,7 @@ expression: "run(\"es6-import-export.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 90,
         "end": 99
@@ -57,7 +57,7 @@ expression: "run(\"es6-import-export.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 108,
         "end": 123
@@ -73,7 +73,7 @@ expression: "run(\"es6-import-export.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 141,
         "end": 146
@@ -89,7 +89,7 @@ expression: "run(\"es6-import-export.ts\")"
       "kinds": [
         "export"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 166,
         "end": 178
@@ -105,7 +105,7 @@ expression: "run(\"es6-import-export.ts\")"
       "kinds": [
         "export"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 194,
         "end": 202
@@ -121,7 +121,7 @@ expression: "run(\"es6-import-export.ts\")"
       "kinds": [
         "export"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 230,
         "end": 241

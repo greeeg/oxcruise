@@ -337,7 +337,7 @@ fn violation(v: &ViolationOut, rule: u32, index_of: &FxHashMap<&str, u32>) -> Vi
         to: v.to.as_ref().and_then(module),
         line: v.line,
         message: v.message.clone(),
-        cycle: v.cycle.iter().filter_map(|h| module(&h.module)).collect(),
+        cycle: v.path.iter().filter_map(|h| module(&h.module)).collect(),
     }
 }
 

@@ -9,7 +9,7 @@ expression: "run(\"suppression.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 95,
         "end": 102
@@ -25,7 +25,7 @@ expression: "run(\"suppression.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 122,
         "end": 129
@@ -41,7 +41,7 @@ expression: "run(\"suppression.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 149,
         "end": 158
@@ -59,7 +59,7 @@ expression: "run(\"suppression.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 237,
         "end": 245
@@ -77,7 +77,7 @@ expression: "run(\"suppression.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 309,
         "end": 317

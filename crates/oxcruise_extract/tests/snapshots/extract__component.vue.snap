@@ -9,7 +9,7 @@ expression: "run(\"component.vue\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 56,
         "end": 65
@@ -26,7 +26,7 @@ expression: "run(\"component.vue\")"
         "type-only",
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 129,
         "end": 138
@@ -42,7 +42,7 @@ expression: "run(\"component.vue\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 158,
         "end": 171
@@ -58,7 +58,7 @@ expression: "run(\"component.vue\")"
       "kinds": [
         "dynamic-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 199,
         "end": 207

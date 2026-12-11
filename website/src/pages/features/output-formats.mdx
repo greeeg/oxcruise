@@ -44,7 +44,7 @@ The `json` format is the complete result of a run. Its keys are in camelCase.
 
 | Key | Content |
 |---|---|
-| `version` | The version of the format. The current version is `4`. |
+| `version` | The version of the format. The current version is `5`. |
 | `modules` | Each module with its `path`, `kind`, `dependencies` and `dependents`. |
 | `violations` | Each violation. See below. |
 | `summary` | `error`, `warn`, `suppressed`, `baselined`, `totalModules` and `totalDependencies`. |
@@ -62,7 +62,7 @@ Each violation has these keys:
 | `from`, `to` | The path of the module, and the path of the target. `to` is absent when the violation has no target. |
 | `line`, `col` | The position. Absent when the violation has no position. |
 | `message` | The text of the violation. |
-| `cycle` | For a `cycle` or `reachability` violation, the list of `module` and `kinds`. |
+| `path` | For a `cycle` or `reachability` violation, the list of `module` and `kinds`. |
 | `specifierLen` | The length of the specifier as written, with its quotes. Reporters use it to underline the specifier. |
 
 A violation `kind` is `dependency`, `module`, `cycle`, `reachability`, `export` or `file`.
@@ -87,7 +87,7 @@ Each dependency has these keys:
 | `to`, `toKind` | The path and the kind of the target. |
 | `specifier` | The text of the import. |
 | `kinds` | The [dependency kinds](/features/languages#dependency-kinds). |
-| `moduleSystem` | `es6`, `cjs`, `amd` or `tsd` (a triple-slash directive). |
+| `moduleSystem` | `esm`, `cjs`, `amd` or `tsd` (a triple-slash directive). |
 | `line`, `col` | The position of the import. |
 | `circular` | See below. |
 | `cycle` | The cycle that a rule reported, as a list of `module` and `kinds`. |

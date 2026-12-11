@@ -147,11 +147,9 @@ export interface RuleContext<Options = Record<string, unknown>> {
 }
 
 export interface RuleVisitors {
-  before?(graph: Graph): void;
   module?(module: Module): void;
   dependency?(dependency: Dependency): void;
   graph?(graph: Graph): void;
-  after?(graph: Graph): void;
 }
 
 /**
@@ -201,7 +199,7 @@ export interface ModuleJson {
   exports?: ExportJson[];
 }
 
-export type ModuleSystem = "es6" | "cjs" | "amd" | "tsd";
+export type ModuleSystem = "esm" | "cjs" | "amd" | "tsd";
 
 export interface ExportJson {
   name: string;
@@ -260,7 +258,7 @@ export interface ViolationJson {
   col?: number;
   message: string;
   /** The modules of the cycle (`cycle`) or of the path to the target (`reachability`). */
-  cycle?: CycleHopJson[];
+  path?: CycleHopJson[];
   /** Length of the specifier as written, quotes included. */
   specifierLen?: number;
 }
@@ -276,14 +274,14 @@ export interface PluginDefinition {
    * them, e.g. `["app/routes/**"]`. They are entry points for `unused-exports`, `unused-modules`
    * and `Export.used`.
    */
-  entries?: string[];
+  entries?: string | readonly string[];
   /**
    * Globs (relative to the cruise root) of dev entry points that tools load during development or
    * CI, e.g. `["**\/*.stories.tsx", ".storybook/**"]`. `Export.used`, `unused-exports` and
    * `unused-modules` treat them as entry points in a normal run; in `production` mode
    * (`--production`), `unused-exports`, `unused-modules` and `unused-packages` skip them.
    */
-  devEntries?: string[];
+  devEntries?: string | readonly string[];
   /**
    * What the plugin reads beyond the module graph. `"symbols"` extracts the exports of every module
    * and the names each import uses (`Module.exports`, `Dependency.names`, `Graph.importersOf`),

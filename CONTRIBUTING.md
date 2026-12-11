@@ -64,7 +64,7 @@ Rules: par_iter over modules and edges, per-task violation buffers (no locks)
        → inline suppressions → one violation per distinct cycle → sort (level, location)
        → optional `--baseline` filter → optional `--fix`
       │
-GraphReport / CruiseResult ──▶ reporter (zero-copy streaming JSON, human, github, text, external) ──▶ exit code (errors / --deny-warnings / --max-warnings / --fail-on-stale-baseline)
+GraphReport / CruiseResult ──▶ reporter (zero-copy streaming JSON, human, github, text, external) ──▶ exit code (errors / --max-warnings / --fail-on-stale-baseline)
 ```
 
 Determinism: the frozen graph and the output are identical for any thread count (a test compares 1 vs 2 vs 8
@@ -181,7 +181,7 @@ website: [Configuration](website/src/pages/guide/configuration.mdx), [Monorepos]
 * **Overrides** change a rule's level and options for importing modules matching `files`. The engine runs one variant of
   the rule per distinct effective setting, limited to the modules it applies to. A whole-graph finding (`unused-packages`)
   belongs to the module it is reported on: the first module of the package that declares the dependency.
-* **CLI-only settings** (`--max-warnings`, `--deny-warnings`, `--max-depth`, `--fix`, `--baseline`, `--write-baseline`, `--fail-on-stale-baseline`)
+* **CLI-only settings** (`--max-warnings`, `--max-depth`, `--fix`, `--baseline`, `--write-baseline`, `--fail-on-stale-baseline`)
   and CLI overrides of config/rule options (`--ignore-pattern`, `--rule`, `--production`, `--symbols`)
   are in the [CLI reference](website/src/pages/reference/cli.mdx). `--max-depth` leaves deeper modules out of the graph,
   so every output and rule leaves them out. `--fix` does not chase cascades: run again.

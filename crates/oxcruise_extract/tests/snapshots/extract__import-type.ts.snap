@@ -10,7 +10,7 @@ expression: "run(\"import-type.ts\")"
         "type-only",
         "type-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 16,
         "end": 26
@@ -27,7 +27,7 @@ expression: "run(\"import-type.ts\")"
         "type-only",
         "type-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 52,
         "end": 62
@@ -44,7 +44,7 @@ expression: "run(\"import-type.ts\")"
         "type-only",
         "type-import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 86,
         "end": 91

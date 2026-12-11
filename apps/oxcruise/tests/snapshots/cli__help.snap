@@ -36,8 +36,7 @@ Output Options:
       --quiet            Report errors only. Warnings still count for the warning limits
 
 Handle warnings:
-      --max-warnings <N>  Exit with an error when there are more than N warnings
-      --deny-warnings     Exit with an error when there are any warnings
+      --max-warnings <N>  Exit with an error when there are more than N warnings. Use `0` to fail on any warning
 
 Baseline Options:
       --baseline <FILE>         Ignore violations listed in FILE. Oxcruise reports only violations that are not in the baseline

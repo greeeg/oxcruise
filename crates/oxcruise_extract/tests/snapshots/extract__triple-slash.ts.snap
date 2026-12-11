@@ -60,7 +60,7 @@ expression: "run(\"triple-slash.ts\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 149,
         "end": 157

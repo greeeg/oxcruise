@@ -2,60 +2,54 @@ use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
 bitflags! {
-    /// Dependency types. The string names match dependency-cruiser's
-    /// `dependencyTypes` so rules and JSON output stay compatible.
+    /// Dependency kinds describing what a dependency points to and how it is written.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct DepKinds: u64 {
-        const CORE                       = 1 << 0;
-        const LOCAL                      = 1 << 1;
-        const LOCALMODULE                = 1 << 2;
-        const NPM                        = 1 << 3;
-        const NPM_DEV                    = 1 << 4;
-        const NPM_OPTIONAL               = 1 << 5;
-        const NPM_PEER                   = 1 << 6;
-        const NPM_BUNDLED                = 1 << 7;
-        const NPM_NO_PKG                 = 1 << 8;
-        const NPM_UNKNOWN                = 1 << 9;
-        const DEPRECATED                 = 1 << 10;
-        const UNKNOWN                    = 1 << 11;
-        const UNDETERMINED               = 1 << 12;
-        const ALIASED                    = 1 << 13;
-        const ALIASED_SUBPATH_IMPORT     = 1 << 14;
-        const ALIASED_TSCONFIG           = 1 << 15;
-        const ALIASED_TSCONFIG_BASE_URL  = 1 << 16;
-        const ALIASED_TSCONFIG_PATHS     = 1 << 17;
-        const ALIASED_WEBPACK            = 1 << 18;
-        const ALIASED_WORKSPACE          = 1 << 19;
-        const TYPE_ONLY                  = 1 << 20;
-        const PRE_COMPILATION_ONLY       = 1 << 21;
-        const IMPORT                     = 1 << 22;
-        const EXPORT                     = 1 << 23;
-        const REQUIRE                    = 1 << 24;
-        const DYNAMIC_IMPORT             = 1 << 25;
-        const IMPORT_EQUALS              = 1 << 26;
-        const TYPE_IMPORT                = 1 << 27;
-        const TRIPLE_SLASH_DIRECTIVE     = 1 << 28;
-        const TRIPLE_SLASH_FILE_REFERENCE = 1 << 29;
-        const TRIPLE_SLASH_TYPE_REFERENCE = 1 << 30;
-        const TRIPLE_SLASH_AMD_DEPENDENCY = 1 << 31;
-        const AMD_DEFINE                 = 1 << 32;
-        const AMD_REQUIRE                = 1 << 33;
-        const JSDOC                      = 1 << 34;
-        const JSDOC_IMPORT_TAG           = 1 << 35;
-        const JSDOC_BRACKET_IMPORT       = 1 << 36;
-        // oxcruise additions
-        const URL                        = 1 << 37;
-        const WORKER                     = 1 << 38;
-        const CALL                       = 1 << 39;
+        const CORE                        = 1 << 0;
+        const LOCAL                       = 1 << 1;
+        const NPM                         = 1 << 2;
+        const NPM_DEV                     = 1 << 3;
+        const NPM_OPTIONAL                = 1 << 4;
+        const NPM_PEER                    = 1 << 5;
+        const NPM_BUNDLED                 = 1 << 6;
+        const NPM_NO_PKG                  = 1 << 7;
+        const NPM_UNKNOWN                 = 1 << 8;
+        const DEPRECATED                  = 1 << 9;
+        const UNKNOWN                     = 1 << 10;
+        const ALIASED                     = 1 << 11;
+        const ALIASED_SUBPATH_IMPORT      = 1 << 12;
+        const ALIASED_TSCONFIG            = 1 << 13;
+        const ALIASED_TSCONFIG_BASE_URL   = 1 << 14;
+        const ALIASED_TSCONFIG_PATHS      = 1 << 15;
+        const ALIASED_CONFIG              = 1 << 16;
+        const ALIASED_WORKSPACE           = 1 << 17;
+        const TYPE_ONLY                   = 1 << 18;
+        const IMPORT                      = 1 << 19;
+        const EXPORT                      = 1 << 20;
+        const REQUIRE                     = 1 << 21;
+        const DYNAMIC_IMPORT              = 1 << 22;
+        const IMPORT_EQUALS               = 1 << 23;
+        const TYPE_IMPORT                 = 1 << 24;
+        const TRIPLE_SLASH_DIRECTIVE      = 1 << 25;
+        const TRIPLE_SLASH_FILE_REFERENCE = 1 << 26;
+        const TRIPLE_SLASH_TYPE_REFERENCE = 1 << 27;
+        const TRIPLE_SLASH_AMD_DEPENDENCY = 1 << 28;
+        const AMD_DEFINE                  = 1 << 29;
+        const AMD_REQUIRE                 = 1 << 30;
+        const JSDOC                       = 1 << 31;
+        const JSDOC_IMPORT_TAG            = 1 << 32;
+        const JSDOC_BRACKET_IMPORT        = 1 << 33;
+        const URL                         = 1 << 34;
+        const WORKER                      = 1 << 35;
+        const CALL                        = 1 << 36;
     }
 }
 
-/// `(flag, depcruise name)`; the single source of truth for name mapping and
+/// `(flag, name)`; the single source of truth for name mapping and
 /// for the table codegen'd into the TypeScript plugin runtime.
 pub const KIND_NAMES: &[(DepKinds, &str)] = &[
     (DepKinds::CORE, "core"),
     (DepKinds::LOCAL, "local"),
-    (DepKinds::LOCALMODULE, "localmodule"),
     (DepKinds::NPM, "npm"),
     (DepKinds::NPM_DEV, "npm-dev"),
     (DepKinds::NPM_OPTIONAL, "npm-optional"),
@@ -65,7 +59,6 @@ pub const KIND_NAMES: &[(DepKinds, &str)] = &[
     (DepKinds::NPM_UNKNOWN, "npm-unknown"),
     (DepKinds::DEPRECATED, "deprecated"),
     (DepKinds::UNKNOWN, "unknown"),
-    (DepKinds::UNDETERMINED, "undetermined"),
     (DepKinds::ALIASED, "aliased"),
     (DepKinds::ALIASED_SUBPATH_IMPORT, "aliased-subpath-import"),
     (DepKinds::ALIASED_TSCONFIG, "aliased-tsconfig"),
@@ -74,10 +67,9 @@ pub const KIND_NAMES: &[(DepKinds, &str)] = &[
         "aliased-tsconfig-base-url",
     ),
     (DepKinds::ALIASED_TSCONFIG_PATHS, "aliased-tsconfig-paths"),
-    (DepKinds::ALIASED_WEBPACK, "aliased-webpack"),
+    (DepKinds::ALIASED_CONFIG, "aliased-config"),
     (DepKinds::ALIASED_WORKSPACE, "aliased-workspace"),
     (DepKinds::TYPE_ONLY, "type-only"),
-    (DepKinds::PRE_COMPILATION_ONLY, "pre-compilation-only"),
     (DepKinds::IMPORT, "import"),
     (DepKinds::EXPORT, "export"),
     (DepKinds::REQUIRE, "require"),
@@ -154,13 +146,13 @@ impl DepKinds {
         .union(DepKinds::NPM_NO_PKG)
         .union(DepKinds::NPM_UNKNOWN);
 
-    /// The depcruise `aliased*` family.
+    /// The `aliased*` family.
     pub const ALIASED_ANY: DepKinds = DepKinds::ALIASED
         .union(DepKinds::ALIASED_SUBPATH_IMPORT)
         .union(DepKinds::ALIASED_TSCONFIG)
         .union(DepKinds::ALIASED_TSCONFIG_BASE_URL)
         .union(DepKinds::ALIASED_TSCONFIG_PATHS)
-        .union(DepKinds::ALIASED_WEBPACK)
+        .union(DepKinds::ALIASED_CONFIG)
         .union(DepKinds::ALIASED_WORKSPACE);
 
     /// Kinds that only describe *how* a dependency is written, as opposed
@@ -201,7 +193,7 @@ impl<'de> Deserialize<'de> for DepKinds {
 #[serde(rename_all = "lowercase")]
 pub enum ModuleSystem {
     #[default]
-    Es6,
+    Esm,
     Cjs,
     Amd,
     Tsd,
@@ -210,7 +202,7 @@ pub enum ModuleSystem {
 impl ModuleSystem {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Es6 => "es6",
+            Self::Esm => "esm",
             Self::Cjs => "cjs",
             Self::Amd => "amd",
             Self::Tsd => "tsd",

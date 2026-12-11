@@ -41,7 +41,7 @@ See [Performance](/features/performance) for architecture details and micro-benc
 * **Globs, not regexes.** The `regex` crate matches rules in linear time, so Oxcruise needs no guard for unsafe regexes. Globs support `*`, `**`, `?`, `[ab]`, `{a,b}`, and `{name}` captures.
 * **One report for each cycle.** Oxcruise reports a cycle once and, by default, only when it exists at runtime. A compiler erases `import type`.
 * **Ignore comments exist.** See [Ignore violations](/features/ignore#ignore-violations).
-* **Exit codes.** Errors give `1`. `--deny-warnings` with warnings, and `--max-warnings N` when exceeded, also give `1`. A bad config gives `2`. There is no `--compat`.
+* **Exit codes.** Errors give `1`. `--max-warnings N` when exceeded also gives `1` (use `--max-warnings 0` to fail on any warning). A bad config gives `2`. There is no `--compat`.
 * **Output formats.** Formats include `default`, `long`, `json`, `github`, `text`, and plugin reporters. The `--visualize` mode replaces `dot`, `mermaid`, and `archi` with an interactive static site (see [Visualize the graph](/features/visualize)). The `json` output of Oxcruise has a different shape from dependency-cruiser (see [Output formats](/features/output-formats)).
 * **Dual packages.** Oxcruise resolves them by import syntax, as Node.js does. See [Conformance with dependency-cruiser](#conformance-with-dependency-cruiser).
 * **Merged syntax kinds.** A module that both imports and re-exports one module has both kinds on that dependency.

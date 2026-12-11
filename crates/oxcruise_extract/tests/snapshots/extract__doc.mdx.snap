@@ -9,7 +9,7 @@ expression: "run(\"doc.mdx\")"
       "kinds": [
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 88,
         "end": 104
@@ -26,7 +26,7 @@ expression: "run(\"doc.mdx\")"
         "type-only",
         "import"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 134,
         "end": 143
@@ -42,7 +42,7 @@ expression: "run(\"doc.mdx\")"
       "kinds": [
         "export"
       ],
-      "module_system": "es6",
+      "module_system": "esm",
       "span": {
         "start": 230,
         "end": 240

@@ -47,6 +47,13 @@
       "additionalProperties": false,
       "description": "One entry of `folders`: the folders whose dependencies on each other the rule checks.",
       "properties": {
+        "message": {
+          "description": "Oxcruise shows this text instead of the generic message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
           "$ref": "#/$defs/OneOrMany",
           "description": "Globs of the folders. `{name}` captures a path segment. A module below a matching folder\nbelongs to it. A glob matches only the folder it names."
@@ -63,13 +70,16 @@
           "type": "boolean"
         },
         {
+          "type": "string"
+        },
+        {
           "items": {
             "type": "string"
           },
           "type": "array"
         }
       ],
-      "description": "Which conventions a rule takes into account: `true` (all, the default), `false` (none) or the\nnames of the ones to use."
+      "description": "Which conventions a rule takes into account: `true` (all, the default), `false` (none), a single name, or the names of the ones to use."
     },
     "DepSectionName": {
       "enum": [
@@ -384,12 +394,9 @@
           "type": "object"
         },
         "conditions": {
+          "$ref": "#/$defs/OneOrMany",
           "default": [],
-          "description": "Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.\nFor example, use `[\"source\"]` to resolve workspace packages to their source.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
+          "description": "Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.\nFor example, use `[\"source\"]` to resolve workspace packages to their source."
         },
         "tsconfig": {
           "default": null,
@@ -1041,12 +1048,9 @@
       ]
     },
     "calls": {
+      "$ref": "#/$defs/OneOrMany",
       "default": [],
-      "description": "Names of functions whose first string argument is a dependency, for example `jest.mock`.",
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
+      "description": "Names of functions whose first string argument is a dependency, for example `jest.mock`."
     },
     "categories": {
       "additionalProperties": false,
@@ -1079,12 +1083,9 @@
       "description": "Files, directories or globs where the graph starts. The default is `[\".\"]`."
     },
     "extends": {
+      "$ref": "#/$defs/OneOrMany",
       "default": [],
-      "description": "Paths to other config files. Their settings are the base, and this file changes them.",
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
+      "description": "Paths to other config files. Their settings are the base, and this file changes them."
     },
     "forbid": {
       "default": [],

@@ -16,7 +16,6 @@ const CHECK_ONLY: &[&str] = &[
     "fix",
     "max_depth",
     "max_warnings",
-    "deny_warnings",
     "baseline",
     "fail_on_stale_baseline",
     "threads",
@@ -28,7 +27,6 @@ const NOT_FOR_VISUALIZE: &[&str] = &[
     "fix",
     "quiet",
     "max_warnings",
-    "deny_warnings",
     "baseline",
     "fail_on_stale_baseline",
 ];
@@ -38,7 +36,6 @@ const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "format",
     "quiet",
     "max_warnings",
-    "deny_warnings",
     "baseline",
     "fail_on_stale_baseline",
 ];
@@ -56,7 +53,6 @@ const NOT_FOR_RULES: &[&str] = &[
     "fix",
     "max_depth",
     "max_warnings",
-    "deny_warnings",
     "baseline",
     "fail_on_stale_baseline",
     "threads",
@@ -158,12 +154,9 @@ pub struct Cli {
     #[arg(long, help_heading = "Output Options")]
     pub quiet: bool,
 
-    /// Exit with an error when there are more than N warnings
+    /// Exit with an error when there are more than N warnings. Use `0` to fail on any warning
     #[arg(long, value_name = "N", help_heading = "Handle warnings")]
     pub max_warnings: Option<u32>,
-    /// Exit with an error when there are any warnings
-    #[arg(long, help_heading = "Handle warnings")]
-    pub deny_warnings: bool,
 
     /// Ignore violations listed in FILE. Oxcruise reports only violations that are not in the baseline
     #[arg(long, value_name = "FILE", help_heading = "Baseline Options")]

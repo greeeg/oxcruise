@@ -88,13 +88,17 @@ describe("loading", () => {
     const meta = await loadPlugin({ specifier: "./e.mjs", cwd: dir }, registry);
     expect(meta.entries).toEqual(["app/routes/**"]);
     expect(meta.devEntries).toEqual(["**/*.stories.tsx"]);
-    write("bad.mjs", plugin("bad", `, entries: "src/**"`));
+    write("single.mjs", plugin("single", `, entries: "src/**", devEntries: "scripts/**"`));
+    const single = await loadPlugin({ specifier: "./single.mjs", cwd: dir }, registry);
+    expect(single.entries).toEqual(["src/**"]);
+    expect(single.devEntries).toEqual(["scripts/**"]);
+    write("bad.mjs", plugin("bad", `, entries: 123`));
     await expect(loadPlugin({ specifier: "./bad.mjs", cwd: dir }, registry)).rejects.toThrow(
-      /`entries` must be an array of glob strings/,
+      /`entries` must be a glob string or an array of glob strings/,
     );
     write("bad-dev.mjs", plugin("baddev", `, devEntries: [123]`));
     await expect(loadPlugin({ specifier: "./bad-dev.mjs", cwd: dir }, registry)).rejects.toThrow(
-      /`devEntries` must be an array of glob strings/,
+      /`devEntries` must be a glob string or an array of glob strings/,
     );
   });
 

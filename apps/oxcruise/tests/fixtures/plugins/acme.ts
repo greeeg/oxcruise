@@ -29,19 +29,13 @@ const plugin = {
         };
       },
     },
-    // graph visitor + before/after hooks
+    // graph visitor
     "cycle-budget": {
       meta: { schema: { max: { type: "number", default: 0 } } },
       create(ctx) {
-        let seen = 0;
         return {
-          before() {
-            seen = 0;
-          },
           graph(g) {
-            seen = g.cycles().length;
-          },
-          after(g) {
+            const seen = g.cycles().length;
             if (seen > (ctx.options.max as number)) {
               const m = g.cycles()[0]![0]!;
               ctx.report({ module: m, message: `${seen} cycle(s) exceed the budget of ${ctx.options.max}` });

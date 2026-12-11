@@ -180,9 +180,9 @@ function fromOxcruise(json: string): Result {
     source: m.path,
     dependencies: m.dependencies.map((d) => {
       // dependency-cruiser reports only what an unresolvable dependency resolves to (`unknown`)
-      const kinds = d.kinds.filter(
-        (k) => !OX_ONLY.has(k) && !(d.toKind === "unresolved" && SYNTAX.has(k)),
-      );
+      const kinds = d.kinds
+        .filter((k) => !OX_ONLY.has(k) && !(d.toKind === "unresolved" && SYNTAX.has(k)))
+        .map((k) => (k === "aliased-config" ? "aliased-webpack" : k));
       return {
         resolved: d.to,
         // dependency-cruiser strips the `node:` prefix of built-in modules
@@ -191,7 +191,7 @@ function fromOxcruise(json: string): Result {
         couldNotResolve: d.toKind === "unresolved",
         coreModule: d.toKind === "builtin",
         dynamic: d.kinds.includes("dynamic-import"),
-        moduleSystem: d.moduleSystem,
+        moduleSystem: d.moduleSystem === "esm" ? "es6" : d.moduleSystem,
         url: d.kinds.includes("url") || d.kinds.includes("worker"),
       };
     }),

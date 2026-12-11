@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 /// `summary.totalModules` counts the entries of `modules`.
 /// 4: `summary.baselined` counts violations hidden by `--baseline`; `staleBaseline` lists stale
 /// baseline keys when `--baseline` is used.
-pub const RESULT_VERSION: u32 = 4;
+/// 5: `ViolationOut.path` replaces `cycle`; `moduleSystem` uses `"esm"`; `DepKinds` removes dead
+/// legacy names and renames `"aliased-webpack"` to `"aliased-config"`.
+pub const RESULT_VERSION: u32 = 5;
 
 /// Whether the export `name` of a module is used.
 pub type ExportUsed<'a> = dyn Fn(ModuleId, &str) -> bool + 'a;
@@ -182,7 +184,7 @@ pub struct ViolationOut {
     pub col: Option<u32>,
     pub message: String,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub cycle: Vec<CycleHop>,
+    pub path: Vec<CycleHop>,
     /// Length of the specifier as written, for underlining (including quotes).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub specifier_len: Option<u32>,
@@ -742,7 +744,7 @@ pub fn violation_outs(graph: &Graph, violations: &[Violation]) -> Vec<ViolationO
                 line: v.loc.map(|l| l.line),
                 col: v.loc.map(|l| l.col),
                 message: v.message.clone(),
-                cycle: if kind == ViolationKind::Cycle || kind == ViolationKind::Reachability {
+                path: if kind == ViolationKind::Cycle || kind == ViolationKind::Reachability {
                     hops(graph, &v.path)
                 } else {
                     vec![]
@@ -809,7 +811,7 @@ mod build_tests {
             to: ModuleId(to),
             specifier: "./x".into(),
             kinds: DepKinds::IMPORT,
-            module_system: ModuleSystem::Es6,
+            module_system: ModuleSystem::Esm,
             loc: None,
             suppressed: vec![],
             used: UsedNames::All,

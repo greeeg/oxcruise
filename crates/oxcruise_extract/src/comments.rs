@@ -141,7 +141,7 @@ fn jsdoc(body: &str, content_start: u32, stmt_start: u32, b: &mut FactsBuilder<'
                 b.push_dep(
                     v,
                     DepKinds::JSDOC | DepKinds::JSDOC_IMPORT_TAG | DepKinds::TYPE_ONLY,
-                    ModuleSystem::Es6,
+                    ModuleSystem::Esm,
                     Span::new(base + s as u32, base + e as u32),
                     stmt_start,
                 );
@@ -166,7 +166,7 @@ fn jsdoc(body: &str, content_start: u32, stmt_start: u32, b: &mut FactsBuilder<'
                 b.push_dep(
                     v,
                     DepKinds::JSDOC | DepKinds::JSDOC_BRACKET_IMPORT | DepKinds::TYPE_ONLY,
-                    ModuleSystem::Es6,
+                    ModuleSystem::Esm,
                     Span::new(base + s as u32, base + e as u32),
                     stmt_start,
                 );

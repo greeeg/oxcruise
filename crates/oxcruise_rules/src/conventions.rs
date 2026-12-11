@@ -92,13 +92,29 @@ pub fn all() -> &'static [Convention] {
     &TABLE
 }
 
-/// Which conventions a rule takes into account: `true` (all, the default), `false` (none) or the
-/// names of the ones to use.
-#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[serde(untagged)]
+/// Which conventions a rule takes into account: `true` (all, the default), `false` (none), a
+/// single name, or the names of the ones to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConventionFilter {
     Switch(bool),
     Only(Vec<String>),
+}
+
+impl JsonSchema for ConventionFilter {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ConventionFilter".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Which conventions a rule takes into account: `true` (all, the default), `false` (none), a single name, or the names of the ones to use.",
+            "anyOf": [
+                { "type": "boolean" },
+                { "type": "string" },
+                { "type": "array", "items": { "type": "string" } }
+            ]
+        })
+    }
 }
 
 impl<'de> Deserialize<'de> for ConventionFilter {

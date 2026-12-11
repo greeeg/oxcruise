@@ -233,10 +233,10 @@ fn snippet(
 
 /// A cycle drawn as a loop, like oxlint's no-cycle.
 fn cycle(v: &ViolationOut, p: &Paint, out: &mut dyn Write) -> io::Result<()> {
-    if v.cycle.is_empty() {
+    if v.path.is_empty() {
         return Ok(());
     }
-    let n = v.cycle.len();
+    let n = v.path.len();
     let label = if v.kind == ViolationKind::Reachability {
         "path"
     } else {
@@ -248,11 +248,11 @@ fn cycle(v: &ViolationOut, p: &Paint, out: &mut dyn Write) -> io::Result<()> {
             out,
             "     {} {} {}",
             p.dim("╰─▶"),
-            v.cycle[0].module,
+            v.path[0].module,
             p.dim("(imports itself)")
         );
     }
-    for (i, hop) in v.cycle.iter().enumerate() {
+    for (i, hop) in v.path.iter().enumerate() {
         let lead = match (i, v.kind) {
             (0, ViolationKind::Cycle) => "╭─▶",
             (_, ViolationKind::Cycle) if i == n - 1 => "╰──",

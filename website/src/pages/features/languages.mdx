@@ -59,10 +59,10 @@ The resolver adds more kinds. They say what the target is:
 | Kind | Meaning |
 |---|---|
 | `core` | A built-in module of Node.js. |
-| `local`, `localmodule` | A module in the project. |
+| `local` | A module in the project. |
 | `npm`, `npm-dev`, `npm-optional`, `npm-peer`, `npm-bundled` | A package, by the section of `package.json` that declares it. |
 | `npm-no-pkg`, `npm-unknown` | A package that no `package.json` declares, or that Oxcruise cannot place. |
-| `aliased`, `aliased-tsconfig`, `aliased-tsconfig-paths`, `aliased-tsconfig-base-url`, `aliased-subpath-import`, `aliased-workspace`, `aliased-webpack` | A specifier that an alias maps to its target. The kind names the source of the alias. |
+| `aliased`, `aliased-tsconfig`, `aliased-tsconfig-paths`, `aliased-tsconfig-base-url`, `aliased-subpath-import`, `aliased-workspace`, `aliased-config` | A specifier that an alias maps to its target. The kind names the source of the alias. |
 | `deprecated` | A built-in module that Node.js has deprecated. |
 | `unknown`, `undetermined` | A specifier that Oxcruise cannot resolve, or whose kind it cannot decide. |
 | `pre-compilation-only` | A dependency that exists only before compilation. |

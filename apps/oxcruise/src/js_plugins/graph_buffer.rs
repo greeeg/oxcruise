@@ -36,7 +36,7 @@
 //! bit 5 parse error. `parse error` is a string index or `NO_STRING`.
 //! Edge flags: bit 0 type-only, bit 1 on a cycle, bit 2 unresolved target,
 //! bit 3 uses any name (`Dependency.names === "*"`; the edge's name list is then empty),
-//! bits 4-5 module system (0 es6, 1 cjs, 2 amd, 3 tsd).
+//! bits 4-5 module system (0 esm, 1 cjs, 2 amd, 3 tsd).
 
 use oxcruise_core::{ExportKind, Graph, ModuleId, ModuleKind, ModuleSystem, UsedNames};
 use oxcruise_graph::analyses::{ExportUsage, Use, distinct_dependents, strongly_connected_all};
@@ -45,7 +45,7 @@ use oxcruise_rules::AnalysisCache;
 use string_table::StringTable;
 
 pub const MAGIC: u32 = 0x5247_584F; // "OXGR" little-endian
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 pub const NO_PACKAGE: u32 = u32::MAX;
 pub const NO_MODULE: u32 = u32::MAX;
 pub const NO_STRING: u32 = u32::MAX;
@@ -132,7 +132,7 @@ pub fn encode_with(
         let cyclic = scc.is_cyclic_pair(e.from, e.to);
         let unresolved = graph.module(e.to).kind == ModuleKind::Unresolved;
         let module_system = match e.module_system {
-            ModuleSystem::Es6 => 0u32,
+            ModuleSystem::Esm => 0u32,
             ModuleSystem::Cjs => 1,
             ModuleSystem::Amd => 2,
             ModuleSystem::Tsd => 3,
@@ -440,7 +440,7 @@ mod tests {
             to: ModuleId(to),
             specifier: spec.into(),
             kinds,
-            module_system: ModuleSystem::Es6,
+            module_system: ModuleSystem::Esm,
             loc: Some(Loc { line, col: 3 }),
             suppressed: vec![],
             used: oxcruise_core::UsedNames::All,
@@ -588,7 +588,7 @@ mod tests {
             to: ModuleId(1),
             specifier: "./lib".into(),
             kinds: DepKinds::LOCAL | DepKinds::IMPORT,
-            module_system: ModuleSystem::Es6,
+            module_system: ModuleSystem::Esm,
             loc: Some(Loc { line: 1, col: 1 }),
             suppressed: vec![],
             used: names,
@@ -698,7 +698,7 @@ mod fixtures {
                 "specifier": e.specifier,
                 "kinds": e.kinds.names().collect::<Vec<_>>(),
                 "moduleSystem": match e.module_system {
-                    ModuleSystem::Es6 => "es6",
+                    ModuleSystem::Esm => "esm",
                     ModuleSystem::Cjs => "cjs",
                     ModuleSystem::Amd => "amd",
                     ModuleSystem::Tsd => "tsd",

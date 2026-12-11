@@ -229,7 +229,7 @@ fn is_static_es(dep: &RawDependency) -> bool {
         .union(DepKinds::JSDOC)
         .union(DepKinds::JSDOC_BRACKET_IMPORT)
         .union(DepKinds::JSDOC_IMPORT_TAG);
-    dep.module_system == ModuleSystem::Es6
+    dep.module_system == ModuleSystem::Esm
         && dep.kinds.intersects(DepKinds::IMPORT | DepKinds::EXPORT)
         && !dep.kinds.intersects(other)
 }
@@ -610,7 +610,7 @@ fn freeze(
 /// `export … from` decides: another dependency on the same specifier (a `require`) may resolve to
 /// another file when the package's `exports` differ by condition.
 fn note_target(leads_to: &mut FxHashMap<String, u32>, dep: &RawDependency, to: u32) {
-    if dep.kinds.contains(DepKinds::EXPORT) && dep.module_system == ModuleSystem::Es6 {
+    if dep.kinds.contains(DepKinds::EXPORT) && dep.module_system == ModuleSystem::Esm {
         leads_to.insert(dep.specifier.clone(), to);
     } else {
         leads_to.entry(dep.specifier.clone()).or_insert(to);

@@ -96,11 +96,9 @@ A rule has a `create` function. It receives a context and returns visitors.
 
 | Visitor | Called |
 |---|---|
-| `before(graph)` | Once, before the other visitors. |
 | `module(m)` | For each module. |
 | `dependency(d)` | For each dependency. |
 | `graph(g)` | Once, with the whole graph. |
-| `after(graph)` | Once, after the other visitors. |
 
 The context has these members:
 

@@ -131,8 +131,6 @@ export function runRules(buffer: Uint8Array, specsJson: string, registry: Plugin
   const each = <K extends keyof RuleVisitors>(hook: K) =>
     active.filter((a) => typeof a.visitors[hook] === "function");
 
-  for (const a of each("before")) guard(a.spec.name, () => a.visitors.before!(graph));
-
   // one `try` per rule rather than per call; a rule's own visits keep their order
   for (const a of each("module")) {
     guard(a.spec.name, () => {
@@ -145,7 +143,6 @@ export function runRules(buffer: Uint8Array, specsJson: string, registry: Plugin
     });
   }
   for (const a of each("graph")) guard(a.spec.name, () => a.visitors.graph!(graph));
-  for (const a of each("after")) guard(a.spec.name, () => a.visitors.after!(graph));
 
   return JSON.stringify(violations.length ? violations : null);
 }

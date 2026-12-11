@@ -29,7 +29,7 @@ fn graph() -> Graph {
             to,
             specifier: "./x".into(),
             kinds: DepKinds::LOCAL | DepKinds::IMPORT,
-            module_system: ModuleSystem::Es6,
+            module_system: ModuleSystem::Esm,
             loc: None,
             suppressed: vec![],
             used: UsedNames::All,

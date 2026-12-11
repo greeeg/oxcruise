@@ -1011,9 +1011,26 @@ fn circular_dependencies_folder_entries_are_checked() {
     let e = errors(json!([{ "path": [] }, { "path": "" }]));
     assert!(e.contains("folders[0]: `path` needs a glob"), "{e}");
     assert!(e.contains("folders[1]: `path` needs a glob"), "{e}");
-    // a folder cycle comes from several entries' dependencies, so an entry has no `message`
-    let e = errors(json!([{ "path": "a", "message": "x" }]));
-    assert!(e.contains("unknown field `message`"), "{e}");
+    let e = errors(json!([{ "path": "a", "nope": "x" }]));
+    assert!(e.contains("unknown field `nope`"), "{e}");
+}
+
+#[test]
+fn circular_dependencies_folder_entry_custom_message() {
+    let t = Tester::rule(
+        "circular-dependencies",
+        json!({
+            "folders": [{
+                "path": "src/features/{f}",
+                "message": "Features must not form cycles."
+            }]
+        }),
+    );
+    let out = t.fail(&[
+        "src/features/a/x.ts -> src/features/b/y.ts",
+        "src/features/b/y.ts -> src/features/a/z.ts",
+    ]);
+    assert!(out.contains("Features must not form cycles."), "{out}");
 }
 
 #[test]
