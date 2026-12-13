@@ -601,6 +601,7 @@ mod tests {
             used_in_file: false,
             duplicate_of: None,
             fix: None,
+            flags: oxcruise_core::ExportFlags::empty(),
         }
     }
 

@@ -80,6 +80,11 @@ function cachedRegExp(glob: string): RegExp {
   return re;
 }
 
+/** Compile `glob` into a cached `RegExp` (matching Rust `pattern.rs` semantics). */
+export function compileGlob(glob: string): RegExp {
+  return cachedRegExp(glob);
+}
+
 export function matchesGlob(glob: string, path: string): boolean {
   if (glob.startsWith("!")) return !cachedRegExp(glob.slice(1)).test(path);
   return cachedRegExp(glob).test(path);

@@ -217,6 +217,7 @@ mod tests {
             used_in_file: false,
             duplicate_of: None,
             fix: None,
+            flags: crate::ExportFlags::empty(),
         }
     }
 

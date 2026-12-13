@@ -9,6 +9,7 @@ description = "Configuration model, loading, presets and the dependency-cruiser 
 workspace = true
 
 [dependencies]
+oxc_resolver = { workspace = true }
 oxcruise_core = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }

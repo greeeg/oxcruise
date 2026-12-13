@@ -9,7 +9,7 @@ use oxcruise_core::{
     Subject, Violation, ViolationLevel,
 };
 use oxcruise_graph::analyses::{
-    BitSet, ExportUsage, Scc, distinct_dependents, strongly_connected_all,
+    BitSet, ExportUsage, Metrics, Scc, distinct_dependents, module_metrics, strongly_connected_all,
     strongly_connected_runtime,
 };
 use oxcruise_resolve::WorkspacePackage;
@@ -63,6 +63,8 @@ bitflags! {
         /// Entry-only tool config sources (such as Vite `index.html` `<script src>`).
         /// Implies `TOOL_CONFIGS`.
         const TOOL_CONFIG_ENTRIES = 1 << 9;
+        /// Per-module coupling metrics (`ca`, `ce`, `instability`).
+        const METRICS = 1 << 10;
     }
 }
 
@@ -91,6 +93,8 @@ pub struct AnalysisCache {
     pub usage: Option<ExportUsage>,
     /// Modules reachable from declared entries when `usage` was computed with declared entries.
     pub usage_reached: Option<BitSet>,
+    /// Per-module coupling metrics (`ca`, `ce`, `instability`), when `Analyses::METRICS` ran.
+    pub metrics: Option<Vec<Metrics>>,
 }
 
 impl AnalysisCache {
@@ -187,6 +191,12 @@ impl AnalysisCache {
                     (default_entries, usage, usage_reached, rules_entries)
                 },
             );
+        let metrics = wanted.contains(Analyses::METRICS).then(|| {
+            (0..graph.module_count() as u32)
+                .into_par_iter()
+                .map(|m| module_metrics(graph, ModuleId(m)))
+                .collect::<Vec<_>>()
+        });
         Self {
             scc_all: scc,
             scc_runtime: rt,
@@ -195,6 +205,7 @@ impl AnalysisCache {
             default_entries,
             usage,
             usage_reached,
+            metrics,
         }
     }
 
@@ -281,6 +292,25 @@ impl<'a> RuleCtx<'a> {
     }
     pub fn edge(&self, e: EdgeId) -> &'a Edge {
         self.shared.graph.edge(e)
+    }
+    /// Workspace package name (for local workspace modules) or npm package name (for `Package` modules).
+    pub fn package_name(&self, m: &'a Module) -> Option<&'a str> {
+        if let Some(idx) = m.package {
+            return self
+                .shared
+                .workspace
+                .get(idx as usize)
+                .map(|p| p.name.as_str());
+        }
+        (m.kind == oxcruise_core::ModuleKind::Package).then_some(m.path.as_str())
+    }
+    /// Coupling metrics for `m`. Only available to rules that require `Analyses::METRICS`.
+    pub fn metrics(&self, m: ModuleId) -> Metrics {
+        self.shared
+            .analyses
+            .metrics
+            .as_ref()
+            .expect("METRICS analysis was not requested by any rule")[m.idx()]
     }
 
     /// A note for the user that is not a violation, such as a rule that cannot find what it needs

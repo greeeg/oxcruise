@@ -7,12 +7,13 @@ description: "All built-in oxcruise rules, by category."
 
 # Rules
 
-Oxcruise has 17 built-in rules. Each rule is in one category.
+Oxcruise has 19 built-in rules. Each rule is in one category.
 A category switches all its rules on or off together. See [Rules and categories](/features/rules-and-categories).
 
 | Rule | Category | Default |
 |---|---|---|
 | [`circular-dependencies`](/reference/rules/circular-dependencies) | correctness | error |
+| [`coupling`](/reference/rules/coupling) | restriction | off |
 | [`cross-package-relative-dependencies`](/reference/rules/cross-package-relative-dependencies) | correctness | error |
 | [`dependencies-on-tests`](/reference/rules/dependencies-on-tests) | correctness | error |
 | [`deprecated-dependencies`](/reference/rules/deprecated-dependencies) | suspicious | warn |
@@ -22,6 +23,7 @@ A category switches all its rules on or off together. See [Rules and categories]
 | [`layers`](/reference/rules/layers) | restriction | off |
 | [`optional-dependencies`](/reference/rules/optional-dependencies) | restriction | off |
 | [`orphan-modules`](/reference/rules/orphan-modules) | suspicious | warn |
+| [`package-exports`](/reference/rules/package-exports) | restriction | off |
 | [`peer-dependencies`](/reference/rules/peer-dependencies) | restriction | off |
 | [`undeclared-packages`](/reference/rules/undeclared-packages) | correctness | error |
 | [`unresolved-dependencies`](/reference/rules/unresolved-dependencies) | correctness | error |
@@ -62,8 +64,10 @@ Default level: `off`.
 
 Default level: `off`.
 
+* [`coupling`](/reference/rules/coupling): Enforces Robert Martin's module coupling thresholds: maximum fan-out (`ce`), maximum fan-in (`ca`), and the Stable Dependencies Principle (`from.instability >= to.instability`).
 * [`layers`](/reference/rules/layers): Enforces a layered architecture: a layer can import only the layers that `allow` lists for it.
 * [`optional-dependencies`](/reference/rules/optional-dependencies): Reports use of optional dependencies.
+* [`package-exports`](/reference/rules/package-exports): Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`).
 * [`peer-dependencies`](/reference/rules/peer-dependencies): Reports use of peer dependencies.
 * [`visibility`](/reference/rules/visibility): Restricts what a folder shows to the code outside it.
 
@@ -87,24 +91,101 @@ When a convention lists no packages, it is always active.
 | node-test | – | – | `**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | – |
 | playwright | `@playwright/test`<br />`playwright` | – | `playwright.config.*`<br />`e2e/**`<br />`tests/**`<br />`**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | `@playwright/*` |
 | cypress | `cypress` | – | `cypress.config.*`<br />`cypress/**` | `@cypress/*` |
-| storybook | `storybook`<br />`@storybook/react`<br />`@storybook/vue3`<br />`@storybook/svelte`<br />`@storybook/angular`<br />`@storybook/nextjs`<br />`@storybook/react-vite`<br />`@storybook/web-components`<br />`@storybook/html` | – | `**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue,mdx}`<br />`.storybook/**` | `@storybook/*`<br />`storybook` |
+| storybook | `storybook`<br />`@storybook/*` | – | `**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue,mdx}`<br />`.storybook/**` | `@storybook/*`<br />`storybook` |
 | next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}instrumentation.*` | `next.config.*` | `@next/*`<br />`eslint-config-next` |
-| remix | `@remix-run/dev`<br />`@remix-run/react` | `app/routes/**`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `remix.config.*` | `@remix-run/*` |
+| remix | `@remix-run/*` | `app/routes/**`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `remix.config.*` | `@remix-run/*` |
 | react-router | `@react-router/dev` | `app/routes/**`<br />`app/routes.*`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `react-router.config.*` | `@react-router/*` |
 | astro | `astro` | `src/pages/**`<br />`src/content/**`<br />`src/content.config.*`<br />`src/middleware.*`<br />`src/actions/**` | `astro.config.*` | `@astrojs/*` |
 | sveltekit | `@sveltejs/kit` | `src/routes/**`<br />`src/hooks.*`<br />`src/hooks.*.*`<br />`src/params/**` | `svelte.config.*`<br />`vite.config.*` | `@sveltejs/*` |
 | nuxt | `nuxt` | `pages/**`<br />`layouts/**`<br />`middleware/**`<br />`plugins/**`<br />`server/**`<br />`components/**`<br />`composables/**`<br />`utils/**`<br />`stores/**`<br />`app.vue`<br />`error.vue` | `nuxt.config.*` | `@nuxt/*` |
+| angular | `@angular/*` | `src/main.*`<br />`src/polyfills.*`<br />`src/environments/**` | `angular.json`<br />`karma.conf.*`<br />`src/test.*` | `@angular/*`<br />`@angular-devkit/*`<br />`@schematics/*`<br />`zone.js`<br />`rxjs` |
+| nestjs | `@nestjs/*` | `src/main.*`<br />`src/**/*.module.*` | `nest-cli.json`<br />`test/**` | `@nestjs/*`<br />`reflect-metadata`<br />`rxjs` |
+| gatsby | `gatsby` | `src/pages/**`<br />`src/templates/**`<br />`gatsby-browser.*`<br />`gatsby-ssr.*`<br />`gatsby-node.*`<br />`gatsby-config.*` | – | `gatsby-*` |
+| qwik | `@builder.io/qwik`<br />`@builder.io/qwik-city` | `src/routes/**`<br />`src/root.*`<br />`src/entry.*` | `vite.config.*` | `@builder.io/qwik*` |
+| solid-start | `@solidjs/start` | `src/routes/**`<br />`src/app.*`<br />`src/entry-client.*`<br />`src/entry-server.*`<br />`src/middleware.*` | `app.config.*` | `@solidjs/*`<br />`vinxi` |
+| tanstack-router | `@tanstack/react-router`<br />`@tanstack/solid-router`<br />`@tanstack/router-plugin`<br />`@tanstack/start` | `src/routes/**`<br />`app/routes/**`<br />`app/router.*`<br />`app/client.*`<br />`app/ssr.*` | `app.config.*` | `@tanstack/*` |
+| vike | `vike` | `pages/**/+*.*`<br />`renderer/**/+*.*` | `vite.config.*` | `vike-*` |
+| nitro | `nitropack` | `routes/**`<br />`api/**`<br />`middleware/**`<br />`plugins/**`<br />`tasks/**`<br />`server/**` | `nitro.config.*` | `nitropack`<br />`h3` |
+| hono | `hono` | `src/index.*`<br />`app/routes/**` | `wrangler.*` | `@hono/*` |
+| eleventy | `@11ty/eleventy` | `_data/**`<br />`_includes/**` | `.eleventy.*`<br />`eleventy.config.*` | `@11ty/*` |
+| redwood | `@redwoodjs/*` | `web/src/Routes.*`<br />`web/src/App.*`<br />`web/src/pages/**`<br />`api/src/functions/**`<br />`api/src/graphql/**`<br />`api/src/services/**` | `redwood.toml` | `@redwoodjs/*` |
+| analog | `@analogjs/*` | `src/app/pages/**`<br />`src/server/routes/**` | `vite.config.*` | `@analogjs/*` |
+| electron | `electron`<br />`electron-builder`<br />`@electron-forge/*` | `src/main.*`<br />`src/preload.*`<br />`src/renderer.*` | `forge.config.*`<br />`electron.vite.config.*`<br />`electron-builder.*` | `@electron/*`<br />`@electron-forge/*`<br />`electron-*` |
+| react-native | `react-native` | `index.*`<br />`App.*` | `metro.config.*`<br />`react-native.config.*` | `@react-native/*`<br />`@react-native-community/*`<br />`metro-*` |
+| capacitor | `@capacitor/core`<br />`@capacitor/cli` | – | `capacitor.config.*` | `@capacitor/*` |
+| wrangler | `wrangler` | `functions/**` | `wrangler.*` | `@cloudflare/*` |
+| vercel | `vercel`<br />`@vercel/*` | `api/**` | `vercel.json` | `@vercel/*` |
+| netlify | `netlify-cli`<br />`@netlify/*` | `netlify/functions/**`<br />`netlify/edge-functions/**` | `netlify.toml` | `@netlify/*` |
 | vite | `vite` | – | `vite.config.*` | `@vitejs/*` |
 | webpack | `webpack` | – | `webpack.config.*`<br />`webpack.*.config.*` | `*-loader`<br />`webpack-cli`<br />`webpack-dev-server` |
+| rspack | `@rspack/core`<br />`@rspack/cli` | – | `rspack.config.*` | `@rspack/*` |
+| rsbuild | `@rsbuild/*` | – | `rsbuild.config.*` | `@rsbuild/*` |
+| rslib | `@rslib/core` | – | `rslib.config.*` | `@rslib/*` |
+| parcel | `parcel` | – | `.parcelrc` | `@parcel/*` |
+| esbuild | `esbuild` | – | `esbuild.config.*` | `esbuild-*` |
+| swc | `@swc/core`<br />`@swc/cli` | – | `.swcrc` | `@swc/*` |
+| unbuild | `unbuild` | – | `build.config.*` | – |
+| microbundle | `microbundle` | – | – | – |
+| typescript | `typescript` | – | `**/*.d.ts` | `@types/*`<br />`tslib` |
+| mdx | `@mdx-js/*` | – | – | `@mdx-js/*`<br />`remark-*`<br />`rehype-*` |
+| ladle | `@ladle/react` | – | `**/*.stories.{js,jsx,ts,tsx,mdx}`<br />`.ladle/**` | `@ladle/*` |
+| histoire | `histoire` | – | `**/*.story.*`<br />`histoire.config.*` | `@histoire/*` |
 | rollup | `rollup` | – | `rollup.config.*` | `@rollup/*` |
 | rolldown | `rolldown` | – | `rolldown.config.*` | – |
 | tsup | `tsup` | – | `tsup.config.*` | – |
 | tsdown | `tsdown` | – | `tsdown.config.*` | – |
-| eslint | `eslint` | – | `eslint.config.*` | `@eslint/*`<br />`@typescript-eslint/*`<br />`typescript-eslint`<br />`eslint-*` |
-| prettier | `prettier` | – | `prettier.config.*` | `@prettier/*`<br />`prettier-plugin-*` |
+| cucumber | `@cucumber/cucumber` | – | `features/**/*.ts`<br />`features/**/*.js`<br />`cucumber.*` | `@cucumber/*` |
+| webdriverio | `webdriverio`<br />`@wdio/*` | – | `wdio.conf.*`<br />`test/specs/**` | `@wdio/*` |
+| testcafe | `testcafe` | – | `.testcaferc.*`<br />`tests/**` | `testcafe-*` |
+| jasmine | `jasmine` | – | `spec/**` | `@types/jasmine` |
+| karma | `karma` | – | `karma.conf.*` | `karma-*` |
+| qunit | `qunit` | – | `test/**` | `@types/qunit` |
+| tap | `tap` | – | `test/**`<br />`tests/**`<br />`**/*.tap.*` | `@tapjs/*` |
+| uvu | `uvu` | – | `test/**`<br />`tests/**` | – |
+| c8 | `c8` | – | `.c8rc.*` | – |
+| nyc | `nyc` | – | `.nycrc.*`<br />`nyc.config.*` | `@istanbuljs/*` |
+| msw | `msw` | – | `src/mocks/**`<br />`mocks/**` | – |
+| detox | `detox` | – | `.detoxrc.*`<br />`e2e/**` | – |
+| stryker | `@stryker-mutator/core` | – | `stryker.conf.*`<br />`stryker.config.*` | `@stryker-mutator/*` |
+| codeceptjs | `codeceptjs` | – | `codecept.conf.*`<br />`**/*_test.*` | – |
+| eslint | `eslint` | – | `eslint.config.*`<br />`.eslintrc.*` | `@eslint/*`<br />`@typescript-eslint/*`<br />`typescript-eslint`<br />`eslint-*` |
+| prettier | `prettier` | – | `prettier.config.*`<br />`.prettierrc.*` | `@prettier/*`<br />`prettier-plugin-*` |
 | oxlint | `oxlint` | – | `oxlint.config.*` | – |
+| oxfmt | `oxfmt` | – | `oxfmt.config.*` | – |
+| biome | `@biomejs/biome` | – | `biome.json`<br />`biome.jsonc` | `@biomejs/*` |
+| stylelint | `stylelint` | – | `stylelint.config.*`<br />`.stylelintrc.*` | `stylelint-*`<br />`postcss-*` |
+| commitlint | `@commitlint/cli`<br />`@commitlint/core` | – | `commitlint.config.*`<br />`.commitlintrc.*` | `@commitlint/*`<br />`commitlint-*` |
+| markdownlint | `markdownlint`<br />`markdownlint-cli`<br />`markdownlint-cli2` | – | `.markdownlint*` | `markdownlint-*` |
+| remark | `remark`<br />`remark-cli` | – | `.remarkrc.*` | `remark-*` |
 | postcss | `postcss`<br />`tailwindcss` | – | `postcss.config.*`<br />`tailwind.config.*` | `autoprefixer`<br />`cssnano`<br />`postcss-*`<br />`@tailwindcss/*` |
-| babel | `@babel/core` | – | `babel.config.*` | `@babel/*`<br />`babel-*` |
+| unocss | `unocss` | – | `uno.config.*`<br />`unocss.config.*` | `@unocss/*` |
+| panda-css | `@pandacss/dev` | – | `panda.config.*` | `@pandacss/*` |
+| vanilla-extract | `@vanilla-extract/*` | – | – | `@vanilla-extract/*` |
+| linaria | `@linaria/*`<br />`@wyw-in-js/*` | – | `wyw-in-js.config.*`<br />`linaria.config.*` | `@linaria/*`<br />`@wyw-in-js/*` |
+| lightningcss | `lightningcss` | – | – | `lightningcss-*` |
+| babel | `@babel/core` | – | `babel.config.*`<br />`.babelrc.*` | `@babel/*`<br />`babel-*` |
+| turborepo | `turbo` | – | `turbo.json`<br />`turbo/generators/**` | `@turbo/*` |
+| nx | `nx`<br />`@nx/*` | – | `nx.json`<br />`project.json` | `@nx/*`<br />`@nrwl/*` |
+| lerna | `lerna` | – | `lerna.json` | `@lerna/*` |
+| changesets | `@changesets/cli` | – | `.changeset/**` | `@changesets/*` |
+| semantic-release | `semantic-release` | – | `release.config.*`<br />`.releaserc.*` | `@semantic-release/*`<br />`semantic-release-*` |
+| release-it | `release-it` | – | `.release-it.*` | `@release-it/*` |
+| husky | `husky` | – | `.husky/**` | – |
+| lint-staged | `lint-staged` | – | `lint-staged.config.*`<br />`.lintstagedrc.*` | – |
+| lefthook | `lefthook`<br />`@evilmartians/lefthook` | – | `lefthook.*` | – |
+| prisma | `prisma`<br />`@prisma/client` | `prisma/seed.*` | `prisma.config.*` | `@prisma/*` |
+| drizzle | `drizzle-kit`<br />`drizzle-orm` | – | `drizzle.config.*` | `drizzle-*` |
+| typeorm | `typeorm` | `src/migrations/**`<br />`src/entity/**`<br />`src/entities/**` | `ormconfig.*` | – |
+| mikro-orm | `@mikro-orm/core` | `src/migrations/**`<br />`src/entities/**` | `mikro-orm.config.*` | `@mikro-orm/*` |
+| graphql-codegen | `@graphql-codegen/cli` | – | `codegen.*` | `@graphql-codegen/*` |
+| relay | `relay-compiler`<br />`react-relay` | – | `relay.config.*` | `relay-*`<br />`babel-plugin-relay` |
+| sentry | `@sentry/*` | `sentry.client.config.*`<br />`sentry.server.config.*`<br />`sentry.edge.config.*` | – | `@sentry/*` |
+| typedoc | `typedoc` | – | `typedoc.json`<br />`typedoc.config.*` | `typedoc-plugin-*` |
+| api-extractor | `@microsoft/api-extractor` | – | `api-extractor.json` | – |
+| plop | `plop` | – | `plopfile.*` | – |
+| wireit | `wireit` | – | – | – |
+| moonrepo | `@moonrepo/cli` | – | `.moon/**` | `@moonrepo/*` |
+| syncpack | `syncpack` | – | `.syncpackrc.*`<br />`syncpack.config.*` | – |
 | docusaurus | `@docusaurus/core` | `sidebars.*`<br />`docs/**`<br />`blog/**`<br />`src/pages/**`<br />`src/theme/**` | `docusaurus.config.*` | `@docusaurus/*` |
 | nextra | `nextra` | `pages/**`<br />`src/pages/**`<br />`app/**`<br />`content/**`<br />`theme.config.*` | – | `nextra-*` |
 | fumadocs | `fumadocs-core`<br />`fumadocs-mdx` | `content/**`<br />`source.config.*` | – | `fumadocs-*` |

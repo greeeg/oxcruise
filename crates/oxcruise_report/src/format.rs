@@ -12,6 +12,8 @@ pub enum OutputFormat {
     Json,
     /// GitHub Actions workflow annotations.
     Github,
+    /// SARIF 2.1.0 JSON for code-scanning tools.
+    Sarif,
     /// One `from -> to` line per dependency.
     Text,
     /// A reporter provided by a JS plugin: `plugin/name`.
@@ -25,7 +27,7 @@ impl fmt::Display for ParseFormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown output format `{}`; expected default, long, json, github, text or plugin/reporter",
+            "unknown output format `{}`; expected default, long, json, github, sarif, text or plugin/reporter",
             self.0
         )
     }
@@ -42,6 +44,7 @@ impl FromStr for OutputFormat {
             "long" => Self::Long,
             "json" => Self::Json,
             "github" => Self::Github,
+            "sarif" => Self::Sarif,
             "text" => Self::Text,
             other if other.contains('/') && !other.starts_with('/') => {
                 Self::External(other.to_string())

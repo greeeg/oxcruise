@@ -171,13 +171,13 @@
         "from": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "$ref": "#/$defs/FromSpec"
             },
             {
               "type": "null"
             }
           ],
-          "description": "Globs of the importing module. `{name}` captures a path segment, and `to` can use the capture."
+          "description": "The importing module: globs, or an object with conditions. `{name}` captures a path segment, and `to` and `message` can use the capture."
         },
         "level": {
           "$ref": "#/$defs/Level",
@@ -212,6 +212,73 @@
       ],
       "type": "object"
     },
+    "FromCondition": {
+      "additionalProperties": false,
+      "description": "Conditions on the importing module in a `forbid` rule.",
+      "properties": {
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany2"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What kind of module the importer is (`local`, `package`, `core`, `unresolved`)."
+        },
+        "notFollowed": {
+          "description": "Matches modules excluded by `doNotFollow` (`true`) or followed modules (`false`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "orphan": {
+          "description": "Matches modules with no incoming and no outgoing dependencies (`true`) or non-orphans (`false`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "package": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Workspace package name globs of the importing module."
+        },
+        "path": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Globs of the importing module. `{name}` captures a path segment, and `to` can use the capture."
+        }
+      },
+      "type": "object"
+    },
+    "FromSpec": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OneOrMany",
+          "description": "Globs of the importing module."
+        },
+        {
+          "$ref": "#/$defs/FromCondition",
+          "description": "An object with conditions on the importing module."
+        }
+      ],
+      "description": "The importing module condition of a `forbid` rule: globs, or an object with conditions."
+    },
     "JsPlugin": {
       "anyOf": [
         {
@@ -224,6 +291,21 @@
         }
       ],
       "description": "A JS or TS plugin: a path or package name, or an object that also gives the prefix of its rules."
+    },
+    "LayerDefault": {
+      "description": "How unlisted layers and unmatched local targets are handled.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "Unlisted layers and unmatched local targets are unrestricted (default).",
+          "type": "string"
+        },
+        {
+          "const": "disallow",
+          "description": "Unlisted layers cannot import other layers, and layers cannot import unmatched local modules.",
+          "type": "string"
+        }
+      ]
     },
     "Level": {
       "description": "The level of a rule. `off` disables the rule, `warn` reports violations as warnings, and `error` reports them as errors.",
@@ -289,6 +371,15 @@
         }
       ]
     },
+    "ModuleSystem": {
+      "enum": [
+        "esm",
+        "cjs",
+        "amd",
+        "tsd"
+      ],
+      "type": "string"
+    },
     "OneOrMany": {
       "anyOf": [
         {
@@ -318,6 +409,19 @@
     "OneOrMany3": {
       "anyOf": [
         {
+          "$ref": "#/$defs/ModuleSystem"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/ModuleSystem"
+          },
+          "type": "array"
+        }
+      ]
+    },
+    "OneOrMany4": {
+      "anyOf": [
+        {
           "$ref": "#/$defs/Relation"
         },
         {
@@ -328,10 +432,36 @@
         }
       ]
     },
+    "OrderedLayers": {
+      "additionalProperties": {
+        "$ref": "#/$defs/OneOrMany"
+      },
+      "type": "object"
+    },
     "Override": {
       "additionalProperties": false,
       "description": "Changes the settings of rules for some modules.",
       "properties": {
+        "categories": {
+          "additionalProperties": false,
+          "default": {},
+          "description": "Rule categories to change for matched modules.",
+          "properties": {
+            "correctness": {
+              "$ref": "#/$defs/Level"
+            },
+            "restriction": {
+              "$ref": "#/$defs/Level"
+            },
+            "style": {
+              "$ref": "#/$defs/Level"
+            },
+            "suspicious": {
+              "$ref": "#/$defs/Level"
+            }
+          },
+          "type": "object"
+        },
         "files": {
           "$ref": "#/$defs/OneOrMany",
           "description": "Globs of the importing modules that this override applies to."
@@ -477,6 +607,57 @@
           ],
           "description": "Reports dependencies that are part of a circular chain of imports."
         },
+        "coupling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of modules exempt from this rule."
+                },
+                "ignoreTypeOnly": {
+                  "default": false,
+                  "description": "Ignore `import type` and `export type` edges for `stableDependencies` (default: `false`).",
+                  "type": "boolean"
+                },
+                "level": {
+                  "$ref": "#/$defs/Level"
+                },
+                "maxFanIn": {
+                  "default": null,
+                  "description": "Maximum distinct incoming dependents (`ca`) allowed for a local module.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "maxFanOut": {
+                  "default": null,
+                  "description": "Maximum distinct outgoing dependencies (`ce`) allowed for a local module.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "stableDependencies": {
+                  "$ref": "#/$defs/StableDependenciesOption",
+                  "description": "Flag local dependencies where a more stable module depends on a less stable one\n(`from.instability + minDelta < to.instability`)."
+                }
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Enforces Robert Martin's module coupling thresholds: maximum fan-out (`ce`), maximum fan-in (`ca`), and the Stable Dependencies Principle (`from.instability >= to.instability`)."
+        },
         "cross-package-relative-dependencies": {
           "anyOf": [
             {
@@ -547,7 +728,7 @@
                 "prod": {
                   "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of production code. Defaults to `src`, `app`, `lib` and `packages/*/src`."
+                  "description": "Globs of production code. Defaults to `src`, `app`, `lib`, `packages/*/src`, `apps/*/src`, and `services/*/src`."
                 },
                 "test": {
                   "$ref": "#/$defs/OneOrMany",
@@ -614,16 +795,34 @@
                     "$ref": "#/$defs/OneOrMany"
                   },
                   "default": {},
-                  "description": "Layer name to the layers it may import. A layer missing here is unrestricted.\nImporting within the same layer is always allowed.",
+                  "description": "Layer name to the layers it may import. A layer missing here follows `default`.\nImporting within the same layer is always allowed unless listed in `isolate`.",
                   "type": "object"
                 },
-                "layers": {
+                "allowExternal": {
                   "additionalProperties": {
                     "$ref": "#/$defs/OneOrMany"
                   },
                   "default": {},
-                  "description": "Layer name to the paths it contains. Layers must not overlap; if they do the first by name wins.",
+                  "description": "Optional per-layer package/builtin allowlists (e.g. `{ \"domain\": [\"!react\", \"!node:*\"] }`).",
                   "type": "object"
+                },
+                "default": {
+                  "$ref": "#/$defs/LayerDefault",
+                  "description": "`\"allow\"` (default) leaves unlisted layers and unmatched local targets unrestricted;\n`\"disallow\"` denies unlisted layers and imports into unmatched local modules."
+                },
+                "ignoreTypeOnly": {
+                  "default": false,
+                  "description": "Ignore `import type` and `export type` edges (default: `false`).",
+                  "type": "boolean"
+                },
+                "isolate": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Layer names whose `{capture}` slices are isolated from each other (imports within the\nlayer must share the same captured values)."
+                },
+                "layers": {
+                  "$ref": "#/$defs/OrderedLayers",
+                  "description": "Layer name to the paths it contains. When layers overlap, the first declared layer wins.\nGlobs may include `{name}` captures for same-layer isolation (`isolate`)."
                 },
                 "level": {
                   "$ref": "#/$defs/Level"
@@ -672,6 +871,33 @@
             }
           ],
           "description": "Reports modules that no other module imports and that import no module."
+        },
+        "package-exports": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of importing modules exempt from this rule."
+                },
+                "ignoreTypeOnly": {
+                  "default": false,
+                  "description": "Ignore `import type` and `export type` edges (default: `false`).",
+                  "type": "boolean"
+                },
+                "level": {
+                  "$ref": "#/$defs/Level"
+                }
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`)."
         },
         "peer-dependencies": {
           "anyOf": [
@@ -739,6 +965,7 @@
               "properties": {
                 "conventions": {
                   "$ref": "#/$defs/ConventionFilter",
+                  "default": true,
                   "description": "Which tool conventions and tool configuration files count as entry points: `true` (all, the\ndefault), `false`, or names."
                 },
                 "devEntries": {
@@ -764,6 +991,14 @@
                   "default": false,
                   "description": "Do not report an export that the file itself uses.",
                   "type": "boolean"
+                },
+                "ignoreTagged": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [
+                    "@public",
+                    "@ignore"
+                  ],
+                  "description": "JSDoc tags that mark an export as intentionally public or ignored (`@public`, `@internal`, `@ignore`).\nDefaults to `[\"@public\", \"@ignore\"]`."
                 },
                 "includeEntryExports": {
                   "default": false,
@@ -808,6 +1043,7 @@
               "properties": {
                 "conventions": {
                   "$ref": "#/$defs/ConventionFilter",
+                  "default": true,
                   "description": "Which tool conventions and tool configuration files count as entry points: `true` (all, the\ndefault), `false`, or names."
                 },
                 "devEntries": {
@@ -854,6 +1090,7 @@
               "properties": {
                 "conventions": {
                   "$ref": "#/$defs/ConventionFilter",
+                  "default": true,
                   "description": "Whether packages loaded by tool conventions or tool configuration files count as used:\n`true` (all, the default), `false`, or the names of the conventions to use."
                 },
                 "devEntries": {
@@ -901,7 +1138,7 @@
               "additionalProperties": false,
               "properties": {
                 "folders": {
-                  "description": "The folders to check. The rule does nothing without them.",
+                  "description": "The folders to check. The rule does nothing without them unless `respectInternal` is enabled.",
                   "items": {
                     "$ref": "#/$defs/VisibilityFolder"
                   },
@@ -909,6 +1146,11 @@
                 },
                 "level": {
                   "$ref": "#/$defs/Level"
+                },
+                "respectInternal": {
+                  "default": false,
+                  "description": "Flag cross-folder or cross-package imports of exports tagged with JSDoc `@internal` (default: `false`).",
+                  "type": "boolean"
                 }
               },
               "type": "object"
@@ -919,12 +1161,163 @@
       },
       "type": "object"
     },
+    "Settings": {
+      "additionalProperties": false,
+      "description": "Shared defaults inherited by built-in rules unless overridden per rule.",
+      "properties": {
+        "conventions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConventionFilter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Active tool conventions filter (inherited by `unused-*` rules)."
+        },
+        "devEntries": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules)."
+        },
+        "test": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Globs of test files (inherited by `dependencies-on-tests`,\n`dev-dependencies-in-production`, `unused-exports`, `unused-modules`, `unused-packages`)."
+        }
+      },
+      "type": "object"
+    },
+    "StableDependenciesOption": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "properties": {
+            "minDelta": {
+              "default": 0.0,
+              "description": "Minimum instability delta (`to.instability - from.instability > minDelta`) required to report.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "description": "Configuration for Robert Martin's Stable Dependencies Principle check."
+    },
     "ToCondition": {
       "additionalProperties": false,
       "description": "Conditions on the dependency and the module it points to.",
       "properties": {
+        "depKinds": {
+          "anyOf": [
+            {
+              "enum": [
+                "core",
+                "local",
+                "npm",
+                "npm-dev",
+                "npm-optional",
+                "npm-peer",
+                "npm-bundled",
+                "npm-no-pkg",
+                "npm-unknown",
+                "deprecated",
+                "unknown",
+                "aliased",
+                "aliased-subpath-import",
+                "aliased-tsconfig",
+                "aliased-tsconfig-base-url",
+                "aliased-tsconfig-paths",
+                "aliased-config",
+                "aliased-workspace",
+                "type-only",
+                "import",
+                "export",
+                "require",
+                "dynamic-import",
+                "import-equals",
+                "type-import",
+                "triple-slash-directive",
+                "triple-slash-file-reference",
+                "triple-slash-type-reference",
+                "triple-slash-amd-dependency",
+                "amd-define",
+                "amd-require",
+                "jsdoc",
+                "jsdoc-import-tag",
+                "jsdoc-bracket-import",
+                "url",
+                "worker",
+                "call"
+              ],
+              "type": "string"
+            },
+            {
+              "items": {
+                "enum": [
+                  "core",
+                  "local",
+                  "npm",
+                  "npm-dev",
+                  "npm-optional",
+                  "npm-peer",
+                  "npm-bundled",
+                  "npm-no-pkg",
+                  "npm-unknown",
+                  "deprecated",
+                  "unknown",
+                  "aliased",
+                  "aliased-subpath-import",
+                  "aliased-tsconfig",
+                  "aliased-tsconfig-base-url",
+                  "aliased-tsconfig-paths",
+                  "aliased-config",
+                  "aliased-workspace",
+                  "type-only",
+                  "import",
+                  "export",
+                  "require",
+                  "dynamic-import",
+                  "import-equals",
+                  "type-import",
+                  "triple-slash-directive",
+                  "triple-slash-file-reference",
+                  "triple-slash-type-reference",
+                  "triple-slash-amd-dependency",
+                  "amd-define",
+                  "amd-require",
+                  "jsdoc",
+                  "jsdoc-import-tag",
+                  "jsdoc-bracket-import",
+                  "url",
+                  "worker",
+                  "call"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "description": "Dependency kind flags (e.g. `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`).\nA dependency matches when it has any of these flags."
+        },
         "dynamic": {
-          "description": "The dependency is a dynamic `import()`.",
+          "description": "The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` edges.",
           "type": [
             "boolean",
             "null"
@@ -941,6 +1334,35 @@
           ],
           "description": "What the dependency points to. A dependency matches when it has any of these kinds.\nBy default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules."
         },
+        "moduleSystem": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany3"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Module syntax of the dependency (`esm`, `cjs`, `amd`, `tsd`)."
+        },
+        "notFollowed": {
+          "description": "Matches targets excluded by `doNotFollow` (`true`) or followed targets (`false`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "package": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Workspace or npm package name globs of the target module."
+        },
         "path": {
           "anyOf": [
             {
@@ -953,16 +1375,13 @@
           "description": "Globs that the target of the dependency must match."
         },
         "reachable": {
-          "description": "`to` is reachable from `from` through other modules. Combine with `typeOnly: false`\nto ignore `import type` and `export type` dependencies along the path.",
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "description": "`to` is reachable from `from` through other modules (`false`, the default, checks direct edges only).",
+          "type": "boolean"
         },
         "relation": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany3"
+              "$ref": "#/$defs/OneOrMany4"
             },
             {
               "type": "null"
@@ -970,12 +1389,45 @@
           ],
           "description": "How `to` relates to `from`. A dependency matches when it has any of these relations."
         },
+        "specifier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Globs matched against the raw import specifier as written in source (e.g. `\"lodash/*\"`)."
+        },
         "typeOnly": {
-          "description": "The dependency is only `import type` or `export type`. With `reachable: true`,\n`typeOnly: false` follows only non-type-only dependencies.",
+          "description": "The dependency is only `import type` or `export type`. With `reachable: true`,\n`typeOnly: false` follows only non-type-only dependencies and `typeOnly: true` follows only type-only dependencies.",
           "type": [
             "boolean",
             "null"
           ]
+        },
+        "via": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For `reachable: true`: paths from `from` to `to` must pass through at least one intermediate module matching these globs."
+        },
+        "viaNot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For `reachable: true`: forbid paths from `from` to `to` that avoid all modules matching these globs."
         }
       },
       "type": "object"
@@ -1127,6 +1579,11 @@
     },
     "rules": {
       "$ref": "#/$defs/Rules"
+    },
+    "settings": {
+      "$ref": "#/$defs/Settings",
+      "default": {},
+      "description": "Shared defaults inherited by built-in rules unless overridden per rule."
     },
     "symbols": {
       "description": "Extract exports and the names that each import uses, for `json` output and plugins.\nRules that need them enable this option.",

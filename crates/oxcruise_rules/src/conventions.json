@@ -67,7 +67,7 @@
   },
   {
     "name": "storybook",
-    "when": ["storybook", "@storybook/react", "@storybook/vue3", "@storybook/svelte", "@storybook/angular", "@storybook/nextjs", "@storybook/react-vite", "@storybook/web-components", "@storybook/html"],
+    "when": ["storybook", "@storybook/*"],
     "entries": [],
     "devEntries": ["**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue,mdx}", ".storybook/**"],
     "uses": ["@storybook/*", "storybook"]
@@ -88,7 +88,7 @@
   },
   {
     "name": "remix",
-    "when": ["@remix-run/dev", "@remix-run/react"],
+    "when": ["@remix-run/*"],
     "entries": ["app/routes/**", "app/root.*", "app/entry.client.*", "app/entry.server.*"],
     "devEntries": ["remix.config.*"],
     "uses": ["@remix-run/*"]
@@ -122,6 +122,132 @@
     "uses": ["@nuxt/*"]
   },
   {
+    "name": "angular",
+    "when": ["@angular/*"],
+    "entries": ["src/main.*", "src/polyfills.*", "src/environments/**"],
+    "devEntries": ["angular.json", "karma.conf.*", "src/test.*"],
+    "uses": ["@angular/*", "@angular-devkit/*", "@schematics/*", "zone.js", "rxjs"]
+  },
+  {
+    "name": "nestjs",
+    "when": ["@nestjs/*"],
+    "entries": ["src/main.*", "src/**/*.module.*"],
+    "devEntries": ["nest-cli.json", "test/**"],
+    "uses": ["@nestjs/*", "reflect-metadata", "rxjs"]
+  },
+  {
+    "name": "gatsby",
+    "when": ["gatsby"],
+    "entries": ["src/pages/**", "src/templates/**", "gatsby-browser.*", "gatsby-ssr.*", "gatsby-node.*", "gatsby-config.*"],
+    "devEntries": [],
+    "uses": ["gatsby-*"]
+  },
+  {
+    "name": "qwik",
+    "when": ["@builder.io/qwik", "@builder.io/qwik-city"],
+    "entries": ["src/routes/**", "src/root.*", "src/entry.*"],
+    "devEntries": ["vite.config.*"],
+    "uses": ["@builder.io/qwik*"]
+  },
+  {
+    "name": "solid-start",
+    "when": ["@solidjs/start"],
+    "entries": ["src/routes/**", "src/app.*", "src/entry-client.*", "src/entry-server.*", "src/middleware.*"],
+    "devEntries": ["app.config.*"],
+    "uses": ["@solidjs/*", "vinxi"]
+  },
+  {
+    "name": "tanstack-router",
+    "when": ["@tanstack/react-router", "@tanstack/solid-router", "@tanstack/router-plugin", "@tanstack/start"],
+    "entries": ["src/routes/**", "app/routes/**", "app/router.*", "app/client.*", "app/ssr.*"],
+    "devEntries": ["app.config.*"],
+    "uses": ["@tanstack/*"]
+  },
+  {
+    "name": "vike",
+    "when": ["vike"],
+    "entries": ["pages/**/+*.*", "renderer/**/+*.*"],
+    "devEntries": ["vite.config.*"],
+    "uses": ["vike-*"]
+  },
+  {
+    "name": "nitro",
+    "when": ["nitropack"],
+    "entries": ["routes/**", "api/**", "middleware/**", "plugins/**", "tasks/**", "server/**"],
+    "devEntries": ["nitro.config.*"],
+    "uses": ["nitropack", "h3"]
+  },
+  {
+    "name": "hono",
+    "when": ["hono"],
+    "entries": ["src/index.*", "app/routes/**"],
+    "devEntries": ["wrangler.*"],
+    "uses": ["@hono/*"]
+  },
+  {
+    "name": "eleventy",
+    "when": ["@11ty/eleventy"],
+    "entries": ["_data/**", "_includes/**"],
+    "devEntries": [".eleventy.*", "eleventy.config.*"],
+    "uses": ["@11ty/*"]
+  },
+  {
+    "name": "redwood",
+    "when": ["@redwoodjs/*"],
+    "entries": ["web/src/Routes.*", "web/src/App.*", "web/src/pages/**", "api/src/functions/**", "api/src/graphql/**", "api/src/services/**"],
+    "devEntries": ["redwood.toml"],
+    "uses": ["@redwoodjs/*"]
+  },
+  {
+    "name": "analog",
+    "when": ["@analogjs/*"],
+    "entries": ["src/app/pages/**", "src/server/routes/**"],
+    "devEntries": ["vite.config.*"],
+    "uses": ["@analogjs/*"]
+  },
+  {
+    "name": "electron",
+    "when": ["electron", "electron-builder", "@electron-forge/*"],
+    "entries": ["src/main.*", "src/preload.*", "src/renderer.*"],
+    "devEntries": ["forge.config.*", "electron.vite.config.*", "electron-builder.*"],
+    "uses": ["@electron/*", "@electron-forge/*", "electron-*"]
+  },
+  {
+    "name": "react-native",
+    "when": ["react-native"],
+    "entries": ["index.*", "App.*"],
+    "devEntries": ["metro.config.*", "react-native.config.*"],
+    "uses": ["@react-native/*", "@react-native-community/*", "metro-*"]
+  },
+  {
+    "name": "capacitor",
+    "when": ["@capacitor/core", "@capacitor/cli"],
+    "entries": [],
+    "devEntries": ["capacitor.config.*"],
+    "uses": ["@capacitor/*"]
+  },
+  {
+    "name": "wrangler",
+    "when": ["wrangler"],
+    "entries": ["functions/**"],
+    "devEntries": ["wrangler.*"],
+    "uses": ["@cloudflare/*"]
+  },
+  {
+    "name": "vercel",
+    "when": ["vercel", "@vercel/*"],
+    "entries": ["api/**"],
+    "devEntries": ["vercel.json"],
+    "uses": ["@vercel/*"]
+  },
+  {
+    "name": "netlify",
+    "when": ["netlify-cli", "@netlify/*"],
+    "entries": ["netlify/functions/**", "netlify/edge-functions/**"],
+    "devEntries": ["netlify.toml"],
+    "uses": ["@netlify/*"]
+  },
+  {
     "name": "vite",
     "when": ["vite"],
     "entries": [],
@@ -134,6 +260,90 @@
     "entries": [],
     "devEntries": ["webpack.config.*", "webpack.*.config.*"],
     "uses": ["*-loader", "webpack-cli", "webpack-dev-server"]
+  },
+  {
+    "name": "rspack",
+    "when": ["@rspack/core", "@rspack/cli"],
+    "entries": [],
+    "devEntries": ["rspack.config.*"],
+    "uses": ["@rspack/*"]
+  },
+  {
+    "name": "rsbuild",
+    "when": ["@rsbuild/*"],
+    "entries": [],
+    "devEntries": ["rsbuild.config.*"],
+    "uses": ["@rsbuild/*"]
+  },
+  {
+    "name": "rslib",
+    "when": ["@rslib/core"],
+    "entries": [],
+    "devEntries": ["rslib.config.*"],
+    "uses": ["@rslib/*"]
+  },
+  {
+    "name": "parcel",
+    "when": ["parcel"],
+    "entries": [],
+    "devEntries": [".parcelrc"],
+    "uses": ["@parcel/*"]
+  },
+  {
+    "name": "esbuild",
+    "when": ["esbuild"],
+    "entries": [],
+    "devEntries": ["esbuild.config.*"],
+    "uses": ["esbuild-*"]
+  },
+  {
+    "name": "swc",
+    "when": ["@swc/core", "@swc/cli"],
+    "entries": [],
+    "devEntries": [".swcrc"],
+    "uses": ["@swc/*"]
+  },
+  {
+    "name": "unbuild",
+    "when": ["unbuild"],
+    "entries": [],
+    "devEntries": ["build.config.*"],
+    "uses": []
+  },
+  {
+    "name": "microbundle",
+    "when": ["microbundle"],
+    "entries": [],
+    "devEntries": [],
+    "uses": []
+  },
+  {
+    "name": "typescript",
+    "when": ["typescript"],
+    "entries": [],
+    "devEntries": ["**/*.d.ts"],
+    "uses": ["@types/*", "tslib"]
+  },
+  {
+    "name": "mdx",
+    "when": ["@mdx-js/*"],
+    "entries": [],
+    "devEntries": [],
+    "uses": ["@mdx-js/*", "remark-*", "rehype-*"]
+  },
+  {
+    "name": "ladle",
+    "when": ["@ladle/react"],
+    "entries": [],
+    "devEntries": ["**/*.stories.{js,jsx,ts,tsx,mdx}", ".ladle/**"],
+    "uses": ["@ladle/*"]
+  },
+  {
+    "name": "histoire",
+    "when": ["histoire"],
+    "entries": [],
+    "devEntries": ["**/*.story.*", "histoire.config.*"],
+    "uses": ["@histoire/*"]
   },
   {
     "name": "rollup",
@@ -164,17 +374,115 @@
     "uses": []
   },
   {
+    "name": "cucumber",
+    "when": ["@cucumber/cucumber"],
+    "entries": [],
+    "devEntries": ["features/**/*.ts", "features/**/*.js", "cucumber.*"],
+    "uses": ["@cucumber/*"]
+  },
+  {
+    "name": "webdriverio",
+    "when": ["webdriverio", "@wdio/*"],
+    "entries": [],
+    "devEntries": ["wdio.conf.*", "test/specs/**"],
+    "uses": ["@wdio/*"]
+  },
+  {
+    "name": "testcafe",
+    "when": ["testcafe"],
+    "entries": [],
+    "devEntries": [".testcaferc.*", "tests/**"],
+    "uses": ["testcafe-*"]
+  },
+  {
+    "name": "jasmine",
+    "when": ["jasmine"],
+    "entries": [],
+    "devEntries": ["spec/**"],
+    "uses": ["@types/jasmine"]
+  },
+  {
+    "name": "karma",
+    "when": ["karma"],
+    "entries": [],
+    "devEntries": ["karma.conf.*"],
+    "uses": ["karma-*"]
+  },
+  {
+    "name": "qunit",
+    "when": ["qunit"],
+    "entries": [],
+    "devEntries": ["test/**"],
+    "uses": ["@types/qunit"]
+  },
+  {
+    "name": "tap",
+    "when": ["tap"],
+    "entries": [],
+    "devEntries": ["test/**", "tests/**", "**/*.tap.*"],
+    "uses": ["@tapjs/*"]
+  },
+  {
+    "name": "uvu",
+    "when": ["uvu"],
+    "entries": [],
+    "devEntries": ["test/**", "tests/**"],
+    "uses": []
+  },
+  {
+    "name": "c8",
+    "when": ["c8"],
+    "entries": [],
+    "devEntries": [".c8rc.*"],
+    "uses": []
+  },
+  {
+    "name": "nyc",
+    "when": ["nyc"],
+    "entries": [],
+    "devEntries": [".nycrc.*", "nyc.config.*"],
+    "uses": ["@istanbuljs/*"]
+  },
+  {
+    "name": "msw",
+    "when": ["msw"],
+    "entries": [],
+    "devEntries": ["src/mocks/**", "mocks/**"],
+    "uses": []
+  },
+  {
+    "name": "detox",
+    "when": ["detox"],
+    "entries": [],
+    "devEntries": [".detoxrc.*", "e2e/**"],
+    "uses": []
+  },
+  {
+    "name": "stryker",
+    "when": ["@stryker-mutator/core"],
+    "entries": [],
+    "devEntries": ["stryker.conf.*", "stryker.config.*"],
+    "uses": ["@stryker-mutator/*"]
+  },
+  {
+    "name": "codeceptjs",
+    "when": ["codeceptjs"],
+    "entries": [],
+    "devEntries": ["codecept.conf.*", "**/*_test.*"],
+    "uses": []
+  },
+  {
     "name": "eslint",
     "when": ["eslint"],
     "entries": [],
-    "devEntries": ["eslint.config.*"],
+    "devEntries": ["eslint.config.*", ".eslintrc.*"],
     "uses": ["@eslint/*", "@typescript-eslint/*", "typescript-eslint", "eslint-*"]
   },
   {
     "name": "prettier",
     "when": ["prettier"],
     "entries": [],
-    "devEntries": ["prettier.config.*"],
+    "devEntries": ["prettier.config.*", ".prettierrc.*"],
     "uses": ["@prettier/*", "prettier-plugin-*"]
   },
   {
@@ -185,6 +493,48 @@
     "uses": []
   },
   {
+    "name": "oxfmt",
+    "when": ["oxfmt"],
+    "entries": [],
+    "devEntries": ["oxfmt.config.*"],
+    "uses": []
+  },
+  {
+    "name": "biome",
+    "when": ["@biomejs/biome"],
+    "entries": [],
+    "devEntries": ["biome.json", "biome.jsonc"],
+    "uses": ["@biomejs/*"]
+  },
+  {
+    "name": "stylelint",
+    "when": ["stylelint"],
+    "entries": [],
+    "devEntries": ["stylelint.config.*", ".stylelintrc.*"],
+    "uses": ["stylelint-*", "postcss-*"]
+  },
+  {
+    "name": "commitlint",
+    "when": ["@commitlint/cli", "@commitlint/core"],
+    "entries": [],
+    "devEntries": ["commitlint.config.*", ".commitlintrc.*"],
+    "uses": ["@commitlint/*", "commitlint-*"]
+  },
+  {
+    "name": "markdownlint",
+    "when": ["markdownlint", "markdownlint-cli", "markdownlint-cli2"],
+    "entries": [],
+    "devEntries": [".markdownlint*"],
+    "uses": ["markdownlint-*"]
+  },
+  {
+    "name": "remark",
+    "when": ["remark", "remark-cli"],
+    "entries": [],
+    "devEntries": [".remarkrc.*"],
+    "uses": ["remark-*"]
+  },
+  {
     "name": "postcss",
     "when": ["postcss", "tailwindcss"],
     "entries": [],
@@ -192,11 +542,200 @@
     "uses": ["autoprefixer", "cssnano", "postcss-*", "@tailwindcss/*"]
   },
   {
+    "name": "unocss",
+    "when": ["unocss"],
+    "entries": [],
+    "devEntries": ["uno.config.*", "unocss.config.*"],
+    "uses": ["@unocss/*"]
+  },
+  {
+    "name": "panda-css",
+    "when": ["@pandacss/dev"],
+    "entries": [],
+    "devEntries": ["panda.config.*"],
+    "uses": ["@pandacss/*"]
+  },
+  {
+    "name": "vanilla-extract",
+    "when": ["@vanilla-extract/*"],
+    "entries": [],
+    "devEntries": [],
+    "uses": ["@vanilla-extract/*"]
+  },
+  {
+    "name": "linaria",
+    "when": ["@linaria/*", "@wyw-in-js/*"],
+    "entries": [],
+    "devEntries": ["wyw-in-js.config.*", "linaria.config.*"],
+    "uses": ["@linaria/*", "@wyw-in-js/*"]
+  },
+  {
+    "name": "lightningcss",
+    "when": ["lightningcss"],
+    "entries": [],
+    "devEntries": [],
+    "uses": ["lightningcss-*"]
+  },
+  {
     "name": "babel",
     "when": ["@babel/core"],
     "entries": [],
-    "devEntries": ["babel.config.*"],
+    "devEntries": ["babel.config.*", ".babelrc.*"],
     "uses": ["@babel/*", "babel-*"]
+  },
+  {
+    "name": "turborepo",
+    "when": ["turbo"],
+    "entries": [],
+    "devEntries": ["turbo.json", "turbo/generators/**"],
+    "uses": ["@turbo/*"]
+  },
+  {
+    "name": "nx",
+    "when": ["nx", "@nx/*"],
+    "entries": [],
+    "devEntries": ["nx.json", "project.json"],
+    "uses": ["@nx/*", "@nrwl/*"]
+  },
+  {
+    "name": "lerna",
+    "when": ["lerna"],
+    "entries": [],
+    "devEntries": ["lerna.json"],
+    "uses": ["@lerna/*"]
+  },
+  {
+    "name": "changesets",
+    "when": ["@changesets/cli"],
+    "entries": [],
+    "devEntries": [".changeset/**"],
+    "uses": ["@changesets/*"]
+  },
+  {
+    "name": "semantic-release",
+    "when": ["semantic-release"],
+    "entries": [],
+    "devEntries": ["release.config.*", ".releaserc.*"],
+    "uses": ["@semantic-release/*", "semantic-release-*"]
+  },
+  {
+    "name": "release-it",
+    "when": ["release-it"],
+    "entries": [],
+    "devEntries": [".release-it.*"],
+    "uses": ["@release-it/*"]
+  },
+  {
+    "name": "husky",
+    "when": ["husky"],
+    "entries": [],
+    "devEntries": [".husky/**"],
+    "uses": []
+  },
+  {
+    "name": "lint-staged",
+    "when": ["lint-staged"],
+    "entries": [],
+    "devEntries": ["lint-staged.config.*", ".lintstagedrc.*"],
+    "uses": []
+  },
+  {
+    "name": "lefthook",
+    "when": ["lefthook", "@evilmartians/lefthook"],
+    "entries": [],
+    "devEntries": ["lefthook.*"],
+    "uses": []
+  },
+  {
+    "name": "prisma",
+    "when": ["prisma", "@prisma/client"],
+    "entries": ["prisma/seed.*"],
+    "devEntries": ["prisma.config.*"],
+    "uses": ["@prisma/*"]
+  },
+  {
+    "name": "drizzle",
+    "when": ["drizzle-kit", "drizzle-orm"],
+    "entries": [],
+    "devEntries": ["drizzle.config.*"],
+    "uses": ["drizzle-*"]
+  },
+  {
+    "name": "typeorm",
+    "when": ["typeorm"],
+    "entries": ["src/migrations/**", "src/entity/**", "src/entities/**"],
+    "devEntries": ["ormconfig.*"],
+    "uses": []
+  },
+  {
+    "name": "mikro-orm",
+    "when": ["@mikro-orm/core"],
+    "entries": ["src/migrations/**", "src/entities/**"],
+    "devEntries": ["mikro-orm.config.*"],
+    "uses": ["@mikro-orm/*"]
+  },
+  {
+    "name": "graphql-codegen",
+    "when": ["@graphql-codegen/cli"],
+    "entries": [],
+    "devEntries": ["codegen.*"],
+    "uses": ["@graphql-codegen/*"]
+  },
+  {
+    "name": "relay",
+    "when": ["relay-compiler", "react-relay"],
+    "entries": [],
+    "devEntries": ["relay.config.*"],
+    "uses": ["relay-*", "babel-plugin-relay"]
+  },
+  {
+    "name": "sentry",
+    "when": ["@sentry/*"],
+    "entries": ["sentry.client.config.*", "sentry.server.config.*", "sentry.edge.config.*"],
+    "devEntries": [],
+    "uses": ["@sentry/*"]
+  },
+  {
+    "name": "typedoc",
+    "when": ["typedoc"],
+    "entries": [],
+    "devEntries": ["typedoc.json", "typedoc.config.*"],
+    "uses": ["typedoc-plugin-*"]
+  },
+  {
+    "name": "api-extractor",
+    "when": ["@microsoft/api-extractor"],
+    "entries": [],
+    "devEntries": ["api-extractor.json"],
+    "uses": []
+  },
+  {
+    "name": "plop",
+    "when": ["plop"],
+    "entries": [],
+    "devEntries": ["plopfile.*"],
+    "uses": []
+  },
+  {
+    "name": "wireit",
+    "when": ["wireit"],
+    "entries": [],
+    "devEntries": [],
+    "uses": []
+  },
+  {
+    "name": "moonrepo",
+    "when": ["@moonrepo/cli"],
+    "entries": [],
+    "devEntries": [".moon/**"],
+    "uses": ["@moonrepo/*"]
+  },
+  {
+    "name": "syncpack",
+    "when": ["syncpack"],
+    "entries": [],
+    "devEntries": [".syncpackrc.*", "syncpack.config.*"],
+    "uses": []
   },
   {
     "name": "docusaurus",

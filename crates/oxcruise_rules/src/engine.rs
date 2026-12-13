@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use oxcruise_config::{Category, Level, OxcruiseConfig, RuleEntry};
+use oxcruise_config::{Category, Level, OxcruiseConfig, RuleEntry, Settings};
 use oxcruise_core::{
     DeclaredManifest, FileTree, Graph, Loc, ModuleId, Subject, Violation, ViolationLevel,
 };
@@ -70,8 +70,10 @@ pub enum RuleOverride {
 pub struct Engine {
     plans: Vec<Plan>,
     override_files: Vec<PathMatcher>,
+    settings: Settings,
     external: Option<Arc<dyn ExternalRules>>,
     next_external: u32,
+    report_unused_disable_directives: Level,
     /// `wanted()`, which parses every rule's options; cleared when they change.
     wanted: OnceLock<Analyses>,
 }
@@ -134,6 +136,76 @@ fn override_of(e: &RuleEntry) -> Override {
     }
 }
 
+fn apply_settings(
+    rule: &str,
+    options: serde_json::Value,
+    settings: &Settings,
+) -> serde_json::Value {
+    let needs_test = matches!(
+        rule,
+        "dependencies-on-tests"
+            | "dev-dependencies-in-production"
+            | "unused-exports"
+            | "unused-modules"
+            | "unused-packages"
+    );
+    let needs_unused = matches!(
+        rule,
+        "unused-exports" | "unused-modules" | "unused-packages"
+    );
+    let inject_test = needs_test && settings.test.is_some();
+    let inject_dev = needs_unused && settings.dev_entries.is_some();
+    let inject_conv = needs_unused && settings.conventions.is_some();
+    if !inject_test && !inject_dev && !inject_conv {
+        return options;
+    }
+    let mut map = match options {
+        serde_json::Value::Object(m) => m,
+        serde_json::Value::Null => serde_json::Map::new(),
+        other => return other,
+    };
+    if inject_test
+        && !map.contains_key("test")
+        && let Some(test) = &settings.test
+    {
+        map.insert(
+            "test".into(),
+            serde_json::to_value(test).expect("Paths serialises"),
+        );
+    }
+    if inject_dev
+        && !map.contains_key("devEntries")
+        && let Some(dev) = &settings.dev_entries
+    {
+        map.insert(
+            "devEntries".into(),
+            serde_json::to_value(dev).expect("Paths serialises"),
+        );
+    }
+    if inject_conv
+        && !map.contains_key("conventions")
+        && let Some(conv) = &settings.conventions
+    {
+        map.insert(
+            "conventions".into(),
+            serde_json::to_value(conv).expect("ConventionFilter serialises"),
+        );
+    }
+    if map.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Object(map)
+    }
+}
+
+fn compile_builtin(
+    rule: &str,
+    options: &serde_json::Value,
+    settings: &Settings,
+) -> Option<Result<RuleEnum, String>> {
+    RuleEnum::builtin(rule, apply_settings(rule, options.clone(), settings))
+}
+
 impl Engine {
     /// Validate the config and compile every rule. All problems are reported at once.
     pub fn new(
@@ -143,6 +215,13 @@ impl Engine {
         let mut errors = vec![];
         let mut plans: Vec<Plan> = vec![];
         let mut next_external = 0u32;
+        let settings = config.settings.clone();
+
+        if let Some(conv) = &settings.conventions
+            && let Err(e) = crate::conventions::validate_filter(conv)
+        {
+            errors.push(format!("settings.conventions: {e}"));
+        }
 
         // Built-in rules switched on by their category (default options)...
         let mut levels: BTreeMap<Category, Level> = Category::ALL
@@ -153,9 +232,19 @@ impl Engine {
         for info in builtin_rules() {
             let level = levels[&info.category];
             if level != Level::Off {
-                let compiled = RuleEnum::builtin(info.name, serde_json::Value::Null)
-                    .and_then(Result::ok)
-                    .map(Arc::new);
+                // Defer compiling if `config.rules` overrides this rule.
+                let compiled = if config.rules.contains_key(info.name) {
+                    None
+                } else {
+                    match compile_builtin(info.name, &serde_json::Value::Null, &settings) {
+                        Some(Ok(r)) => Some(Arc::new(r)),
+                        Some(Err(e)) => {
+                            errors.push(e);
+                            None
+                        }
+                        None => None,
+                    }
+                };
                 plans.push(Plan {
                     name: info.name.to_string(),
                     source: Source::Builtin,
@@ -215,7 +304,7 @@ impl Engine {
                 }
                 continue;
             }
-            let source = match RuleEnum::builtin(name, entry.options.clone()) {
+            let source = match compile_builtin(name, &entry.options, &settings) {
                 Some(Ok(rule)) => {
                     entry.compiled = Some(Arc::new(rule));
                     Source::Builtin
@@ -256,6 +345,52 @@ impl Engine {
                     override_files.push(PathMatcher::default());
                 }
             }
+            // Category-level overrides apply to every built-in rule in that category unless
+            // overridden by `o.rules` in the same override block.
+            for (cat, &level) in &o.categories {
+                for info in builtin_rules()
+                    .into_iter()
+                    .filter(|r| r.category == *cat && !o.rules.contains_key(r.name))
+                {
+                    let mut entry = Override {
+                        level: Some(level),
+                        options: serde_json::Value::Null,
+                        has_options: false,
+                        compiled: None,
+                    };
+                    match plans.iter_mut().find(|p| p.name == info.name) {
+                        Some(plan) => {
+                            if plan.base.is_none() && level != Level::Off {
+                                match compile_builtin(info.name, &entry.options, &settings) {
+                                    Some(Ok(rule)) => entry.compiled = Some(Arc::new(rule)),
+                                    Some(Err(e)) => {
+                                        errors.push(format!("overrides[{i}]: {e}"));
+                                        continue;
+                                    }
+                                    None => {}
+                                }
+                            }
+                            plan.overrides.push((i, entry));
+                        }
+                        None if level != Level::Off => {
+                            match compile_builtin(info.name, &entry.options, &settings) {
+                                Some(Ok(rule)) => {
+                                    entry.compiled = Some(Arc::new(rule));
+                                    plans.push(Plan {
+                                        name: info.name.to_string(),
+                                        source: Source::Builtin,
+                                        base: None,
+                                        overrides: vec![(i, entry)],
+                                    });
+                                }
+                                Some(Err(e)) => errors.push(format!("overrides[{i}]: {e}")),
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
             for (name, entry) in &o.rules {
                 let mut entry = override_of(entry);
                 match plans.iter_mut().find(|p| &p.name == name) {
@@ -263,7 +398,7 @@ impl Engine {
                         match &plan.source {
                             Source::Builtin => {
                                 if entry.has_options || plan.base.is_none() {
-                                    match RuleEnum::builtin(name, entry.options.clone()) {
+                                    match compile_builtin(name, &entry.options, &settings) {
                                         Some(Ok(rule)) => entry.compiled = Some(Arc::new(rule)),
                                         Some(Err(e)) => {
                                             errors.push(format!("overrides[{i}]: {e}"));
@@ -274,8 +409,8 @@ impl Engine {
                                 }
                             }
                             Source::External(_) => {
-                                errors.push(format!("overrides[{i}]: plugin rule `{name}` cannot be overridden per file yet"));
-                                continue;
+                                // Per-file overrides for plugin rules are applied in Rust after
+                                // the single batched plugin call.
                             }
                             Source::Declarative(_) => {
                                 if !entry.options.is_null() {
@@ -290,7 +425,7 @@ impl Engine {
                     }
                     None => {
                         // Rule only enabled inside this override.
-                        match RuleEnum::builtin(name, entry.options.clone()) {
+                        match compile_builtin(name, &entry.options, &settings) {
                             Some(Ok(rule)) => {
                                 entry.compiled = Some(Arc::new(rule));
                                 plans.push(Plan {
@@ -302,9 +437,13 @@ impl Engine {
                             }
                             Some(Err(e)) => errors.push(format!("overrides[{i}]: {e}")),
                             None if external.as_ref().is_some_and(|x| x.rule_exists(name)) => {
-                                errors.push(format!(
-                                    "overrides[{i}]: plugin rule `{name}` cannot be overridden per file yet"
-                                ));
+                                next_external += 1;
+                                plans.push(Plan {
+                                    name: name.clone(),
+                                    source: Source::External(ExternalRuleId(next_external - 1)),
+                                    base: None,
+                                    overrides: vec![(i, entry)],
+                                });
                             }
                             None => errors
                                 .push(format!("overrides[{i}]: {}", unknown_rule_message(name))),
@@ -318,13 +457,20 @@ impl Engine {
             Ok(Engine {
                 plans,
                 override_files,
+                settings,
                 external,
                 next_external,
+                report_unused_disable_directives: Level::Off,
                 wanted: OnceLock::new(),
             })
         } else {
             Err(errors)
         }
+    }
+
+    /// Report unused or unknown `oxcruise-ignore-*` directives at `level`.
+    pub fn set_report_unused_disable_directives(&mut self, level: Level) {
+        self.report_unused_disable_directives = level;
     }
 
     /// Set option `key` of built-in rule `rule` to `value`, in the rule's configuration and in
@@ -347,14 +493,14 @@ impl Engine {
         {
             if let Some(e) = &mut plan.base {
                 patch(&mut e.options);
-                e.compiled = RuleEnum::builtin(&plan.name, e.options.clone())
+                e.compiled = compile_builtin(&plan.name, &e.options, &self.settings)
                     .and_then(Result::ok)
                     .map(Arc::new);
             }
             for (_, e) in &mut plan.overrides {
                 if e.has_options || plan.base.is_none() {
                     patch(&mut e.options);
-                    e.compiled = RuleEnum::builtin(&plan.name, e.options.clone())
+                    e.compiled = compile_builtin(&plan.name, &e.options, &self.settings)
                         .and_then(Result::ok)
                         .map(Arc::new);
                 }
@@ -397,9 +543,13 @@ impl Engine {
                     None => {
                         let compiled = matches!(plan.source, Source::Builtin)
                             .then(|| {
-                                RuleEnum::builtin(&plan.name, serde_json::Value::Null)
-                                    .and_then(Result::ok)
-                                    .map(Arc::new)
+                                compile_builtin(
+                                    &plan.name,
+                                    &serde_json::Value::Null,
+                                    &self.settings,
+                                )
+                                .and_then(Result::ok)
+                                .map(Arc::new)
                             })
                             .flatten();
                         plan.base = Some(Entry {
@@ -412,7 +562,9 @@ impl Engine {
                 for (_, o) in &mut plan.overrides {
                     o.level = Some(*level);
                 }
-            } else if let Some(Ok(compiled)) = RuleEnum::builtin(rule, serde_json::Value::Null) {
+            } else if let Some(Ok(compiled)) =
+                compile_builtin(rule, &serde_json::Value::Null, &self.settings)
+            {
                 self.plans.push(Plan {
                     name: rule.clone(),
                     source: Source::Builtin,
@@ -509,7 +661,7 @@ impl Engine {
             let plan = &mut self.plans[idx];
             let mut seen_errs: Vec<String> = vec![];
             if let Some(base) = &mut plan.base {
-                match RuleEnum::builtin(&plan.name, base.options.clone()) {
+                match compile_builtin(&plan.name, &base.options, &self.settings) {
                     Some(Ok(rule)) => base.compiled = Some(Arc::new(rule)),
                     Some(Err(e)) => {
                         seen_errs.push(e.clone());
@@ -522,7 +674,7 @@ impl Engine {
                 if !o.has_options && plan.base.is_some() {
                     continue;
                 }
-                match RuleEnum::builtin(&plan.name, o.options.clone()) {
+                match compile_builtin(&plan.name, &o.options, &self.settings) {
                     Some(Ok(rule)) => o.compiled = Some(Arc::new(rule)),
                     Some(Err(e)) if !seen_errs.contains(&e) => {
                         seen_errs.push(e.clone());
@@ -675,16 +827,39 @@ impl Engine {
         let mut resolved_runs: Vec<Arc<CompiledRule>> = vec![];
         for (plan, run) in self.plans.iter().zip(&runs) {
             if let Source::External(id) = &plan.source {
-                let base = plan
-                    .base
-                    .as_ref()
-                    .expect("external rules have a base entry");
-                if let Some(sev) = base.level.to_violation_level() {
+                // Collect active plugin rule invocation(s). When overrides only change levels,
+                // the plugin rule still runs once and overrides are applied per violation in Rust.
+                let base_level = plan.base.as_ref().map_or(Level::Off, |b| b.level);
+                let any_active = base_level != Level::Off
+                    || plan
+                        .overrides
+                        .iter()
+                        .any(|(_, o)| o.level.is_some_and(|l| l != Level::Off));
+                if any_active {
+                    let level = base_level
+                        .to_violation_level()
+                        .or_else(|| {
+                            plan.overrides
+                                .iter()
+                                .find_map(|(_, o)| o.level.and_then(Level::to_violation_level))
+                        })
+                        .unwrap_or(ViolationLevel::Error);
+                    let options = plan
+                        .base
+                        .as_ref()
+                        .map(|b| b.options.clone())
+                        .or_else(|| {
+                            plan.overrides
+                                .iter()
+                                .find(|(_, o)| o.has_options)
+                                .map(|(_, o)| o.options.clone())
+                        })
+                        .unwrap_or(serde_json::Value::Null);
                     externals.push(ExternalRuleSpec {
                         id: *id,
                         name: plan.name.clone(),
-                        level: sev,
-                        options: base.options.clone(),
+                        level,
+                        options,
                     });
                 }
                 continue;
@@ -762,17 +937,57 @@ impl Engine {
                     Ok(found) => {
                         let specs: BTreeMap<ExternalRuleId, &ExternalRuleSpec> =
                             externals.iter().map(|s| (s.id, s)).collect();
+                        let plans_by_ext: BTreeMap<ExternalRuleId, &Plan> = self
+                            .plans
+                            .iter()
+                            .filter_map(|p| match p.source {
+                                Source::External(id) => Some((id, p)),
+                                _ => None,
+                            })
+                            .collect();
                         for f in found {
                             let spec = specs[&f.rule];
+                            let plan = plans_by_ext.get(&f.rule).copied();
+                            // Resolve effective level per-module/per-path if overrides exist.
+                            let eff_level = match plan.filter(|p| !p.overrides.is_empty()) {
+                                Some(p) => {
+                                    let base_level =
+                                        p.base.as_ref().map_or(Level::Off, |b| b.level);
+                                    let (_, lvl) = match &f.target {
+                                        ExternalTarget::Module(m)
+                                        | ExternalTarget::Export(m, _) => {
+                                            self.effective(p, base_level, |oi| {
+                                                override_sets[oi].contains(m.idx())
+                                            })
+                                        }
+                                        ExternalTarget::Edge(e) => {
+                                            let m = graph.edge(*e).from;
+                                            self.effective(p, base_level, |oi| {
+                                                override_sets[oi].contains(m.idx())
+                                            })
+                                        }
+                                        ExternalTarget::File(path) | ExternalTarget::Path(path) => {
+                                            self.effective(p, base_level, |oi| {
+                                                self.override_files[oi].is_match(path)
+                                            })
+                                        }
+                                    };
+                                    let Some(sev) = lvl.to_violation_level() else {
+                                        continue;
+                                    };
+                                    sev
+                                }
+                                None => spec.level,
+                            };
                             let mut v = match f.target {
                                 ExternalTarget::Module(m) => {
-                                    Violation::module(&spec.name, spec.level, m, f.message)
+                                    Violation::module(&spec.name, eff_level, m, f.message)
                                 }
                                 ExternalTarget::Export(m, i) => {
                                     let mut v =
-                                        Violation::module(&spec.name, spec.level, m, f.message);
+                                        Violation::module(&spec.name, eff_level, m, f.message);
                                     let l = graph.module(m).exports[i as usize].loc;
-                                    v.loc = (l.line != 0).then_some(l);
+                                    v.loc = f.loc.or((l.line != 0).then_some(l));
                                     v.subject = Subject::Export(i);
                                     v
                                 }
@@ -780,19 +995,53 @@ impl Engine {
                                     let edge = graph.edge(e);
                                     Violation {
                                         rule: spec.name.clone(),
-                                        level: spec.level,
+                                        level: eff_level,
                                         from: edge.from,
                                         to: Some(edge.to),
                                         edge: Some(e),
                                         message: f.message,
-                                        loc: edge.loc,
+                                        loc: f.loc.or(edge.loc),
                                         path: vec![],
                                         subject: Subject::Module,
                                         detail: None,
                                         fix: None,
                                     }
                                 }
+                                ExternalTarget::File(path) => Violation {
+                                    rule: spec.name.clone(),
+                                    level: eff_level,
+                                    from: ModuleId(0),
+                                    to: None,
+                                    edge: None,
+                                    message: f.message,
+                                    loc: f.loc,
+                                    path: vec![],
+                                    subject: Subject::File(path),
+                                    detail: None,
+                                    fix: None,
+                                },
+                                ExternalTarget::Path(path) => Violation {
+                                    rule: spec.name.clone(),
+                                    level: eff_level,
+                                    from: ModuleId(0),
+                                    to: None,
+                                    edge: None,
+                                    message: f.message,
+                                    loc: f.loc,
+                                    path: vec![],
+                                    subject: Subject::Path(path),
+                                    detail: None,
+                                    fix: None,
+                                },
                             };
+                            if v.loc.is_none() {
+                                v.loc = f.loc;
+                            }
+                            if !f.path.is_empty() {
+                                v.path = f.path;
+                            }
+                            v.detail = f.detail.map(std::borrow::Cow::Owned);
+                            v.fix = f.fix;
                             v.rule = spec.name.clone();
                             violations.push(v);
                         }
@@ -810,14 +1059,25 @@ impl Engine {
         let (cycle_violations, mut violations): (Vec<_>, Vec<_>) =
             violations.into_iter().partition(is_cycle_violation);
         let mut suppressed = 0;
+        let mut used_directives = self
+            .report_unused_disable_directives
+            .to_violation_level()
+            .map(|_| UsedDirectives::default());
         violations.retain(|v| {
-            let hidden = is_suppressed(graph, v);
+            let hidden = is_suppressed(graph, v, used_directives.as_mut());
             suppressed += usize::from(hidden);
             !hidden
         });
-        let (cycles, suppressed_cycles) = dedupe_cycles(graph, cycle_violations);
+        let (cycles, suppressed_cycles) =
+            dedupe_cycles(graph, cycle_violations, used_directives.as_mut());
         suppressed += suppressed_cycles;
         violations.extend(cycles);
+        if let (Some(level), Some(used)) = (
+            self.report_unused_disable_directives.to_violation_level(),
+            used_directives.as_ref(),
+        ) {
+            self.collect_unused_directives(graph, level, used, &mut violations);
+        }
         // module ids follow path order (see `Graph::build`), so comparing ids compares paths
         violations.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
 
@@ -1120,11 +1380,134 @@ fn is_cycle_violation(v: &Violation) -> bool {
     v.edge.is_some() && !v.path.is_empty()
 }
 
+#[derive(Default)]
+struct UsedDirectives {
+    file: rustc_hash::FxHashSet<(ModuleId, usize)>,
+    edge: rustc_hash::FxHashSet<(oxcruise_core::EdgeId, usize)>,
+    export: rustc_hash::FxHashSet<(ModuleId, u32, usize)>,
+    member: rustc_hash::FxHashSet<(ModuleId, u32, usize, usize)>,
+}
+
+impl Engine {
+    fn is_known_rule(&self, name: &str) -> bool {
+        if name == "*" {
+            return true;
+        }
+        builtin_rules().iter().any(|r| r.name == name)
+            || self.plans.iter().any(|p| p.name == name)
+            || self.external.as_ref().is_some_and(|x| x.rule_exists(name))
+    }
+
+    fn collect_unused_directives(
+        &self,
+        g: &Graph,
+        level: ViolationLevel,
+        used: &UsedDirectives,
+        out: &mut Vec<Violation>,
+    ) {
+        let make = |m: ModuleId, loc: Option<Loc>, msg: String| Violation {
+            rule: "unused-disable-directive".to_string(),
+            level,
+            from: m,
+            to: None,
+            edge: None,
+            message: msg,
+            loc,
+            path: vec![],
+            subject: Subject::Module,
+            detail: None,
+            fix: None,
+        };
+
+        for (mi, module) in g.modules().iter().enumerate() {
+            let m = ModuleId(mi as u32);
+            for (idx, rule) in module.suppressed.iter().enumerate() {
+                if !self.is_known_rule(rule) {
+                    out.push(make(
+                        m,
+                        None,
+                        format!("unknown rule `{rule}` in `oxcruise-ignore-file` directive"),
+                    ));
+                } else if !used.file.contains(&(m, idx)) {
+                    let msg = if rule == "*" {
+                        "unused `oxcruise-ignore-file` directive".to_string()
+                    } else {
+                        format!("unused `oxcruise-ignore-file` directive for `{rule}`")
+                    };
+                    out.push(make(m, None, msg));
+                }
+            }
+            for (ei, exp) in module.exports.iter().enumerate() {
+                let exp_loc = (exp.loc.line != 0).then_some(exp.loc);
+                for (idx, rule) in exp.suppressed.iter().enumerate() {
+                    if !self.is_known_rule(rule) {
+                        out.push(make(
+                            m,
+                            exp_loc,
+                            format!("unknown rule `{rule}` in `oxcruise-ignore` directive"),
+                        ));
+                    } else if !used.export.contains(&(m, ei as u32, idx)) {
+                        let msg = if rule == "*" {
+                            "unused `oxcruise-ignore` directive".to_string()
+                        } else {
+                            format!("unused `oxcruise-ignore` directive for `{rule}`")
+                        };
+                        out.push(make(m, exp_loc, msg));
+                    }
+                }
+                for (mem_i, mem) in exp.members.iter().enumerate() {
+                    let mem_loc = (mem.loc.line != 0).then_some(mem.loc);
+                    for (idx, rule) in mem.suppressed.iter().enumerate() {
+                        if !self.is_known_rule(rule) {
+                            out.push(make(
+                                m,
+                                mem_loc,
+                                format!("unknown rule `{rule}` in `oxcruise-ignore` directive"),
+                            ));
+                        } else if !used.member.contains(&(m, ei as u32, mem_i, idx)) {
+                            let msg = if rule == "*" {
+                                "unused `oxcruise-ignore` directive".to_string()
+                            } else {
+                                format!("unused `oxcruise-ignore` directive for `{rule}`")
+                            };
+                            out.push(make(m, mem_loc, msg));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (ei, edge) in g.edges().iter().enumerate() {
+            let e = oxcruise_core::EdgeId(ei as u32);
+            for (idx, rule) in edge.suppressed.iter().enumerate() {
+                if !self.is_known_rule(rule) {
+                    out.push(make(
+                        edge.from,
+                        edge.loc,
+                        format!("unknown rule `{rule}` in `oxcruise-ignore` directive"),
+                    ));
+                } else if !used.edge.contains(&(e, idx)) {
+                    let msg = if rule == "*" {
+                        "unused `oxcruise-ignore` directive".to_string()
+                    } else {
+                        format!("unused `oxcruise-ignore` directive for `{rule}`")
+                    };
+                    out.push(make(edge.from, edge.loc, msg));
+                }
+            }
+        }
+    }
+}
+
 /// Every edge of a cycle is reported by its own violation, all describing the same cycle.
 /// Keep one per distinct cycle (the one starting at the alphabetically first module). A cycle
 /// is suppressed when *any* of its edges is: annotate one import to accept the whole cycle.
 /// Returns the kept violations and how many cycles were suppressed.
-fn dedupe_cycles(g: &Graph, violations: Vec<Violation>) -> (Vec<Violation>, usize) {
+fn dedupe_cycles(
+    g: &Graph,
+    violations: Vec<Violation>,
+    mut used: Option<&mut UsedDirectives>,
+) -> (Vec<Violation>, usize) {
     // a cycle between folders (no `to`) is not the cycle between modules that has the same steps
     let mut groups: rustc_hash::FxHashMap<(String, bool, Vec<u32>), Vec<Violation>> =
         rustc_hash::FxHashMap::default();
@@ -1144,13 +1527,24 @@ fn dedupe_cycles(g: &Graph, violations: Vec<Violation>) -> (Vec<Violation>, usiz
     }
     let (mut kept, mut suppressed) = (vec![], 0);
     for (_, group) in groups {
-        let any_suppressed = group.iter().any(|v| {
-            let covers = |list: &[String]| list.iter().any(|r| r == "*" || *r == v.rule);
-            is_suppressed(g, v)
-                || v.path
-                    .iter()
-                    .any(|step| step.edge.is_some_and(|e| covers(&g.edge(e).suppressed)))
-        });
+        let mut any_suppressed = false;
+        for v in &group {
+            if is_suppressed(g, v, used.as_deref_mut()) {
+                any_suppressed = true;
+            }
+            for step in &v.path {
+                if let Some(e) = step.edge {
+                    for (idx, r) in g.edge(e).suppressed.iter().enumerate() {
+                        if r == "*" || *r == v.rule {
+                            any_suppressed = true;
+                            if let Some(u) = used.as_deref_mut() {
+                                u.edge.insert((e, idx));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if any_suppressed {
             suppressed += 1;
         } else if let Some(v) = group.into_iter().min_by_key(|v| (v.from, v.edge)) {
@@ -1160,32 +1554,61 @@ fn dedupe_cycles(g: &Graph, violations: Vec<Violation>) -> (Vec<Violation>, usiz
     (kept, suppressed)
 }
 
-fn is_suppressed(g: &Graph, v: &Violation) -> bool {
-    let covers = |list: &[String]| list.iter().any(|r| r == "*" || *r == v.rule);
+fn is_suppressed(g: &Graph, v: &Violation, mut used: Option<&mut UsedDirectives>) -> bool {
+    let find_match =
+        |list: &[String]| -> Option<usize> { list.iter().position(|r| r == "*" || *r == v.rule) };
     match &v.subject {
         Subject::File(_) => return false,
         // only a module has a comment: `oxcruise-ignore-file` in the module that the path names
         Subject::Path(path) => {
-            return g
-                .find(path)
-                .is_some_and(|m| covers(&g.module(m).suppressed));
+            if let Some(m) = g.find(path)
+                && let Some(idx) = find_match(&g.module(m).suppressed)
+            {
+                if let Some(u) = used.as_deref_mut() {
+                    u.file.insert((m, idx));
+                }
+                return true;
+            }
+            return false;
         }
         _ => {}
     }
+    let mut matched = false;
     let module = g.module(v.from);
-    let export_suppressed = match v.subject {
-        Subject::Export(i) => {
-            let exp = &module.exports[i as usize];
-            covers(&exp.suppressed)
-                || v.loc.is_some_and(|loc| {
-                    exp.members
-                        .iter()
-                        .any(|m| m.loc == loc && covers(&m.suppressed))
-                })
+    if let Some(e) = v.edge
+        && let Some(idx) = find_match(&g.edge(e).suppressed)
+    {
+        if let Some(u) = used.as_deref_mut() {
+            u.edge.insert((e, idx));
         }
-        _ => false,
-    };
-    v.edge.is_some_and(|e| covers(&g.edge(e).suppressed))
-        || export_suppressed
-        || covers(&module.suppressed)
+        matched = true;
+    }
+    if let Subject::Export(i) = v.subject {
+        let exp = &module.exports[i as usize];
+        if let Some(idx) = find_match(&exp.suppressed) {
+            if let Some(u) = used.as_deref_mut() {
+                u.export.insert((v.from, i, idx));
+            }
+            matched = true;
+        }
+        if let Some(loc) = v.loc {
+            for (mem_i, mem) in exp.members.iter().enumerate() {
+                if mem.loc == loc
+                    && let Some(idx) = find_match(&mem.suppressed)
+                {
+                    if let Some(u) = used.as_deref_mut() {
+                        u.member.insert((v.from, i, mem_i, idx));
+                    }
+                    matched = true;
+                }
+            }
+        }
+    }
+    if let Some(idx) = find_match(&module.suppressed) {
+        if let Some(u) = used {
+            u.file.insert((v.from, idx));
+        }
+        matched = true;
+    }
+    matched
 }

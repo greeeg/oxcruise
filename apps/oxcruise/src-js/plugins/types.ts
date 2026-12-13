@@ -18,6 +18,34 @@ export interface Loc {
   col: number;
 }
 
+/** Robert Martin's coupling metrics for one module. */
+export interface ModuleMetrics {
+  /** Afferent coupling: distinct modules depending on this one. */
+  readonly ca: number;
+  /** Efferent coupling: distinct modules this one depends on. */
+  readonly ce: number;
+  /** `ce / (ca + ce)`, or `0` for isolated modules. */
+  readonly instability: number;
+}
+
+/** A workspace package in a monorepo. */
+export interface WorkspacePackage {
+  readonly name: string;
+  /** Directory relative to the cruise root, `/`-separated (`""` for the root package). */
+  readonly dir: string;
+}
+
+/** Edge filtering options for graph traversals (`cycles`, `reach`, `shortestPath`, `dependentsTransitively`, `affectedBy`). */
+export interface TraversalOptions {
+  /** Include `import type` / `export type` edges (default: `true`). */
+  includeTypeOnly?: boolean;
+  /** Include dynamic `import()` edges (default: `true`). */
+  includeDynamic?: boolean;
+}
+
+/** A single glob or list of globs (`!` negates). */
+export type GlobPaths = string | readonly string[];
+
 /** A node of the module graph: a project file, an installed package file, a built-in or an unresolved specifier. */
 export interface Module {
   /** Index in `graph.modules`. */
@@ -38,6 +66,12 @@ export interface Module {
   /** Distinct modules that depend on this one. */
   readonly dependents: readonly Module[];
   readonly dependentCount: number;
+  /** Robert Martin's coupling metrics (`ca`, `ce`, `instability`) in O(1). */
+  readonly metrics: ModuleMetrics;
+  /** Whether this module is a production entry point (when entry analysis ran). */
+  readonly isEntry: boolean;
+  /** Whether this module is a dev/support entry point (when entry analysis ran). */
+  readonly isDevEntry: boolean;
   /** What the module exports, sorted by name. Empty when exports were not extracted (see `Graph.symbols`). */
   readonly exports: readonly Export[];
   is(kind: ModuleKind): boolean;
@@ -117,52 +151,127 @@ export interface Graph {
    * `export *` and `export * as ns`. Throws when exports were not extracted.
    */
   importersOf(module: Module, name: string): Module[];
+  /** Project root directory (`cwd`), if available. */
+  readonly cwd: string;
   /** Workspace package names. */
   readonly packages: readonly string[];
+  /** Workspace packages with their relative directories. */
+  readonly workspacePackages: readonly WorkspacePackage[];
   /** Distinct folders that contain at least one source module. */
   readonly folders: readonly string[];
   module(path: string): Module | undefined;
   /** Strongly connected components with more than one module (or a self-import). */
-  cycles(): Module[][];
+  cycles(opts?: TraversalOptions): Module[][];
   /** Everything reachable from `from` through dependencies, `from` excluded. */
-  reach(from: Module | readonly Module[]): Module[];
+  reach(from: Module | readonly Module[], opts?: TraversalOptions): Module[];
+  /** Shortest dependency path from `from` to `to`, or `undefined` if unreachable. */
+  shortestPath(from: Module, to: Module, opts?: TraversalOptions): Module[] | undefined;
+  /** All modules that transitively depend on `target`, `target` excluded. */
+  dependentsTransitively(target: Module | readonly Module[], opts?: TraversalOptions): Module[];
+  /** Changed modules matching `paths` plus all their transitive dependents. */
+  affectedBy(paths: GlobPaths, opts?: TraversalOptions): Module[];
 }
 
-/** Report on a module, one of its dependencies, or one of its exports (needs `needs: ["symbols"]`). */
-export type Report = { message: string } & (
+/** A byte-range text replacement for `--fix`. */
+export interface TextEdit {
+  /** Start byte offset in the file (inclusive). */
+  readonly start: number;
+  /** End byte offset in the file (exclusive). */
+  readonly end: number;
+  /** Replacement text. */
+  readonly text: string;
+}
+
+/** Automatic fix attached to a plugin violation. */
+export interface PluginFix {
+  /** File path relative to `cwd` (defaults to the reported module/file). */
+  readonly file?: string;
+  readonly edits: readonly TextEdit[];
+}
+
+export type ReportPathHop = Module | { readonly module: Module; readonly dependency?: Dependency };
+
+/** Report on a module, dependency, export, or non-module file/path. */
+export type Report = {
+  message: string;
+  detail?: string;
+  loc?: Loc;
+  path?: readonly ReportPathHop[];
+  fix?: PluginFix;
+} & (
   | { module: Module }
   | { dependency: Dependency }
   | { export: Export }
+  | { file: string }
+  | { path: string }
 );
 
 export interface RuleContext<Options = Record<string, unknown>> {
   /** Configured options with the defaults from `meta.schema` applied. */
   readonly options: Options;
   readonly graph: Graph;
+  /** Project root directory. */
+  readonly cwd: string;
   /** Fully qualified rule name, e.g. `acme/max-fan-out`. */
   readonly ruleName: string;
   /** The level the rule is configured with; what it reports gets this level. */
   readonly level: "error" | "warn";
   report(report: Report): void;
+  /** Emit a non-fatal warning message for this run. */
+  warn(message: string): void;
 }
 
 export interface RuleVisitors {
   module?(module: Module): void;
   dependency?(dependency: Dependency): void;
+  export?(exp: Export): void;
+  package?(pkg: WorkspacePackage): void;
   graph?(graph: Graph): void;
 }
 
+export interface OptionPropertySchema {
+  type?: "string" | "number" | "boolean" | "array" | "object";
+  enum?: readonly (string | number | boolean)[];
+  items?: OptionPropertySchema;
+  properties?: Record<string, OptionPropertySchema>;
+  required?: readonly string[];
+  default?: unknown;
+  description?: string;
+}
+
 /**
- * `{ max: { type: "number", default: 15 } }`: the options a rule takes, their `typeof` (`array` for
- * lists) and defaults. Options that are not listed, or of another type, are an error.
+ * `{ max: { type: "number", default: 15 } }`: the options a rule takes, their types and defaults.
+ * Options that are not listed, or of another type, are an error.
  */
-export type OptionsSchema = Record<
-  string,
-  { type?: string; default?: unknown; description?: string }
->;
+export type OptionsSchema = Record<string, OptionPropertySchema>;
+
+type InferSchemaType<P extends OptionPropertySchema> = P extends { enum: readonly (infer E)[] }
+  ? E
+  : P["type"] extends "string"
+    ? string
+    : P["type"] extends "number"
+      ? number
+      : P["type"] extends "boolean"
+        ? boolean
+        : P["type"] extends "array"
+          ? P["items"] extends OptionPropertySchema
+            ? readonly InferSchemaType<P["items"]>[]
+            : readonly unknown[]
+          : P["type"] extends "object"
+            ? P["properties"] extends Record<string, OptionPropertySchema>
+              ? { [K in keyof P["properties"]]?: InferSchemaType<P["properties"][K]> }
+              : Record<string, unknown>
+            : unknown;
+
+/** Infer strongly-typed `ctx.options` from a rule's `meta.schema`. */
+export type InferOptions<S extends OptionsSchema> = {
+  [K in keyof S]: S[K] extends { default: unknown }
+    ? InferSchemaType<S[K]>
+    : InferSchemaType<S[K]> | undefined;
+};
 
 export interface RuleDefinition<Options = Record<string, unknown>> {
-  meta?: { docs?: string; schema?: OptionsSchema };
+  meta?: { docs?: string; fixable?: boolean; schema?: OptionsSchema };
   create(context: RuleContext<Options>): RuleVisitors;
 }
 
@@ -197,6 +306,8 @@ export interface ModuleJson {
   parseError?: string;
   /** Present when exports were extracted. */
   exports?: ExportJson[];
+  /** Present when coupling metrics were computed. */
+  metrics?: ModuleMetrics;
 }
 
 export type ModuleSystem = "esm" | "cjs" | "amd" | "tsd";
@@ -256,14 +367,23 @@ export interface ViolationJson {
   to?: string;
   line?: number;
   col?: number;
+  endLine?: number;
+  endCol?: number;
   message: string;
   /** The modules of the cycle (`cycle`) or of the path to the target (`reachability`). */
   path?: CycleHopJson[];
-  /** Length of the specifier as written, quotes included. */
-  specifierLen?: number;
 }
 
-export type ReporterFunction = (result: CruiseResultJson) => string | Promise<string>;
+export interface ReporterContext {
+  readonly graph?: Graph;
+  readonly cwd?: string;
+  readonly color?: boolean;
+}
+
+export type ReporterFunction = (
+  result: CruiseResultJson,
+  context?: ReporterContext,
+) => string | Promise<string>;
 
 export interface PluginDefinition {
   meta: { name: string };

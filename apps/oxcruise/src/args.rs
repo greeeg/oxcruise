@@ -18,6 +18,9 @@ const CHECK_ONLY: &[&str] = &[
     "max_warnings",
     "baseline",
     "fail_on_stale_baseline",
+    "affected",
+    "affected_files",
+    "report_unused_disable_directives",
     "threads",
 ];
 
@@ -27,11 +30,10 @@ const NOT_FOR_VISUALIZE: &[&str] = &[
     "fix",
     "quiet",
     "max_warnings",
-    "baseline",
     "fail_on_stale_baseline",
 ];
 
-/// Flags that a check has but `--write-baseline` refuses: it writes a baseline file, it does not report or gate.
+/// Flags that a check has but `--write-baseline` / `--prune-baseline` refuses: it writes a baseline file, it does not report or gate.
 const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "format",
     "quiet",
@@ -40,10 +42,8 @@ const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "fail_on_stale_baseline",
 ];
 
-/// [`CHECK_ONLY`] without `--format`, plus `--config` and `--cwd` (`--rules` lists built-ins only).
+/// [`CHECK_ONLY`] without `--format` (`--rules` accepts `-c` and `--cwd` to show effective levels and plugin/forbid rules).
 const NOT_FOR_RULES: &[&str] = &[
-    "config",
-    "cwd",
     "paths",
     "quiet",
     "ignore_pattern",
@@ -55,6 +55,9 @@ const NOT_FOR_RULES: &[&str] = &[
     "max_warnings",
     "baseline",
     "fail_on_stale_baseline",
+    "affected",
+    "affected_files",
+    "report_unused_disable_directives",
     "threads",
 ];
 
@@ -72,6 +75,7 @@ const NOT_FOR_RULES: &[&str] = &[
                 "print_config",
                 "visualize",
                 "write_baseline",
+                "prune_baseline",
             ])
             .multiple(false)
     )
@@ -113,11 +117,24 @@ pub struct Cli {
     /// The config file to read. With `--init` or `--migrate`, the file to write
     #[arg(short, long, value_name = "FILE", help_heading = "Config Options")]
     pub config: Option<PathBuf>,
+    /// Opt out of automatic per-package nested config discovery in monorepos
+    #[arg(long, help_heading = "Config Options")]
+    pub disable_nested_config: bool,
     /// Override a rule level (`<rule>=<level>`) or option (`<rule>:<option>=<value>`).
     /// Level overrides apply across all per-file `overrides`. Option values accept bare values or
     /// JSON (`{"enum":false}`), and rules that are `off` stay `off`. Repeat the flag for more rules
     #[arg(long, value_name = "SPEC", help_heading = "Config Options")]
     pub rule: Vec<String>,
+    /// Report unused or unknown `oxcruise-ignore-*` directives (`off`, `warn`, or `error`; default `warn` when passed without a value)
+    #[arg(
+        long,
+        value_name = "LEVEL",
+        num_args = 0..=1,
+        default_missing_value = "warn",
+        value_parser = parse_level_arg,
+        help_heading = "Config Options"
+    )]
+    pub report_unused_disable_directives: Option<Level>,
 
     /// Leave out modules that match these globs, in addition to `ignorePatterns`. Repeat the flag for more globs
     #[arg(long, value_name = "GLOB", help_heading = "Input Options")]
@@ -125,8 +142,20 @@ pub struct Cli {
     /// Follow dependencies at most N hops from the entries. Deeper modules are not in the graph, so no output or rule sees them
     #[arg(long, value_name = "N", help_heading = "Input Options")]
     pub max_depth: Option<u32>,
+    /// Only report violations in files changed since GIT_REF (default: `HEAD`) and their transitive dependents
+    #[arg(
+        long,
+        value_name = "GIT_REF",
+        num_args = 0..=1,
+        default_missing_value = "HEAD",
+        help_heading = "Input Options"
+    )]
+    pub affected: Option<String>,
+    /// Only report violations in these changed files and their transitive dependents (for non-git CI). Repeat the flag for more files
+    #[arg(long, value_name = "FILE", help_heading = "Input Options")]
+    pub affected_files: Vec<String>,
 
-    /// The output format: default, long, json, github, text, or plugin/reporter
+    /// The output format: default, long, json, github, sarif, text, or plugin/reporter
     #[arg(
         short,
         long,
@@ -169,6 +198,14 @@ pub struct Cli {
         conflicts_with_all = NOT_FOR_WRITE_BASELINE
     )]
     pub write_baseline: Option<PathBuf>,
+    /// Remove stale entries from an existing baseline FILE without adding new violations
+    #[arg(
+        long,
+        value_name = "FILE",
+        help_heading = "Baseline Options",
+        conflicts_with_all = NOT_FOR_WRITE_BASELINE
+    )]
+    pub prune_baseline: Option<PathBuf>,
     /// Exit with an error when the baseline contains entries that no longer match a violation. Requires `--baseline`
     #[arg(long, help_heading = "Baseline Options", requires = "baseline")]
     pub fail_on_stale_baseline: bool,
@@ -196,6 +233,17 @@ fn parse_threads(s: &str) -> Result<usize, String> {
     Ok(n)
 }
 
+fn parse_level_arg(s: &str) -> Result<Level, String> {
+    match s {
+        "off" => Ok(Level::Off),
+        "warn" => Ok(Level::Warn),
+        "error" => Ok(Level::Error),
+        other => Err(format!(
+            "invalid level `{other}`: expected `off`, `warn`, or `error`"
+        )),
+    }
+}
+
 /// What a run was asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -205,6 +253,7 @@ pub enum Mode {
     PrintConfig,
     Visualize,
     WriteBaseline,
+    PruneBaseline,
     Check,
 }
 
@@ -222,6 +271,8 @@ impl Cli {
             Mode::Visualize
         } else if self.write_baseline.is_some() {
             Mode::WriteBaseline
+        } else if self.prune_baseline.is_some() {
+            Mode::PruneBaseline
         } else {
             Mode::Check
         }
@@ -321,14 +372,13 @@ mod tests {
     #[test]
     fn the_flag_lists_agree() {
         assert_eq!(CHECK_ONLY[0], "format");
-        assert_eq!(&NOT_FOR_RULES[..2], ["config", "cwd"]);
-        assert_eq!(&CHECK_ONLY[1..], &NOT_FOR_RULES[2..]);
+        assert_eq!(&CHECK_ONLY[1..], NOT_FOR_RULES);
     }
 
     #[test]
-    fn rules_mode_rejects_config_and_cwd_while_rule_flag_allows_them() {
-        assert!(Cli::try_parse_from(["oxcruise", "--rules", "-c", "oxcruise.json"]).is_err());
-        assert!(Cli::try_parse_from(["oxcruise", "--rules", "--cwd", "sub"]).is_err());
+    fn rules_mode_accepts_config_and_cwd() {
+        assert!(Cli::try_parse_from(["oxcruise", "--rules", "-c", "oxcruise.json"]).is_ok());
+        assert!(Cli::try_parse_from(["oxcruise", "--rules", "--cwd", "sub"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "oxcruise",

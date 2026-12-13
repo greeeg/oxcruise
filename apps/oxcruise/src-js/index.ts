@@ -1,5 +1,7 @@
-export { defineConfig, definePlugin } from "./package/define.ts";
-export { cruise, CruiseResult, ModuleHandle } from "./cruise.ts";
+export { compileGlob, matchesGlob } from "./glob.ts";
+export { defineConfig, definePlugin, defineRule } from "./package/define.ts";
+export type { OxcruiseConfigInput } from "./package/define.ts";
+export { cruise, CruiseResult, ModuleHandle, OxcruiseError } from "./cruise.ts";
 export type { CruiseOptions, CruiseRules } from "./cruise.ts";
 export type {
   AliasedPlugin,
@@ -10,6 +12,8 @@ export type {
   DuplicateExports,
   FolderStructureFolder,
   ForbidRule,
+  FromCondition,
+  FromSpec,
   JsPlugin,
   Level,
   MemberFilter,
@@ -20,6 +24,7 @@ export type {
   ResolveSection,
   RuleEntry,
   Rules,
+  Settings,
   ToCondition,
   ToSpec,
   VisibilityFolder,

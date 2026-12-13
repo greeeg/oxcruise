@@ -39,17 +39,20 @@
 //! bits 4-5 module system (0 esm, 1 cjs, 2 amd, 3 tsd).
 
 use oxcruise_core::{ExportKind, Graph, ModuleId, ModuleKind, ModuleSystem, UsedNames};
-use oxcruise_graph::analyses::{ExportUsage, Use, distinct_dependents, strongly_connected_all};
+use oxcruise_graph::analyses::{
+    ExportUsage, Use, distinct_dependencies, distinct_dependents, strongly_connected_all,
+    strongly_connected_runtime,
+};
 use oxcruise_resolve::WorkspacePackage;
 use oxcruise_rules::AnalysisCache;
 use string_table::StringTable;
 
 pub const MAGIC: u32 = 0x5247_584F; // "OXGR" little-endian
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const NO_PACKAGE: u32 = u32::MAX;
 pub const NO_MODULE: u32 = u32::MAX;
 pub const NO_STRING: u32 = u32::MAX;
-const HEADER_WORDS: usize = 26;
+const HEADER_WORDS: usize = 29;
 
 mod string_table {
     use rustc_hash::FxHashMap;
@@ -89,6 +92,17 @@ pub fn encode_with(
     usage: Option<&ExportUsage>,
     analyses: &AnalysisCache,
 ) -> Vec<u8> {
+    encode_with_cwd(graph, workspace, usage, analyses, None)
+}
+
+/// [`encode_with`], also embedding the project root (`cwd`) string in header word 25.
+pub fn encode_with_cwd(
+    graph: &Graph,
+    workspace: &[WorkspacePackage],
+    usage: Option<&ExportUsage>,
+    analyses: &AnalysisCache,
+    cwd: Option<&str>,
+) -> Vec<u8> {
     let (n_mod, n_edge) = (graph.module_count(), graph.edge_count());
     let own_scc;
     let scc = match &analyses.scc_all {
@@ -98,9 +112,19 @@ pub fn encode_with(
             &own_scc
         }
     };
+    let own_scc_rt;
+    let scc_rt = match &analyses.scc_runtime {
+        Some(scc) => scc,
+        None => {
+            own_scc_rt = strongly_connected_runtime(graph);
+            &own_scc_rt
+        }
+    };
+    let default_entries = analyses.default_entries.as_ref();
 
     let mut strings = StringTable::default();
-    let mut modules: Vec<u32> = Vec::with_capacity(n_mod * 5);
+    let cwd_str = cwd.map_or(NO_STRING, |s| strings.intern(s));
+    let mut modules: Vec<u32> = Vec::with_capacity(n_mod * 6);
     for id in graph.module_ids() {
         let m = graph.module(id);
         let kind = match m.kind {
@@ -109,20 +133,29 @@ pub fn encode_with(
             ModuleKind::Builtin => 2,
             ModuleKind::Unresolved => 3,
         };
-        let flags = kind | u32::from(m.not_followed) << 4 | u32::from(m.parse_error.is_some()) << 5;
+        let is_entry = default_entries.is_some_and(|e| e.declared.contains(id.idx()));
+        let is_dev_entry = default_entries.is_some_and(|e| e.dev_declared.contains(id.idx()));
+        let flags = kind
+            | u32::from(m.not_followed) << 4
+            | u32::from(m.parse_error.is_some()) << 5
+            | u32::from(is_entry) << 6
+            | u32::from(is_dev_entry) << 7;
         let parse_error = m
             .parse_error
             .as_deref()
             .map_or(NO_STRING, |s| strings.intern(s));
+        let ca = match &analyses.dependents {
+            Some(d) => d[id.idx()],
+            None => distinct_dependents(graph, id),
+        };
+        let ce = distinct_dependencies(graph, id);
         modules.extend([
             strings.intern(&m.path),
             flags,
             m.package.unwrap_or(NO_PACKAGE),
-            match &analyses.dependents {
-                Some(d) => d[id.idx()],
-                None => distinct_dependents(graph, id),
-            },
+            ca,
             parse_error,
+            ce,
         ]);
     }
 
@@ -207,7 +240,12 @@ pub fn encode_with(
     name_off.push(names.len() as u32);
 
     let packages: Vec<u32> = workspace.iter().map(|p| strings.intern(&p.name)).collect();
+    let pkg_dirs: Vec<u32> = workspace
+        .iter()
+        .map(|p| strings.intern(&p.rel_dir))
+        .collect();
     let scc_ids: Vec<u32> = graph.module_ids().map(|m| scc.component(m)).collect();
+    let scc_rt_ids: Vec<u32> = graph.module_ids().map(|m| scc_rt.component(m)).collect();
 
     // string section
     let mut str_offsets: Vec<u32> = Vec::with_capacity(strings.strings.len() + 1);
@@ -245,7 +283,11 @@ pub fn encode_with(
     let off_names = place(names.len() * 4);
     let off_mem_off = place(mem_off.len() * 4);
     let off_members = place(members.len() * 4);
+    let off_scc_rt = place(scc_rt_ids.len() * 4);
+    let off_pkg_dirs = place(pkg_dirs.len() * 4);
     let total = offset;
+
+    let feature_flags = u32::from(usage.is_some()) | (u32::from(default_entries.is_some()) << 1);
 
     let header: [u32; HEADER_WORDS] = [
         MAGIC,
@@ -273,7 +315,10 @@ pub fn encode_with(
         u32::from(usage.is_some()),
         off_mem_off,
         off_members,
-        0,
+        cwd_str,
+        off_scc_rt,
+        off_pkg_dirs,
+        feature_flags,
     ];
 
     let mut out = Vec::with_capacity(total);
@@ -297,6 +342,8 @@ pub fn encode_with(
     words(&mut out, &names);
     words(&mut out, &mem_off);
     words(&mut out, &members);
+    words(&mut out, &scc_rt_ids);
+    words(&mut out, &pkg_dirs);
     debug_assert_eq!(out.len(), total);
     out
 }
@@ -325,7 +372,7 @@ pub(crate) mod decode {
             std::str::from_utf8(&self.0[bytes + a..bytes + b]).unwrap()
         }
         pub fn module(&self, i: usize) -> (&'a str, u32, u32, u32, Option<&'a str>) {
-            let base = self.header(8) as usize + i * 20;
+            let base = self.header(8) as usize + i * 24;
             let err = self.word(base + 16);
             (
                 self.string(self.word(base) as usize),
@@ -423,6 +470,7 @@ mod tests {
             used_in_file: false,
             duplicate_of: None,
             fix: None,
+            flags: oxcruise_core::ExportFlags::empty(),
         };
         b.exports = vec![
             export("a", ExportKind::Local, None, None),
@@ -580,6 +628,7 @@ mod tests {
             used_in_file: false,
             duplicate_of: None,
             fix: None,
+            flags: oxcruise_core::ExportFlags::empty(),
         };
         let mut lib = Module::new("lib.ts", ModuleKind::Local);
         lib.exports = vec![export("E"), export("F"), export("G")];

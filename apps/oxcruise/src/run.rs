@@ -142,16 +142,18 @@ pub async fn run_cruise(
                             scc_all: a.scc_all,
                             ..Default::default()
                         };
-                        graph_buffer::encode_with(
+                        let cwd_str = a.cwd.to_string_lossy();
+                        graph_buffer::encode_with_cwd(
                             &a.graph,
                             &a.workspace,
                             a.usage.as_ref(),
                             &analyses,
+                            Some(cwd_str.as_ref()),
                         )
                     },
                 ))),
-                report: Some(
-                    serde_json::json!({
+                report: Some({
+                    let mut obj = serde_json::json!({
                         "violations": violation_outs(&a.graph, &a.violations),
                         "summary": Summary::new(
                             &a.graph,
@@ -162,11 +164,15 @@ pub async fn run_cruise(
                                 baselined: a.baselined,
                             },
                         ),
-                        "staleBaseline": a.stale_baseline,
                         "warnings": a.report_warnings,
-                    })
-                    .to_string(),
-                ),
+                    });
+                    if !a.stale_baseline.is_empty()
+                        && let Some(map) = obj.as_object_mut()
+                    {
+                        map.insert("staleBaseline".into(), serde_json::json!(a.stale_baseline));
+                    }
+                    obj.to_string()
+                }),
             },
             Err(result) => CruiseOutcome {
                 exit_code: u32::from(result.code()),

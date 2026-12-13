@@ -1,14 +1,14 @@
 use std::sync::{Arc, OnceLock};
 
 use oxcruise_config::Paths;
-use oxcruise_core::{EdgeId, Graph, ModuleKind, parent_path};
+use oxcruise_core::{EdgeId, ExportFlags, Graph, ModuleKind, UsedNames, parent_path};
 use oxcruise_macros::declare_rule;
 use rustc_hash::{FxHashMap, FxHashSet};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::folders::FolderPath;
-use crate::meta::{Hooks, Rule, RuleCtx, RuleMeta, parse_options};
+use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
 
 /// One entry of `folders`: a folder and what it shows to the code outside it.
@@ -31,8 +31,10 @@ pub struct VisibilityFolder {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct VisibilityConfig {
-    /// The folders to check. The rule does nothing without them.
+    /// The folders to check. The rule does nothing without them unless `respectInternal` is enabled.
     pub folders: Vec<VisibilityFolder>,
+    /// Flag cross-folder or cross-package imports of exports tagged with JSDoc `@internal` (default: `false`).
+    pub respect_internal: bool,
 }
 
 declare_rule! {
@@ -161,6 +163,7 @@ type Matches = FxHashMap<String, Vec<(usize, Captures)>>;
 #[derive(Debug, Default)]
 pub struct Visibility {
     entries: Arc<[Entry]>,
+    respect_internal: bool,
     matches: OnceLock<Matches>,
 }
 
@@ -168,6 +171,7 @@ impl Visibility {
     pub(crate) fn fresh(&self) -> Self {
         Self {
             entries: Arc::clone(&self.entries),
+            respect_internal: self.respect_internal,
             matches: OnceLock::new(),
         }
     }
@@ -204,6 +208,14 @@ impl Visibility {
 impl Rule for Visibility {
     const HOOKS: Hooks = Hooks::EDGE;
 
+    fn requirements(&self) -> Analyses {
+        if self.respect_internal {
+            Analyses::SYMBOLS
+        } else {
+            Analyses::empty()
+        }
+    }
+
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         if value.get("marker").is_some() {
             return Err(format!(
@@ -213,6 +225,7 @@ impl Rule for Visibility {
             ));
         }
         let c: VisibilityConfig = parse_options(Self::NAME, value)?;
+        let respect_internal = c.respect_internal;
         let mut entries = vec![];
         let mut errors = vec![];
         for (i, folder) in c.folders.into_iter().enumerate() {
@@ -224,6 +237,7 @@ impl Rule for Visibility {
         if errors.is_empty() {
             Ok(Self {
                 entries: entries.into(),
+                respect_internal,
                 matches: OnceLock::new(),
             })
         } else {
@@ -236,18 +250,46 @@ impl Rule for Visibility {
     }
 
     fn check_edge(&self, e: EdgeId, cx: &RuleCtx<'_>) {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && !self.respect_internal {
             return;
         }
         let edge = cx.edge(e);
-        let (from, to) = (cx.module(edge.from), cx.module(edge.to));
-        if to.kind != ModuleKind::Local {
+        let (from_mod, to_mod) = (cx.module(edge.from), cx.module(edge.to));
+        if to_mod.kind != ModuleKind::Local {
+            return;
+        }
+        if self.respect_internal && !to_mod.exports.is_empty() {
+            let same_dir = parent_path(&from_mod.path) == parent_path(&to_mod.path);
+            let same_pkg = from_mod.package == to_mod.package;
+            if !same_dir || !same_pkg {
+                let used = &edge.used;
+                for exp in &to_mod.exports {
+                    if !exp.flags.contains(ExportFlags::INTERNAL) {
+                        continue;
+                    }
+                    let imports_it = match used {
+                        UsedNames::All => false,
+                        UsedNames::Names(names) => names.iter().any(|n| {
+                            let base = n.split('.').next().unwrap_or(n);
+                            base == exp.name
+                        }),
+                    };
+                    if imports_it {
+                        cx.report_edge(
+                            e,
+                            format!("`{}` is marked `@internal` in `{}`", exp.name, to_mod.path),
+                        );
+                    }
+                }
+            }
+        }
+        if self.entries.is_empty() {
             return;
         }
         let matches = self.matches(cx.graph());
         // The folders that hold `to` but not `from`, outermost first: those below the folder that
         // the two modules share. Each is the text of `to` up to a `/`, so no list is built.
-        let (from, to) = (from.path.as_str(), to.path.as_str());
+        let (from, to) = (from_mod.path.as_str(), to_mod.path.as_str());
         let mut shared = true;
         for (end, _) in to.match_indices('/') {
             // `to` ends with its file name, so every `/` closes a folder

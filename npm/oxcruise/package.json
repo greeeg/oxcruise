@@ -28,6 +28,10 @@
       "types": "./dist/plugin.d.ts",
       "default": "./dist/plugin.js"
     },
+    "./presets": {
+      "types": "./dist/presets.d.ts",
+      "default": "./dist/presets.js"
+    },
     "./configuration_schema.json": "./configuration_schema.json"
   },
   "napi": {

@@ -531,7 +531,7 @@ impl Discoverer<'_> {
                     return None;
                 }
                 let not_followed =
-                    !oxcruise_extract::is_source_path(p) || opts.do_not_follow.is_match(&rel);
+                    !oxcruise_extract::is_parseable_path(p) || opts.do_not_follow.is_match(&rel);
                 let i = self.push_path_node(p.clone(), ModuleKind::Local, rel);
                 if not_followed {
                     self.nodes[i].not_followed = true;
@@ -701,6 +701,7 @@ fn export_of(e: ExportFact, from: Option<ModuleId>) -> Export {
         used_in_file: e.used_in_file,
         duplicate_of: e.duplicate_of,
         fix: e.fix,
+        flags: e.flags,
     }
 }
 

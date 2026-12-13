@@ -1266,6 +1266,7 @@ name = "oxcruise_config"
 version = "0.6.0"
 dependencies = [
  "insta",
+ "oxc_resolver",
  "oxcruise_core",
  "regex",
  "schemars",

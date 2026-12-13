@@ -260,10 +260,9 @@ fn dependency_types_and_path_not_are_converted_without_silent_overwrites() {
     assert_eq!(cfg.forbid[0].name, "no-type-only-from-a");
     assert_eq!(
         cfg.forbid[0].from,
-        Some(oxcruise_config::OneOrMany::Many(vec![
-            "src/**".into(),
-            "lib/**".into()
-        ]))
+        Some(oxcruise_config::FromSpec::Paths(
+            oxcruise_config::OneOrMany::Many(vec!["src/**".into(), "lib/**".into()])
+        ))
     );
     assert_eq!(
         cfg.forbid[0].to,

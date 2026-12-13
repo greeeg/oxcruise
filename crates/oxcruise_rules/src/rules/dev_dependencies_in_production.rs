@@ -10,7 +10,7 @@ use crate::pattern::{Captures, PathPatterns, Role};
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct DevDependenciesInProductionConfig {
-    /// Globs of production code. Defaults to `src`, `app`, `lib` and `packages/*/src`.
+    /// Globs of production code. Defaults to `src`, `app`, `lib`, `packages/*/src`, `apps/*/src`, and `services/*/src`.
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub prod: Vec<String>,
@@ -32,7 +32,7 @@ declare_rule! {
     ///
     /// ### Options
     ///
-    /// * `prod`: globs of production code. The default is `src`, `app`, `lib` and `packages/*/src`.
+    /// * `prod`: globs of production code. The default is `src`, `app`, `lib`, `packages/*/src`, `apps/*/src`, and `services/*/src`.
     /// * `test`: globs of test code. The rule does not apply to test code.
     ///   These globs add to `*.test.*`, `*.spec.*` and test directories.
     DevDependenciesInProduction, category = correctness, version = "0.1.0", config = DevDependenciesInProductionConfig
@@ -55,9 +55,16 @@ impl Rule for DevDependenciesInProduction {
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let mut c: DevDependenciesInProductionConfig = parse_options(Self::NAME, value)?;
         if c.prod.is_empty() {
-            c.prod = ["src", "app", "lib", "packages/*/src"]
-                .map(String::from)
-                .into();
+            c.prod = [
+                "src",
+                "app",
+                "lib",
+                "packages/*/src",
+                "apps/*/src",
+                "services/*/src",
+            ]
+            .map(String::from)
+            .into();
         }
         Ok(Self {
             prod: Some(PathPatterns::new(&c.prod, Role::Referencing)?),

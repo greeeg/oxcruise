@@ -5,8 +5,11 @@ import type { PluginRegistry } from "./load.ts";
 import type {
   Dependency,
   Graph,
+  Loc,
   Module,
+  OptionPropertySchema,
   OptionsSchema,
+  PluginFix,
   Report,
   RuleContext,
   RuleVisitors,
@@ -25,11 +28,52 @@ interface Violation {
   /** With `module`: the position of the export in `module.exports`. */
   export?: number;
   edge?: number;
+  file?: string;
+  path_target?: string;
   message: string;
+  detail?: string;
+  loc?: Loc;
+  hops?: { module: number; edge?: number }[];
+  fix?: PluginFix;
 }
 
 function typeOf(value: unknown): string {
   return Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
+}
+
+function validateValue(
+  rule: string,
+  path: string,
+  value: unknown,
+  def: OptionPropertySchema,
+): void {
+  if (def.type !== undefined && typeOf(value) !== def.type) {
+    throw new Error(
+      `invalid options for \`${rule}\`: option \`${path}\` must be of type ${def.type}, got ${typeOf(value)}`,
+    );
+  }
+  if (def.enum !== undefined && !def.enum.includes(value as string | number | boolean)) {
+    throw new Error(
+      `invalid options for \`${rule}\`: option \`${path}\` must be one of ${def.enum.map((v) => JSON.stringify(v)).join(", ")}`,
+    );
+  }
+  if (def.items !== undefined && Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      validateValue(rule, `${path}[${i}]`, value[i], def.items);
+    }
+  }
+  if (def.properties !== undefined && value && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    for (const req of def.required ?? []) {
+      if (!(req in obj)) {
+        throw new Error(`invalid options for \`${rule}\`: option \`${path}.${req}\` is required`);
+      }
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      const propDef = def.properties[k];
+      if (propDef) validateValue(rule, `${path}.${k}`, v, propDef);
+    }
+  }
 }
 
 /**
@@ -57,11 +101,7 @@ export function withDefaults(
               : " (it takes none)"),
         );
       }
-      if (def.type !== undefined && typeOf(value) !== def.type) {
-        throw new Error(
-          `invalid options for \`${rule}\`: option \`${key}\` must be of type ${def.type}, got ${typeOf(value)}`,
-        );
-      }
+      validateValue(rule, key, value, def);
     }
   }
   const out: Record<string, unknown> = {};
@@ -77,7 +117,7 @@ interface Active {
 }
 
 /**
- * Returns JSON: `null` when no rule reported anything, otherwise `[{ id, module | module + export | edge, message }]`.
+ * Returns JSON: `null` when no rule reported anything, otherwise `[{ id, module | module + export | edge | file | path_target, message, ... }]`.
  * One call per run, with the finished graph.
  */
 export function runRules(buffer: Uint8Array, specsJson: string, registry: PluginRegistry): string {
@@ -90,37 +130,76 @@ export function runRules(buffer: Uint8Array, specsJson: string, registry: Plugin
     const context: RuleContext = {
       options: withDefaults(rule.meta?.schema, spec.options, spec.name),
       graph,
+      cwd: graph.cwd,
       ruleName: spec.name,
       level: spec.level,
+      warn(message: string) {
+        process.stderr.write(`warning: ${spec.name}: ${message}\n`);
+      },
       report(report: Report) {
-        const r = report as { module?: Module; dependency?: Dependency; export?: unknown };
+        const r = report as {
+          module?: Module;
+          dependency?: Dependency;
+          export?: unknown;
+          file?: string;
+          path?: unknown;
+        };
+        const hasPathTarget = typeof r.path === "string";
         const targetCount =
           Number(r.module !== undefined) +
           Number(r.dependency !== undefined) +
-          Number(r.export !== undefined);
+          Number(r.export !== undefined) +
+          Number(r.file !== undefined) +
+          Number(hasPathTarget);
         if (targetCount !== 1) {
           throw new Error(
-            `rule \`${spec.name}\`: report() needs exactly one of \`module\`, \`dependency\` or \`export\``,
+            `rule \`${spec.name}\`: report() needs exactly one of \`module\`, \`dependency\`, \`export\`, \`file\` or \`path\``,
           );
         }
         if (typeof report.message !== "string" || report.message === "") {
           throw new Error(`rule \`${spec.name}\`: report() needs a message`);
         }
+        const extra: Partial<Violation> = {};
+        if (report.detail !== undefined) extra.detail = report.detail;
+        if (report.loc !== undefined) extra.loc = report.loc;
+        if (report.fix !== undefined) extra.fix = report.fix;
+        if (Array.isArray(report.path) && report.path.length > 0) {
+          extra.hops = report.path.map((hop) =>
+            "module" in hop
+              ? {
+                  module: hop.module.index,
+                  ...(hop.dependency !== undefined ? { edge: hop.dependency.index } : {}),
+                }
+              : { module: hop.index },
+          );
+        }
+
         const { message } = report;
         if ("dependency" in report && report.dependency !== undefined) {
-          violations.push({ id: spec.id, edge: report.dependency.index, message });
+          violations.push({ id: spec.id, edge: report.dependency.index, message, ...extra });
         } else if ("export" in report && report.export !== undefined) {
           const { module } = report.export;
           const index = module.exports.indexOf(report.export);
           if (index < 0) {
             throw new Error(`rule \`${spec.name}\`: report() got an export of another graph`);
           }
-          violations.push({ id: spec.id, module: module.index, export: index, message });
+          violations.push({
+            id: spec.id,
+            module: module.index,
+            export: index,
+            message,
+            ...extra,
+          });
+        } else if ("file" in report && report.file !== undefined) {
+          violations.push({ id: spec.id, file: report.file, message, ...extra });
+        } else if (hasPathTarget) {
+          violations.push({ id: spec.id, path_target: r.path as string, message, ...extra });
         } else {
           violations.push({
             id: spec.id,
             module: (report as { module: Module }).module.index,
             message,
+            ...extra,
           });
         }
       },
@@ -140,6 +219,18 @@ export function runRules(buffer: Uint8Array, specsJson: string, registry: Plugin
   for (const a of each("dependency")) {
     guard(a.spec.name, () => {
       for (const d of graph.dependencies) a.visitors.dependency!(d);
+    });
+  }
+  for (const a of each("export")) {
+    guard(a.spec.name, () => {
+      for (const m of graph.modules) {
+        for (const exp of m.exports) a.visitors.export!(exp);
+      }
+    });
+  }
+  for (const a of each("package")) {
+    guard(a.spec.name, () => {
+      for (const pkg of graph.workspacePackages) a.visitors.package!(pkg);
     });
   }
   for (const a of each("graph")) guard(a.spec.name, () => a.visitors.graph!(graph));

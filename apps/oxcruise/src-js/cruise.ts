@@ -9,20 +9,62 @@
 //   expect(g.module("packages/core/src/index.ts")!.unusedExports()).toEqual([]);
 //   expect(g.whoImports("src/db/client.ts", "query").every((m) => m.path.startsWith("src/repo/"))).toBe(true);
 
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { runCruise } from "./bindings.js";
+import { flattenConfigExtends } from "./config.ts";
 import type { Rules } from "./config.generated.ts";
-import { matchesGlob } from "./glob.ts";
+import { compileGlob } from "./glob.ts";
 import { createHost } from "./host.ts";
+import type { OxcruiseConfigInput } from "./package/define.ts";
 import { GraphFacade } from "./plugins/graph.ts";
 import type {
   CruiseResultJson,
   Dependency,
   Export,
+  GlobPaths,
   Graph,
   Module,
   ModuleKind,
+  ModuleMetrics,
+  ReporterFunction,
+  TraversalOptions,
   ViolationJson,
 } from "./plugins/types.ts";
+
+/** Structured error thrown by `cruise()` when configuration, CLI options, or plugins fail. */
+export class OxcruiseError extends Error {
+  readonly exitCode: number;
+  readonly errors: readonly string[];
+
+  constructor(message: string, exitCode = 2, errors?: readonly string[]) {
+    super(message);
+    this.name = "OxcruiseError";
+    this.exitCode = exitCode;
+    this.errors =
+      errors ??
+      message
+        .split("\n")
+        .map((l) => l.replace(/^error:\s*/, "").trim())
+        .filter(Boolean);
+  }
+}
+
+function compilePaths(paths: GlobPaths): (path: string) => boolean {
+  const list = Array.isArray(paths) ? paths : [paths as string];
+  const positives: RegExp[] = [];
+  const negatives: RegExp[] = [];
+  for (const raw of list) {
+    if (raw.startsWith("!")) negatives.push(compileGlob(raw.slice(1)));
+    else positives.push(compileGlob(raw));
+  }
+  return (p: string) => {
+    const posOk = positives.length === 0 || positives.some((r) => r.test(p));
+    return posOk && !negatives.some((r) => r.test(p));
+  };
+}
 
 type AtLeastOne<T> = { [K in keyof T]-?: Pick<T, K> & Partial<Omit<T, K>> }[keyof T];
 type NonEmptyRuleOverride<V> = V extends string
@@ -48,8 +90,10 @@ export interface CruiseOptions {
   cwd?: string;
   /** Entries; default: the config's `entries`, or `.` */
   entries?: string | readonly string[];
-  /** Config file; default: discovered in `cwd`. */
-  config?: string;
+  /** Config file path, `false` to disable auto-discovery, or an in-memory config object. */
+  config?: string | false | OxcruiseConfigInput;
+  /** Restrict reported violations to files changed since a git ref (`string`) or an explicit list of changed files (`string[]`). */
+  affected?: string | readonly string[];
   /** Path to a baseline file (the CLI's `--baseline`). Violations listed in it are left out of `violations` and counted in `summary.baselined`. */
   baseline?: string;
   /** Globs of modules to leave out of the graph, on top of the config's `ignorePatterns`. */
@@ -116,6 +160,15 @@ export class ModuleHandle {
   get dependentCount(): number {
     return this.module.dependentCount;
   }
+  get metrics(): ModuleMetrics {
+    return this.module.metrics;
+  }
+  get isEntry(): boolean {
+    return this.module.isEntry;
+  }
+  get isDevEntry(): boolean {
+    return this.module.isDevEntry;
+  }
   is(kind: ModuleKind): boolean {
     return this.module.is(kind);
   }
@@ -167,25 +220,32 @@ export class ModuleHandle {
     return this.result.graph.importersOf(this.module, name).map((m) => this.result.handleOf(m));
   }
 
-  /** Does this module import a module whose path matches `target` (a path or glob)? */
-  dependsOn(target: string): boolean {
-    return this.module.dependencies.some((d) => matchesGlob(target, d.to.path));
+  /** Does this module import a module whose path matches `target` (a glob or list of globs, `!` negates)? */
+  dependsOn(target: GlobPaths): boolean {
+    const match = compilePaths(target);
+    return this.module.dependencies.some((d) => match(d.to.path));
   }
 
   /** Does anything matching `target` get imported by this module, directly or through other modules? */
-  dependsOnTransitively(target: string): boolean {
-    const seen = new Set<number>([this.module.index]);
-    const queue = [this.module];
-    for (let head = 0; head < queue.length; head++) {
-      for (const d of queue[head]!.dependencies) {
-        if (matchesGlob(target, d.to.path)) return true;
-        if (!seen.has(d.to.index)) {
-          seen.add(d.to.index);
-          queue.push(d.to);
-        }
-      }
-    }
-    return false;
+  dependsOnTransitively(target: GlobPaths, opts?: TraversalOptions): boolean {
+    const match = compilePaths(target);
+    return this.result.graph.reach(this.module, opts).some((m) => match(m.path));
+  }
+
+  /** Shortest dependency path from this module to `target`, or `undefined` if unreachable. */
+  shortestPath(target: string | ModuleHandle, opts?: TraversalOptions): ModuleHandle[] | undefined {
+    const to = typeof target === "string" ? this.result.graph.module(target) : target.module;
+    if (!to) return undefined;
+    return this.result.graph
+      .shortestPath(this.module, to, opts)
+      ?.map((m) => this.result.handleOf(m));
+  }
+
+  /** All modules that transitively depend on this module. */
+  dependentsTransitively(opts?: TraversalOptions): ModuleHandle[] {
+    return this.result.graph
+      .dependentsTransitively(this.module, opts)
+      .map((m) => this.result.handleOf(m));
   }
 }
 
@@ -223,9 +283,81 @@ export class CruiseResult {
     return m && m.kind !== "unresolved" ? this.handle(m) : undefined;
   }
 
-  /** Source modules whose path matches the glob. */
-  modulesMatching(glob: string): ModuleHandle[] {
-    return this.modules.filter((m) => m.kind === "local" && matchesGlob(glob, m.path));
+  /** Source modules whose path matches `glob` (a glob or list of globs, `!` negates). */
+  modulesMatching(glob: GlobPaths): ModuleHandle[] {
+    const match = compilePaths(glob);
+    return this.modules.filter((m) => m.kind === "local" && match(m.path));
+  }
+
+  /** Strongly connected components with more than one module (or a self-import). */
+  cycles(opts?: TraversalOptions): ModuleHandle[][] {
+    return this.graph.cycles(opts).map((c) => c.map((m) => this.handle(m)));
+  }
+
+  /** Shortest dependency path from `from` to `to`, or `undefined` if unreachable. */
+  shortestPath(
+    from: string | ModuleHandle,
+    to: string | ModuleHandle,
+    opts?: TraversalOptions,
+  ): ModuleHandle[] | undefined {
+    const a = typeof from === "string" ? this.graph.module(from) : from.module;
+    const b = typeof to === "string" ? this.graph.module(to) : to.module;
+    if (!a || !b) return undefined;
+    return this.graph.shortestPath(a, b, opts)?.map((m) => this.handle(m));
+  }
+
+  /** Changed modules matching `paths` plus all their transitive dependents. */
+  affectedBy(paths: GlobPaths, opts?: TraversalOptions): ModuleHandle[] {
+    return this.graph.affectedBy(paths, opts).map((m) => this.handle(m));
+  }
+
+  /** Local modules with no incoming and no outgoing dependencies. */
+  orphans(): ModuleHandle[] {
+    return this.modules.filter((m) => m.orphan);
+  }
+
+  /** Local modules reported by `unused-modules`. */
+  unusedModules(): ModuleHandle[] {
+    const paths = new Set(
+      this.violations.filter((v) => v.rule === "unused-modules").map((v) => v.from),
+    );
+    return this.modules.filter((m) => paths.has(m.path));
+  }
+
+  /** Local modules marked as entry points. */
+  entryPoints(): ModuleHandle[] {
+    return this.modules.filter((m) => m.isEntry);
+  }
+
+  /** Format this result using a custom reporter function. */
+  async format(reporter: ReporterFunction): Promise<string> {
+    const resultJson: CruiseResultJson = {
+      version: 6,
+      modules: this.modules.map((m) => ({
+        path: m.path,
+        kind: m.kind,
+        ...(m.package !== undefined ? { package: m.package } : {}),
+        notFollowed: m.notFollowed,
+        orphan: m.orphan,
+        dependencies: m.dependencies.map((d) => ({
+          to: d.to.path,
+          toKind: d.to.kind,
+          specifier: d.specifier,
+          kinds: [...d.kinds],
+          moduleSystem: d.moduleSystem,
+          ...(d.loc ? { line: d.loc.line, col: d.loc.col } : {}),
+          circular: d.circular,
+        })),
+        dependents: m.dependents.map((d) => d.path),
+        ...(m.parseError !== undefined ? { parseError: m.parseError } : {}),
+        metrics: m.metrics,
+      })),
+      violations: [...this.violations],
+      summary: this.summary,
+      warnings: [...this.warnings],
+      ...(this.staleBaseline.length ? { staleBaseline: [...this.staleBaseline] } : {}),
+    };
+    return await reporter(resultJson, { graph: this.graph, cwd: this.graph.cwd, color: false });
   }
 
   /** Violations reported on `path`. */
@@ -266,8 +398,26 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
   const args: string[] = [];
   const flag = (name: string, values: readonly string[] | undefined) =>
     values?.forEach((v) => args.push(`${name}=${v}`));
+  let tempDir: string | undefined;
   if (options.cwd !== undefined) args.push(`--cwd=${options.cwd}`);
-  if (options.config !== undefined) args.push(`--config=${options.config}`);
+  if (options.config === false) {
+    tempDir = mkdtempSync(join(tmpdir(), "oxcruise-cfg-"));
+    const cfgPath = join(tempDir, ".oxcruiserc.json");
+    writeFileSync(cfgPath, "{}");
+    args.push(`--config=${cfgPath}`, "--disable-nested-config");
+  } else if (typeof options.config === "string") {
+    args.push(`--config=${options.config}`);
+  } else if (options.config && typeof options.config === "object") {
+    tempDir = mkdtempSync(join(tmpdir(), "oxcruise-cfg-"));
+    const cfgPath = join(tempDir, ".oxcruiserc.json");
+    writeFileSync(cfgPath, JSON.stringify(flattenConfigExtends(options.config)));
+    args.push(`--config=${cfgPath}`);
+  }
+  if (typeof options.affected === "string") {
+    args.push(`--affected=${options.affected}`);
+  } else if (Array.isArray(options.affected)) {
+    for (const f of options.affected) args.push(`--affected-files=${f}`);
+  }
   if (options.baseline !== undefined) args.push(`--baseline=${options.baseline}`);
   if (options.maxDepth !== undefined) args.push(`--max-depth=${options.maxDepth}`);
   if (options.threads !== undefined) args.push(`--threads=${options.threads}`);
@@ -308,17 +458,24 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
   const entries = toList(options.entries);
   if (entries?.length) args.push("--", ...entries);
 
-  const host = createHost();
-  const outcome = await runCruise(
-    args,
-    (r) => host.loadPlugin(r),
-    (r) => host.runRules(r),
-    (r) => host.renderReport(r),
-    (p) => host.loadJsConfig(p),
-  );
-  // Findings are a result; a run that could not produce a graph is an error.
-  if (!outcome.graph || !outcome.report) {
-    throw new Error(outcome.stderr.trim() || `oxcruise exited with code ${outcome.exitCode}`);
+  try {
+    const host = createHost();
+    const outcome = await runCruise(
+      args,
+      (r) => host.loadPlugin(r),
+      (r) => host.runRules(r),
+      (r) => host.renderReport(r),
+      (p) => host.loadJsConfig(p),
+    );
+    // Findings are a result; a run that could not produce a graph is an error.
+    if (!outcome.graph || !outcome.report) {
+      throw new OxcruiseError(
+        outcome.stderr.trim() || `oxcruise exited with code ${outcome.exitCode}`,
+        outcome.exitCode,
+      );
+    }
+    return new CruiseResult(new GraphFacade(outcome.graph), JSON.parse(outcome.report) as Report);
+  } finally {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   }
-  return new CruiseResult(new GraphFacade(outcome.graph), JSON.parse(outcome.report) as Report);
 }

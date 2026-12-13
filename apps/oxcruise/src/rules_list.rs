@@ -1,20 +1,100 @@
-//! `--rules`: the built-in rules, as a table by category or as JSON.
+//! `--rules`: the built-in (and configured forbid/plugin) rules, as a table by category or as JSON.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 
-use oxcruise_config::{Category, Level};
-use oxcruise_rules::builtin_rules;
+use oxcruise_config::{Category, Level, OxcruiseConfig};
+use oxcruise_rules::{RuleEnum, builtin_rules};
 
-pub fn json(out: &mut dyn Write) {
-    let list: Vec<_> = builtin_rules()
+fn level_str(l: Level) -> &'static str {
+    match l {
+        Level::Off => "off",
+        Level::Warn => "warn",
+        Level::Error => "error",
+    }
+}
+
+fn effective_builtin_levels(config: Option<&OxcruiseConfig>) -> BTreeMap<&'static str, Level> {
+    let mut cat_levels: BTreeMap<Category, Level> = Category::ALL
+        .into_iter()
+        .map(|c| (c, c.default_level()))
+        .collect();
+    if let Some(cfg) = config {
+        cat_levels.extend(cfg.categories.clone());
+    }
+    let mut out = BTreeMap::new();
+    for r in builtin_rules() {
+        let mut level = cat_levels[&r.category];
+        if let Some(cfg) = config
+            && let Some(entry) = cfg.rules.get(r.name)
+        {
+            level = entry.parts().0.unwrap_or(Level::Error);
+        }
+        out.insert(r.name, level);
+    }
+    out
+}
+
+pub fn json(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
+    let eff = effective_builtin_levels(config);
+    let mut list: Vec<serde_json::Value> = builtin_rules()
         .into_iter()
         .map(|r| {
-            serde_json::json!({
-                "name": r.name, "category": r.category.as_str(), "version": r.version,
+            let default_level = level_str(r.category.default_level());
+            let mut obj = serde_json::json!({
+                "name": r.name,
+                "category": r.category.as_str(),
+                "version": r.version,
+                "defaultLevel": default_level,
+                "fixable": matches!(r.name, "unused-exports" | "unused-packages"),
+                "hasProductionOption": RuleEnum::has_production_option(r.name),
                 "docs": r.docs,
-            })
+            });
+            if config.is_some()
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert(
+                    "effectiveLevel".into(),
+                    serde_json::json!(level_str(eff[r.name])),
+                );
+            }
+            obj
         })
         .collect();
+
+    if let Some(cfg) = config {
+        for f in &cfg.forbid {
+            let level = cfg
+                .rules
+                .get(&f.name)
+                .and_then(|e| e.parts().0)
+                .unwrap_or(f.level);
+            list.push(serde_json::json!({
+                "name": f.name,
+                "category": "forbid",
+                "version": "1",
+                "defaultLevel": level_str(f.level),
+                "effectiveLevel": level_str(level),
+                "fixable": false,
+                "docs": f.message.as_deref().unwrap_or(""),
+            }));
+        }
+        for (name, entry) in &cfg.rules {
+            if name.contains('/') {
+                let level = entry.parts().0.unwrap_or(Level::Error);
+                list.push(serde_json::json!({
+                    "name": name,
+                    "category": "plugin",
+                    "version": "1",
+                    "defaultLevel": "off",
+                    "effectiveLevel": level_str(level),
+                    "fixable": false,
+                    "docs": "",
+                }));
+            }
+        }
+    }
+
     let _ = writeln!(
         out,
         "{}",
@@ -22,22 +102,69 @@ pub fn json(out: &mut dyn Write) {
     );
 }
 
-pub fn table(out: &mut dyn Write) {
+pub fn table(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
     let rules = builtin_rules();
-    let width = rules.iter().map(|r| r.name.len()).max().unwrap_or(0);
+    let eff = effective_builtin_levels(config);
+    let mut width = rules.iter().map(|r| r.name.len()).max().unwrap_or(0);
+    if let Some(cfg) = config {
+        for f in &cfg.forbid {
+            width = width.max(f.name.len());
+        }
+        for name in cfg.rules.keys().filter(|k| k.contains('/')) {
+            width = width.max(name.len());
+        }
+    }
+    let mut total = rules.len();
     for category in Category::ALL {
-        let level = match category.default_level() {
-            Level::Off => "off",
-            Level::Warn => "warn",
-            Level::Error => "error",
-        };
+        let level = level_str(category.default_level());
         let _ = writeln!(out, "{} (default: {level})", category.as_str());
         for r in rules.iter().filter(|r| r.category == category) {
-            let _ = writeln!(out, "  {:width$}  {}", r.name, summary(r.docs));
+            if config.is_some() {
+                let _ = writeln!(
+                    out,
+                    "  {:width$}  [{:5}]  {}",
+                    r.name,
+                    level_str(eff[r.name]),
+                    summary(r.docs)
+                );
+            } else {
+                let _ = writeln!(out, "  {:width$}  {}", r.name, summary(r.docs));
+            }
         }
         let _ = writeln!(out);
     }
-    let _ = writeln!(out, "{} rules", rules.len());
+    if let Some(cfg) = config {
+        if !cfg.forbid.is_empty() {
+            let _ = writeln!(out, "forbid");
+            for f in &cfg.forbid {
+                let level = cfg
+                    .rules
+                    .get(&f.name)
+                    .and_then(|e| e.parts().0)
+                    .unwrap_or(f.level);
+                let desc = f.message.as_deref().unwrap_or("declarative forbid rule");
+                let _ = writeln!(out, "  {:width$}  [{:5}]  {desc}", f.name, level_str(level));
+                total += 1;
+            }
+            let _ = writeln!(out);
+        }
+        let plugin_rules: Vec<_> = cfg.rules.iter().filter(|(k, _)| k.contains('/')).collect();
+        if !plugin_rules.is_empty() {
+            let _ = writeln!(out, "plugin");
+            for (name, entry) in plugin_rules {
+                let level = entry.parts().0.unwrap_or(Level::Error);
+                let _ = writeln!(
+                    out,
+                    "  {:width$}  [{:5}]  plugin rule",
+                    name,
+                    level_str(level)
+                );
+                total += 1;
+            }
+            let _ = writeln!(out);
+        }
+    }
+    let _ = writeln!(out, "{total} rules");
 }
 
 /// The first sentence of the "What it does" paragraph.

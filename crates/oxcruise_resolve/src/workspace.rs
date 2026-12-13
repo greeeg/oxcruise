@@ -15,12 +15,34 @@ pub struct WorkspacePackage {
     pub rel_dir: String,
 }
 
+/// Parsed `catalog:` and `catalogs:` maps from `pnpm-workspace.yaml`.
+#[derive(Debug, Default, Clone)]
+pub struct PnpmCatalogs {
+    /// Default `catalog:` entries (`package_name -> version`).
+    pub default: FxHashMap<String, String>,
+    /// Named `catalogs:` entries (`catalog_name -> (package_name -> version)`).
+    pub named: FxHashMap<String, FxHashMap<String, String>>,
+}
+
+impl PnpmCatalogs {
+    /// Resolve a `catalog:` or `catalog:<name>` specifier for `pkg` to its catalog version.
+    pub fn resolve<'a>(&'a self, pkg: &str, spec: &str) -> Option<&'a str> {
+        let rest = spec.strip_prefix("catalog:")?;
+        if rest.is_empty() || rest == "default" {
+            self.default.get(pkg).map(String::as_str)
+        } else {
+            self.named.get(rest)?.get(pkg).map(String::as_str)
+        }
+    }
+}
+
 /// npm/yarn/bun `workspaces` and `pnpm-workspace.yaml` packages.
 #[derive(Debug, Clone, Default)]
 pub struct Workspace {
     pub packages: Vec<WorkspacePackage>,
     by_name: FxHashMap<String, usize>,
     by_dir: FxHashMap<PathBuf, usize>,
+    pub catalogs: PnpmCatalogs,
 }
 
 impl Workspace {
@@ -41,9 +63,12 @@ impl Workspace {
         cache: Option<&crate::manifest::ManifestCache>,
         threads: Option<usize>,
     ) -> Workspace {
-        let patterns = workspace_patterns(root, cache);
+        let (patterns, catalogs) = workspace_patterns_and_catalogs(root, cache);
         if patterns.is_empty() {
-            return Workspace::default();
+            return Workspace {
+                catalogs,
+                ..Workspace::default()
+            };
         }
         let (include, exclude) = build_sets(&patterns);
         let max_depth = patterns
@@ -107,6 +132,7 @@ impl Workspace {
             packages,
             by_name,
             by_dir,
+            catalogs,
         }
     }
 
@@ -129,8 +155,12 @@ impl Workspace {
     }
 }
 
-fn workspace_patterns(root: &Path, cache: Option<&crate::manifest::ManifestCache>) -> Vec<String> {
+fn workspace_patterns_and_catalogs(
+    root: &Path,
+    cache: Option<&crate::manifest::ManifestCache>,
+) -> (Vec<String>, PnpmCatalogs) {
     let mut out = vec![];
+    let mut catalogs = PnpmCatalogs::default();
     if let Some(m) = Manifest::read(root) {
         match &m.workspaces {
             Some(serde_json::Value::Array(a)) => {
@@ -149,8 +179,74 @@ fn workspace_patterns(root: &Path, cache: Option<&crate::manifest::ManifestCache
     }
     if let Ok(yaml) = std::fs::read_to_string(root.join("pnpm-workspace.yaml")) {
         out.extend(pnpm_packages(&yaml));
+        catalogs = pnpm_catalogs(&yaml);
+    }
+    (out, catalogs)
+}
+
+/// Parse `catalog:` and `catalogs:` blocks from `pnpm-workspace.yaml`.
+fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
+    enum Section {
+        None,
+        DefaultCatalog,
+        NamedCatalogs,
+    }
+    let mut out = PnpmCatalogs::default();
+    let mut section = Section::None;
+    let mut current_catalog: Option<String> = None;
+
+    for raw_line in yaml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if indent == 0 {
+            current_catalog = None;
+            section = if trimmed == "catalog:" {
+                Section::DefaultCatalog
+            } else if trimmed == "catalogs:" {
+                Section::NamedCatalogs
+            } else {
+                Section::None
+            };
+            continue;
+        }
+        match section {
+            Section::None => {}
+            Section::DefaultCatalog => {
+                if let Some((k, v)) = parse_yaml_kv(trimmed) {
+                    out.default.insert(k, v);
+                }
+            }
+            Section::NamedCatalogs => {
+                if indent <= 2 && trimmed.ends_with(':') {
+                    let name = trimmed
+                        .trim_end_matches(':')
+                        .trim()
+                        .trim_matches(['"', '\''])
+                        .to_string();
+                    current_catalog = Some(name);
+                } else if let Some(ref cat) = current_catalog
+                    && let Some((k, v)) = parse_yaml_kv(trimmed)
+                {
+                    out.named.entry(cat.clone()).or_default().insert(k, v);
+                }
+            }
+        }
     }
     out
+}
+
+fn parse_yaml_kv(line: &str) -> Option<(String, String)> {
+    let line = line.split(" #").next().unwrap_or(line).trim();
+    let (k, v) = line.split_once(':')?;
+    let k = k.trim().trim_matches(['"', '\'']);
+    let v = v.trim().trim_matches(['"', '\'']);
+    if k.is_empty() || v.is_empty() {
+        return None;
+    }
+    Some((k.to_string(), v.to_string()))
 }
 
 /// The `packages:` list of `pnpm-workspace.yaml`. Only the plain block-list

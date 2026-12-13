@@ -597,6 +597,7 @@ describe("misc", () => {
     await expect(
       cruise({
         cwd: dir,
+        // @ts-expect-error testing runtime rejection of an unknown rule name
         rules: { "no-such-rule": {} },
       }),
     ).rejects.toThrow(/empty rule override for `no-such-rule`/);

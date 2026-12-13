@@ -12,7 +12,7 @@ use napi::Status;
 use napi::bindgen_prelude::{Buffer, Promise, block_on};
 use napi::threadsafe_function::ThreadsafeFunction;
 use oxcruise_config::{ConfigError, JsConfigLoader};
-use oxcruise_core::{EdgeId, Graph, ModuleId};
+use oxcruise_core::{CycleStep, EdgeId, Fix, Graph, Loc, ModuleId};
 use oxcruise_graph::analyses::ExportUsage;
 use oxcruise_report::ExternalReporters;
 use oxcruise_resolve::WorkspacePackage;
@@ -82,6 +82,7 @@ type Encoded = ((usize, usize), Vec<u8>);
 pub struct Host {
     cb: Callbacks,
     plugins: Mutex<Vec<LoadedPlugin>>,
+    cwd: Mutex<Option<String>>,
     /// The graph as last sent to the plugin rules, for `cruise()` to hand back to JS instead of
     /// encoding it again. `(modules, edges)` guards against a different graph.
     encoded: Mutex<Option<Encoded>>,
@@ -94,6 +95,7 @@ impl Host {
         Self {
             cb,
             plugins: Mutex::new(vec![]),
+            cwd: Mutex::new(None),
             encoded: Mutex::new(None),
             keep_encoded: AtomicBool::new(false),
         }
@@ -117,6 +119,7 @@ fn js_err(e: napi::Error) -> String {
 
 impl ExternalRules for Host {
     fn load_plugins(&self, plugins: &[PluginRef], cwd: &Path) -> Result<(), String> {
+        *self.cwd.lock().expect("poisoned") = Some(cwd.to_string_lossy().into_owned());
         let mut errors = vec![];
         for plugin in plugins {
             let spec = &plugin.specifier;
@@ -200,7 +203,9 @@ impl ExternalRules for Host {
         usage: Option<&ExportUsage>,
         analyses: &AnalysisCache,
     ) -> Result<Vec<ExternalViolation>, String> {
-        let bytes = graph_buffer::encode_with(graph, workspace, usage, analyses);
+        let cwd = self.cwd.lock().expect("poisoned").clone();
+        let bytes =
+            graph_buffer::encode_with_cwd(graph, workspace, usage, analyses, cwd.as_deref());
         let shape = (graph.module_count(), graph.edge_count());
         if self.keep_encoded.load(Ordering::Relaxed) {
             *self.encoded.lock().expect("poisoned") = Some((shape, bytes.clone()));
@@ -241,16 +246,47 @@ fn is_qualified(name: &str, plugin: &str, item: &str) -> bool {
 }
 
 #[derive(Deserialize)]
+struct RawLoc {
+    line: u32,
+    col: u32,
+}
+
+#[derive(Deserialize)]
+struct RawHop {
+    module: u32,
+    edge: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct RawEdit {
+    start: u32,
+    end: u32,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct RawFix {
+    file: Option<String>,
+    edits: Vec<RawEdit>,
+}
+
+#[derive(Deserialize)]
 struct RawViolation {
     id: u32,
     module: Option<u32>,
     /// With `module`: the index of the export in the module's exports.
     export: Option<u32>,
     edge: Option<u32>,
+    file: Option<String>,
+    path_target: Option<String>,
     message: String,
+    detail: Option<String>,
+    loc: Option<RawLoc>,
+    hops: Option<Vec<RawHop>>,
+    fix: Option<RawFix>,
 }
 
-/// `null` (no violations) or `[{ id, module | edge, message }]`.
+/// `null` (no violations) or `[{ id, module | edge | file | path_target, message, ... }]`.
 fn parse_violations(
     reply: &str,
     rules: &[ExternalRuleSpec],
@@ -266,30 +302,70 @@ fn parse_violations(
                 v.id
             ));
         }
-        let target = match (v.module, v.export, v.edge) {
-            (Some(m), None, None) if (m as usize) < graph.module_count() => {
+        let target = match (v.module, v.export, v.edge, v.file, v.path_target) {
+            (Some(m), None, None, None, None) if (m as usize) < graph.module_count() => {
                 ExternalTarget::Module(ModuleId(m))
             }
-            (Some(m), Some(x), None)
+            (Some(m), Some(x), None, None, None)
                 if (m as usize) < graph.module_count()
                     && (x as usize) < graph.module(ModuleId(m)).exports.len() =>
             {
                 ExternalTarget::Export(ModuleId(m), x)
             }
-            (None, None, Some(e)) if (e as usize) < graph.edge_count() => {
+            (None, None, Some(e), None, None) if (e as usize) < graph.edge_count() => {
                 ExternalTarget::Edge(EdgeId(e))
             }
+            (None, None, None, Some(f), None) => ExternalTarget::File(f),
+            (None, None, None, None, Some(p)) => ExternalTarget::Path(p),
             _ => {
                 return Err(
-                    "plugin violation must name exactly one existing module, export or dependency"
+                    "plugin violation must name exactly one existing module, export, dependency, file or path"
                         .into(),
                 );
             }
         };
+        let default_file = match &target {
+            ExternalTarget::Module(m) | ExternalTarget::Export(m, _) => {
+                Some(graph.module(*m).path.clone())
+            }
+            ExternalTarget::Edge(e) => Some(graph.module(graph.edge(*e).from).path.clone()),
+            ExternalTarget::File(f) | ExternalTarget::Path(f) => Some(f.clone()),
+        };
+        let fix = v.fix.and_then(|rf| {
+            let file = rf.file.or(default_file)?;
+            Some(Fix {
+                file,
+                edits: rf
+                    .edits
+                    .into_iter()
+                    .map(|e| (e.start, e.end, e.text))
+                    .collect(),
+            })
+        });
+        let path = v
+            .hops
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| (h.module as usize) < graph.module_count())
+            .map(|h| CycleStep {
+                module: ModuleId(h.module),
+                edge: h
+                    .edge
+                    .filter(|&e| (e as usize) < graph.edge_count())
+                    .map(EdgeId),
+            })
+            .collect();
         out.push(ExternalViolation {
             rule: ExternalRuleId(v.id),
             target,
             message: v.message,
+            detail: v.detail,
+            loc: v.loc.map(|l| Loc {
+                line: l.line,
+                col: l.col,
+            }),
+            path,
+            fix,
         });
     }
     Ok(out)
