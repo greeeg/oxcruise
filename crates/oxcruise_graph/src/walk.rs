@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ignore::{WalkBuilder, WalkState};
 
@@ -17,6 +18,8 @@ pub struct Expanded {
     /// With `CruiseOptions::file_tree`: folders that exist but whose content is not in `files`,
     /// absolute. These are the folders next to an entry folder and above it.
     pub unlisted: Vec<PathBuf>,
+    /// Whether the walk (or an ancestor up to root) saw any `tsconfig*.json` or `jsconfig*.json`.
+    pub has_tsconfig: bool,
 }
 
 /// Expand `opts.entries` into source files, and with `opts.file_tree` into every file below them.
@@ -53,7 +56,8 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
         } else if abs.is_dir() {
             walked_root |= abs == opts.root;
             entry_dirs.push(abs.clone());
-            let (sources, files) = walk_dir(&abs, opts);
+            let (sources, files, saw_ts) = walk_dir(&abs, opts);
+            out.has_tsconfig |= saw_ts;
             out.sources.extend(sources);
             out.files.extend(files);
         } else {
@@ -76,7 +80,8 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     }
     let whole_root = glob_matcher.is_some() || (opts.file_tree && entry_dirs.is_empty());
     if whole_root {
-        let (sources, files) = walk_dir(&opts.root, opts);
+        let (sources, files, saw_ts) = walk_dir(&opts.root, opts);
+        out.has_tsconfig |= saw_ts;
         if let Some(matcher) = &glob_matcher {
             out.sources.extend(sources.into_iter().filter(|p| {
                 let rel = oxcruise_resolve::relative_to(&opts.root, p);
@@ -90,6 +95,21 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     }
     out.sources.sort();
     out.sources.dedup();
+    if !out.has_tsconfig {
+        // Check root (and ancestors of entry dirs/files up to root) in case entries were a subfolder like `src`.
+        out.has_tsconfig = dir_has_tsconfig(&opts.root)
+            || entry_dirs.iter().any(|d| {
+                d.ancestors()
+                    .take_while(|a| a.starts_with(&opts.root))
+                    .any(dir_has_tsconfig)
+            })
+            || entry_files.iter().any(|f| {
+                f.ancestors()
+                    .skip(1)
+                    .take_while(|a| a.starts_with(&opts.root))
+                    .any(dir_has_tsconfig)
+            });
+    }
     if opts.file_tree && !whole_root && !walked_root {
         list_above(&entry_dirs, &entry_files, opts, &mut out);
     }
@@ -165,6 +185,16 @@ fn walk_builder(dir: &Path, opts: &CruiseOptions) -> WalkBuilder {
             if ignore.is_empty() {
                 return true;
             }
+            #[cfg(not(windows))]
+            if let Ok(stripped) = e.path().strip_prefix(&root)
+                && let Some(rel) = stripped.to_str()
+            {
+                return if e.file_type().is_some_and(|t| t.is_dir()) {
+                    !ignore.prunes_dir(rel)
+                } else {
+                    !ignore.is_match(rel)
+                };
+            }
             let rel = oxcruise_resolve::relative_to(&root, e.path());
             if e.file_type().is_some_and(|t| t.is_dir()) {
                 !ignore.prunes_dir(&rel)
@@ -175,15 +205,28 @@ fn walk_builder(dir: &Path, opts: &CruiseOptions) -> WalkBuilder {
     builder
 }
 
-/// `(source files, all files)` below `dir`. The second list is empty without `opts.file_tree`.
-fn walk_dir(dir: &Path, opts: &CruiseOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn is_tsconfig_name(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    s.ends_with(".json") && (s.starts_with("tsconfig") || s.starts_with("jsconfig"))
+}
+
+fn dir_has_tsconfig(dir: &Path) -> bool {
+    dir.join("tsconfig.json").is_file() || dir.join("jsconfig.json").is_file()
+}
+
+/// `(source files, all files, saw_tsconfig)` below `dir`. The second list is empty without `opts.file_tree`.
+fn walk_dir(dir: &Path, opts: &CruiseOptions) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
     let tree = opts.file_tree;
     let walker = walk_builder(dir, opts).build_parallel();
+    let saw_tsconfig = AtomicBool::new(false);
 
     struct LocalCollector<'a> {
         tree: bool,
         sources: Vec<PathBuf>,
         files: Vec<PathBuf>,
+        saw_tsconfig: &'a AtomicBool,
         shared: &'a Mutex<(Vec<PathBuf>, Vec<PathBuf>)>,
     }
 
@@ -204,12 +247,16 @@ fn walk_dir(dir: &Path, opts: &CruiseOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
             tree,
             sources: Vec::new(),
             files: Vec::new(),
+            saw_tsconfig: &saw_tsconfig,
             shared: &shared,
         };
         Box::new(move |entry| {
             if let Ok(e) = entry
                 && e.file_type().is_some_and(|t| t.is_file())
             {
+                if !local.saw_tsconfig.load(Ordering::Relaxed) && is_tsconfig_name(e.file_name()) {
+                    local.saw_tsconfig.store(true, Ordering::Relaxed);
+                }
                 let source = oxcruise_extract::is_source_path(e.path());
                 if source && local.tree {
                     let p = e.into_path();
@@ -224,5 +271,6 @@ fn walk_dir(dir: &Path, opts: &CruiseOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
             WalkState::Continue
         })
     });
-    shared.into_inner().expect("poisoned")
+    let (sources, files) = shared.into_inner().expect("poisoned");
+    (sources, files, saw_tsconfig.load(Ordering::Relaxed))
 }

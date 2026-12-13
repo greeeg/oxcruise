@@ -51,6 +51,9 @@ pub struct ExportMember {
     pub name: String,
     pub kind: MemberKind,
     pub loc: Loc,
+    /// Rules silenced for this member by a comment; `"*"` means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

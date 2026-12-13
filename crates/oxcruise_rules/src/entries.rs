@@ -13,7 +13,7 @@ use oxcruise_graph::analyses::{BitSet, ExportUsage, Reach, export_usage};
 use crate::conventions::{self, ConventionFilter};
 use crate::meta::RuleMeta;
 use crate::pattern::{Captures, PathPatterns, Role};
-use crate::rules::{UnusedExports, UnusedModules};
+use crate::rules::UnusedModules;
 
 #[derive(Debug, Clone)]
 pub struct EntrySet {
@@ -75,11 +75,11 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
         {
             roots.insert(m.idx());
         }
-        // `oxcruise-ignore-file` on a module keeps it public
+        // `oxcruise-ignore-file` (unqualified or for `unused-modules`) keeps the module as an entry
         let kept = module
             .suppressed
             .iter()
-            .any(|r| matches!(r.as_str(), "*" | UnusedModules::NAME | UnusedExports::NAME));
+            .any(|r| matches!(r.as_str(), "*" | UnusedModules::NAME));
         if kept
             || plugins
                 .as_ref()

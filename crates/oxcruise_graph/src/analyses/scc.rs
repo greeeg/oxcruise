@@ -163,9 +163,13 @@ pub fn strongly_connected_all(g: &Graph) -> Scc {
     }
 }
 
-/// Tarjan over non-type-only (runtime) edges of `g`, scanning compact CSR arrays.
-pub fn strongly_connected_runtime(g: &Graph) -> Scc {
-    let (Components { comp, sizes }, self_loops) = tarjan_runtime(g);
+/// Tarjan over compact CSR arrays (`out_targets`/`out_flags`), optionally dropping type-only
+/// edges and/or modules in `removed`.
+pub fn strongly_connected_compact(g: &Graph, runtime_only: bool, removed: Option<&BitSet>) -> Scc {
+    if !runtime_only && removed.is_none() {
+        return strongly_connected_all(g);
+    }
+    let (Components { comp, sizes }, self_loops) = tarjan_compact(g, runtime_only, removed);
     Scc {
         comp,
         sizes,
@@ -173,7 +177,16 @@ pub fn strongly_connected_runtime(g: &Graph) -> Scc {
     }
 }
 
-fn tarjan_runtime(g: &Graph) -> (Components, Vec<bool>) {
+/// Tarjan over non-type-only (runtime) edges of `g`, scanning compact CSR arrays.
+pub fn strongly_connected_runtime(g: &Graph) -> Scc {
+    strongly_connected_compact(g, true, None)
+}
+
+fn tarjan_compact(
+    g: &Graph,
+    runtime_only: bool,
+    removed: Option<&BitSet>,
+) -> (Components, Vec<bool>) {
     let n = g.module_count();
     const UNVISITED: u32 = u32::MAX;
     let mut index = vec![UNVISITED; n];
@@ -201,32 +214,36 @@ fn tarjan_runtime(g: &Graph) -> (Components, Vec<bool>) {
                 stack.push(v);
                 on_stack[vi] = true;
             }
-            let mid = ModuleId(v);
-            let targets = g.out_targets(mid);
-            let flags = g.out_flags(mid);
-            let mut advanced = false;
-            let mut p = pos;
-            while p < targets.len() {
-                let flag = flags[p];
-                let w = targets[p].idx();
-                p += 1;
-                if (flag & EDGE_FLAG_TYPE_ONLY) != 0 {
+            if removed.is_none_or(|r| !r.contains(vi)) {
+                let mid = ModuleId(v);
+                let targets = g.out_targets(mid);
+                let flags = g.out_flags(mid);
+                let mut advanced = false;
+                let mut p = pos;
+                while p < targets.len() {
+                    let flag = flags[p];
+                    let w = targets[p].idx();
+                    p += 1;
+                    if (runtime_only && (flag & EDGE_FLAG_TYPE_ONLY) != 0)
+                        || removed.is_some_and(|r| r.contains(w))
+                    {
+                        continue;
+                    }
+                    if w == vi {
+                        node_self_loop[vi] = true;
+                    }
+                    if index[w] == UNVISITED {
+                        call.last_mut().unwrap().1 = p;
+                        call.push((w as u32, 0));
+                        advanced = true;
+                        break;
+                    } else if on_stack[w] {
+                        low[vi] = low[vi].min(index[w]);
+                    }
+                }
+                if advanced {
                     continue;
                 }
-                if w == vi {
-                    node_self_loop[vi] = true;
-                }
-                if index[w] == UNVISITED {
-                    call.last_mut().unwrap().1 = p;
-                    call.push((w as u32, 0));
-                    advanced = true;
-                    break;
-                } else if on_stack[w] {
-                    low[vi] = low[vi].min(index[w]);
-                }
-            }
-            if advanced {
-                continue;
             }
             call.pop();
             if let Some(&(parent, _)) = call.last() {
@@ -280,6 +297,12 @@ struct Scratch {
     seen: Vec<u32>,
     via: Vec<EdgeId>,
     queue: Vec<ModuleId>,
+    // Bidirectional BFS state (only grown when a large SCC is searched).
+    bwd_seen: Vec<u32>,
+    bwd_via: Vec<EdgeId>,
+    fwd_next: Vec<ModuleId>,
+    bwd_queue: Vec<ModuleId>,
+    bwd_next: Vec<ModuleId>,
 }
 
 impl Scratch {
@@ -290,10 +313,22 @@ impl Scratch {
         }
         if self.stamp == u32::MAX {
             self.seen.iter_mut().for_each(|s| *s = 0);
+            self.bwd_seen.iter_mut().for_each(|s| *s = 0);
             self.stamp = 0;
         }
         self.stamp += 1;
         self.queue.clear();
+    }
+
+    fn begin_bidir(&mut self, n: usize) {
+        self.begin(n);
+        if self.bwd_seen.len() < n {
+            self.bwd_seen.resize(n, 0);
+            self.bwd_via.resize(n, EdgeId(u32::MAX));
+        }
+        self.fwd_next.clear();
+        self.bwd_queue.clear();
+        self.bwd_next.clear();
     }
 }
 
@@ -301,8 +336,8 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
 }
 
-/// Shortest cycle through `edge` scanning compact CSR arrays (`out_targets`/`out_flags`),
-/// avoiding full `Edge` dereferences and dynamic dispatch during BFS.
+/// Shortest cycle through `edge` scanning compact CSR arrays (`out_targets`/`out_flags` and
+/// `in_sources`/`in_flags`), using bidirectional BFS for large SCCs.
 pub fn shortest_cycle_compact(
     g: &Graph,
     scc: &Scc,
@@ -325,8 +360,12 @@ pub fn shortest_cycle_compact(
         }]);
     }
     let comp = scc.component(a);
+    let comp_size = scc.component_size(a);
     SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
+        if comp_size > 64 {
+            return shortest_cycle_bidir(g, scc, &mut sc, edge, a, b, comp, runtime_only, removed);
+        }
         sc.begin(g.module_count());
         let stamp = sc.stamp;
         sc.seen[b.idx()] = stamp;
@@ -383,6 +422,144 @@ pub fn shortest_cycle_compact(
         }
         Some(steps)
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shortest_cycle_bidir(
+    g: &Graph,
+    scc: &Scc,
+    sc: &mut Scratch,
+    edge: EdgeId,
+    a: ModuleId,
+    b: ModuleId,
+    comp: u32,
+    runtime_only: bool,
+    removed: Option<&BitSet>,
+) -> Option<Vec<CycleStep>> {
+    sc.begin_bidir(g.module_count());
+    let stamp = sc.stamp;
+    sc.seen[b.idx()] = stamp;
+    sc.bwd_seen[a.idx()] = stamp;
+    sc.queue.push(b);
+    sc.bwd_queue.push(a);
+
+    let mut meeting: Option<(ModuleId, EdgeId, ModuleId)> = None;
+
+    while !sc.queue.is_empty() && !sc.bwd_queue.is_empty() {
+        if sc.queue.len() <= sc.bwd_queue.len() {
+            sc.fwd_next.clear();
+            for i in 0..sc.queue.len() {
+                let u = sc.queue[i];
+                let range = g.out_edge_range(u);
+                let targets = g.out_targets(u);
+                let flags = g.out_flags(u);
+                for (offset, &to) in targets.iter().enumerate() {
+                    if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
+                        continue;
+                    }
+                    if scc.component(to) != comp {
+                        continue;
+                    }
+                    if let Some(rem) = removed
+                        && rem.contains(to.idx())
+                    {
+                        continue;
+                    }
+                    let eid = EdgeId((range.start + offset) as u32);
+                    if sc.bwd_seen[to.idx()] == stamp {
+                        meeting = Some((u, eid, to));
+                        break;
+                    }
+                    if sc.seen[to.idx()] != stamp {
+                        sc.seen[to.idx()] = stamp;
+                        sc.via[to.idx()] = eid;
+                        sc.fwd_next.push(to);
+                    }
+                }
+                if meeting.is_some() {
+                    break;
+                }
+            }
+            if meeting.is_some() {
+                break;
+            }
+            std::mem::swap(&mut sc.queue, &mut sc.fwd_next);
+        } else {
+            sc.bwd_next.clear();
+            for i in 0..sc.bwd_queue.len() {
+                let v = sc.bwd_queue[i];
+                let sources = g.in_sources(v);
+                let flags = g.in_flags(v);
+                let in_eids = g.in_edge_ids(v);
+                for (offset, &from) in sources.iter().enumerate() {
+                    if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
+                        continue;
+                    }
+                    if scc.component(from) != comp {
+                        continue;
+                    }
+                    if let Some(rem) = removed
+                        && rem.contains(from.idx())
+                    {
+                        continue;
+                    }
+                    let eid = in_eids[offset];
+                    if sc.seen[from.idx()] == stamp {
+                        meeting = Some((from, eid, v));
+                        break;
+                    }
+                    if sc.bwd_seen[from.idx()] != stamp {
+                        sc.bwd_seen[from.idx()] = stamp;
+                        sc.bwd_via[from.idx()] = eid;
+                        sc.bwd_next.push(from);
+                    }
+                }
+                if meeting.is_some() {
+                    break;
+                }
+            }
+            if meeting.is_some() {
+                break;
+            }
+            std::mem::swap(&mut sc.bwd_queue, &mut sc.bwd_next);
+        }
+    }
+
+    let (meet_u, meet_eid, meet_v) = meeting?;
+    let mut fwd_edges: Vec<EdgeId> = vec![];
+    let mut cur = meet_u;
+    while cur != b {
+        let id = sc.via[cur.idx()];
+        fwd_edges.push(id);
+        cur = g.edge(id).from;
+    }
+    fwd_edges.reverse();
+
+    let mut steps = Vec::with_capacity(fwd_edges.len() + 4);
+    steps.push(CycleStep {
+        module: a,
+        edge: Some(edge),
+    });
+    for id in fwd_edges {
+        steps.push(CycleStep {
+            module: g.edge(id).from,
+            edge: Some(id),
+        });
+    }
+    steps.push(CycleStep {
+        module: meet_u,
+        edge: Some(meet_eid),
+    });
+    let mut cur = meet_v;
+    while cur != a {
+        let id = sc.bwd_via[cur.idx()];
+        steps.push(CycleStep {
+            module: cur,
+            edge: Some(id),
+        });
+        cur = g.edge(id).to;
+    }
+    Some(steps)
 }
 
 /// Shortest cycle through `edge`: `edge.from -> edge.to -> ... -> edge.from`.

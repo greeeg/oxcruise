@@ -1254,6 +1254,7 @@ dependencies = [
  "oxcruise_resolve",
  "oxcruise_rules",
  "oxcruise_visualize",
+ "rayon",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -1292,6 +1293,7 @@ version = "0.6.0"
 dependencies = [
  "criterion",
  "insta",
+ "memchr",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -1353,6 +1355,7 @@ version = "0.6.0"
 dependencies = [
  "globset",
  "ignore",
+ "memchr",
  "oxc_resolver",
  "oxcruise_core",
  "rustc-hash",

@@ -38,9 +38,14 @@ fn astro_frontmatter(source: &str) -> Option<Block> {
 }
 
 fn find_ascii_ci(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    let first = needle[0];
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
     let mut i = from;
-    while let Some(rel) = haystack[i..].iter().position(|&b| b == first) {
+    while let Some(rel) = if first_lo == first_hi {
+        memchr::memchr(first_lo, &haystack[i..])
+    } else {
+        memchr::memchr2(first_lo, first_hi, &haystack[i..])
+    } {
         let pos = i + rel;
         if haystack
             .get(pos..pos + needle.len())

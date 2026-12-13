@@ -2,6 +2,7 @@
 
 import { createRequire } from "node:module";
 import { isAbsolute, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { importModule } from "../import.ts";
 import type { PluginDefinition } from "./types.ts";
 
@@ -56,9 +57,15 @@ export function packageCandidates(specifier: string): string[] {
 
 export function resolveSpecifier(specifier: string, cwd: string): string {
   if (specifier.startsWith(".") || isAbsolute(specifier)) return resolve(cwd, specifier);
-  const require = createRequire(resolve(cwd, "noop.js"));
+  const baseUrl = pathToFileURL(resolve(cwd, "noop.js")).href;
+  const require = createRequire(baseUrl);
   const tried: string[] = [];
   for (const candidate of packageCandidates(specifier)) {
+    try {
+      return fileURLToPath(import.meta.resolve(candidate, baseUrl));
+    } catch {
+      // fall back to CJS resolution (handles CJS-only exports and NODE_PATH)
+    }
     try {
       return require.resolve(candidate);
     } catch {

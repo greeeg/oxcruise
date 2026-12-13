@@ -64,6 +64,13 @@ macro_rules! register_rules {
                 }
             }
 
+            pub fn prepare(&self, cx: &RuleCtx<'_>) {
+                match self {
+                    $(RuleEnum::$ty(r) => r.prepare(cx),)*
+                    RuleEnum::Declarative(r) => r.prepare(cx),
+                }
+            }
+
             pub fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {
                 match self {
                     $(RuleEnum::$ty(r) => r.check_module(m, cx),)*

@@ -34,7 +34,7 @@ pub struct Resolver {
 impl Resolver {
     pub fn new(config: ResolveConfig) -> Self {
         let manifests = manifest::ManifestCache::default();
-        let workspace = Workspace::discover_seeded(&config.root, &manifests);
+        let workspace = Workspace::discover_seeded(&config.root, &manifests, config.threads);
         let esm = OxcResolver::new(options::to_oxc(&config, ResolveMode::Esm));
         // Share the underlying filesystem, package.json, and tsconfig cache between ESM and CJS.
         let cjs = esm.clone_with_options(options::to_oxc(&config, ResolveMode::Cjs));
@@ -76,10 +76,19 @@ impl Resolver {
                 kinds: DepKinds::empty(),
             };
         }
+        if specifier.starts_with("node:") {
+            return classify::core(specifier);
+        }
         // oxc_resolver's tsconfig discovery does not recognise `\\?\` paths.
         let from_file = &*plain(from_file);
         match self.oxc(mode).resolve_file(from_file, specifier) {
-            Ok(res) => classify::resolved(self, from_file, from_manifest, specifier, res.path()),
+            Ok(res) => classify::resolved(
+                self,
+                from_file,
+                from_manifest,
+                specifier,
+                res.into_path_buf(),
+            ),
             Err(ResolveError::Builtin { resolved, .. }) => classify::core(&resolved),
             Err(e) => classify::unresolved(&e),
         }
@@ -157,11 +166,10 @@ impl Resolver {
 /// tools return plain ones, and `strip_prefix` treats the two spellings as unrelated.
 /// Other verbatim forms (`\\?\Volume{..}`) and non-Windows paths are returned as is.
 pub fn simplify_path(path: &Path) -> PathBuf {
-    plain(path).into_owned()
+    strip_verbatim(path).into_owned()
 }
 
-/// [`simplify_path`] without copying the paths that need no change.
-pub(crate) fn plain(path: &Path) -> Cow<'_, Path> {
+fn strip_verbatim(path: &Path) -> Cow<'_, Path> {
     let Some(s) = path.to_str() else {
         return Cow::Borrowed(path);
     };
@@ -172,6 +180,19 @@ pub(crate) fn plain(path: &Path) -> Cow<'_, Path> {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => Cow::Owned(PathBuf::from(rest)),
         _ => Cow::Borrowed(path),
     }
+}
+
+/// [`simplify_path`] without copying the paths that need no change.
+#[cfg(windows)]
+pub(crate) fn plain(path: &Path) -> Cow<'_, Path> {
+    strip_verbatim(path)
+}
+
+/// On Unix, OS paths never carry a Windows verbatim prefix.
+#[cfg(not(windows))]
+#[inline]
+pub(crate) fn plain(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
 }
 
 pub fn relative_to(root: &Path, path: &Path) -> String {
@@ -186,11 +207,11 @@ fn relative_plain(root: &Path, path: &Path) -> String {
         Err(_) => Cow::Owned(diff_paths(&path, root).unwrap_or_else(|| path.to_path_buf())),
     };
     let s = rel.to_string_lossy();
+    #[cfg(windows)]
     if s.contains('\\') {
-        s.replace('\\', "/")
-    } else {
-        s.into_owned()
+        return s.replace('\\', "/");
     }
+    s.into_owned()
 }
 
 fn diff_paths(path: &Path, base: &Path) -> Option<PathBuf> {

@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use oxcruise_report::CruiseResult;
@@ -19,7 +19,39 @@ pub(crate) fn write_data_site(dir: &Path, data: &VizData) -> io::Result<()> {
     std::fs::write(dir.join("index.html"), INDEX_HTML)?;
     std::fs::write(dir.join("app.js"), APP_JS)?;
     std::fs::write(dir.join("app.css"), APP_CSS)?;
-    std::fs::write(dir.join("data.js"), data_script(data))
+    let file = std::fs::File::create(dir.join("data.js"))?;
+    let mut w = BufWriter::with_capacity(64 * 1024, file);
+    w.write_all(b"globalThis.OXCRUISE_DATA = JSON.parse('")?;
+    let json = serde_json::to_string(data).expect("viz data serialises");
+    write_escaped_js_string(&json, &mut w)?;
+    w.write_all(b"');\n")?;
+    w.flush()
+}
+
+fn write_escaped_js_string(s: &str, out: &mut impl Write) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    let mut clean = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let rep: Option<(&[u8], usize)> = match b {
+            b'\\' => Some((b"\\\\", 1)),
+            b'\'' => Some((b"\\'", 1)),
+            b'<' if bytes[i..].starts_with(b"</script") => Some((b"<\\/script", 8)),
+            0xe2 if bytes.get(i..i + 3) == Some(&[0xe2, 0x80, 0xa8]) => Some((b"\\u2028", 3)),
+            0xe2 if bytes.get(i..i + 3) == Some(&[0xe2, 0x80, 0xa9]) => Some((b"\\u2029", 3)),
+            _ => None,
+        };
+        if let Some((r, len)) = rep {
+            out.write_all(&bytes[clean..i])?;
+            out.write_all(r)?;
+            i += len;
+            clean = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.write_all(&bytes[clean..])
 }
 
 /// `data.js`: the data as a string for `JSON.parse`, which is faster than an object literal and

@@ -106,7 +106,7 @@ impl<'a> ConfigLoader<'a> {
 
     pub fn load(&self, path: &Path) -> Result<LoadedConfig, ConfigError> {
         let mut stack = vec![];
-        let config = self.load_rec(path, &mut stack)?;
+        let config = self.load_rec(path, false, &mut stack)?;
         Ok(LoadedConfig {
             config,
             path: Some(path.to_path_buf()),
@@ -169,6 +169,7 @@ impl<'a> ConfigLoader<'a> {
     fn load_rec(
         &self,
         path: &Path,
+        rebase: bool,
         stack: &mut Vec<PathBuf>,
     ) -> Result<OxcruiseConfig, ConfigError> {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -177,7 +178,7 @@ impl<'a> ConfigLoader<'a> {
         }
         stack.push(canonical);
 
-        let own: OxcruiseConfig =
+        let mut own: OxcruiseConfig =
             serde_json::from_value(self.read_value(path)?).map_err(|e| ConfigError::Invalid {
                 path: path.to_path_buf(),
                 message: e.to_string(),
@@ -186,12 +187,58 @@ impl<'a> ConfigLoader<'a> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut merged = OxcruiseConfig::default();
         for ext in &own.extends {
-            let base = self.load_rec(&dir.join(ext), stack)?;
+            let base = self.load_rec(&dir.join(ext), true, stack)?;
             merged = merged.layered(&base);
+        }
+        if rebase {
+            rebase_relative_paths(&mut own, dir);
         }
         let result = merged.layered(&own);
         stack.pop();
         Ok(result)
+    }
+}
+
+fn rebase_path(base_dir: &Path, raw: &str) -> String {
+    let joined = base_dir.join(raw);
+    joined
+        .canonicalize()
+        .unwrap_or(joined)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn rebase_relative_paths(cfg: &mut OxcruiseConfig, base_dir: &Path) {
+    for plugin in &mut cfg.js_plugins {
+        match plugin {
+            crate::JsPlugin::Path(s) if s.starts_with('.') => {
+                *s = rebase_path(base_dir, s);
+            }
+            crate::JsPlugin::Aliased(a) if a.specifier.starts_with('.') => {
+                a.specifier = rebase_path(base_dir, &a.specifier);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tsconfig) = &mut cfg.resolve.tsconfig
+        && !Path::new(tsconfig.as_str()).is_absolute()
+    {
+        *tsconfig = rebase_path(base_dir, tsconfig);
+    }
+    for targets in cfg.resolve.alias.values_mut() {
+        match targets {
+            crate::OneOrMany::One(s) if s.starts_with('.') => {
+                *s = rebase_path(base_dir, s);
+            }
+            crate::OneOrMany::Many(vs) => {
+                for s in vs {
+                    if s.starts_with('.') {
+                        *s = rebase_path(base_dir, s);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 

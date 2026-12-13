@@ -211,18 +211,20 @@ impl<'s> FactsBuilder<'s> {
     }
 
     pub fn finish(mut self) -> FileFacts {
+        let has_suppressions = !self.suppressions.is_empty();
         let mut file_suppressions = vec![];
-        if !self.suppressions.is_empty() {
+        let mut supp_end_lines: Vec<u32> = vec![];
+        if has_suppressions {
             let li = self.line_index();
-            for s in self
-                .suppressions
-                .iter()
-                .filter(|s| s.kind == SuppressionKind::File)
-            {
-                file_suppressions.push(Suppression {
-                    rules: s.rules.clone(),
-                    loc: li.loc(s.start),
-                });
+            supp_end_lines.reserve(self.suppressions.len());
+            for s in &self.suppressions {
+                supp_end_lines.push(li.loc(s.end.saturating_sub(1).max(s.start)).line);
+                if s.kind == SuppressionKind::File {
+                    file_suppressions.push(Suppression {
+                        rules: s.rules.clone(),
+                        loc: li.loc(s.start),
+                    });
+                }
             }
         }
 
@@ -236,73 +238,67 @@ impl<'s> FactsBuilder<'s> {
             if pending.len() > 1 {
                 pending.sort_by_key(|d| d.span.start);
             }
-            let has_suppressions = !self.suppressions.is_empty();
-            let li = self.line_index();
-            if !has_suppressions && pending.len() <= 8 {
-                for d in pending {
-                    let is_type = d.kinds.contains(DepKinds::TYPE_ONLY);
-                    if let Some(existing) = deps.iter_mut().find(|e| {
-                        e.module_system == d.module_system
-                            && e.is_type_only() == is_type
-                            && e.specifier == d.specifier
-                    }) {
-                        existing.kinds |= d.kinds;
-                    } else {
-                        deps.push(RawDependency {
-                            loc: li.loc(d.span.start),
-                            specifier: d.specifier,
-                            kinds: d.kinds,
-                            module_system: d.module_system,
-                            span: d.span,
-                            suppressed: vec![],
-                        });
-                    }
-                }
-            } else if !has_suppressions {
-                let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
-                    FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
-                for d in pending {
-                    let key = (
-                        d.specifier.clone(),
-                        d.module_system,
-                        d.kinds.contains(DepKinds::TYPE_ONLY),
-                    );
-                    match index.get(&key) {
-                        Some(&i) => {
-                            deps[i].kinds |= d.kinds;
-                        }
-                        None => {
-                            index.insert(key, deps.len());
+            if !has_suppressions && !self.opts.symbols {
+                let mut cursor = LineCursor::new(self.source.as_bytes());
+                if pending.len() <= 12 {
+                    for d in pending {
+                        let is_type = d.kinds.contains(DepKinds::TYPE_ONLY);
+                        if let Some(existing) = deps.iter_mut().find(|e| {
+                            e.module_system == d.module_system
+                                && e.is_type_only() == is_type
+                                && e.specifier == d.specifier
+                        }) {
+                            existing.kinds |= d.kinds;
+                        } else {
                             deps.push(RawDependency {
-                                loc: li.loc(d.span.start),
+                                loc: cursor.loc(d.span.start),
                                 specifier: d.specifier,
                                 kinds: d.kinds,
                                 module_system: d.module_system,
                                 span: d.span,
                                 suppressed: vec![],
                             });
+                        }
+                    }
+                } else {
+                    let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
+                        FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
+                    for d in pending {
+                        let key = (
+                            d.specifier.clone(),
+                            d.module_system,
+                            d.kinds.contains(DepKinds::TYPE_ONLY),
+                        );
+                        match index.get(&key) {
+                            Some(&i) => {
+                                deps[i].kinds |= d.kinds;
+                            }
+                            None => {
+                                index.insert(key, deps.len());
+                                deps.push(RawDependency {
+                                    loc: cursor.loc(d.span.start),
+                                    specifier: d.specifier,
+                                    kinds: d.kinds,
+                                    module_system: d.module_system,
+                                    span: d.span,
+                                    suppressed: vec![],
+                                });
+                            }
                         }
                     }
                 }
             } else {
-                let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
-                    FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
-                let mut occurrences: Vec<Vec<Vec<String>>> = Vec::with_capacity(pending.len());
-                for d in pending {
-                    let suppressed = self.suppressions_at(d.span.start, d.stmt_start);
-                    let key = (
-                        d.specifier.clone(),
-                        d.module_system,
-                        d.kinds.contains(DepKinds::TYPE_ONLY),
-                    );
-                    match index.get(&key) {
-                        Some(&i) => {
-                            deps[i].kinds |= d.kinds;
-                            occurrences[i].push(suppressed);
-                        }
-                        None => {
-                            index.insert(key, deps.len());
-                            occurrences.push(vec![suppressed]);
+                let li = self.line_index();
+                if !has_suppressions && pending.len() <= 12 {
+                    for d in pending {
+                        let is_type = d.kinds.contains(DepKinds::TYPE_ONLY);
+                        if let Some(existing) = deps.iter_mut().find(|e| {
+                            e.module_system == d.module_system
+                                && e.is_type_only() == is_type
+                                && e.specifier == d.specifier
+                        }) {
+                            existing.kinds |= d.kinds;
+                        } else {
                             deps.push(RawDependency {
                                 loc: li.loc(d.span.start),
                                 specifier: d.specifier,
@@ -313,9 +309,69 @@ impl<'s> FactsBuilder<'s> {
                             });
                         }
                     }
-                }
-                for (dep, occ) in deps.iter_mut().zip(occurrences) {
-                    dep.suppressed = intersect_suppressions(&occ);
+                } else if !has_suppressions {
+                    let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
+                        FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
+                    for d in pending {
+                        let key = (
+                            d.specifier.clone(),
+                            d.module_system,
+                            d.kinds.contains(DepKinds::TYPE_ONLY),
+                        );
+                        match index.get(&key) {
+                            Some(&i) => {
+                                deps[i].kinds |= d.kinds;
+                            }
+                            None => {
+                                index.insert(key, deps.len());
+                                deps.push(RawDependency {
+                                    loc: li.loc(d.span.start),
+                                    specifier: d.specifier,
+                                    kinds: d.kinds,
+                                    module_system: d.module_system,
+                                    span: d.span,
+                                    suppressed: vec![],
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
+                        FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
+                    let mut occurrences: Vec<Vec<Vec<String>>> = Vec::with_capacity(pending.len());
+                    for d in pending {
+                        let suppressed = self.suppressions_at_cached(
+                            d.span.start,
+                            d.stmt_start,
+                            &supp_end_lines,
+                        );
+                        let key = (
+                            d.specifier.clone(),
+                            d.module_system,
+                            d.kinds.contains(DepKinds::TYPE_ONLY),
+                        );
+                        match index.get(&key) {
+                            Some(&i) => {
+                                deps[i].kinds |= d.kinds;
+                                occurrences[i].push(suppressed);
+                            }
+                            None => {
+                                index.insert(key, deps.len());
+                                occurrences.push(vec![suppressed]);
+                                deps.push(RawDependency {
+                                    loc: li.loc(d.span.start),
+                                    specifier: d.specifier,
+                                    kinds: d.kinds,
+                                    module_system: d.module_system,
+                                    span: d.span,
+                                    suppressed: vec![],
+                                });
+                            }
+                        }
+                    }
+                    for (dep, occ) in deps.iter_mut().zip(occurrences) {
+                        dep.suppressed = intersect_suppressions(&occ);
+                    }
                 }
             }
         }
@@ -323,11 +379,14 @@ impl<'s> FactsBuilder<'s> {
         let mut exports = std::mem::take(&mut self.exports);
         if self.opts.symbols && !exports.is_empty() {
             let li = self.line_index();
-            let has_suppressions = !self.suppressions.is_empty();
             for (e, &(at, stmt)) in exports.iter_mut().zip(&self.export_pos) {
                 e.loc = Some(li.loc(at));
                 if has_suppressions {
-                    e.suppressed = self.suppressions_at(at, stmt);
+                    e.suppressed = self.suppressions_at_cached(at, stmt, &supp_end_lines);
+                    for m in &mut e.members {
+                        m.suppressed =
+                            self.suppressions_at_line(m.loc.line, m.loc.line, &supp_end_lines);
+                    }
                 }
             }
 
@@ -402,13 +461,26 @@ impl<'s> FactsBuilder<'s> {
     }
 
     /// Rules silenced for the thing starting at `at` inside the statement starting at `stmt_start`.
-    fn suppressions_at(&self, at: u32, stmt_start: u32) -> Vec<String> {
+    fn suppressions_at_cached(
+        &self,
+        at: u32,
+        stmt_start: u32,
+        supp_end_lines: &[u32],
+    ) -> Vec<String> {
         let li = self.line_index();
         let dep_line = li.loc(at).line;
         let stmt_line = li.loc(stmt_start).line;
+        self.suppressions_at_line(dep_line, stmt_line, supp_end_lines)
+    }
+
+    fn suppressions_at_line(
+        &self,
+        dep_line: u32,
+        stmt_line: u32,
+        supp_end_lines: &[u32],
+    ) -> Vec<String> {
         let mut out = vec![];
-        for s in &self.suppressions {
-            let end_line = li.loc(s.end.saturating_sub(1).max(s.start)).line;
+        for (s, &end_line) in self.suppressions.iter().zip(supp_end_lines) {
             let hit = match s.kind {
                 SuppressionKind::NextLine => end_line + 1 == stmt_line || end_line + 1 == dep_line,
                 SuppressionKind::Line => end_line == dep_line || end_line == stmt_line,
@@ -439,6 +511,45 @@ fn intersect_suppressions(occurrences: &[Vec<String>]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Zero-allocation forward line/column cursor for monotonically increasing byte offsets.
+struct LineCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    line: u32,
+    line_start: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            line: 1,
+            line_start: 0,
+        }
+    }
+
+    fn loc(&mut self, offset: u32) -> Loc {
+        let target = (offset as usize).min(self.bytes.len());
+        while self.pos < target {
+            match memchr::memchr(b'\n', &self.bytes[self.pos..target]) {
+                Some(rel) => {
+                    self.line += 1;
+                    self.pos += rel + 1;
+                    self.line_start = self.pos;
+                }
+                None => {
+                    self.pos = target;
+                }
+            }
+        }
+        Loc {
+            line: self.line,
+            col: (target - self.line_start) as u32 + 1,
+        }
+    }
 }
 
 #[cfg(test)]

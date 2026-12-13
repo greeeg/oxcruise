@@ -189,6 +189,36 @@
    "src/[!a].ts",
    "src//.ts",
    false
+  ],
+  [
+   "src/[a.ts",
+   "src/[a.ts",
+   true
+  ],
+  [
+   "src/[a.ts",
+   "src/a.ts",
+   false
+  ],
+  [
+   "src/\\{foo}.ts",
+   "src/{foo}.ts",
+   true
+  ],
+  [
+   "src/\\{foo}.ts",
+   "src/foo.ts",
+   false
+  ],
+  [
+   "src/{a-b}.ts",
+   "src/a-b.ts",
+   true
+  ],
+  [
+   "src/{a-b}.ts",
+   "src/x.ts",
+   false
   ]
  ]
 }

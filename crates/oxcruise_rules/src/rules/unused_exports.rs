@@ -277,7 +277,10 @@ impl UnusedExports {
             let g = cx.graph();
             let none = Captures::default();
             let dev_entries = self.dev_entries.as_deref().filter(|p| !p.is_empty());
-            let mut set = cx.entries().dev_declared.clone();
+            let mut set = cx
+                .entries_for(&self.config.conventions)
+                .dev_declared
+                .clone();
             for m in g.module_ids() {
                 if set.contains(m.idx()) {
                     continue;
@@ -339,7 +342,7 @@ impl UnusedExports {
             let non_prod = self.config.production.then(|| self.non_prod(cx));
             entries::compute_usage(
                 g,
-                cx.entries(),
+                cx.entries_for(&self.config.conventions),
                 has_extra.then_some(&extra),
                 non_prod,
                 self.config.include_entry_exports,
@@ -392,6 +395,13 @@ impl Rule for UnusedExports {
 
     fn conventions(&self) -> ConventionFilter {
         self.config.conventions.clone()
+    }
+
+    fn prepare(&self, cx: &RuleCtx<'_>) {
+        if self.config.production {
+            let _ = self.non_prod(cx);
+        }
+        let _ = self.usage(cx);
     }
 
     fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {

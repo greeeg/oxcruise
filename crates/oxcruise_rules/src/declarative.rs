@@ -26,9 +26,9 @@ pub struct ForbidSpec {
 pub struct CompiledRule {
     spec: Arc<ForbidSpec>,
     from_hits: AtomicBool,
-    /// For `reachable` rules whose `to` does not refer to `from` captures: the modules that
-    /// reach a target at all, which is the same for every `from`. Filled on first use.
-    can_reach_target: OnceLock<Option<BitSet>>,
+    /// For `reachable` rules whose `to` does not refer to `from` captures: `(can_reach_target,
+    /// targets)` computed once and reused for every `from`. Filled on first use.
+    can_reach_target: OnceLock<Option<(BitSet, BitSet)>>,
 }
 
 thread_local! {
@@ -217,6 +217,12 @@ impl CompiledRule {
 
     // ---- entry points used by the engine ---------------------------------------------------
 
+    pub fn prepare(&self, cx: &RuleCtx<'_>) {
+        if self.spec.to.reachable {
+            let _ = self.can_reach_target(cx);
+        }
+    }
+
     pub fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {
         if self.spec.to.reachable {
             if cx.module(m).kind == ModuleKind::Local {
@@ -259,8 +265,8 @@ impl CompiledRule {
                 .is_none_or(|p| p.is_match(&t.path, caps))
     }
 
-    /// The modules that reach a target. Only when the targets do not depend on `from`.
-    fn can_reach_target(&self, cx: &RuleCtx<'_>) -> Option<&BitSet> {
+    /// `(can_reach_target, targets)`. Only when the targets do not depend on `from`.
+    fn can_reach_target(&self, cx: &RuleCtx<'_>) -> Option<&(BitSet, BitSet)> {
         self.can_reach_target
             .get_or_init(|| {
                 if self
@@ -285,7 +291,7 @@ impl CompiledRule {
                 } else {
                     can_reach(g, &targets)
                 };
-                Some(reached)
+                Some((reached, targets))
             })
             .as_ref()
     }
@@ -295,13 +301,12 @@ impl CompiledRule {
             return;
         };
         Self::hit(&self.from_hits);
+        let precomputed = self.can_reach_target(cx);
         // most modules reach no target: skip the walk for them
-        if self
-            .can_reach_target(cx)
-            .is_some_and(|s| !s.contains(m.idx()))
-        {
+        if precomputed.is_some_and(|(can_reach, _)| !can_reach.contains(m.idx())) {
             return;
         }
+        let static_targets = precomputed.map(|(_, targets)| targets);
         let g = cx.graph();
         REACH.with_borrow_mut(|slot| {
             let reach = match slot {
@@ -319,10 +324,14 @@ impl CompiledRule {
                 .map(|i| ModuleId(i as u32))
                 .filter(|&t| t != m)
             {
-                let to = cx.module(t);
-                if !self.is_target(to, &caps) {
+                let hit = match static_targets {
+                    Some(targets) => targets.contains(t.idx()),
+                    None => self.is_target(cx.module(t), &caps),
+                };
+                if !hit {
                     continue;
                 }
+                let to = cx.module(t);
                 let msg = self
                     .spec
                     .message

@@ -130,46 +130,50 @@ fn attr_value<'a>(attrs: &'a str, name: &str) -> Option<(&'a str, usize, usize)>
 
 /// JSDoc `@import {X} from "y"` tags and `import("y")` type expressions.
 fn jsdoc(body: &str, content_start: u32, stmt_start: u32, b: &mut FactsBuilder<'_>) {
-    let mut search = 0;
-    while let Some(i) = body[search..].find("@import") {
-        let at = search + i + "@import".len();
-        search = at;
-        if let Some(f) = body[at..].find("from") {
-            let tail = &body[at + f + 4..];
-            if let Some((v, s, e)) = first_quoted(tail) {
-                let base = (at + f + 4) as u32 + content_start;
-                b.push_dep(
-                    v,
-                    DepKinds::JSDOC | DepKinds::JSDOC_IMPORT_TAG | DepKinds::TYPE_ONLY,
-                    ModuleSystem::Esm,
-                    Span::new(base + s as u32, base + e as u32),
-                    stmt_start,
-                );
-            }
-        }
+    let bytes = body.as_bytes();
+    if memchr::memmem::find(bytes, b"import").is_none() {
+        return;
     }
     let mut search = 0;
-    while let Some(i) = body[search..].find("import(") {
-        let at = search + i + "import(".len();
-        search = at;
-        let before_ok = body[..at - "import(".len()]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        if !before_ok {
-            continue;
-        }
-        if let Some((v, s, e)) = first_quoted(&body[at..]) {
-            // The quote must open the argument: `import("x")`, not `import(foo("x"))`.
-            if body[at..at + s - 1].trim().is_empty() {
-                let base = at as u32 + content_start;
-                b.push_dep(
-                    v,
-                    DepKinds::JSDOC | DepKinds::JSDOC_BRACKET_IMPORT | DepKinds::TYPE_ONLY,
-                    ModuleSystem::Esm,
-                    Span::new(base + s as u32, base + e as u32),
-                    stmt_start,
-                );
+    while let Some(rel) = memchr::memmem::find(&bytes[search..], b"import") {
+        let start = search + rel;
+        let after = start + "import".len();
+        search = after;
+        if start > 0 && bytes[start - 1] == b'@' {
+            if let Some(f) = body[after..].find("from") {
+                let tail = &body[after + f + 4..];
+                if let Some((v, s, e)) = first_quoted(tail) {
+                    let base = (after + f + 4) as u32 + content_start;
+                    b.push_dep(
+                        v,
+                        DepKinds::JSDOC | DepKinds::JSDOC_IMPORT_TAG | DepKinds::TYPE_ONLY,
+                        ModuleSystem::Esm,
+                        Span::new(base + s as u32, base + e as u32),
+                        stmt_start,
+                    );
+                }
+            }
+        } else if bytes.get(after) == Some(&b'(') {
+            let at = after + 1;
+            let before_ok = body[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+            if !before_ok {
+                continue;
+            }
+            if let Some((v, s, e)) = first_quoted(&body[at..]) {
+                // The quote must open the argument: `import("x")`, not `import(foo("x"))`.
+                if body[at..at + s - 1].trim().is_empty() {
+                    let base = at as u32 + content_start;
+                    b.push_dep(
+                        v,
+                        DepKinds::JSDOC | DepKinds::JSDOC_BRACKET_IMPORT | DepKinds::TYPE_ONLY,
+                        ModuleSystem::Esm,
+                        Span::new(base + s as u32, base + e as u32),
+                        stmt_start,
+                    );
+                }
             }
         }
     }

@@ -174,11 +174,26 @@ pub struct Cli {
     pub fail_on_stale_baseline: bool,
 
     /// The number of worker threads. The default is all cores
-    #[arg(long, value_name = "N", help_heading = "Runtime Options")]
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_threads,
+        help_heading = "Runtime Options"
+    )]
     pub threads: Option<usize>,
     /// Run as if the command started in DIR
     #[arg(long, value_name = "DIR", help_heading = "Runtime Options")]
     pub cwd: Option<PathBuf>,
+}
+
+fn parse_threads(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("`{s}` is not a valid thread count"))?;
+    if n == 0 {
+        return Err("thread count must be at least 1".to_string());
+    }
+    Ok(n)
 }
 
 /// What a run was asked to do.

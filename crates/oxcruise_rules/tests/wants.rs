@@ -57,8 +57,13 @@ fn tool_configs_follow_conventions_option() {
     assert!(!pkgs.wants_tool_config_entries());
 
     let pkgs_prod = engine(json!({ "unused-packages": { "level": "error", "production": true } }));
-    assert!(!pkgs_prod.wants_tool_configs());
+    assert!(pkgs_prod.wants_tool_configs());
     assert!(!pkgs_prod.wants_tool_config_entries());
+
+    let pkgs_prod_off = engine(
+        json!({ "unused-packages": { "level": "error", "production": true, "conventions": false } }),
+    );
+    assert!(!pkgs_prod_off.wants_tool_configs());
 
     let off = engine(json!({
         "unused-modules": { "level": "error", "conventions": false },

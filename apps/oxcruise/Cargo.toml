@@ -34,6 +34,7 @@ oxcruise_visualize = { workspace = true }
 oxcruise_resolve = { workspace = true }
 oxcruise_rules = { workspace = true }
 clap = { workspace = true }
+rayon = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1,6 +1,6 @@
 // Deterministic synthetic repositories for benchmarking.
 //
-//   node generate.mjs <dir> <modules> [--ts] [--unused]
+//   node generate.mjs <dir> <modules> [--ts] [--unused] [--realistic] [--node-modules] [--monorepo]
 //
 // Default mode: modules are spread over folders; each imports ~6 others (mostly lower-numbered, so
 // the graph is nearly a DAG like real code), a few import type-only, a few lazily, and a handful
@@ -23,7 +23,10 @@ if (!dir || !countArg) {
 const count = Number(countArg);
 const isTs = flags.includes("--ts");
 const unusedMode = flags.includes("--unused");
-const ext = isTs || unusedMode ? "ts" : "js";
+const realisticMode = flags.includes("--realistic");
+const nodeModulesMode = flags.includes("--node-modules");
+const monorepoMode = flags.includes("--monorepo");
+const ext = isTs || unusedMode || monorepoMode ? "ts" : "js";
 
 // mulberry32: small, fast, seedable
 let seed = 0x9e3779b9;
@@ -43,7 +46,89 @@ function relative(from, to) {
   return [...a.slice(i).map(() => ".."), ...b.slice(i)].join("/");
 }
 
-if (unusedMode) {
+function realisticBody(i) {
+  if (!realisticMode) return "";
+  return `
+/**
+ * Computes normalized state payload for module ${i}.
+ * @param input - raw records to aggregate
+ * @returns summarized metrics and lookup table
+ */
+export interface Record${i} {
+  readonly id: string;
+  readonly weight: number;
+  readonly tags: readonly string[];
+  readonly metadata?: { source: string; version: number };
+}
+
+function normalizeTag${i}(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed.replace(/[^a-z0-9_-]+/g, "-") : "default";
+}
+
+export function summarize${i}(items: readonly Record${i}[]): { total: number; index: Record<string, number> } {
+  const index: Record<string, number> = {};
+  let total = 0;
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx]!;
+    const weight = Number.isFinite(item.weight) ? item.weight : 0;
+    total += weight;
+    for (const tag of item.tags) {
+      const key = normalizeTag${i}(tag);
+      index[key] = (index[key] ?? 0) + weight;
+    }
+  }
+  return { total, index };
+}
+
+export function formatSummary${i}(items: readonly Record${i}[]): string {
+  const { total, index } = summarize${i}(items);
+  const keys = Object.keys(index).sort();
+  return keys.map((k) => \`\${k}=\${index[k]}\`).join(", ") + \` (total=\${total})\`;
+}
+
+export class Store${i} {
+  private readonly items: Record${i}[] = [];
+  add(record: Record${i}): number {
+    this.items.push(record);
+    return this.items.length;
+  }
+  snapshot(): string {
+    return formatSummary${i}(this.items);
+  }
+}
+`;
+}
+
+function writeFakeNodeModules(rootDir) {
+  if (!nodeModulesMode) return;
+  const pkgs = [
+    { name: "lodash", version: "4.17.21" },
+    { name: "react", version: "19.0.0" },
+    { name: "zod", version: "3.24.0" },
+    { name: "@acme/utils", version: "1.2.0" },
+    { name: "legacy-pkg", version: "0.9.0", deprecated: "Use @acme/utils instead" },
+  ];
+  for (const pkg of pkgs) {
+    const pkgDir = join(rootDir, "node_modules", pkg.name);
+    mkdirSync(pkgDir, { recursive: true });
+    const manifest = {
+      name: pkg.name,
+      version: pkg.version,
+      main: "./index.js",
+      ...(pkg.deprecated ? { deprecated: pkg.deprecated } : {}),
+    };
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
+    writeFileSync(
+      join(pkgDir, "index.js"),
+      `export default "${pkg.name}";\nexport const version = "${pkg.version}";\n`,
+    );
+  }
+}
+
+if (monorepoMode) {
+  generateMonorepo();
+} else if (unusedMode) {
   generateUnusedRepo();
 } else {
   generateGraphRepo();
@@ -84,10 +169,13 @@ function generateGraphRepo() {
     if (i % 7 === 0) lines.push('import fs from "node:fs";');
     if (i % 11 === 0) lines.push('import _ from "lodash";');
     lines.push(`export const v${i} = ${i};`);
+    const body = realisticBody(i);
+    if (body) lines.push(body);
     const file = join(dir, path(i));
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, lines.join("\n") + "\n");
   }
+  writeFakeNodeModules(dir);
   console.log(`${count} modules in ${folders} folders -> ${dir}`);
 }
 
@@ -193,6 +281,8 @@ function generateUnusedRepo() {
     if (i < testCount) {
       lines.push(`export const testOnly${i} = ${i};`);
     }
+    const body = realisticBody(i);
+    if (body) lines.push(body);
     const file = join(dir, modPath(i));
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, lines.join("\n") + "\n");
@@ -243,7 +333,89 @@ function generateUnusedRepo() {
     writeFileSync(file, `import { testOnly${t} } from "${rel}";\nconsole.log(testOnly${t});\n`);
   }
 
+  writeFakeNodeModules(dir);
   console.log(
     `${count} modules (${liveCount} live, ${deadCount} dead, ${testCount} tests, ${bIdx} barrels) -> ${dir}`,
   );
+}
+
+function generateMonorepo() {
+  const pkgCount = Math.max(4, Math.min(50, Math.round(count / 50)));
+  const perPkg = Math.max(1, Math.floor(count / pkgCount));
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify(
+      {
+        name: "synthetic-monorepo",
+        private: true,
+        workspaces: ["packages/*"],
+        devDependencies: { typescript: "5.8.0" },
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  writeFakeNodeModules(dir);
+
+  let total = 0;
+  for (let p = 0; p < pkgCount; p++) {
+    const pkgName = `@repo/pkg-${String(p).padStart(2, "0")}`;
+    const pkgDir = join(dir, "packages", `pkg-${String(p).padStart(2, "0")}`);
+    mkdirSync(join(pkgDir, "src"), { recursive: true });
+    const deps = { lodash: "4.17.21" };
+    if (p > 0) deps[`@repo/pkg-${String(p - 1).padStart(2, "0")}`] = "workspace:*";
+    if (p > 2) deps[`@repo/pkg-${String(Math.floor(p / 2)).padStart(2, "0")}`] = "workspace:*";
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify(
+        {
+          name: pkgName,
+          version: "0.0.0",
+          main: "./src/index.ts",
+          exports: { ".": { source: "./src/index.ts", default: "./src/index.ts" } },
+          dependencies: deps,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+    writeFileSync(
+      join(pkgDir, "tsconfig.json"),
+      JSON.stringify(
+        {
+          compilerOptions: {
+            target: "ES2022",
+            module: "ESNext",
+            moduleResolution: "Bundler",
+            strict: true,
+            paths: { "@/*": ["./src/*"] },
+          },
+          include: ["src"],
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+    const exports = [];
+    for (let i = 0; i < perPkg; i++) {
+      const lines = [];
+      if (i > 0) lines.push(`import { v${i - 1} } from "./m${i - 1}";`);
+      if (i > 3) lines.push(`import { v${i - 3} } from "@/m${i - 3}";`);
+      if (p > 0 && i % 5 === 0) {
+        lines.push(`import { pkgExport } from "@repo/pkg-${String(p - 1).padStart(2, "0")}";`);
+      }
+      if (i % 9 === 0) lines.push('import _ from "lodash";');
+      lines.push(`export const v${i} = ${total};`);
+      const body = realisticBody(total);
+      if (body) lines.push(body);
+      writeFileSync(join(pkgDir, "src", `m${i}.ts`), lines.join("\n") + "\n");
+      exports.push(`export { v${i} } from "./m${i}";`);
+      total++;
+    }
+    exports.push(`export const pkgExport = ${p};`);
+    writeFileSync(join(pkgDir, "src", "index.ts"), exports.join("\n") + "\n");
+  }
+  console.log(`${total} modules across ${pkgCount} workspace packages -> ${dir}`);
 }

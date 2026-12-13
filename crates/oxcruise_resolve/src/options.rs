@@ -11,6 +11,8 @@ pub enum TsconfigMode {
     Auto,
     /// One explicit tsconfig for every file.
     File(PathBuf),
+    /// Disabled (e.g. when project walk confirmed no `tsconfig*.json`/`jsconfig*.json` exists).
+    None,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +24,8 @@ pub struct ResolveConfig {
     /// Export/import condition names tried before `import`/`require`, `node` and `default`.
     pub conditions: Vec<String>,
     pub tsconfig: TsconfigMode,
+    /// Worker threads for workspace discovery; `None` uses all cores.
+    pub threads: Option<usize>,
 }
 
 impl ResolveConfig {
@@ -31,6 +35,7 @@ impl ResolveConfig {
             alias: vec![],
             conditions: vec![],
             tsconfig: TsconfigMode::Auto,
+            threads: None,
         }
     }
 }
@@ -83,6 +88,7 @@ pub(crate) fn to_oxc(c: &ResolveConfig, mode: ResolveMode) -> ResolveOptions {
                 config_file: crate::simplify_path(p),
                 references: TsconfigReferences::Auto,
             })),
+            TsconfigMode::None => None,
         },
         alias: c
             .alias

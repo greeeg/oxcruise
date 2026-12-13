@@ -44,6 +44,11 @@ pub struct DevDependenciesInProduction {
     test: Option<PathPatterns>,
 }
 
+const PROD_SECTIONS: DepKinds = DepKinds::NPM
+    .union(DepKinds::NPM_PEER)
+    .union(DepKinds::NPM_OPTIONAL)
+    .union(DepKinds::NPM_BUNDLED);
+
 impl Rule for DevDependenciesInProduction {
     const HOOKS: Hooks = Hooks::EDGE;
 
@@ -63,7 +68,7 @@ impl Rule for DevDependenciesInProduction {
     fn check_edge(&self, e: EdgeId, cx: &RuleCtx<'_>) {
         let edge = cx.edge(e);
         if !edge.kinds.contains(DepKinds::NPM_DEV)
-            || edge.kinds.contains(DepKinds::NPM)
+            || edge.kinds.intersects(PROD_SECTIONS)
             || edge.is_type_only()
         {
             return;
