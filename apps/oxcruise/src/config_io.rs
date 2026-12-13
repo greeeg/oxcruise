@@ -52,6 +52,12 @@ pub fn write_new(target: &Path, json: serde_json::Value, header: &[String]) -> R
     if target.exists() {
         return Err(format!("{} already exists", target.display()));
     }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
     let is_json = target
         .extension()
         .and_then(|e| e.to_str())
@@ -67,7 +73,13 @@ pub fn write_new(target: &Path, json: serde_json::Value, header: &[String]) -> R
             with_schema.extend(std::mem::take(o));
             json = with_schema.into();
         }
-        serde_json::to_string_pretty(&json).expect("json") + "\n"
+        let mut s = String::new();
+        for line in header {
+            s.push_str(&format!("// {line}\n"));
+        }
+        s.push_str(&serde_json::to_string_pretty(&json).expect("json"));
+        s.push('\n');
+        s
     } else {
         let mut s = String::new();
         for line in header {

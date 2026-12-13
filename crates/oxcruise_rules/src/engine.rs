@@ -76,6 +76,13 @@ pub struct Engine {
     wanted: OnceLock<Analyses>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RunTimings {
+    pub analyses: std::time::Duration,
+    pub rules: std::time::Duration,
+    pub plugins: std::time::Duration,
+}
+
 #[derive(Debug, Default)]
 pub struct RunResult {
     /// Sorted: level, then location.
@@ -90,6 +97,7 @@ pub struct RunResult {
     pub usage: Option<ExportUsage>,
     /// All-edges strongly connected components, when already computed during the run.
     pub scc_all: Option<Scc>,
+    pub timings: RunTimings,
 }
 
 impl RunResult {
@@ -464,6 +472,7 @@ impl Engine {
                             .for_each(|e| patch(&mut e.options, key, value));
                         plan.overrides
                             .iter_mut()
+                            .filter(|(_, e)| e.has_options || plan.base.is_none())
                             .for_each(|(_, e)| patch(&mut e.options, key, value));
                         if !dirty_plans.contains(&idx) {
                             dirty_plans.push(idx);
@@ -510,6 +519,9 @@ impl Engine {
                 }
             }
             for (oi, o) in &mut plan.overrides {
+                if !o.has_options && plan.base.is_some() {
+                    continue;
+                }
                 match RuleEnum::builtin(&plan.name, o.options.clone()) {
                     Some(Ok(rule)) => o.compiled = Some(Arc::new(rule)),
                     Some(Err(e)) if !seen_errs.contains(&e) => {
@@ -703,6 +715,7 @@ impl Engine {
         let plugin_dev_entries = self.external.as_ref().map_or(vec![], |x| x.dev_entries());
         let need_usage = symbols
             && (need_report_usage || resolved.iter().any(|r| r.rule.is_plain_unused_exports()));
+        let t_analyses = std::time::Instant::now();
         let mut analyses = AnalysisCache::compute(
             graph,
             wanted,
@@ -714,6 +727,7 @@ impl Engine {
             },
             need_usage,
         );
+        let analyses_elapsed = t_analyses.elapsed();
         let shared = Shared {
             graph,
             root,
@@ -724,10 +738,16 @@ impl Engine {
             warnings: Mutex::default(),
         };
 
+        let t_rules = std::time::Instant::now();
+        for r in &resolved {
+            let cx = RuleCtx::new(&shared, &r.name, r.level);
+            r.rule.prepare(&cx);
+        }
         let mut violations: Vec<Violation> = resolved
             .par_iter()
             .flat_map_iter(|r| run_rule(r, &shared))
             .collect();
+        let rules_elapsed = t_rules.elapsed();
 
         let mut notes = shared.warnings.into_inner().expect("poisoned");
         notes.sort();
@@ -735,6 +755,7 @@ impl Engine {
         warnings.extend(notes);
         let usage = analyses.usage.take();
 
+        let t_plugins = std::time::Instant::now();
         if !externals.is_empty() {
             match &self.external {
                 Some(x) => match x.run(graph, workspace, &externals, usage.as_ref(), &analyses) {
@@ -783,6 +804,7 @@ impl Engine {
             }
         }
 
+        let plugins_elapsed = t_plugins.elapsed();
         let scc_all = analyses.scc_all.take();
         // Suppressions, then one violation per cycle, then ordering.
         let (cycle_violations, mut violations): (Vec<_>, Vec<_>) =
@@ -809,6 +831,11 @@ impl Engine {
             fatal,
             usage,
             scc_all,
+            timings: RunTimings {
+                analyses: analyses_elapsed,
+                rules: rules_elapsed,
+                plugins: plugins_elapsed,
+            },
         }
     }
 
@@ -1099,7 +1126,8 @@ fn is_cycle_violation(v: &Violation) -> bool {
 /// Returns the kept violations and how many cycles were suppressed.
 fn dedupe_cycles(g: &Graph, violations: Vec<Violation>) -> (Vec<Violation>, usize) {
     // a cycle between folders (no `to`) is not the cycle between modules that has the same steps
-    let mut groups: BTreeMap<(String, bool, Vec<u32>), Vec<Violation>> = BTreeMap::new();
+    let mut groups: rustc_hash::FxHashMap<(String, bool, Vec<u32>), Vec<Violation>> =
+        rustc_hash::FxHashMap::default();
     for v in violations {
         let mut ids: Vec<u32> = v.path.iter().map(|s| s.module.0).collect();
         // module ids follow path order, so the minimum id is the alphabetically first module
@@ -1116,7 +1144,14 @@ fn dedupe_cycles(g: &Graph, violations: Vec<Violation>) -> (Vec<Violation>, usiz
     }
     let (mut kept, mut suppressed) = (vec![], 0);
     for (_, group) in groups {
-        if group.iter().any(|v| is_suppressed(g, v)) {
+        let any_suppressed = group.iter().any(|v| {
+            let covers = |list: &[String]| list.iter().any(|r| r == "*" || *r == v.rule);
+            is_suppressed(g, v)
+                || v.path
+                    .iter()
+                    .any(|step| step.edge.is_some_and(|e| covers(&g.edge(e).suppressed)))
+        });
+        if any_suppressed {
             suppressed += 1;
         } else if let Some(v) = group.into_iter().min_by_key(|v| (v.from, v.edge)) {
             kept.push(v);
@@ -1138,7 +1173,19 @@ fn is_suppressed(g: &Graph, v: &Violation) -> bool {
         _ => {}
     }
     let module = g.module(v.from);
+    let export_suppressed = match v.subject {
+        Subject::Export(i) => {
+            let exp = &module.exports[i as usize];
+            covers(&exp.suppressed)
+                || v.loc.is_some_and(|loc| {
+                    exp.members
+                        .iter()
+                        .any(|m| m.loc == loc && covers(&m.suppressed))
+                })
+        }
+        _ => false,
+    };
     v.edge.is_some_and(|e| covers(&g.edge(e).suppressed))
-        || matches!(v.subject, Subject::Export(i) if covers(&module.exports[i as usize].suppressed))
+        || export_suppressed
         || covers(&module.suppressed)
 }

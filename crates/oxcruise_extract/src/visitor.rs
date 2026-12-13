@@ -216,21 +216,62 @@ pub(crate) struct BlockStart {
     pub exports: usize,
 }
 
+/// Compact inline bitset: zero heap allocations for <= 64 bits.
+#[derive(Default)]
+struct SmallBitSet {
+    lo: u64,
+    extra: Vec<u64>,
+}
+
+impl SmallBitSet {
+    #[inline]
+    fn insert(&mut self, bit: usize) {
+        if bit < 64 {
+            self.lo |= 1u64 << bit;
+        } else {
+            let word = (bit - 64) / 64;
+            if word >= self.extra.len() {
+                self.extra.resize(word + 1, 0);
+            }
+            self.extra[word] |= 1u64 << ((bit - 64) % 64);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, bit: usize) -> bool {
+        if bit < 64 {
+            (self.lo & (1u64 << bit)) != 0
+        } else {
+            let word = (bit - 64) / 64;
+            self.extra
+                .get(word)
+                .is_some_and(|&w| (w & (1u64 << ((bit - 64) % 64))) != 0)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SymbolSlot {
+    /// Relative index into `b.imports[first.imports..]`, or `u32::MAX` if not an import.
+    import: u32,
+    /// Relative index into `export_locals`, or `u32::MAX` if not an exported local.
+    export_local: u32,
+}
+
 /// What the AST walk learns about bindings, for `ExtractOptions::symbols`. There is no scope
 /// analysis: a shadowing local can only make a binding look more used, never less.
 struct Symbols {
     first: BlockStart,
-    /// import local name -> index in `FactsBuilder::imports`
-    import_idx: FxHashMap<String, usize>,
-    /// Imports read as `binding.member` only: the members seen.
-    members: FxHashMap<usize, Vec<String>>,
-    /// Imports used in any other way.
-    opaque: FxHashSet<usize>,
-    /// `(exported_name, import_idx)` for `export { local [as exported] }` where `local` is an import.
+    /// Single table mapping binding name -> import and/or export-local slot indices.
+    slots: FxHashMap<String, SymbolSlot>,
+    /// Imports read as `binding.member` only: the members seen (keyed by relative import index).
+    members: FxHashMap<u32, Vec<String>>,
+    /// Imports used in any other way (indexed by relative import index).
+    opaque: SmallBitSet,
+    /// `(exported_name, abs_import_idx)` for `export { local [as exported] }` where `local` is an import.
     reexported_imports: Vec<(String, usize)>,
-    /// Exported local names referenced somewhere in the file.
-    referenced: FxHashSet<String>,
-    export_locals: FxHashSet<String>,
+    /// Exported local names referenced somewhere in the file (indexed by `export_local` slot).
+    referenced: SmallBitSet,
     /// `export ` keyword of `export <declaration>`, by statement start.
     keyword_fixes: FxHashMap<u32, (u32, u32)>,
     /// Specifier or statement of a listed export, by exported name; `None` when two exports
@@ -240,23 +281,47 @@ struct Symbols {
 
 impl Symbols {
     fn new(first: BlockStart, b: &FactsBuilder<'_>) -> Self {
+        let imp_len = b.imports.len() - first.imports;
+        let exp_len = b.exports.len() - first.exports;
+        let mut slots: FxHashMap<String, SymbolSlot> =
+            FxHashMap::with_capacity_and_hasher(imp_len + exp_len, Default::default());
+        for (rel, f) in b.imports[first.imports..].iter().enumerate() {
+            slots.insert(
+                f.local.clone(),
+                SymbolSlot {
+                    import: rel as u32,
+                    export_local: u32::MAX,
+                },
+            );
+        }
+        let mut next_exp = 0u32;
+        for e in &b.exports[first.exports..] {
+            if let Some(local) = &e.local {
+                slots
+                    .entry(local.clone())
+                    .and_modify(|s| {
+                        if s.export_local == u32::MAX {
+                            s.export_local = next_exp;
+                            next_exp += 1;
+                        }
+                    })
+                    .or_insert_with(|| {
+                        let slot = SymbolSlot {
+                            import: u32::MAX,
+                            export_local: next_exp,
+                        };
+                        next_exp += 1;
+                        slot
+                    });
+            }
+        }
         Self {
             first,
-            import_idx: b
-                .imports
-                .iter()
-                .enumerate()
-                .skip(first.imports)
-                .map(|(i, f)| (f.local.clone(), i))
-                .collect(),
+            slots,
             members: FxHashMap::default(),
-            opaque: FxHashSet::default(),
+            opaque: SmallBitSet::default(),
             reexported_imports: vec![],
-            referenced: FxHashSet::default(),
-            export_locals: b.exports[first.exports..]
-                .iter()
-                .filter_map(|e| e.local.clone())
-                .collect(),
+            referenced: SmallBitSet::default(),
             keyword_fixes: FxHashMap::default(),
             listed_fixes: FxHashMap::default(),
         }
@@ -267,8 +332,9 @@ impl Symbols {
         let BlockStart { imports, exports } = self.first;
         // Check local usage of re-exported imports before marking re-exported namespaces opaque.
         for (exported, i) in self.reexported_imports {
+            let rel = (i - imports) as u32;
             let imp = &b.imports[i];
-            if self.opaque.contains(&i) || self.members.contains_key(&i) {
+            if self.opaque.contains(rel as usize) || self.members.contains_key(&rel) {
                 for e in &mut b.exports[exports..] {
                     if e.local.is_none()
                         && e.name == exported
@@ -282,13 +348,13 @@ impl Symbols {
                 }
             }
             if imp.imported == "*" {
-                self.opaque.insert(i);
+                self.opaque.insert(rel as usize);
             }
         }
-        for (i, f) in b.imports.iter_mut().enumerate().skip(imports) {
-            if self.opaque.contains(&i) {
+        for (rel, f) in b.imports[imports..].iter_mut().enumerate() {
+            if self.opaque.contains(rel) {
                 f.refs = UsedRefs::Opaque;
-            } else if let Some(m) = self.members.get(&i)
+            } else if let Some(m) = self.members.get(&(rel as u32))
                 && let UsedRefs::Members(list) = &mut f.refs
             {
                 list.extend(m.iter().cloned());
@@ -321,10 +387,15 @@ impl Symbols {
         if !has_local_exports {
             return;
         }
-        let mut members = declared_members(stmts, offset, &self.export_locals, b);
+        let mut members = declared_members(stmts, offset, &self.slots, b);
         for e in &mut b.exports[exports..] {
             if let Some(local) = &e.local {
-                e.used_in_file |= self.referenced.contains(local);
+                if let Some(slot) = self.slots.get(local.as_str())
+                    && slot.export_local != u32::MAX
+                    && self.referenced.contains(slot.export_local as usize)
+                {
+                    e.used_in_file = true;
+                }
                 if let Some(m) = members.remove(local) {
                     e.members = m;
                 }
@@ -337,9 +408,10 @@ impl Symbols {
 fn declared_members(
     stmts: &[Statement<'_>],
     offset: u32,
-    export_locals: &FxHashSet<String>,
+    slots: &FxHashMap<String, SymbolSlot>,
     b: &FactsBuilder<'_>,
 ) -> FxHashMap<String, Vec<ExportMember>> {
+    let is_export_local = |name: &str| slots.get(name).is_some_and(|s| s.export_local != u32::MAX);
     let mut out: FxHashMap<String, Vec<ExportMember>> = FxHashMap::default();
     let mut li: Option<&oxcruise_core::LineIndex> = None;
     for st in stmts {
@@ -348,30 +420,28 @@ fn declared_members(
             _ => st.as_declaration(),
         };
         match decl {
-            Some(Declaration::TSEnumDeclaration(e))
-                if export_locals.contains(e.id.name.as_str()) =>
-            {
+            Some(Declaration::TSEnumDeclaration(e)) if is_export_local(e.id.name.as_str()) => {
                 let li = *li.get_or_insert_with(|| b.line_index());
                 let list = e.body.members.iter().filter_map(|m| match &m.id {
                     TSEnumMemberName::Identifier(i) => Some(ExportMember {
                         name: i.name.to_string(),
                         kind: MemberKind::Enum,
                         loc: li.loc(m.span.start + offset),
+                        suppressed: vec![],
                     }),
                     TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => {
                         s.value.as_str().map(|v| ExportMember {
                             name: v.to_string(),
                             kind: MemberKind::Enum,
                             loc: li.loc(m.span.start + offset),
+                            suppressed: vec![],
                         })
                     }
                     TSEnumMemberName::ComputedTemplateString(_) => None,
                 });
                 out.entry(e.id.name.to_string()).or_default().extend(list);
             }
-            Some(Declaration::TSNamespaceDeclaration(n))
-                if export_locals.contains(n.id.name.as_str()) =>
-            {
+            Some(Declaration::TSNamespaceDeclaration(n)) if is_export_local(n.id.name.as_str()) => {
                 let TSNamespaceDeclarationBody::TSModuleBlock(block) = &n.body else {
                     continue;
                 };
@@ -384,6 +454,7 @@ fn declared_members(
                                 name: name.to_string(),
                                 kind: MemberKind::Namespace,
                                 loc: li.loc(start + offset),
+                                suppressed: vec![],
                             },
                         ));
                     }
@@ -443,6 +514,12 @@ impl DepsVisitor<'_, '_> {
 }
 
 impl<'a> Visit<'a> for DepsVisitor<'_, '_> {
+    // Static ESM imports/exports are already collected from `module_record`.
+    fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
+    fn visit_export_all_declaration(&mut self, _it: &ExportAllDeclaration<'a>) {}
+    fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
+    fn visit_export_from_declaration(&mut self, _it: &ExportFromDeclaration<'a>) {}
+
     fn visit_statement(&mut self, it: &Statement<'a>) {
         let prev = self.stmt_start;
         self.stmt_start = Some(it.span().start);
@@ -728,33 +805,38 @@ impl Symbols {
             .or_insert(Some(range));
     }
 
-    /// Index of the import `name` is bound by, if it is an import binding.
-    fn import_of(&self, name: &str) -> Option<usize> {
-        self.import_idx.get(name).copied()
+    /// Relative index of the import `name` is bound by, if it is an import binding.
+    #[inline]
+    fn import_rel(&self, name: &str) -> Option<u32> {
+        self.slots
+            .get(name)
+            .and_then(|s| (s.import != u32::MAX).then_some(s.import))
     }
 }
 
 impl<'a> Visit<'a> for AstVisitor<'_, '_> {
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-        if let Some(i) = self.symbols.import_of(&it.name) {
-            self.symbols.opaque.insert(i);
-        } else if self.symbols.export_locals.contains(it.name.as_str())
-            && !self.symbols.referenced.contains(it.name.as_str())
-        {
-            self.symbols.referenced.insert(it.name.to_string());
+        if let Some(&slot) = self.symbols.slots.get(it.name.as_str()) {
+            if slot.import != u32::MAX {
+                self.symbols.opaque.insert(slot.import as usize);
+            } else if slot.export_local != u32::MAX {
+                self.symbols.referenced.insert(slot.export_local as usize);
+            }
         }
     }
 
     /// `ns.a` reads one member of an import binding; it is not a use of the binding itself.
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
         if let Expression::Identifier(id) = &it.object
-            && let Some(i) = self.symbols.import_of(&id.name)
+            && let Some(rel) = self.symbols.import_rel(&id.name)
         {
-            self.symbols
-                .members
-                .entry(i)
-                .or_default()
-                .push(it.property.name.to_string());
+            if !self.symbols.opaque.contains(rel as usize) {
+                self.symbols
+                    .members
+                    .entry(rel)
+                    .or_default()
+                    .push(it.property.name.to_string());
+            }
             return;
         }
         walk::walk_static_member_expression(self, it);
@@ -763,13 +845,15 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
     /// `ns.T` in a type position.
     fn visit_ts_qualified_name(&mut self, it: &TSQualifiedName<'a>) {
         if let TSTypeName::IdentifierReference(id) = &it.left
-            && let Some(i) = self.symbols.import_of(&id.name)
+            && let Some(rel) = self.symbols.import_rel(&id.name)
         {
-            self.symbols
-                .members
-                .entry(i)
-                .or_default()
-                .push(it.right.name.to_string());
+            if !self.symbols.opaque.contains(rel as usize) {
+                self.symbols
+                    .members
+                    .entry(rel)
+                    .or_default()
+                    .push(it.right.name.to_string());
+            }
             return;
         }
         walk::walk_ts_qualified_name(self, it);
@@ -781,11 +865,12 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
         self.symbols.fix_specifiers(&it.specifiers, it.span);
         for spec in &it.specifiers {
             if let ModuleExportName::IdentifierReference(id) = &spec.local
-                && let Some(i) = self.symbols.import_of(&id.name)
+                && let Some(rel) = self.symbols.import_rel(&id.name)
             {
-                self.symbols
-                    .reexported_imports
-                    .push((export_name_of(&spec.exported), i));
+                self.symbols.reexported_imports.push((
+                    export_name_of(&spec.exported),
+                    self.symbols.first.imports + rel as usize,
+                ));
             }
         }
     }

@@ -70,8 +70,9 @@ Oxcruise applies the `extends` files first and then your file. The merge works a
 | `entries`, `ignorePatterns`, `doNotFollow`, `resolve.conditions` | The child replaces the base when the child list is not empty. |
 | `resolve.tsconfig` | The child replaces the base when the child sets it. |
 | `categories`, `rules`, `resolve.alias` | Oxcruise merges them by key. The child wins. The child entry of a rule replaces the whole base entry, including its options. |
-| `forbid`, `overrides`, `calls`, `jsPlugins` | Oxcruise adds the child entries after the base entries. It skips a child entry that is equal to a base entry. |
-| `symbols` | On when the base or the child sets it. |
+| `forbid` | Oxcruise merges them by name. A child rule with the same name replaces the base rule; new names are added after the base rules. |
+| `overrides`, `calls`, `jsPlugins` | Oxcruise adds the child entries after the base entries. It skips a child entry that is equal to a base entry. |
+| `symbols` | The child overrides the base when the child sets it. |
 
 ## Nested configs
 

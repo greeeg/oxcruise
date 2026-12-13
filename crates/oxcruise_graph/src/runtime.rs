@@ -8,9 +8,10 @@ use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use oxc_allocator::Allocator;
-use std::collections::BTreeSet;
+use std::io::Read as _;
 use std::sync::Arc;
 
 use oxcruise_core::{
@@ -27,6 +28,13 @@ use rustc_hash::FxHashMap;
 use crate::options::CruiseOptions;
 use crate::walk::expand_entries;
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CruiseTimings {
+    pub walk: Duration,
+    pub discover: Duration,
+    pub freeze: Duration,
+}
+
 #[derive(Debug)]
 pub struct CruiseOutput {
     pub graph: Graph,
@@ -38,18 +46,37 @@ pub struct CruiseOutput {
     /// Every file below the entry folders, and the folders above them one level deep. `None`
     /// unless `CruiseOptions::file_tree` is set.
     pub file_tree: Option<FileTree>,
+    pub timings: CruiseTimings,
 }
 
 /// Discover the graph described by `opts`.
 pub fn cruise(opts: &CruiseOptions) -> Result<CruiseOutput, String> {
-    let expanded = expand_entries(opts)?;
-    let entries = expanded.sources;
-    let resolver = Resolver::new(opts.resolve.clone());
-
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.threads.unwrap_or(0))
         .build()
         .map_err(|e| e.to_string())?;
+    cruise_in_pool(opts, &pool)
+}
+
+/// Discover the graph described by `opts` using a caller-owned rayon thread pool.
+pub fn cruise_in_pool(
+    opts: &CruiseOptions,
+    pool: &rayon::ThreadPool,
+) -> Result<CruiseOutput, String> {
+    let t_walk = Instant::now();
+    let expanded = expand_entries(opts)?;
+    let entries = expanded.sources;
+    let mut resolve_cfg = opts.resolve.clone();
+    resolve_cfg.threads = opts.threads;
+    if !expanded.has_tsconfig
+        && matches!(resolve_cfg.tsconfig, oxcruise_resolve::TsconfigMode::Auto)
+    {
+        resolve_cfg.tsconfig = oxcruise_resolve::TsconfigMode::None;
+    }
+    let resolver = Resolver::new(resolve_cfg);
+    let walk = t_walk.elapsed();
+
+    let t_discover = Instant::now();
     // the tree is built beside the discovery: they need none of each other
     let (discovered, file_tree) = std::thread::scope(|scope| {
         let tree = opts.file_tree.then(|| {
@@ -63,14 +90,23 @@ pub fn cruise(opts: &CruiseOptions) -> Result<CruiseOutput, String> {
                 FileTree::with_unlisted(rel(&expanded.files), rel(&expanded.unlisted))
             })
         });
-        let discovered = discover(opts, &resolver, &pool, entries);
+        let discovered = discover(opts, &resolver, pool, entries);
         (
             discovered,
             tree.map(|t| t.join().expect("the file tree thread panicked")),
         )
     });
-    let mut output = freeze(opts, &resolver, &pool, discovered);
+    let discover_elapsed = t_discover.elapsed();
+
+    let t_freeze = Instant::now();
+    let mut output = freeze(opts, &resolver, pool, discovered);
+    let freeze_elapsed = t_freeze.elapsed();
     output.file_tree = file_tree;
+    output.timings = CruiseTimings {
+        walk,
+        discover: discover_elapsed,
+        freeze: freeze_elapsed,
+    };
     Ok(output)
 }
 
@@ -98,10 +134,12 @@ struct Node {
     depth: u32,
     not_followed: bool,
     spawned: bool,
-    /// Resolved targets, filled when the file has been processed.
-    out: Option<Vec<(usize, Option<usize>)>>,
+    /// Resolved targets (`u32::MAX` means skipped/unresolved), filled when the file has been processed.
+    out: Option<Vec<u32>>,
     processed: Option<Processed>,
 }
+
+const NO_TARGET: u32 = u32::MAX;
 
 enum Work {
     Spawn(usize),
@@ -114,6 +152,7 @@ struct Discovered {
 
 thread_local! {
     static ALLOC: RefCell<Allocator> = RefCell::new(Allocator::default());
+    static SOURCE_BUF: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 fn process(
@@ -121,8 +160,29 @@ fn process(
     extract_opts: &oxcruise_extract::ExtractOptions,
     path: &Path,
 ) -> Processed {
-    let source = match std::fs::read_to_string(path) {
-        Ok(s) => s,
+    let facts = SOURCE_BUF.with(|buf_cell| {
+        let mut buf = buf_cell.borrow_mut();
+        buf.clear();
+        let read_res = std::fs::File::open(path).and_then(|mut f| {
+            if let Ok(meta) = f.metadata() {
+                let len = meta.len() as usize;
+                if buf.capacity() < len {
+                    buf.reserve(len);
+                }
+            }
+            f.read_to_string(&mut buf)
+        });
+        match read_res {
+            Ok(_) => Ok(ALLOC.with(|a| {
+                let mut a = a.borrow_mut();
+                a.reset();
+                extract(path, &buf, extract_opts, &a)
+            })),
+            Err(e) => Err(e),
+        }
+    });
+    let facts = match facts {
+        Ok(f) => f,
         Err(e) => {
             return Processed {
                 deps: vec![],
@@ -133,11 +193,6 @@ fn process(
             };
         }
     };
-    let facts = ALLOC.with(|a| {
-        let mut a = a.borrow_mut();
-        a.reset();
-        extract(path, &source, extract_opts, &a)
-    });
     let mut file_manifest: Option<Option<Arc<Manifest>>> = None;
     let from_dir = path.parent().unwrap_or(path);
     let deps = facts
@@ -188,12 +243,10 @@ fn process(
 /// Names each import specifier of a file uses. Specifiers that are only imported for their
 /// side effects, or re-exported, are absent: nothing is used through them directly.
 fn used_names(imports: &[ImportFact]) -> FxHashMap<String, UsedNames> {
-    let mut acc: FxHashMap<&str, Option<BTreeSet<String>>> = FxHashMap::default();
+    let mut acc: FxHashMap<&str, Option<Vec<Box<str>>>> = FxHashMap::default();
     for i in imports {
-        let slot = acc
-            .entry(&i.specifier)
-            .or_insert_with(|| Some(BTreeSet::new()));
-        let Some(set) = slot else { continue };
+        let slot = acc.entry(&i.specifier).or_insert_with(|| Some(Vec::new()));
+        let Some(list) = slot else { continue };
         let members = match &i.refs {
             UsedRefs::Members(m) if !m.is_empty() => Some(m),
             _ => None,
@@ -201,19 +254,25 @@ fn used_names(imports: &[ImportFact]) -> FxHashMap<String, UsedNames> {
         match (i.imported.as_str(), members) {
             // a namespace nobody narrowed, or never mentioned: any export may be read
             ("*", None) => *slot = None,
-            ("*", Some(m)) => set.extend(m.iter().cloned()),
+            ("*", Some(m)) => list.extend(m.iter().map(|s| s.as_str().into())),
             (name, None) => {
-                set.insert(name.to_string());
+                list.push(name.into());
             }
-            (name, Some(m)) => set.extend(m.iter().map(|m| format!("{name}.{m}"))),
+            (name, Some(m)) => {
+                list.extend(m.iter().map(|m| format!("{name}.{m}").into_boxed_str()))
+            }
         }
     }
     acc.into_iter()
-        .map(|(spec, set)| {
-            let used = match set {
+        .map(|(spec, list)| {
+            let used = match list {
                 None => UsedNames::All,
-                Some(set) => {
-                    UsedNames::Names(set.into_iter().map(String::into_boxed_str).collect())
+                Some(mut list) => {
+                    if list.len() > 1 {
+                        list.sort_unstable();
+                        list.dedup();
+                    }
+                    UsedNames::Names(list.into_boxed_slice())
                 }
             };
             (spec.to_string(), used)
@@ -251,9 +310,12 @@ fn discover(
     let mut g = Discoverer {
         opts,
         resolver,
-        nodes: Vec::with_capacity(entries.len()),
+        nodes: Vec::with_capacity(entries.len().saturating_mul(2)),
         cores: FxHashMap::default(),
-        paths: FxHashMap::default(),
+        paths: FxHashMap::with_capacity_and_hasher(
+            entries.len().saturating_mul(2),
+            Default::default(),
+        ),
         pending: 0,
     };
 
@@ -429,11 +491,10 @@ impl Discoverer<'_> {
                 .processed
                 .take()
                 .expect("expand needs a processed file");
-            let out = processed
+            let out: Vec<u32> = processed
                 .deps
                 .iter()
-                .enumerate()
-                .map(|(i, (_, r))| (i, self.target_node(r)))
+                .map(|(_, r)| self.target_node(r).map_or(NO_TARGET, |t| t as u32))
                 .collect();
             self.nodes[idx].processed = Some(processed);
             self.nodes[idx].out = Some(out);
@@ -444,8 +505,9 @@ impl Discoverer<'_> {
         }
         let out_len = self.nodes[idx].out.as_ref().unwrap().len();
         for k in 0..out_len {
-            if let Some(t) = self.nodes[idx].out.as_ref().unwrap()[k].1 {
-                self.reach(t, depth + 1, queue);
+            let t = self.nodes[idx].out.as_ref().unwrap()[k];
+            if t != NO_TARGET {
+                self.reach(t as usize, depth + 1, queue);
             }
         }
     }
@@ -534,13 +596,16 @@ fn freeze(
 
     let mut edges: Vec<Edge> = Vec::with_capacity(edge_cap);
     for (from, n) in d.nodes.iter_mut().enumerate() {
-        let (Some(p), Some(out)) = (n.processed.take(), n.out.take()) else {
+        let (Some(mut p), Some(out)) = (n.processed.take(), n.out.take()) else {
             continue;
         };
         let has_exports = !p.exports.is_empty();
-        // where each specifier of this file leads, for its re-exports
+        let has_reexports = p.exports.iter().any(|e| e.from.is_some());
+        // where each specifier of this file leads, only built when the module has re-exports
         let mut leads_to: FxHashMap<String, u32> = FxHashMap::default();
-        for ((dep, res), (_, target)) in p.deps.into_iter().zip(out) {
+        // When every dependency has a distinct specifier, move `UsedNames` instead of cloning.
+        let single_use_spec = opts.extract.symbols && p.used.len() == p.deps.len();
+        for ((dep, res), target) in p.deps.into_iter().zip(out) {
             let to = match (&res.target, target) {
                 (Target::Unresolved(_), _) => {
                     // Unresolved specifiers become leaf modules named after the specifier.
@@ -552,18 +617,22 @@ fn freeze(
                         (modules.len() - 1) as u32
                     })
                 }
-                (_, Some(t)) => t as u32,
-                (_, None) => continue,
+                (_, t) if t != NO_TARGET => t,
+                (_, _) => continue,
             };
             let mut kinds = dep.kinds | res.kinds;
             if matches!(res.target, Target::Unresolved(_)) {
                 kinds |= DepKinds::UNKNOWN;
             }
-            if has_exports {
+            if has_reexports {
                 note_target(&mut leads_to, &dep, to);
             }
             let used = if !opts.extract.symbols || !is_static_es(&dep) {
                 UsedNames::All
+            } else if single_use_spec {
+                p.used
+                    .remove(&dep.specifier)
+                    .unwrap_or_else(UsedNames::none)
             } else {
                 p.used
                     .get(&dep.specifier)
@@ -603,6 +672,7 @@ fn freeze(
         workspace: ws.packages.clone(),
         manifests,
         file_tree: None,
+        timings: CruiseTimings::default(),
     }
 }
 

@@ -94,7 +94,7 @@ pub fn all() -> &'static [Convention] {
 
 /// Which conventions a rule takes into account: `true` (all, the default), `false` (none), a
 /// single name, or the names of the ones to use.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ConventionFilter {
     Switch(bool),
     Only(Vec<String>),

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use oxcruise_core::Violation;
+use oxcruise_core::{DepSection, Violation};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// A violation list split into what was repaired and what is left.
@@ -12,6 +12,65 @@ pub struct Applied {
 }
 
 type Edits = Vec<(u32, u32, String)>;
+
+/// Recompute non-overlapping JSON comma-removal byte ranges for a subset of `unused-packages`
+/// entries in `package.json`, so `--baseline --fix` produces valid JSON even when a subset of
+/// unused entries in a section is baselined.
+fn recompute_package_json_edits(text: &str, details: &[&str]) -> Option<Edits> {
+    let targets: FxHashSet<&str> = details.iter().copied().collect();
+    let members = oxcruise_resolve::scan_dependency_members(text);
+    if members.is_empty() {
+        return None;
+    }
+    let unused: Vec<bool> = members
+        .iter()
+        .map(|(sec, name, _, _)| {
+            let key = format!("{}:{name}", sec.as_str());
+            targets.contains(key.as_str())
+        })
+        .collect();
+    if !unused.iter().any(|&u| u) {
+        return None;
+    }
+    let mut edits: Edits = vec![];
+    for section in DepSection::ALL {
+        let idxs: Vec<usize> = (0..members.len())
+            .filter(|&i| members[i].0 == section)
+            .collect();
+        let last_kept = idxs.iter().rposition(|&i| !unused[i]);
+        for (pos, &i) in idxs.iter().enumerate() {
+            if !unused[i] {
+                continue;
+            }
+            let (s, e) = match (last_kept, pos.checked_sub(1)) {
+                (Some(kept), _) if pos < kept => (members[i].2, members[idxs[pos + 1]].2),
+                (_, Some(prev)) => (members[idxs[prev]].3, members[i].3),
+                (_, None) => (members[i].2, members[i].3),
+            };
+            if e > s {
+                edits.push((s as u32, e as u32, String::new()));
+            }
+        }
+    }
+    edits.sort_unstable_by_key(|&(s, _, _)| s);
+    Some(edits)
+}
+
+fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut cursor = 0usize;
+    for (s, e, replacement) in edits {
+        let (s, e) = (*s as usize, *e as usize);
+        if e > bytes.len() {
+            return Err(format!("{file} changed since it was read; run again"));
+        }
+        out.extend_from_slice(&bytes[cursor..s]);
+        out.extend_from_slice(replacement.as_bytes());
+        cursor = e;
+    }
+    out.extend_from_slice(&bytes[cursor..]);
+    Ok(out)
+}
 
 /// Apply the fixes of `violations`, in order. A fix is applied whole or not at all: when one of
 /// its edits overlaps an edit already accepted, its violation stays and a second run repairs it.
@@ -56,29 +115,33 @@ pub fn apply(root: &Path, violations: Vec<Violation>) -> Result<Applied, String>
     for (file, edits) in files {
         let path = root.join(&file);
         let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
-        // Single forward pass over sorted, non-overlapping edits (O(S) instead of repeated splices).
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut cursor = 0usize;
-        for (s, e, replacement) in edits {
-            let (s, e) = (s as usize, e as usize);
-            if e > bytes.len() {
-                return Err(format!("{file} changed since it was read; run again"));
-            }
-            out.extend_from_slice(&bytes[cursor..s]);
-            out.extend_from_slice(replacement.as_bytes());
-            cursor = e;
-        }
-        out.extend_from_slice(&bytes[cursor..]);
+        let mut out = apply_edits(&bytes, &file, &edits)?;
         // When `--baseline --fix` filters out a subset of `unused-packages` edits in a section
         // where every dependency was unused, applying only a subset can leave a stray/missing
-        // comma. Verify the edited `package.json` still parses before writing it.
+        // comma. Recompute comma-removal ranges from the post-baseline violation subset.
         if Path::new(&file)
             .file_name()
             .is_some_and(|n| n == "package.json")
             && serde_json::from_slice::<serde::de::IgnoredAny>(&out).is_err()
         {
-            skipped_files.insert(file);
-            continue;
+            let pkg_details: Vec<&str> = fixed
+                .iter()
+                .filter(|(_, v)| {
+                    v.rule == "unused-packages" && v.fix.as_ref().is_some_and(|f| f.file == file)
+                })
+                .filter_map(|(_, v)| v.detail.as_deref())
+                .collect();
+            let recomputed = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| recompute_package_json_edits(text, &pkg_details))
+                .and_then(|new_edits| apply_edits(&bytes, &file, &new_edits).ok())
+                .filter(|new_out| serde_json::from_slice::<serde::de::IgnoredAny>(new_out).is_ok());
+            if let Some(new_out) = recomputed {
+                out = new_out;
+            } else {
+                skipped_files.insert(file);
+                continue;
+            }
         }
         std::fs::write(&path, out).map_err(|e| format!("cannot write {file}: {e}"))?;
     }

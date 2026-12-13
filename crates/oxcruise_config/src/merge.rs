@@ -23,8 +23,9 @@ impl OxcruiseConfig {
     ///
     /// * Lists of patterns and entries: the child replaces when non-empty.
     /// * `categories`, `rules`, `resolve.alias`: merged by key, the child's entry wins.
-    /// * `forbid`/`overrides`/`calls`/`jsPlugins`: concatenated, base first.
-    /// * `symbols`: on when either is.
+    /// * `forbid`: merged by name (the child replaces a matching name; new names are appended).
+    /// * `overrides`/`calls`/`jsPlugins`: concatenated, base first.
+    /// * `symbols`: the child overrides the base when set.
     pub fn layered(&self, child: &OxcruiseConfig) -> OxcruiseConfig {
         let mut categories = self.categories.clone();
         categories.extend(child.categories.clone());

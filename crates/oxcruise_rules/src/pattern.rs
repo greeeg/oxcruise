@@ -8,7 +8,8 @@
 //!
 //! Everything compiles to the `regex` crate, so matching is linear-time.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use regex::{Regex, RegexSet};
 use rustc_hash::FxHashMap;
@@ -45,13 +46,20 @@ enum Item {
         literal: Literal,
         exact: bool,
     },
+    /// `{prefix}/{cap}/**` (literal prefix + `/**`): matches descendants via pure byte-slice
+    /// prefix comparison with zero regex compilation or locks.
+    GlobstarLiteral {
+        literal: Literal,
+    },
 }
+
+static NEXT_TEMPLATE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 struct Template {
+    id: u64,
     source: String,
     exact: bool,
-    cache: RwLock<FxHashMap<String, Option<Arc<Regex>>>>,
 }
 
 impl Item {
@@ -61,10 +69,16 @@ impl Item {
             if let Some(literal) = Literal::parse(src) {
                 return Ok(Item::Literal { literal, exact });
             }
+            if let Some(prefix) = src.strip_suffix("/**")
+                && !prefix.is_empty()
+                && let Some(literal) = Literal::parse(prefix)
+            {
+                return Ok(Item::GlobstarLiteral { literal });
+            }
             return Ok(Item::Template(Template {
+                id: NEXT_TEMPLATE_ID.fetch_add(1, Ordering::Relaxed),
                 source: src.to_string(),
                 exact,
-                cache: RwLock::default(),
             }));
         }
         Regex::new(&glob_regex(src, capturing, exact))
@@ -77,6 +91,7 @@ impl Item {
             Item::Static(re) => re.is_match(path),
             Item::Template(t) => t.regex(caps).is_some_and(|re| re.is_match(path)),
             Item::Literal { literal, exact } => literal.names(path, caps, *exact),
+            Item::GlobstarLiteral { literal } => literal.names_descendant(path, caps),
         }
     }
 }
@@ -223,7 +238,7 @@ impl PathPatterns {
                         }
                         caps
                     }),
-                    Item::Template(_) | Item::Literal { .. } => None,
+                    Item::Template(_) | Item::Literal { .. } | Item::GlobstarLiteral { .. } => None,
                 })?;
             }
         }
@@ -237,42 +252,58 @@ impl PathPatterns {
 }
 
 impl Template {
-    /// Shared, not cloned: a `Regex` clone starts a new scratch-space pool, which costs more than
-    /// a match.
+    /// Lock-free thread-local cache keyed by `(template_id, captured_values)` so rayon workers
+    /// never contend on a shared `RwLock`.
     fn regex(&self, caps: &Captures) -> Option<Arc<Regex>> {
+        type TemplateCache = FxHashMap<(u64, String), Option<Arc<Regex>>>;
         thread_local! {
             static KEY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+            static LOCAL_CACHE: std::cell::RefCell<TemplateCache> =
+                std::cell::RefCell::new(FxHashMap::default());
         }
-        // the key alone decides a hit; it is built in a reused buffer, and the substituted glob
-        // and an owned key only on a miss
+        const CACHE_LIMIT: usize = 4096;
         KEY.with_borrow_mut(|key| {
             key.clear();
             if !cache_key(&self.source, caps, key) {
                 return None;
             }
-            if let Some(hit) = self.cache.read().expect("poisoned").get(key.as_str()) {
-                return hit.clone();
-            }
-            let (substituted, _) = substitute(&self.source, caps)?;
-            let compiled = Regex::new(&glob_regex(&substituted, false, self.exact))
-                .ok()
-                .map(Arc::new);
-            self.cache
-                .write()
-                .expect("poisoned")
-                .entry(key.clone())
-                .or_insert(compiled)
-                .clone()
+            LOCAL_CACHE.with_borrow_mut(|cache| {
+                // Probe without allocating on hit by constructing a temporary key only on miss
+                // (or using a small lookup).
+                let lookup = (self.id, key.clone());
+                if let Some(hit) = cache.get(&lookup) {
+                    return hit.clone();
+                }
+                let (substituted, _) = substitute(&self.source, caps)?;
+                let compiled = Regex::new(&glob_regex(&substituted, false, self.exact))
+                    .ok()
+                    .map(Arc::new);
+                if cache.len() >= CACHE_LIMIT {
+                    cache.clear();
+                }
+                cache.insert(lookup, compiled.clone());
+                compiled
+            })
         })
     }
 }
 
-/// `(start, end, name)` of each `{ident}` placeholder.
+/// `(start, end, name)` of each unescaped `{ident}` placeholder.
 fn placeholder_spans(src: &str) -> impl Iterator<Item = (usize, usize, &str)> {
+    let bytes = src.as_bytes();
     let mut idx = 0;
     std::iter::from_fn(move || {
         while let Some(rel) = src[idx..].find('{') {
             let start = idx + rel;
+            let backslashes = bytes[..start]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if backslashes % 2 == 1 {
+                idx = start + 1;
+                continue;
+            }
             if let Some(close) = src[start..].find('}') {
                 let name = &src[start + 1..start + close];
                 idx = start + close + 1;
@@ -408,6 +439,25 @@ impl Literal {
         rest.is_empty() || (!exact && rest.starts_with('/'))
     }
 
+    /// Does `path` match `<literal>/**` (strictly beneath the directory)? Allocates nothing.
+    fn names_descendant(&self, path: &str, caps: &Captures) -> bool {
+        let mut rest = path;
+        for p in &self.parts {
+            let text = match p {
+                LiteralPart::Text(t) => t.as_str(),
+                LiteralPart::Capture(name) => match caps.get(name) {
+                    Some(v) => v.as_str(),
+                    None => return false,
+                },
+            };
+            match rest.strip_prefix(text) {
+                Some(r) => rest = r,
+                None => return false,
+            }
+        }
+        rest.starts_with('/')
+    }
+
     /// The path, with each reference replaced by its capture. `None` if `caps` lacks one.
     pub fn resolve(&self, caps: &Captures) -> Option<String> {
         let mut out = String::new();
@@ -498,12 +548,8 @@ fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
             '{' => {
                 if let Some(close) = chars[i..].iter().position(|&c| c == '}') {
                     let inner: String = chars[i + 1..i + close].iter().collect();
-                    if is_ident(&inner) {
-                        if capturing {
-                            out.push_str(&format!("(?P<{inner}>[^/]+)"));
-                        } else {
-                            out.push_str("[^/]+");
-                        }
+                    if capturing && is_ident(&inner) {
+                        out.push_str(&format!("(?P<{inner}>[^/]+)"));
                     } else {
                         let alts: Vec<String> = inner
                             .split(',')

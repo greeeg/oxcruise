@@ -361,6 +361,8 @@ pub(crate) struct ManifestCache {
     installed: RwLock<FxHashMap<PathBuf, Option<Arc<InstalledMeta>>>>,
     /// Memoized `(outDir, rootDir)` for normalized `tsconfig*.json` paths.
     tsconfigs: RwLock<FxHashMap<PathBuf, TsconfigDirs>>,
+    /// Lightweight `deprecated` flag per `node_modules` package directory.
+    deprecated: RwLock<FxHashMap<PathBuf, bool>>,
 }
 
 static NEXT_MANIFEST_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -370,6 +372,7 @@ struct LocalManifestCache {
     cache_id: u64,
     by_dir: FxHashMap<PathBuf, Option<Arc<Manifest>>>,
     nearest: FxHashMap<PathBuf, Option<Arc<Manifest>>>,
+    deprecated: FxHashMap<PathBuf, bool>,
 }
 
 impl LocalManifestCache {
@@ -378,6 +381,7 @@ impl LocalManifestCache {
             self.cache_id = id;
             self.by_dir.clear();
             self.nearest.clear();
+            self.deprecated.clear();
         }
     }
 }
@@ -395,11 +399,57 @@ impl Default for ManifestCache {
             nearest: RwLock::default(),
             installed: RwLock::default(),
             tsconfigs: RwLock::default(),
+            deprecated: RwLock::default(),
         }
     }
 }
 
 impl ManifestCache {
+    /// Whether `dir/package.json` carries a truthy `"deprecated"` field, pre-filtered via byte scan.
+    pub fn is_deprecated(&self, dir: &Path) -> bool {
+        let hit = LOCAL_MANIFESTS.with(|cell| {
+            let mut local = cell.borrow_mut();
+            local.sync(self.id);
+            local.deprecated.get(dir).copied()
+        });
+        if let Some(v) = hit {
+            return v;
+        }
+        let shared = self.deprecated.read().expect("poisoned").get(dir).copied();
+        let val = match shared {
+            Some(v) => v,
+            None => {
+                #[derive(Deserialize)]
+                struct DepOnly {
+                    #[serde(default)]
+                    deprecated: Option<serde_json::Value>,
+                }
+                let found = std::fs::read(dir.join("package.json"))
+                    .ok()
+                    .is_some_and(|bytes| {
+                        memchr::memmem::find(&bytes, b"\"deprecated\"").is_some()
+                            && serde_json::from_slice::<DepOnly>(&bytes)
+                                .ok()
+                                .is_some_and(|d| {
+                                    d.deprecated
+                                        .as_ref()
+                                        .is_some_and(|v| !v.is_null() && *v != false)
+                                })
+                    });
+                self.deprecated
+                    .write()
+                    .expect("poisoned")
+                    .insert(dir.to_path_buf(), found);
+                found
+            }
+        };
+        LOCAL_MANIFESTS.with(|cell| {
+            let mut local = cell.borrow_mut();
+            local.sync(self.id);
+            local.deprecated.insert(dir.to_path_buf(), val);
+        });
+        val
+    }
     /// Seed a manifest already read (e.g. during workspace discovery) so it is not re-read.
     pub fn seed(&self, manifest: Manifest) {
         let dir = manifest.dir.clone();

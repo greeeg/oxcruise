@@ -475,14 +475,14 @@ fn quiet_hides_warnings_but_keeps_limits() {
             max: 0
         }
     ));
-    // and so does the summary of the report
+    // `--quiet` hides warnings from the report summary so summary.warn matches emitted violations
     let json = |args: &[&str]| -> serde_json::Value {
         serde_json::from_str(&run_in(p, args).stdout).unwrap()
     };
     let hidden = json(&["--quiet", "-f", "json"]);
     assert_eq!(hidden["violations"], serde_json::json!([]));
-    assert_eq!(hidden["summary"]["warn"], 1);
-    assert_eq!(hidden["summary"], json(&["-f", "json"])["summary"]);
+    assert_eq!(hidden["summary"]["warn"], 0);
+    assert_eq!(json(&["-f", "json"])["summary"]["warn"], 1);
 }
 
 #[test]

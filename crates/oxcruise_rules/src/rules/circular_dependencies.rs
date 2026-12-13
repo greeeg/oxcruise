@@ -7,7 +7,7 @@ use oxcruise_core::{
     parent_path,
 };
 use oxcruise_graph::analyses::{
-    BitSet, Scc, components_csr, shortest_cycle_compact, strongly_connected,
+    BitSet, Scc, components_csr, shortest_cycle_compact, strongly_connected_compact,
 };
 use oxcruise_macros::declare_rule;
 use rayon::prelude::*;
@@ -149,7 +149,7 @@ impl CircularDependencies {
                 removed.insert(m.idx());
             }
         }
-        let scc = strongly_connected(g, &|e: &Edge| self.keeps(e, Some(&removed)));
+        let scc = strongly_connected_compact(g, !self.include_type_only, Some(&removed));
         (scc, removed)
     }
 
@@ -388,7 +388,8 @@ impl CircularDependencies {
             .collect();
         let n = map.names.len();
 
-        let mut hops: Vec<(u32, u32, EdgeId)> = vec![];
+        let covers = |list: &[String]| list.iter().any(|r| r == "*" || r == cx.rule);
+        let mut hops: Vec<(u32, u32, bool, EdgeId)> = vec![];
         for id in (0..g.edge_count() as u32).map(EdgeId) {
             let e = g.edge(id);
             if !self.keeps(e, removed) {
@@ -397,10 +398,12 @@ impl CircularDependencies {
             if let (Some(a), Some(b)) = (folder_of[e.from.idx()], folder_of[e.to.idx()])
                 && a != b
             {
-                hops.push((a, b, id));
+                let suppressed = covers(&e.suppressed) || covers(&g.module(e.from).suppressed);
+                hops.push((a, b, suppressed, id));
             }
         }
-        // the first dependency between modules (the smallest edge) stands for a pair of folders
+        // Prefer an unsuppressed dependency between two folders so a suppression on one edge
+        // does not silence a folder cycle that still has unsuppressed edges.
         hops.sort_unstable();
         hops.dedup_by_key(|h| (h.0, h.1));
         let mut offsets = vec![0u32; n + 1];
@@ -413,7 +416,7 @@ impl CircularDependencies {
         let graph = FolderGraph {
             offsets,
             targets: hops.iter().map(|h| h.1).collect(),
-            via: hops.iter().map(|h| h.2).collect(),
+            via: hops.iter().map(|h| h.3).collect(),
         };
         let components = components_csr(&graph.offsets, &graph.targets);
 

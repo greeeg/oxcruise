@@ -28,6 +28,62 @@ pub trait ExternalReporters: Send + Sync {
     fn render(&self, name: &str, result_json: &str) -> Result<String, String>;
 }
 
+/// Concrete buffered writer over `&mut dyn Write`: lets `serde_json` inline every byte write
+/// into a `Vec<u8>` and flush in 64 KB chunks instead of making vtable calls per token.
+struct ChunkedWriter<'a> {
+    buf: Vec<u8>,
+    out: &'a mut dyn Write,
+}
+
+impl<'a> ChunkedWriter<'a> {
+    const FLUSH_AT: usize = 64 * 1024;
+
+    fn new(out: &'a mut dyn Write) -> Self {
+        Self {
+            buf: Vec::with_capacity(Self::FLUSH_AT + 4096),
+            out,
+        }
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.out.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+impl Write for ChunkedWriter<'_> {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= Self::FLUSH_AT {
+            self.out.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= Self::FLUSH_AT {
+            self.out.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.out.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        self.out.flush()
+    }
+}
+
 /// Render `result` in `format` to `out`.
 pub fn render(
     format: &OutputFormat,
@@ -40,8 +96,10 @@ pub fn render(
         OutputFormat::Human => err::render(result, opts, false, out),
         OutputFormat::Long => err::render(result, opts, true, out),
         OutputFormat::Json => {
-            serde_json::to_writer_pretty(&mut *out, result).map_err(io::Error::other)?;
-            writeln!(out)
+            let mut w = ChunkedWriter::new(out);
+            serde_json::to_writer_pretty(&mut w, result).map_err(io::Error::other)?;
+            w.write_all(b"\n")?;
+            w.finish()
         }
         OutputFormat::Github => github::render(result, out),
         OutputFormat::Text => text::render(result, out),
@@ -96,8 +154,10 @@ pub fn render_graph(
                 }
             };
             let streamed = StreamedResult::new(report, scc);
-            serde_json::to_writer_pretty(&mut *out, &streamed).map_err(io::Error::other)?;
-            writeln!(out)
+            let mut w = ChunkedWriter::new(out);
+            serde_json::to_writer_pretty(&mut w, &streamed).map_err(io::Error::other)?;
+            w.write_all(b"\n")?;
+            w.finish()
         }
         OutputFormat::External(name) => {
             let host = external.ok_or_else(|| {

@@ -84,8 +84,30 @@ export class GraphBuffer {
     this.symbols = h[22] === 1;
     this.memberOffsets = view(h[23]!, h[16]! + 1);
     this.members = view(h[24]!, this.memberOffsets[h[16]!]!);
-    this.strings = new Array(stringCount);
-    this.nameLists = new Array(this.edgeCount);
+    this.strings = new Array<string | undefined>(stringCount).fill(undefined);
+    this.nameLists = new Array<string[] | undefined>(this.edgeCount).fill(undefined);
+  }
+
+  /** Compare UTF-8 bytes of `target` against string `i` in the buffer (no string decode). */
+  compareStringBytes(i: number, target: Buffer): number {
+    const start = this.stringBase + this.stringOffsets[i]!;
+    const end = this.stringBase + this.stringOffsets[i + 1]!;
+    return this.bytes.compare(target, 0, target.length, start, end);
+  }
+
+  /** Binary-search module index by exact path directly over the UTF-8 string table. */
+  findModuleIndex(path: string): number {
+    const target = Buffer.from(path, "utf8");
+    let lo = 0;
+    let hi = this.moduleCount;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const cmp = this.compareStringBytes(this.modules[mid * 5]!, target);
+      if (cmp < 0) lo = mid + 1;
+      else if (cmp > 0) hi = mid;
+      else return mid;
+    }
+    return -1;
   }
 
   /** Range of export numbers of module `m`. */
@@ -184,8 +206,11 @@ export class GraphBuffer {
     return this.string(this.edges[e * 8 + 2]!);
   }
   /** Kinds as two 32-bit halves of the 64-bit value. */
-  edgeKinds(e: number): [lo: number, hi: number] {
-    return [this.edges[e * 8 + 3]!, this.edges[e * 8 + 4]!];
+  edgeKindsLo(e: number): number {
+    return this.edges[e * 8 + 3]!;
+  }
+  edgeKindsHi(e: number): number {
+    return this.edges[e * 8 + 4]!;
   }
   edgeLine(e: number): number {
     return this.edges[e * 8 + 5]!;
@@ -314,15 +339,14 @@ class DependencyFacade implements Dependency {
   }
   get kinds(): readonly DepKind[] {
     if (this.kindsCache === null) {
-      const [lo, hi] = this.g.buf.edgeKinds(this.index);
       const out: DepKind[] = [];
-      let w = lo >>> 0;
+      let w = this.g.buf.edgeKindsLo(this.index) >>> 0;
       while (w !== 0) {
         const bit = 31 - Math.clz32(w & -w);
         if (bit < DEP_KINDS.length) out.push(DEP_KINDS[bit]!);
         w = (w & (w - 1)) >>> 0;
       }
-      w = hi >>> 0;
+      w = this.g.buf.edgeKindsHi(this.index) >>> 0;
       while (w !== 0) {
         const bit = 32 + (31 - Math.clz32(w & -w));
         if (bit < DEP_KINDS.length) out.push(DEP_KINDS[bit]!);
@@ -359,8 +383,8 @@ class DependencyFacade implements Dependency {
   is(kind: DepKind): boolean {
     const bit = DEP_KIND_BIT.get(kind);
     if (bit === undefined) throw new Error(`unknown dependency kind \`${kind}\``);
-    const [lo, hi] = this.g.buf.edgeKinds(this.index);
-    return (((bit < 32 ? lo : hi) >>> (bit % 32)) & 1) !== 0;
+    const word = bit < 32 ? this.g.buf.edgeKindsLo(this.index) : this.g.buf.edgeKindsHi(this.index);
+    return ((word >>> (bit & 31)) & 1) !== 0;
   }
 }
 
@@ -378,7 +402,6 @@ export class GraphFacade implements Graph {
   readonly buf: GraphBuffer;
   private moduleCache: (ModuleFacade | undefined)[];
   private edgeCache: (DependencyFacade | undefined)[];
-  private byPath: Map<string, number> | undefined;
   private reexporterIndex: Map<number, Reexporter[]> | undefined;
   private declared: (Set<string> | undefined)[] = [];
   private allModules: Module[] | undefined;
@@ -388,8 +411,8 @@ export class GraphFacade implements Graph {
 
   constructor(source: Uint8Array) {
     this.buf = new GraphBuffer(source);
-    this.moduleCache = new Array(this.buf.moduleCount);
-    this.edgeCache = new Array(this.buf.edgeCount);
+    this.moduleCache = new Array<ModuleFacade | undefined>(this.buf.moduleCount).fill(undefined);
+    this.edgeCache = new Array<DependencyFacade | undefined>(this.buf.edgeCount).fill(undefined);
   }
 
   /** Module facade by index (cached, so identity comparisons work). */
@@ -428,12 +451,8 @@ export class GraphFacade implements Graph {
   }
 
   module(path: string): Module | undefined {
-    if (!this.byPath) {
-      this.byPath = new Map();
-      for (let i = 0; i < this.buf.moduleCount; i++) this.byPath.set(this.buf.modulePath(i), i);
-    }
-    const i = this.byPath.get(path);
-    return i === undefined ? undefined : this.module_(i);
+    const i = this.buf.findModuleIndex(path);
+    return i < 0 ? undefined : this.module_(i);
   }
 
   get symbols(): boolean {
@@ -540,31 +559,59 @@ export class GraphFacade implements Graph {
   }
 
   cycles(): Module[][] {
-    const groups = new Map<number, number[]>();
-    for (let m = 0; m < this.buf.moduleCount; m++) {
-      const id = this.buf.scc[m]!;
-      (groups.get(id) ?? groups.set(id, []).get(id)!).push(m);
+    const n = this.buf.moduleCount;
+    if (n === 0) return [];
+    const scc = this.buf.scc;
+    let maxId = 0;
+    for (let m = 0; m < n; m++) {
+      const id = scc[m]!;
+      if (id > maxId) maxId = id;
     }
+    const counts = new Uint32Array(maxId + 1);
+    for (let m = 0; m < n; m++) counts[scc[m]!]! += 1;
+
     const out: Module[][] = [];
-    for (const members of groups.values()) {
-      if (members.length > 1 || this.hasSelfLoop(members[0]!))
-        out.push(members.map((m) => this.module_(m)));
+    const slot = new Int32Array(maxId + 1).fill(-1);
+    for (let m = 0; m < n; m++) {
+      const id = scc[m]!;
+      const c = counts[id]!;
+      if (c > 1) {
+        let s = slot[id]!;
+        if (s < 0) {
+          s = out.length;
+          slot[id] = s;
+          out.push([]);
+        }
+        out[s]!.push(this.module_(m));
+      } else if (c === 1 && this.hasSelfLoop(m)) {
+        out.push([this.module_(m)]);
+      }
     }
     return out;
   }
 
   reach(from: Module | readonly Module[]): Module[] {
+    const n = this.buf.moduleCount;
     const starts = Array.isArray(from) ? from : [from as Module];
-    const seen = new Set<number>(starts.map((m) => m.index));
-    const queue = starts.map((m) => m.index);
+    const seen = new Uint8Array(n);
+    const queue = new Int32Array(n);
+    let tail = 0;
+    for (let i = 0; i < starts.length; i++) {
+      const idx = starts[i]!.index;
+      if (seen[idx] === 0) {
+        seen[idx] = 1;
+        queue[tail++] = idx;
+      }
+    }
     const out: Module[] = [];
-    for (let head = 0; head < queue.length; head++) {
+    const { outOffsets } = this.buf;
+    for (let head = 0; head < tail; head++) {
       const m = queue[head]!;
-      for (let e = this.buf.outOffsets[m]!; e < this.buf.outOffsets[m + 1]!; e++) {
+      for (let e = outOffsets[m]!; e < outOffsets[m + 1]!; e++) {
         const to = this.buf.edgeTo(e);
-        if (!seen.has(to)) {
-          seen.add(to);
-          queue.push(to);
+        if (seen[to] === 0) {
+          seen[to] = 1;
+          queue[tail++] = to;
           out.push(this.module_(to));
         }
       }
@@ -577,29 +624,34 @@ export class GraphFacade implements Graph {
     const a = this.buf.edgeFrom(edge);
     const b = this.buf.edgeTo(edge);
     if (a === b) return [this.module_(a)];
+    const n = this.buf.moduleCount;
     const component = this.buf.scc[a]!;
-    const via = new Map<number, number>(); // module -> edge used to reach it
-    const seen = new Set<number>([b]);
-    const queue = [b];
+    const seen = new Uint8Array(n);
+    const via = new Int32Array(n);
+    const queue = new Int32Array(n);
+    seen[b] = 1;
+    let tail = 0;
+    queue[tail++] = b;
     let found = false;
-    bfs: for (let head = 0; head < queue.length; head++) {
+    const { outOffsets, scc } = this.buf;
+    bfs: for (let head = 0; head < tail; head++) {
       const m = queue[head]!;
-      for (let e = this.buf.outOffsets[m]!; e < this.buf.outOffsets[m + 1]!; e++) {
+      for (let e = outOffsets[m]!; e < outOffsets[m + 1]!; e++) {
         const to = this.buf.edgeTo(e);
-        if (seen.has(to) || this.buf.scc[to] !== component) continue;
-        seen.add(to);
-        via.set(to, e);
+        if (seen[to] !== 0 || scc[to] !== component) continue;
+        seen[to] = 1;
+        via[to] = e;
         if (to === a) {
           found = true;
           break bfs;
         }
-        queue.push(to);
+        queue[tail++] = to;
       }
     }
     if (!found) return undefined;
     const back: number[] = [];
     for (let cur = a; cur !== b;) {
-      const e = via.get(cur)!;
+      const e = via[cur]!;
       const from = this.buf.edgeFrom(e);
       back.push(from);
       cur = from;

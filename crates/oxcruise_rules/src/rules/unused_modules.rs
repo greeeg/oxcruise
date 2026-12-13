@@ -132,7 +132,7 @@ impl UnusedModules {
             let g = cx.graph();
             let none = Captures::default();
             let dev_entries = self.dev_entries.as_deref().filter(|p| !p.is_empty());
-            let mut set = cx.entries().dev_declared.clone();
+            let mut set = cx.entries_for(&self.conventions).dev_declared.clone();
             for m in g.module_ids() {
                 if set.contains(m.idx()) {
                     continue;
@@ -167,13 +167,13 @@ impl UnusedModules {
                 let g = cx.graph();
                 let none = Captures::default();
                 let mut starts: Vec<ModuleId> = if self.production {
-                    cx.entries()
+                    cx.entries_for(&self.conventions)
                         .declared
                         .iter()
                         .map(|m| ModuleId(m as u32))
                         .collect()
                 } else {
-                    cx.entries()
+                    cx.entries_for(&self.conventions)
                         .all_declared()
                         .iter()
                         .map(|m| ModuleId(m as u32))
@@ -262,6 +262,13 @@ impl Rule for UnusedModules {
 
     fn conventions(&self) -> ConventionFilter {
         self.conventions.clone()
+    }
+
+    fn prepare(&self, cx: &RuleCtx<'_>) {
+        if self.production {
+            let _ = self.non_prod(cx);
+        }
+        let _ = self.reached(cx);
     }
 
     fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {

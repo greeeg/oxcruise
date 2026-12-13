@@ -14,6 +14,7 @@ use oxcruise_graph::analyses::{
 };
 use oxcruise_resolve::WorkspacePackage;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 use crate::conventions::ConventionFilter;
 use crate::entries::{self, EntryInputs, EntrySet};
@@ -81,9 +82,8 @@ pub struct AnalysisCache {
     pub scc_all: Option<Scc>,
     pub scc_runtime: Option<Scc>,
     pub dependents: Option<Vec<u32>>,
-    /// The entry points the rules that asked for them take together (the union of their
-    /// convention filters).
-    pub entries: Option<EntrySet>,
+    /// Entry points keyed by each distinct `ConventionFilter` requested by active rules.
+    pub entries: FxHashMap<ConventionFilter, EntrySet>,
     /// The entry points with default options. Computed whenever the graph carries symbols.
     pub default_entries: Option<EntrySet>,
     /// What the exports of the project are used by, from `default_entries`. It does not depend
@@ -101,9 +101,20 @@ impl AnalysisCache {
         need_usage: bool,
     ) -> Self {
         // Independent analyses run in parallel: SCC/dependents alongside entries/export_usage.
-        let default = [ConventionFilter::default()];
+        let default = ConventionFilter::default();
         let wants_entries = wanted.contains(Analyses::ENTRIES);
-        let has_default_conv = wants_entries && entries.conventions.contains(&default[0]);
+        let mut unique_filters: Vec<ConventionFilter> = vec![];
+        if wants_entries {
+            for f in entries.conventions {
+                if !unique_filters.contains(f) {
+                    unique_filters.push(f.clone());
+                }
+            }
+            if unique_filters.is_empty() {
+                unique_filters.push(default.clone());
+            }
+        }
+        let has_default_conv = unique_filters.contains(&default);
         let ((scc, (rt, dep)), (default_entries, usage, usage_reached, rules_entries)) =
             rayon::join(
                 || {
@@ -140,7 +151,7 @@ impl AnalysisCache {
                             graph,
                             &EntryInputs {
                                 manifests: entries.manifests,
-                                conventions: &default,
+                                conventions: std::slice::from_ref(&default),
                                 plugin_entries: entries.plugin_entries,
                                 plugin_dev_entries: entries.plugin_dev_entries,
                             },
@@ -154,16 +165,25 @@ impl AnalysisCache {
                             }
                             None => (None, None),
                         };
-                    // a default filter allows every convention, so it makes the others redundant
-                    let rules_entries = wants_entries.then(|| {
-                        if has_default_conv {
+                    let mut rules_entries = FxHashMap::default();
+                    for filter in unique_filters {
+                        let set = if filter == default {
                             default_entries
                                 .clone()
                                 .expect("computed for default conventions")
                         } else {
-                            entries::compute(graph, entries)
-                        }
-                    });
+                            entries::compute(
+                                graph,
+                                &EntryInputs {
+                                    manifests: entries.manifests,
+                                    conventions: std::slice::from_ref(&filter),
+                                    plugin_entries: entries.plugin_entries,
+                                    plugin_dev_entries: entries.plugin_dev_entries,
+                                },
+                            )
+                        };
+                        rules_entries.insert(filter, set);
+                    }
                     (default_entries, usage, usage_reached, rules_entries)
                 },
             );
@@ -243,13 +263,18 @@ impl<'a> RuleCtx<'a> {
             .file_tree
             .expect("FILE_TREE analysis was not requested by any rule")
     }
-    /// The shared entry points. Only available to rules that require `Analyses::ENTRIES`.
-    pub fn entries(&self) -> &'a EntrySet {
+    /// Entry points computed for `filter`. Only available to rules that require `Analyses::ENTRIES`.
+    pub fn entries_for(&self, filter: &ConventionFilter) -> &'a EntrySet {
         self.shared
             .analyses
             .entries
-            .as_ref()
-            .expect("ENTRIES analysis was not requested by any rule")
+            .get(filter)
+            .expect("ENTRIES analysis was not requested for this convention filter")
+    }
+    /// The shared entry points with default conventions. Only available to rules that require
+    /// `Analyses::ENTRIES`.
+    pub fn entries(&self) -> &'a EntrySet {
+        self.entries_for(&ConventionFilter::default())
     }
     pub fn module(&self, m: ModuleId) -> &'a Module {
         self.shared.graph.module(m)
@@ -422,6 +447,10 @@ pub trait Rule: RuleMeta + Sized + Default + std::fmt::Debug + Send + Sync {
     /// The hooks below that this rule overrides. A hook missing here is never called, so keep
     /// it in step with the `check_*` methods; the default runs all of them.
     const HOOKS: Hooks = Hooks::all();
+
+    /// Optional single-threaded pre-pass invoked once before parallel `check_module`/`check_edge`
+    /// evaluation, so per-run caches (`OnceLock`) initialize without futex contention inside `par_iter`.
+    fn prepare(&self, _cx: &RuleCtx<'_>) {}
 
     fn check_module(&self, _m: ModuleId, _cx: &RuleCtx<'_>) {}
     fn check_edge(&self, _e: EdgeId, _cx: &RuleCtx<'_>) {}

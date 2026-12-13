@@ -143,7 +143,7 @@ impl Graph {
     pub fn build(mut modules: Vec<Module>, mut edges: Vec<Edge>) -> Graph {
         let n = modules.len();
         let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_by(|&a, &b| modules[a as usize].path.cmp(&modules[b as usize].path));
+        order.sort_unstable_by(|&a, &b| modules[a as usize].path.cmp(&modules[b as usize].path));
         let mut remap = vec![0u32; n];
         for (new, &old) in order.iter().enumerate() {
             remap[old as usize] = new as u32;
@@ -185,7 +185,14 @@ impl Graph {
         for m in 0..n {
             let (s, e) = (out_off[m] as usize, out_off[m + 1] as usize);
             if e - s > 1 {
-                edges[s..e].sort_by(|a, b| (a.to, &a.specifier).cmp(&(b.to, &b.specifier)));
+                edges[s..e].sort_unstable_by(|a, b| {
+                    (a.to, &a.specifier, a.module_system as u8, a.is_type_only()).cmp(&(
+                        b.to,
+                        &b.specifier,
+                        b.module_system as u8,
+                        b.is_type_only(),
+                    ))
+                });
             }
         }
 

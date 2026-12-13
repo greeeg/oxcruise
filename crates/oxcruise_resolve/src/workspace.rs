@@ -25,17 +25,22 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn discover(root: &Path) -> Workspace {
-        Self::discover_inner(root, None)
+        Self::discover_inner(root, None, None)
     }
 
     pub(crate) fn discover_seeded(
         root: &Path,
         cache: &crate::manifest::ManifestCache,
+        threads: Option<usize>,
     ) -> Workspace {
-        Self::discover_inner(root, Some(cache))
+        Self::discover_inner(root, Some(cache), threads)
     }
 
-    fn discover_inner(root: &Path, cache: Option<&crate::manifest::ManifestCache>) -> Workspace {
+    fn discover_inner(
+        root: &Path,
+        cache: Option<&crate::manifest::ManifestCache>,
+        threads: Option<usize>,
+    ) -> Workspace {
         let patterns = workspace_patterns(root, cache);
         if patterns.is_empty() {
             return Workspace::default();
@@ -57,6 +62,7 @@ impl Workspace {
         WalkBuilder::new(root)
             .standard_filters(false)
             .git_ignore(true)
+            .threads(threads.unwrap_or(0))
             .max_depth(Some(max_depth))
             .filter_entry(|e| {
                 let n = e.file_name();

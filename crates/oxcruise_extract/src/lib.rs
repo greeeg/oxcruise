@@ -13,7 +13,7 @@ mod visitor;
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 use oxcruise_core::Span;
 
@@ -80,6 +80,13 @@ pub fn extract(
     builder.finish()
 }
 
+pub(crate) fn parse_options() -> ParseOptions {
+    ParseOptions {
+        preserve_parens: false,
+        ..Default::default()
+    }
+}
+
 fn parse_block(
     allocator: &Allocator,
     text: &str,
@@ -87,7 +94,9 @@ fn parse_block(
     source_type: SourceType,
     builder: &mut facts::FactsBuilder<'_>,
 ) {
-    let ret = Parser::new(allocator, text, source_type).parse();
+    let ret = Parser::new(allocator, text, source_type)
+        .with_options(parse_options())
+        .parse();
     if ret.fatal_error {
         let msg = ret
             .diagnostics
@@ -110,7 +119,17 @@ pub(crate) fn collect_parsed(
         exports: builder.exports.len(),
     };
     visitor::collect_module_record(&ret.module_record, offset, builder);
-    visitor::collect_ast(&ret.program, offset, first, builder);
+    let can_skip_ast = !builder.opts.symbols
+        && builder.opts.calls.is_empty()
+        && ret.module_record.has_module_syntax
+        && ret.module_record.dynamic_imports.is_empty()
+        && ret.module_record.import_metas.is_empty()
+        && memchr::memmem::find(text.as_bytes(), b"require").is_none()
+        && (!ret.program.source_type.is_typescript()
+            || memchr::memmem::find(text.as_bytes(), b"import(").is_none());
+    if !can_skip_ast {
+        visitor::collect_ast(&ret.program, offset, first, builder);
+    }
     comments::collect(&ret.program, text, offset, builder);
 }
 

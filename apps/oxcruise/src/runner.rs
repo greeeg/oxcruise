@@ -7,12 +7,12 @@ use clap::Parser;
 use oxcruise_config::{Category, JsConfigLoader, NodeSubprocessLoader};
 use oxcruise_core::ViolationLevel;
 use oxcruise_graph::analyses::{ExportUsage, Scc};
-use oxcruise_graph::cruise;
+use oxcruise_graph::{CruiseTimings, cruise_in_pool};
 use oxcruise_report::{
     CruiseResult, ExternalReporters, GraphReport, OutputFormat, ReporterOptions, Totals,
     render_graph,
 };
-use oxcruise_rules::{Engine, ExternalRules, PluginRef, builtin_rules};
+use oxcruise_rules::{Engine, ExternalRules, PluginRef, RunTimings, builtin_rules};
 
 use crate::args::{Cli, Mode};
 use crate::baseline::{self, Baseline};
@@ -39,6 +39,8 @@ pub struct Analysis {
     pub warnings: usize,
     /// Config and engine warnings (dead `forbid` rules, no-entry warnings, etc.).
     pub report_warnings: Vec<String>,
+    pub cruise_timings: CruiseTimings,
+    pub run_timings: RunTimings,
 }
 
 pub struct CliRunner {
@@ -197,8 +199,10 @@ impl CliRunner {
             Ok(l) => l,
             Err(e) => return fail(err, e),
         };
-        for w in &loaded.warnings {
-            let _ = writeln!(err, "warning: {w}");
+        if !args.quiet {
+            for w in &loaded.warnings {
+                let _ = writeln!(err, "warning: {w}");
+            }
         }
         let mut config = loaded.config;
         for c in Category::ALL {
@@ -243,6 +247,8 @@ impl CliRunner {
             errors,
             warnings,
             report_warnings,
+            cruise_timings,
+            run_timings,
         } = analysis;
         let (violations, errors, warnings) = if args.fix {
             match crate::fix::apply(&cwd, violations) {
@@ -268,21 +274,23 @@ impl CliRunner {
         } else {
             (violations, errors, warnings)
         };
-        // the counts above already include the warnings that are not shown
-        let violations = if args.quiet {
-            violations
-                .into_iter()
-                .filter(|v| v.level == ViolationLevel::Error)
-                .collect()
+        let (violations, displayed_warnings) = if args.quiet {
+            (
+                violations
+                    .into_iter()
+                    .filter(|v| v.level == ViolationLevel::Error)
+                    .collect(),
+                0,
+            )
         } else {
-            violations
+            (violations, warnings)
         };
         let used = usage
             .as_ref()
             .map(|u| move |m, name: &str| u.is_used(m, name));
         // Human/Long already printed config/engine warnings to stderr; pass them into structured formats.
         let structured_warnings: &[String] =
-            if matches!(format, OutputFormat::Json | OutputFormat::External(_)) {
+            if !args.quiet && matches!(format, OutputFormat::Json | OutputFormat::External(_)) {
                 &report_warnings
             } else {
                 &[]
@@ -292,10 +300,9 @@ impl CliRunner {
             workspace: &workspace,
             root: &cwd,
             violations: &violations,
-            // `--quiet` hides warnings, it does not make them go away
             totals: Totals {
                 error: errors,
-                warn: warnings,
+                warn: displayed_warnings,
                 suppressed,
                 baselined,
             },
@@ -316,6 +323,7 @@ impl CliRunner {
                 vec![]
             },
         };
+        let t_report = Instant::now();
         if let Err(e) = render_graph(
             &format,
             &report,
@@ -324,6 +332,21 @@ impl CliRunner {
             out,
         ) {
             return fail(err, e);
+        }
+        let report_elapsed = t_report.elapsed();
+        if std::env::var_os("OXCRUISE_TIMINGS").is_some_and(|v| !v.is_empty() && v != "0") {
+            let _ = writeln!(
+                err,
+                "timings: walk={:.1}ms extract+resolve={:.1}ms freeze={:.1}ms analyses={:.1}ms rules={:.1}ms plugins={:.1}ms report={:.1}ms total={:.1}ms",
+                cruise_timings.walk.as_secs_f64() * 1000.0,
+                cruise_timings.discover.as_secs_f64() * 1000.0,
+                cruise_timings.freeze.as_secs_f64() * 1000.0,
+                run_timings.analyses.as_secs_f64() * 1000.0,
+                run_timings.rules.as_secs_f64() * 1000.0,
+                run_timings.plugins.as_secs_f64() * 1000.0,
+                report_elapsed.as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
         }
         if format == OutputFormat::Human || format == OutputFormat::Long {
             if !stale_baseline.is_empty() && !args.fail_on_stale_baseline {
@@ -510,8 +533,10 @@ impl CliRunner {
                 return Err(CliRunResult::InvalidOptions);
             }
         };
-        for w in &loaded.warnings {
-            let _ = writeln!(err, "warning: {w}");
+        if !args.quiet {
+            for w in &loaded.warnings {
+                let _ = writeln!(err, "warning: {w}");
+            }
         }
         let config = loaded.config;
 
@@ -607,19 +632,28 @@ impl CliRunner {
             engine.wants_tool_config_entries() || opts.extract.symbols;
         opts.file_tree = engine.wants_file_tree();
         let symbols = opts.extract.symbols;
-        let output = match cruise(&opts) {
+        let pool = match rayon::ThreadPoolBuilder::new()
+            .num_threads(opts.threads.unwrap_or(0))
+            .build()
+        {
+            Ok(p) => p,
+            Err(e) => return Err(fail(err, e)),
+        };
+        let output = match cruise_in_pool(&opts, &pool) {
             Ok(o) => o,
             Err(e) => return Err(fail(err, e)),
         };
-        let run = engine.run_for_report(
-            &output.graph,
-            &cwd,
-            &output.workspace,
-            &output.manifests,
-            output.file_tree.as_ref(),
-            symbols,
-            need_report_usage,
-        );
+        let run = pool.install(|| {
+            engine.run_for_report(
+                &output.graph,
+                &cwd,
+                &output.workspace,
+                &output.manifests,
+                output.file_tree.as_ref(),
+                symbols,
+                need_report_usage,
+            )
+        });
         if !run.fatal.is_empty() {
             for f in &run.fatal {
                 let _ = writeln!(err, "error: {f}");
@@ -644,8 +678,10 @@ impl CliRunner {
                 .count(),
         );
         // problems with the config itself (a forbid rule that matches nothing) go to stderr
-        for w in &run.warnings {
-            let _ = writeln!(err, "warning: {w}");
+        if !args.quiet {
+            for w in &run.warnings {
+                let _ = writeln!(err, "warning: {w}");
+            }
         }
         let mut report_warnings = loaded.warnings;
         report_warnings.extend(run.warnings);
@@ -665,6 +701,8 @@ impl CliRunner {
             errors,
             warnings,
             report_warnings,
+            cruise_timings: output.timings,
+            run_timings: run.timings,
         })
     }
 }

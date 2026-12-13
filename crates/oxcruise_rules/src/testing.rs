@@ -69,6 +69,7 @@ fn parse_export(token: &str, line: u32) -> Export {
                         name: m.to_string(),
                         kind: member_kind,
                         loc: Loc { line, col: 1 },
+                        suppressed: vec![],
                     })
                     .collect();
                 rest = &body[close + 1..];

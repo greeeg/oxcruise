@@ -261,7 +261,8 @@ impl Rule for UnusedPackages {
         let mut req = Analyses::MANIFESTS | Analyses::DEP_PEERS;
         if self.production {
             req |= Analyses::ENTRIES;
-        } else if self.conventions.is_enabled() {
+        }
+        if self.conventions.is_enabled() {
             req |= Analyses::TOOL_CONFIGS;
         }
         req
@@ -287,7 +288,9 @@ impl Rule for UnusedPackages {
         }
         let none = Captures::default();
         let dev_entries = self.dev_entries.as_ref().filter(|p| !p.is_empty());
-        let dev_declared = self.production.then(|| &cx.entries().dev_declared);
+        let dev_declared = self
+            .production
+            .then(|| &cx.entries_for(&self.conventions).dev_declared);
         for m in g.module_ids() {
             let module = g.module(m);
             let Some(i) = module.manifest else {

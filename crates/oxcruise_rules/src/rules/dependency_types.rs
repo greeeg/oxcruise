@@ -144,8 +144,12 @@ impl Rule for DuplicatePackages {
 
     fn check_edge(&self, e: EdgeId, cx: &RuleCtx<'_>) {
         let edge = cx.edge(e);
-        if !edge.is_type_only() && (edge.kinds & NPM_SECTIONS).bits().count_ones() > 1 {
-            let names: Vec<_> = (edge.kinds & NPM_SECTIONS).names().collect();
+        let sections = edge.kinds & NPM_SECTIONS;
+        if !edge.is_type_only()
+            && sections.bits().count_ones() > 1
+            && sections != (DepKinds::NPM_PEER | DepKinds::NPM_DEV)
+        {
+            let names: Vec<_> = sections.names().collect();
             cx.report_edge(
                 e,
                 format!(

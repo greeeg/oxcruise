@@ -299,7 +299,9 @@ fn parse_esm_block(
 
     loop {
         let text = &source[block_start..end];
-        let ret = Parser::new(allocator, text, SourceType::tsx()).parse();
+        let ret = Parser::new(allocator, text, SourceType::tsx())
+            .with_options(crate::parse_options())
+            .parse();
 
         if !ret.fatal_error && ret.diagnostics.is_empty() {
             return handle_clean_parse(
@@ -456,7 +458,9 @@ fn try_prefix(
     builder: &mut FactsBuilder<'_>,
 ) -> Option<usize> {
     let prefix = &text[..cut];
-    let ret = Parser::new(allocator, prefix, SourceType::tsx()).parse();
+    let ret = Parser::new(allocator, prefix, SourceType::tsx())
+        .with_options(crate::parse_options())
+        .parse();
     if ret.fatal_error || !ret.diagnostics.is_empty() {
         return None;
     }
@@ -508,7 +512,9 @@ fn collect_clean_esm_prefix(
     builder: &mut FactsBuilder<'_>,
 ) -> bool {
     let prefix = &text[..cut];
-    let ret = Parser::new(allocator, prefix, SourceType::tsx()).parse();
+    let ret = Parser::new(allocator, prefix, SourceType::tsx())
+        .with_options(crate::parse_options())
+        .parse();
     if ret.fatal_error
         || !ret.diagnostics.is_empty()
         || ret.program.body.is_empty()

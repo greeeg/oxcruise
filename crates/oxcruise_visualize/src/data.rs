@@ -1,9 +1,7 @@
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxcruise_core::{DepKinds, ModuleKind, ViolationLevel};
 use oxcruise_report::{CruiseResult, ExportOut, Summary, ViolationKind, ViolationOut};
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
@@ -109,22 +107,12 @@ pub struct Violation {
 }
 
 impl VizData {
-    /// Build the payload, reading file sizes from disk below `result.root` in parallel.
+    /// Build the payload without stat'ing files on disk (`size` is unused by the viewer).
     pub fn from_result(result: &CruiseResult) -> VizData {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        let sizes: Vec<u32> = result
-            .modules
-            .par_iter()
-            .map(|m| {
-                if m.kind != ModuleKind::Local {
-                    0
-                } else {
-                    file_size(&result.root, &m.path)
-                }
-            })
-            .collect();
+        let sizes = vec![0u32; result.modules.len()];
         Self::build_with_sizes(result, &sizes, now)
     }
 
@@ -299,10 +287,6 @@ fn npm_package_name(shown: &str) -> Option<&str> {
         end += 1 + shown[end + 1..].find('/')?;
     }
     Some(&shown[..end])
-}
-
-fn file_size(root: &Path, path: &str) -> u32 {
-    std::fs::metadata(root.join(path)).map_or(0, |m| m.len().min(u32::MAX as u64) as u32)
 }
 
 fn edge_kinds(k: DepKinds) -> u16 {

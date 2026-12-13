@@ -40,6 +40,8 @@ impl PathMatcher {
                 }
             };
             let g = g.strip_prefix("./").unwrap_or(g);
+            let normalized = normalize_glob(g);
+            let g = normalized.as_str();
             let mut pats = vec![g.to_string()];
             if !g.is_empty() && !g.ends_with("/**") && !ends_with_unescaped_wildcard(g) {
                 pats.push(format!("{}/**", g.trim_end_matches('/')));
@@ -90,6 +92,70 @@ impl PathMatcher {
     }
 }
 
+fn normalize_glob(g: &str) -> String {
+    if !g.contains(['[', '}']) {
+        return g.to_string();
+    }
+    let bytes = g.as_bytes();
+    let mut out = String::with_capacity(g.len());
+    let mut brace_depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push('\\');
+            let ch = g[i + 1..].chars().next().unwrap();
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            out.push('{');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            if brace_depth > 0 {
+                brace_depth -= 1;
+                out.push('}');
+            } else {
+                out.push_str("\\}");
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            let mut close = None;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    let ch = g[j + 1..].chars().next().unwrap();
+                    j += 1 + ch.len_utf8();
+                    continue;
+                }
+                if bytes[j] == b']' {
+                    close = Some(j);
+                    break;
+                }
+                let ch = g[j..].chars().next().unwrap();
+                j += ch.len_utf8();
+            }
+            if let Some(end) = close {
+                out.push_str(&g[i..=end]);
+                i = end + 1;
+            } else {
+                out.push_str("\\[");
+                i += 1;
+            }
+            continue;
+        }
+        let ch = g[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn ends_with_unescaped_wildcard(g: &str) -> bool {
     let bytes = g.as_bytes();
     let Some(&last) = bytes.last() else {
@@ -138,7 +204,10 @@ mod tests {
     #[test]
     fn empty_and_invalid() {
         assert!(!PathMatcher::default().is_match("anything"));
-        assert!(PathMatcher::new(&["a/[b"]).is_err());
+        assert!(PathMatcher::new(&["a/[z-a]"]).is_err());
+        let literal = PathMatcher::new(&["a/[b"]).unwrap();
+        assert!(literal.is_match("a/[b"));
+        assert!(!literal.is_match("a/b"));
     }
 
     #[test]

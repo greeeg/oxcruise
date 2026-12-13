@@ -2,12 +2,14 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use oxcruise_core::{Graph, ModuleKind, ViolationLevel};
+use rustc_hash::FxHashMap;
 
 use super::ReporterOptions;
 use crate::{CruiseResult, Summary, ViolationKind, ViolationOut};
 
 type CachedFile = (String, Vec<usize>);
-type FileCache = Option<(String, Option<CachedFile>)>;
+type FileCache = FxHashMap<String, Option<CachedFile>>;
+const FILE_CACHE_LIMIT: usize = 64;
 
 struct Paint(bool);
 
@@ -107,7 +109,7 @@ fn render_parts<'a>(
         writeln!(out, "{} {w}", p.level(ViolationLevel::Warn, "warning:"))?;
     }
 
-    let mut file_cache: FileCache = None;
+    let mut file_cache: FileCache = FxHashMap::default();
     for v in violations {
         writeln!(
             out,
@@ -190,22 +192,22 @@ fn snippet(
     let (Some(line), Some(col)) = (v.line, v.col) else {
         return Ok(());
     };
-    let entry = match file_cache {
-        Some((cached_path, contents)) if cached_path == &v.from => contents.as_ref(),
-        _ => {
-            let contents = std::fs::read_to_string(root.join(&v.from)).ok().map(|s| {
-                let mut starts = vec![0usize];
-                starts.extend(
-                    s.bytes()
-                        .enumerate()
-                        .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
-                );
-                (s, starts)
-            });
-            *file_cache = Some((v.from.clone(), contents));
-            file_cache.as_ref().and_then(|(_, c)| c.as_ref())
+    if !file_cache.contains_key(&v.from) {
+        if file_cache.len() >= FILE_CACHE_LIMIT {
+            file_cache.clear();
         }
-    };
+        let contents = std::fs::read_to_string(root.join(&v.from)).ok().map(|s| {
+            let mut starts = vec![0usize];
+            starts.extend(
+                s.bytes()
+                    .enumerate()
+                    .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+            );
+            (s, starts)
+        });
+        file_cache.insert(v.from.clone(), contents);
+    }
+    let entry = file_cache.get(&v.from).and_then(Option::as_ref);
     let Some((text, starts)) = entry else {
         return Ok(());
     };

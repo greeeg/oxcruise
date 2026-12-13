@@ -31,7 +31,9 @@ pub struct JsConfigEval {
 /// Parse a JS/TS configuration file and statically evaluate its exported config value.
 pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsConfigEval {
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
-    let ret = Parser::new(allocator, source, source_type).parse();
+    let ret = Parser::new(allocator, source, source_type)
+        .with_options(crate::parse_options())
+        .parse();
     if ret.fatal_error {
         return JsConfigEval::default();
     }

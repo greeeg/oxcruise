@@ -70,9 +70,9 @@ pub(crate) fn resolved(
     from_file: &Path,
     from_manifest: Option<Option<&Manifest>>,
     spec: &str,
-    path: &Path,
+    path: PathBuf,
 ) -> Resolved {
-    if let Some((package, pkg_dir)) = npm_package_and_dir(path) {
+    if let Some((package, pkg_dir)) = npm_package_and_dir(&path) {
         let from_dir = from_file.parent().unwrap_or(from_file);
         return npm(r, from_dir, from_manifest, spec, path, package, &pkg_dir);
     }
@@ -82,7 +82,7 @@ pub(crate) fn resolved(
         kinds |= aliased_kind(r, from_file, spec);
     }
     Resolved {
-        target: Target::Local(path.to_path_buf()),
+        target: Target::Local(path),
         kinds,
     }
 }
@@ -92,7 +92,7 @@ fn npm(
     from_dir: &Path,
     from_manifest: Option<Option<&Manifest>>,
     spec: &str,
-    path: &Path,
+    path: PathBuf,
     package: String,
     pkg_dir: &Path,
 ) -> Resolved {
@@ -127,18 +127,11 @@ fn npm(
     if kinds.is_empty() {
         kinds = DepKinds::NPM_NO_PKG;
     }
-    if r.manifests.at(pkg_dir).is_some_and(|m| {
-        m.deprecated
-            .as_ref()
-            .is_some_and(|d| !d.is_null() && *d != false)
-    }) {
+    if r.manifests.is_deprecated(pkg_dir) {
         kinds |= DepKinds::DEPRECATED;
     }
     Resolved {
-        target: Target::Npm {
-            path: path.to_path_buf(),
-            package,
-        },
+        target: Target::Npm { path, package },
         kinds,
     }
 }
@@ -222,7 +215,9 @@ fn aliased_kind(r: &Resolver, from_file: &Path, spec: &str) -> DepKinds {
     {
         return base | DepKinds::ALIASED_WORKSPACE;
     }
-    if let Ok(Some(ts)) = r.oxc(crate::ResolveMode::Esm).find_tsconfig(from_file) {
+    if !matches!(r.config().tsconfig, crate::TsconfigMode::None)
+        && let Ok(Some(ts)) = r.oxc(crate::ResolveMode::Esm).find_tsconfig(from_file)
+    {
         if paths_match(&ts, spec) {
             return base | DepKinds::ALIASED_TSCONFIG | DepKinds::ALIASED_TSCONFIG_PATHS;
         }
