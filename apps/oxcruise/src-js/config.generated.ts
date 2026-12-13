@@ -105,7 +105,7 @@ export type ConventionFilter = boolean | string | readonly string[];
  */
 export type DuplicateExports = "all" | "aliases" | "off";
 /**
- * How unlisted layers and unmatched local targets are handled.
+ * How the rule handles unlisted layers and unmatched local targets.
  *
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "LayerDefault".

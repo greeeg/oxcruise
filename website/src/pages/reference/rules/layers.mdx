@@ -19,7 +19,7 @@ constraints on packages and built-in modules.
 
 * `layers`: maps the name of a layer to the globs of its modules. When layers overlap, the first declared layer wins.
 * `allow`: maps the name of a layer to the layers that it can import.
-  A module can import a module in its own layer unless that layer is listed in `isolate`.
+  A module can import a module in its own layer unless `isolate` lists that layer.
   If `allow` names a layer that `layers` does not define, the config is not valid.
 * `default`: `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
   `"disallow"` denies unlisted layers and imports into unmatched local modules.

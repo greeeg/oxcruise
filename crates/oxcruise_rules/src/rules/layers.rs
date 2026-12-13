@@ -62,7 +62,7 @@ impl JsonSchema for OrderedLayers {
     }
 }
 
-/// How unlisted layers and unmatched local targets are handled.
+/// How the rule handles unlisted layers and unmatched local targets.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LayerDefault {
@@ -107,7 +107,7 @@ declare_rule! {
     ///
     /// * `layers`: maps the name of a layer to the globs of its modules. When layers overlap, the first declared layer wins.
     /// * `allow`: maps the name of a layer to the layers that it can import.
-    ///   A module can import a module in its own layer unless that layer is listed in `isolate`.
+    ///   A module can import a module in its own layer unless `isolate` lists that layer.
     ///   If `allow` names a layer that `layers` does not define, the config is not valid.
     /// * `default`: `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
     ///   `"disallow"` denies unlisted layers and imports into unmatched local modules.
