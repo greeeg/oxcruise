@@ -114,3 +114,7 @@ jobs:
           version="$(node -p "require('./npm/oxcruise/package.json').version")"
           if npm view "$name@$version" version >/dev/null 2>&1; then echo "skip $name@$version"; exit 0; fi
           pnpm -C npm/oxcruise publish --provenance --access public --no-git-checks
+      - name: Trigger Cloudflare deploy
+        env:
+          CLOUDFLARE_DEPLOY_HOOK: ${{ secrets.CLOUDFLARE_DEPLOY_HOOK }}
+        run: curl --fail --silent --show-error --request POST "$CLOUDFLARE_DEPLOY_HOOK" > /dev/null
