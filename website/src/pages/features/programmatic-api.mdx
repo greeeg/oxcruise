@@ -5,7 +5,7 @@ description: "Use cruise() in tests and scripts to ask questions about the modul
 
 # Programmatic API
 
-The `cruise()` function runs a check and returns the graph, the violations and a handle for each module. Use it for architecture tests.
+The `cruise()` function runs a check and returns the graph, the violations and a handle for each module. Use it for architecture tests and CI scripts.
 
 ```ts
 import { cruise } from "oxcruise";
@@ -20,7 +20,8 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 |---|---|
 | `cwd` | The folder to run in. The default is the current folder. |
 | `entries` | The entries: a string or a list of strings. The default is `entries` from the config file, or `.`. |
-| `config` | The config file. The default is the file in `cwd`. |
+| `config` | Config file path, `false` to disable config discovery and nested configs, or an in-memory config object. |
+| `affected` | Restrict violations to files changed since a git ref (`string`) or an explicit list of changed files (`string[]`). |
 | `baseline` | Path to a baseline file, as for `--baseline`. Oxcruise leaves baselined violations out of `violations` and counts them in `summary.baselined`. |
 | `ignorePatterns` | Globs of modules to leave out, in addition to the config file. |
 | `maxDepth` | Follow dependencies at most this many hops from the entries. |
@@ -39,34 +40,88 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 | `staleBaseline` | Sorted `baseline` entries that no longer match a violation. Empty when none are stale or no baseline is set. |
 | `modules` | A handle for each module. It does not include modules that Oxcruise cannot resolve. |
 | `module(path)` | The handle of one module. |
-| `modulesMatching(glob)` | Handles of the local modules that match the glob. |
+| `modulesMatching(glob)` | Handles of the local modules that match a glob or list of globs (`!` negates). |
+| `cycles(opts?)` | Strongly connected components with more than one module, or a self-import. |
+| `shortestPath(from, to, opts?)` | Shortest dependency path from `from` to `to`, or `undefined` if unreachable. |
+| `affectedBy(paths, opts?)` | Modules that match `paths` plus all their transitive dependents. |
+| `orphans()` | Local modules with no incoming and no outgoing dependencies. |
+| `unusedModules()` | Local modules reported by `unused-modules`. |
+| `entryPoints()` | Local modules marked as entry points. |
+| `format(reporter)` | Formats the result with a custom `ReporterFunction` and passes `{ graph, cwd, color }`. |
 | `violationsOf(path)` | The violations on one module. |
 | `whoImports(path, name)` | The modules that use an export. Needs `symbols: true`. |
 
-A module handle has `module`, `path`, `kind`, `package`, `notFollowed`, `dependentCount`, `dependencies`, `dependents`, `exports` (needs `symbols: true`) and `violations`. It also has these methods:
+A module handle has `module`, `path`, `kind`, `package`, `notFollowed`, `orphan`, `parseError`, `dependentCount`, `metrics` (`{ ca, ce, instability }`), `isEntry`, `isDevEntry`, `dependencies`, `dependents`, `exports` (needs `symbols: true`) and `violations`. It also has these methods:
 
 | Method | Answer |
 |---|---|
 | `is(kind)` | Does the module have `kind` (`local`, `package`, `builtin` or `unresolved`)? |
-| `dependsOn(target)` | Does the module import a module that matches `target`? A path or a glob. |
-| `dependsOnTransitively(target)` | Does the module reach a module that matches `target` through other modules? |
+| `dependsOn(target)` | Does the module import a module that matches `target`? A glob or list of globs (`!` negates). |
+| `dependsOnTransitively(target, opts?)` | Does the module reach a module that matches `target` through other modules? |
+| `shortestPath(target, opts?)` | Shortest dependency path from this module to `target`, or `undefined` if unreachable. |
+| `dependentsTransitively(opts?)` | All modules that transitively depend on this module. |
 | `unusedExports()` | The exports that no module uses. Needs `symbols: true`. |
 | `isUsed(name)` | Does a module use the export `name`? Pass `"Enum.Member"` to check an enum or namespace member. Needs `symbols: true`. |
 | `importersOf(name)` | The modules that use the export `name`. Needs `symbols: true`. |
 
-## Exports
+The traversal methods accept optional `TraversalOptions` (`{ includeTypeOnly?: boolean; includeDynamic?: boolean }`). Both flags default to `true`.
+
+## Examples
+
+### Architecture tests with in-memory config and path diagnostics
+
+Pass an in-memory config object with `oxcruise/presets` to run architecture tests without a separate config file. Use `shortestPath` to print the exact failing dependency chain in assertions:
 
 ```ts
-const graph = await cruise({
+import { cruise } from "oxcruise";
+import { hexagonalPreset } from "oxcruise/presets";
+import { describe, expect, test } from "vitest";
+
+describe("architecture", async () => {
+  const result = await cruise({
+    entries: ["src"],
+    config: {
+      extends: [hexagonalPreset({ root: "src" })],
+      rules: {
+        "circular-dependencies": "error",
+      },
+    },
+  });
+
+  test("no rule violations or runtime cycles", () => {
+    expect(result.violations).toEqual([]);
+    expect(result.cycles({ includeTypeOnly: false })).toEqual([]);
+  });
+
+  test("domain modules never reach database adapters at runtime", () => {
+    const domain = result.modulesMatching(["src/domain/**", "!**/*.test.ts"]);
+    const dbModules = result.modulesMatching("src/adapters/db/**");
+    for (const mod of domain) {
+      if (!mod.dependsOnTransitively("src/adapters/db/**", { includeTypeOnly: false })) continue;
+      for (const db of dbModules) {
+        const chain = mod.shortestPath(db, { includeTypeOnly: false });
+        if (chain) {
+          expect.fail(`Forbidden dependency chain: ${chain.map((m) => m.path).join(" -> ")}`);
+        }
+      }
+    }
+  });
+});
+```
+
+### Exports and symbol usage
+
+```ts
+const result = await cruise({
   entries: ["src"],
   symbols: true,
   rules: { "unused-exports": { types: false } },
 });
 
-expect(graph.module("src/index.ts")!.unusedExports()).toEqual([]);
-expect(graph.module("src/status.ts")!.isUsed("Status.Active")).toBe(true);
+expect(result.module("src/index.ts")!.unusedExports()).toEqual([]);
+expect(result.module("src/status.ts")!.isUsed("Status.Active")).toBe(true);
 expect(
-  graph.whoImports("src/db/client.ts", "query").every((m) => m.path.startsWith("src/repo/")),
+  result.whoImports("src/db/client.ts", "query").every((m) => m.path.startsWith("src/repo/")),
 ).toBe(true);
 ```
 
@@ -74,6 +129,61 @@ expect(
 `unusedExports()` uses the default options of `unused-exports`. The rule is the complete report.
 :::
 
+### CI blast-radius and coupling script
+
+Combine `affected`, `affectedBy`, `metrics`, `entryPoints` and `format()` in a CI script to inspect changed modules and render a custom report:
+
+```ts
+import { cruise, type CruiseResultJson, type ReporterContext } from "oxcruise";
+
+const result = await cruise({
+  entries: ["src"],
+  affected: "origin/main",
+  config: false,
+  rules: {
+    "circular-dependencies": "error",
+    "unused-modules": "warn",
+  },
+});
+
+const changed = ["src/domain/pricing.ts"];
+const blastRadius = result.affectedBy(changed, { includeTypeOnly: false });
+const affectedEntries = result
+  .entryPoints()
+  .filter((entry) => blastRadius.some((m) => m.path === entry.path));
+
+console.log(`Blast radius: ${blastRadius.length} modules, ${affectedEntries.length} entries`);
+console.log(`Orphans: ${result.orphans().length}`);
+
+const report = await result.format((json: CruiseResultJson, ctx?: ReporterContext) => {
+  const unstable = json.modules
+    .filter((m) => m.kind === "local" && (m.metrics?.instability ?? 0) > 0.8)
+    .map((m) => `- ${m.path} (I=${m.metrics!.instability.toFixed(2)})`);
+  const runtimeCycles = ctx?.graph?.cycles({ includeTypeOnly: false }).length ?? 0;
+  return [
+    `Violations: ${json.violations.length} (runtime cycles: ${runtimeCycles})`,
+    ...unstable,
+  ].join("\n");
+});
+
+console.log(report);
+```
+
 ## Errors
 
-`cruise()` returns violations as a result. It throws only when the run cannot produce a graph, for example with a bad config file.
+`cruise()` returns violations as a result. It throws an `OxcruiseError` when the run cannot produce a graph, for example with a bad config file or a failing plugin.
+
+```ts
+import { cruise, OxcruiseError } from "oxcruise";
+
+try {
+  await cruise({ config: "oxcruise.config.ts" });
+} catch (error) {
+  if (error instanceof OxcruiseError) {
+    console.error(`Exit code ${error.exitCode}:`);
+    for (const line of error.errors) console.error(`- ${line}`);
+  } else {
+    throw error;
+  }
+}
+```

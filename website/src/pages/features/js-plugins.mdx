@@ -47,7 +47,7 @@ export default defineConfig({
 An `overrides` entry cannot change a plugin rule. Oxcruise stops the run with an error when an entry names one.
 :::
 
-If a rule declares a `meta.schema`, Oxcruise checks the options like it checks a built-in rule.
+If a rule declares a `meta.schema`, Oxcruise validates the options like it validates a built-in rule.
 An option that is not in the schema, or that has the wrong type, stops the run. The message names the rule and the option.
 
 ### Use a reporter
@@ -60,27 +60,38 @@ npx oxcruise -f acme/json-lines
 
 ## Write a plugin
 
-A plugin exports the result of `definePlugin`. It can have rules, reporters and entry points.
-
+A plugin exports the result of `definePlugin`. Use `defineRule` to get inferred TypeScript types for `ctx.options` from `meta.schema`.
 
 ```ts
 // tools/acme-plugin.ts
-import { definePlugin } from "oxcruise/plugin";
+import { definePlugin, defineRule } from "oxcruise/plugin";
+
+const maxFanOut = defineRule({
+  meta: {
+    docs: "Limit local fan-out",
+    schema: {
+      max: { type: "number", default: 15 },
+    },
+  },
+  create(ctx) {
+    return {
+      module(m) {
+        const count = m.dependencies.filter((d) => d.is("local")).length;
+        if (count > ctx.options.max) {
+          ctx.report({
+            module: m,
+            message: `fan-out ${count} exceeds ${ctx.options.max}`,
+          });
+        }
+      },
+    };
+  },
+});
 
 export default definePlugin({
   meta: { name: "acme" },
   rules: {
-    "max-fan-out": {
-      meta: { docs: "Limit local fan-out", schema: { max: { type: "number", default: 15 } } },
-      create(ctx) {
-        return {
-          module(m) {
-            const n = m.dependencies.filter((d) => d.is("local")).length;
-            if (n > ctx.options.max) ctx.report({ module: m, message: `fan-out ${n} > ${ctx.options.max}` });
-          },
-        };
-      },
-    },
+    "max-fan-out": maxFanOut,
   },
   reporters: {
     "json-lines": (result) => result.violations.map((v) => JSON.stringify(v)).join("\n") + "\n",
@@ -98,6 +109,8 @@ A rule has a `create` function. It receives a context and returns visitors.
 |---|---|
 | `module(m)` | For each module. |
 | `dependency(d)` | For each dependency. |
+| `export(exp)` | For each export of every module. Needs `needs: ["symbols"]`. |
+| `package(pkg)` | For each workspace package (`{ name, dir }`). |
 | `graph(g)` | Once, with the whole graph. |
 
 The context has these members:
@@ -106,20 +119,48 @@ The context has these members:
 |---|---|
 | `ctx.options` | The options of the rule, with the defaults of `meta.schema` applied. |
 | `ctx.graph` | The graph. |
+| `ctx.cwd` | The project root folder. |
 | `ctx.ruleName` | The full name of the rule, such as `acme/max-fan-out`. |
 | `ctx.level` | The level of the rule: `error` or `warn`. |
-| `ctx.report({ … })` | Reports a violation on a `module`, a `dependency` or an `export`, with a `message`. |
+| `ctx.report({ … })` | Reports a violation on a `module`, `dependency`, `export`, `file` or `path`, with a `message`. |
+| `ctx.warn(message)` | Emits a non-fatal warning message for the run. |
+
+`ctx.report()` also accepts these optional fields:
+
+| Field | Meaning |
+|---|---|
+| `detail` | Extra explanation text attached to the violation. |
+| `loc` | Explicit 1-based `{ line, col }` location. |
+| `path` | List of hops (`Module` or `{ module, dependency }`) to show a cycle or reachability chain. |
+| `fix` | Automatic byte-range fix (`{ file?, edits: [{ start, end, text }] }`) applied by `--fix`. |
+
+Set `meta: { fixable: true }` on a rule that attaches `fix` objects.
 
 ### The graph
 
 | Type | Members |
 |---|---|
-| `Graph` | `moduleCount`, `modules`, `dependencies`, `module(path)`, `cycles()`, `reach(from)`, `packages`, `folders`, `symbols`, `importersOf(module, name)` |
-| `Module` | `index`, `path`, `kind`, `package`, `notFollowed`, `orphan`, `parseError`, `dependencies`, `dependents`, `dependentCount`, `exports`, `is(kind)` |
+| `Graph` | `moduleCount`, `modules`, `dependencies`, `cwd`, `packages`, `workspacePackages`, `folders`, `symbols`, `module(path)`, `cycles(opts?)`, `reach(from, opts?)`, `shortestPath(from, to, opts?)`, `dependentsTransitively(target, opts?)`, `affectedBy(paths, opts?)`, `importersOf(module, name)` |
+| `Module` | `index`, `path`, `kind`, `package`, `notFollowed`, `orphan`, `parseError`, `dependencies`, `dependents`, `dependentCount`, `metrics`, `isEntry`, `isDevEntry`, `exports`, `is(kind)` |
 | `Dependency` | `index`, `from`, `to`, `specifier`, `kinds`, `moduleSystem`, `is(kind)`, `loc`, `typeOnly`, `circular`, `cycle`, `unresolved`, `names` |
 | `Export` | `module`, `name`, `kind`, `isType`, `used`, `usedMembers`, `loc`, `from`, `imported` |
+| `WorkspacePackage` | `name`, `dir` |
+| `ModuleMetrics` | `ca`, `ce`, `instability` |
 
 Oxcruise sorts `Module.dependencies` by target path, and then by specifier.
+
+The traversal methods (`cycles`, `reach`, `shortestPath`, `dependentsTransitively`, `affectedBy`) accept optional `TraversalOptions`:
+
+```ts
+interface TraversalOptions {
+  includeTypeOnly?: boolean; // default: true
+  includeDynamic?: boolean;  // default: true
+}
+```
+
+`reach` and `dependentsTransitively` accept one `Module` or a list of modules.
+
+`oxcruise/plugin` also exports `compileGlob(glob)` and `matchesGlob(glob, path)`. They use the same glob rules as the built-in rules, including `!` negation in `matchesGlob`.
 
 ### Symbols
 
@@ -133,7 +174,7 @@ export default definePlugin({
 });
 ```
 
-Then `Module.exports`, `Dependency.names` and `graph.importersOf(module, name)` have data.
+Then `Module.exports`, `Dependency.names`, `export(exp)` and `graph.importersOf(module, name)` have data.
 Check `graph.symbols` to see whether Oxcruise extracted them.
 An export has `used`, which Oxcruise computes over the shared entry points. It does not depend on the options of a rule.
 
@@ -162,15 +203,240 @@ Name a rule after what it reports, as the built-in rules do, for example `max-fa
 
 ### Options schema
 
-`meta.schema` lists the options of a rule with their `type` and `default`. The `type` is the result of `typeof`, or `array` for a list.
+`meta.schema` describes each option of a rule. Each property supports these keys:
+
+| Key | Meaning |
+|---|---|
+| `type` | `"string"`, `"number"`, `"boolean"`, `"array"` or `"object"`. |
+| `enum` | Allowed literal values (string, number or boolean). |
+| `items` | Nested schema for elements of an `"array"`. |
+| `properties` | Nested schemas for keys of an `"object"`. |
+| `required` | Required keys inside an `"object"`. |
+| `default` | Default value when the config omits the option. |
+| `description` | Human-readable description of the option. |
+
 A schema cannot list `level`. The config reserves this name for the level of the rule, and `ctx.options` does not contain it.
 
 ### Write a reporter
 
-A reporter is a function. It receives the `json` result of a run and returns a `string` or `Promise<string>`. Select it with `-f acme/json-lines`.
+A reporter is a function that receives `(result, context?)` and returns a `string` or `Promise<string>`.
+`result` is the `json` output of the run (`CruiseResultJson`), including `metrics` on modules when computed.
+`context` (`{ graph?, cwd?, color? }`) is present when called from `result.format()` in the [programmatic API](/features/programmatic-api), and omitted by the CLI.
+
+Select a plugin reporter on the CLI with `-f acme/summary`.
+
+## Examples
+
+### Auto-fixable rule with typed schema
+
+This rule replaces legacy deep imports with a facade package when you run `oxcruise --fix`. It uses `defineRule`, nested `meta.schema`, `compileGlob` and `PluginFix`:
+
+```ts
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { compileGlob, defineRule } from "oxcruise/plugin";
+
+export const legacyDeepImport = defineRule({
+  meta: {
+    docs: "Replace deep imports from src/legacy with @acme/sdk",
+    fixable: true,
+    schema: {
+      target: { type: "string", default: "src/legacy/**" },
+      replacement: { type: "string", default: "@acme/sdk" },
+      ignore: { type: "array", items: { type: "string" }, default: ["**/*.test.ts"] },
+    },
+  },
+  create(ctx) {
+    const isTarget = compileGlob(ctx.options.target);
+    const ignored = ctx.options.ignore.map(compileGlob);
+    const cache = new Map<string, string>();
+
+    const sourceOf = (relPath: string) => {
+      let text = cache.get(relPath);
+      if (text === undefined) {
+        text = readFileSync(join(ctx.cwd, relPath), "utf8");
+        cache.set(relPath, text);
+      }
+      return text;
+    };
+
+    return {
+      dependency(d) {
+        if (!isTarget.test(d.to.path) || ignored.some((re) => re.test(d.from.path))) return;
+
+        let fix;
+        if (d.loc) {
+          const text = sourceOf(d.from.path);
+          const lines = text.split("\n");
+          let lineStart = 0;
+          for (let i = 0; i < d.loc.line - 1; i++) lineStart += Buffer.byteLength(lines[i]!) + 1;
+          const idx = text.indexOf(d.specifier, lineStart);
+          if (idx >= 0) {
+            const start = Buffer.byteLength(text.slice(0, idx));
+            const end = start + Buffer.byteLength(d.specifier);
+            fix = { edits: [{ start, end, text: ctx.options.replacement }] };
+          }
+        }
+
+        ctx.report({
+          dependency: d,
+          message: `Import from \`${ctx.options.replacement}\` instead of \`${d.specifier}\``,
+          detail: "Direct imports into src/legacy bypass the public SDK boundary.",
+          fix,
+        });
+      },
+    };
+  },
+});
+```
+
+### Coupling and reachability rule with path traces
+
+This rule uses `Module.metrics`, `Graph.shortestPath`, `TraversalOptions`, `ctx.warn` and `path` hops so reporters display the exact dependency chain:
+
+```ts
+import { compileGlob, defineRule } from "oxcruise/plugin";
+
+export const uiNoDbReach = defineRule({
+  meta: {
+    docs: "Prevent UI modules from reaching database modules at runtime",
+    schema: {
+      ui: { type: "string", default: "src/ui/**" },
+      db: { type: "string", default: "src/db/**" },
+      maxInstability: { type: "number", default: 0.85 },
+      mode: { enum: ["runtime", "all"], default: "runtime" },
+    },
+  },
+  create(ctx) {
+    const isUi = compileGlob(ctx.options.ui);
+    const isDb = compileGlob(ctx.options.db);
+    const traversal = { includeTypeOnly: ctx.options.mode === "all" };
+
+    return {
+      graph(g) {
+        const uiModules = g.modules.filter((m) => m.is("local") && isUi.test(m.path));
+        const dbModules = g.modules.filter((m) => m.is("local") && isDb.test(m.path));
+        if (uiModules.length === 0) {
+          ctx.warn(`no modules matched ui glob \`${ctx.options.ui}\``);
+          return;
+        }
+
+        for (const ui of uiModules) {
+          if (ui.metrics.ca >= 3 && ui.metrics.instability > ctx.options.maxInstability) {
+            ctx.report({
+              module: ui,
+              message: `instability ${ui.metrics.instability.toFixed(2)} exceeds ${ctx.options.maxInstability}`,
+              detail: `ca=${ui.metrics.ca}, ce=${ui.metrics.ce}`,
+            });
+          }
+
+          for (const db of dbModules) {
+            const chain = g.shortestPath(ui, db, traversal);
+            if (chain) {
+              ctx.report({
+                module: ui,
+                message: `UI module reaches database module \`${db.path}\``,
+                path: chain,
+              });
+              break;
+            }
+          }
+        }
+      },
+    };
+  },
+});
+```
+
+### Monorepo package and export checks
+
+This plugin combines `package(pkg)`, `export(exp)` and `{ file }` reporting to enforce package conventions and public API hygiene:
+
+```ts
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { definePlugin, defineRule } from "oxcruise/plugin";
+
+const requireReadme = defineRule({
+  meta: { docs: "Require a README.md in every workspace package" },
+  create(ctx) {
+    return {
+      package(pkg) {
+        if (!pkg.dir) return;
+        const readme = join(pkg.dir, "README.md");
+        if (!existsSync(join(ctx.cwd, readme))) {
+          ctx.report({
+            file: join(pkg.dir, "package.json"),
+            message: `Workspace package \`${pkg.name}\` has no README.md`,
+          });
+        }
+      },
+    };
+  },
+});
+
+const noDefaultExportsInEntries = defineRule({
+  meta: { docs: "Disallow default exports in public entry modules" },
+  create(ctx) {
+    return {
+      export(exp) {
+        if (exp.module.isEntry && exp.name === "default") {
+          ctx.report({
+            export: exp,
+            message: "Use named exports in entry modules",
+          });
+        }
+      },
+    };
+  },
+});
+
+export default definePlugin({
+  meta: { name: "workspace" },
+  needs: ["symbols"],
+  rules: {
+    "require-readme": requireReadme,
+    "no-default-exports-in-entries": noDefaultExportsInEntries,
+  },
+});
+```
+
+### Markdown coupling reporter
+
+A custom reporter can inspect `result.modules`, `ModuleJson.metrics` and the optional `context.graph`:
+
+```ts
+import type { CruiseResultJson, ReporterContext } from "oxcruise/plugin";
+
+export function markdownSummary(result: CruiseResultJson, context?: ReporterContext): string {
+  const hottest = [...result.modules]
+    .filter((m) => m.kind === "local" && m.metrics)
+    .sort((a, b) => (b.metrics!.ca + b.metrics!.ce) - (a.metrics!.ca + a.metrics!.ce))
+    .slice(0, 5);
+
+  const lines = [
+    `## Oxcruise summary`,
+    `- Modules: ${result.summary.totalModules}, dependencies: ${result.summary.totalDependencies}`,
+    `- Errors: ${result.summary.error}, warnings: ${result.summary.warn}`,
+  ];
+
+  if (context?.graph) {
+    lines.push(`- Runtime cycles: ${context.graph.cycles({ includeTypeOnly: false }).length}`);
+  }
+
+  if (hottest.length > 0) {
+    lines.push("", "| Module | Ca | Ce | Instability |", "|---|---:|---:|---:|");
+    for (const m of hottest) {
+      const { ca, ce, instability } = m.metrics!;
+      lines.push(`| \`${m.path}\` | ${ca} | ${ce} | ${instability.toFixed(2)} |`);
+    }
+  }
+
+  return lines.join("\n") + "\n";
+}
+```
 
 ## Limits
-
 
 * The standalone binary has no JS runtime. With `jsPlugins` it stops with a message to use the npm package.
 * Oxcruise runs TypeScript plugins and configs with the native type stripping of Node.js. This needs Node.js 22.18 or later.

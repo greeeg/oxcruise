@@ -1,4 +1,4 @@
-use crate::{OxcruiseConfig, ResolveSection};
+use crate::{OxcruiseConfig, ResolveSection, Settings};
 
 fn pick<T: Clone>(base: &[T], child: &[T]) -> Vec<T> {
     if child.is_empty() {
@@ -48,6 +48,23 @@ impl OxcruiseConfig {
             ignore_patterns: pick(&self.ignore_patterns, &child.ignore_patterns),
             do_not_follow: pick(&self.do_not_follow, &child.do_not_follow),
             categories,
+            settings: Settings {
+                test: child
+                    .settings
+                    .test
+                    .clone()
+                    .or_else(|| self.settings.test.clone()),
+                dev_entries: child
+                    .settings
+                    .dev_entries
+                    .clone()
+                    .or_else(|| self.settings.dev_entries.clone()),
+                conventions: child
+                    .settings
+                    .conventions
+                    .clone()
+                    .or_else(|| self.settings.conventions.clone()),
+            },
             rules,
             forbid,
             overrides: concat(&self.overrides, &child.overrides),

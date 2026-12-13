@@ -167,11 +167,8 @@ fn reachable_with_no_target_reachable() {
 #[test]
 fn unsupported_combinations_are_errors() {
     for (to, needle) in [
-        (json!({ "reachable": false }), "`reachable: false`"),
-        (
-            json!({ "reachable": true, "typeOnly": true }),
-            "`reachable` can only",
-        ),
+        (json!({ "via": "src/mid/**" }), "`via` and `viaNot` require"),
+        (json!({ "depKinds": "bogus-kind" }), "unknown `to.depKinds`"),
     ] {
         let err = oxcruise_rules::Engine::new(
             &serde_json::from_value(json!({ "forbid": [{ "name": "r", "to": to }] })).unwrap(),
@@ -181,6 +178,17 @@ fn unsupported_combinations_are_errors() {
         .unwrap();
         assert!(err[0].contains("`r`") && err[0].contains(needle), "{err:?}");
     }
+    // `reachable: false` is now accepted and means direct edges only.
+    assert!(
+        oxcruise_rules::Engine::new(
+            &serde_json::from_value(
+                json!({ "forbid": [{ "name": "r", "to": { "reachable": false, "path": "b.ts" } }] })
+            )
+            .unwrap(),
+            None,
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -444,21 +452,23 @@ fn reachable_with_type_only_false_skips_type_only_edges() {
     ]);
     assert!(out.contains("no-runtime-db"), "{out}");
 
-    // reachable: true + typeOnly: true is still rejected.
-    let err = oxcruise_rules::Engine::new(
-        &serde_json::from_value(json!({
-            "forbid": [{
-                "name": "bad",
-                "from": "src/ui/**",
-                "to": { "path": "src/db/**", "reachable": true, "typeOnly": true }
-            }]
-        }))
-        .unwrap(),
-        None,
-    )
-    .err()
-    .unwrap();
-    assert!(err[0].contains("typeOnly: false"), "{err:?}");
+    // reachable: true + typeOnly: true follows only type-only paths.
+    let type_only_tester = t(json!({
+        "forbid": [{
+            "name": "type-only-db",
+            "from": "src/ui/**",
+            "to": { "path": "src/db/**", "reachable": true, "typeOnly": true }
+        }]
+    }));
+    type_only_tester.pass(&[
+        "src/ui/page.ts -> src/mid.ts",
+        "src/mid.ts -> src/db/client.ts",
+    ]);
+    let out = type_only_tester.fail(&[
+        "src/ui/page.ts -> src/mid.ts [type-only]",
+        "src/mid.ts -> src/db/client.ts [type-only]",
+    ]);
+    assert!(out.contains("type-only-db"), "{out}");
 }
 
 #[test]

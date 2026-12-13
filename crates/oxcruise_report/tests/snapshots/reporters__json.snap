@@ -3,7 +3,7 @@ source: crates/oxcruise_report/tests/reporters.rs
 expression: "rendered(\"json\", &plain())"
 ---
 {
-  "version": 5,
+  "version": 6,
   "modules": [
     {
       "path": "fs",
@@ -657,6 +657,8 @@ expression: "rendered(\"json\", &plain())"
       "to": "packages/app/src/cycle-b.ts",
       "line": 1,
       "col": 19,
+      "endLine": 1,
+      "endCol": 30,
       "message": "circular dependency: packages/app/src/cycle-a.ts → packages/app/src/cycle-b.ts → packages/app/src/cycle-a.ts",
       "path": [
         {
@@ -673,8 +675,7 @@ expression: "rendered(\"json\", &plain())"
             "import"
           ]
         }
-      ],
-      "specifierLen": 11
+      ]
     },
     {
       "rule": "dev-dependencies-in-production",
@@ -684,8 +685,9 @@ expression: "rendered(\"json\", &plain())"
       "to": "node_modules/vitest/index.js",
       "line": 5,
       "col": 22,
-      "message": "production code imports dev dependency `vitest`",
-      "specifierLen": 8
+      "endLine": 5,
+      "endCol": 30,
+      "message": "production code imports dev dependency `vitest`"
     },
     {
       "rule": "undeclared-packages",
@@ -695,8 +697,9 @@ expression: "rendered(\"json\", &plain())"
       "to": "node_modules/left-pad/index.js",
       "line": 8,
       "col": 21,
-      "message": "`left-pad` is not declared in package.json",
-      "specifierLen": 10
+      "endLine": 8,
+      "endCol": 31,
+      "message": "`left-pad` is not declared in package.json"
     },
     {
       "rule": "unresolved-dependencies",
@@ -706,8 +709,9 @@ expression: "rendered(\"json\", &plain())"
       "to": "./missing",
       "line": 11,
       "col": 22,
-      "message": "cannot resolve `./missing`",
-      "specifierLen": 11
+      "endLine": 11,
+      "endCol": 33,
+      "message": "cannot resolve `./missing`"
     },
     {
       "rule": "unresolved-dependencies",
@@ -717,8 +721,9 @@ expression: "rendered(\"json\", &plain())"
       "to": "./also-nope",
       "line": 3,
       "col": 8,
-      "message": "cannot resolve `./also-nope`",
-      "specifierLen": 13
+      "endLine": 3,
+      "endCol": 21,
+      "message": "cannot resolve `./also-nope`"
     },
     {
       "rule": "dependencies-on-tests",
@@ -728,8 +733,9 @@ expression: "rendered(\"json\", &plain())"
       "to": "packages/app/src/thing.test.ts",
       "line": 1,
       "col": 19,
-      "message": "production code imports test code `packages/app/src/thing.test.ts`",
-      "specifierLen": 14
+      "endLine": 1,
+      "endCol": 33,
+      "message": "production code imports test code `packages/app/src/thing.test.ts`"
     },
     {
       "rule": "unresolved-dependencies",
@@ -739,8 +745,9 @@ expression: "rendered(\"json\", &plain())"
       "to": "@app/helpers",
       "line": 2,
       "col": 24,
-      "message": "cannot resolve `@app/helpers`",
-      "specifierLen": 14
+      "endLine": 2,
+      "endCol": 38,
+      "message": "cannot resolve `@app/helpers`"
     },
     {
       "rule": "deprecated-dependencies",
@@ -750,8 +757,9 @@ expression: "rendered(\"json\", &plain())"
       "to": "node_modules/left-pad/index.js",
       "line": 8,
       "col": 21,
-      "message": "`left-pad` is deprecated by its maintainers",
-      "specifierLen": 10
+      "endLine": 8,
+      "endCol": 31,
+      "message": "`left-pad` is deprecated by its maintainers"
     },
     {
       "rule": "deprecated-dependencies",
@@ -761,8 +769,9 @@ expression: "rendered(\"json\", &plain())"
       "to": "sys",
       "line": 10,
       "col": 17,
-      "message": "`sys` is a deprecated Node.js module",
-      "specifierLen": 5
+      "endLine": 10,
+      "endCol": 22,
+      "message": "`sys` is a deprecated Node.js module"
     },
     {
       "rule": "orphan-modules",

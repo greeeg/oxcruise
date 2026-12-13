@@ -75,12 +75,20 @@ export const rulesSidebar = [
     "collapsed": true,
     "items": [
       {
+        "text": "coupling",
+        "link": "/reference/rules/coupling"
+      },
+      {
         "text": "layers",
         "link": "/reference/rules/layers"
       },
       {
         "text": "optional-dependencies",
         "link": "/reference/rules/optional-dependencies"
+      },
+      {
+        "text": "package-exports",
+        "link": "/reference/rules/package-exports"
       },
       {
         "text": "peer-dependencies",

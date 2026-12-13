@@ -133,6 +133,42 @@ impl Baseline {
             stale,
         }
     }
+
+    /// Remove stale entries from an existing baseline file without adding any new violations.
+    /// Returns `(kept, removed)`.
+    pub fn prune(
+        path: &Path,
+        graph: &Graph,
+        violations: &[Violation],
+    ) -> Result<(usize, usize), String> {
+        let mut loaded = Self::load(path)?;
+        let total = loaded.keys.len();
+        let mut key_buf = String::new();
+        for v in violations {
+            v.write_baseline_key(graph, &mut key_buf);
+            if let Some(matched) = loaded.keys.get_mut(key_buf.as_str()) {
+                *matched = true;
+            }
+        }
+        let mut kept: Vec<String> = loaded
+            .keys
+            .into_iter()
+            .filter_map(|(k, matched)| matched.then_some(k))
+            .collect();
+        kept.sort_unstable();
+        let kept_count = kept.len();
+        let removed = total - kept_count;
+        let file = BaselineFile {
+            version: BASELINE_VERSION,
+            violations: kept,
+        };
+        let mut json = serde_json::to_string_pretty(&file)
+            .map_err(|e| format!("cannot serialize baseline: {e}"))?;
+        json.push('\n');
+        std::fs::write(path, json)
+            .map_err(|e| format!("cannot write baseline file {}: {e}", path.display()))?;
+        Ok((kept_count, removed))
+    }
 }
 
 #[cfg(test)]

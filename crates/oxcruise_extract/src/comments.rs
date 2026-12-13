@@ -1,6 +1,6 @@
 use oxc_ast::ast::Program;
 use oxc_span::GetSpan;
-use oxcruise_core::{DepKinds, ModuleSystem, Span};
+use oxcruise_core::{DepKinds, ExportFlags, ModuleSystem, Span};
 
 use crate::facts::{FactsBuilder, PendingSuppression, SuppressionKind};
 
@@ -36,6 +36,12 @@ pub(crate) fn collect_within(
 
         if c.is_jsdoc() {
             jsdoc(body, content.start + offset, c.span.start + offset, b);
+            if b.opts.symbols {
+                let flags = jsdoc_export_flags(body);
+                if !flags.is_empty() {
+                    b.jsdoc_tags.push((abs_end, flags));
+                }
+            }
         }
     }
 }
@@ -126,6 +132,33 @@ fn attr_value<'a>(attrs: &'a str, name: &str) -> Option<(&'a str, usize, usize)>
         ));
     }
     None
+}
+
+fn jsdoc_export_flags(body: &str) -> ExportFlags {
+    let bytes = body.as_bytes();
+    if memchr::memchr(b'@', bytes).is_none() {
+        return ExportFlags::empty();
+    }
+    let mut flags = ExportFlags::empty();
+    let mut pos = 0;
+    while let Some(rel) = memchr::memchr(b'@', &bytes[pos..]) {
+        let start = pos + rel + 1;
+        pos = start;
+        let rest = &body[start..];
+        let is_word = |tag: &str| {
+            rest.strip_prefix(tag).is_some_and(|after| {
+                after.is_empty() || !after.as_bytes()[0].is_ascii_alphanumeric()
+            })
+        };
+        if is_word("public") {
+            flags |= ExportFlags::PUBLIC;
+        } else if is_word("internal") {
+            flags |= ExportFlags::INTERNAL;
+        } else if is_word("ignore") {
+            flags |= ExportFlags::IGNORE;
+        }
+    }
+    flags
 }
 
 /// JSDoc `@import {X} from "y"` tags and `import("y")` type expressions.

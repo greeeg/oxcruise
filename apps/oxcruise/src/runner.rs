@@ -134,23 +134,11 @@ impl CliRunner {
                     err,
                 )
             }
-            Mode::Rules => match cli.format.as_str() {
-                "json" => {
-                    rules_list::json(out);
-                    CliRunResult::Success
-                }
-                "default" => {
-                    rules_list::table(out);
-                    CliRunResult::Success
-                }
-                other => fail(
-                    err,
-                    format!("`--rules` supports `-f json`, not `-f {other}`"),
-                ),
-            },
+            Mode::Rules => self.list_rules(&cli, out, err),
             Mode::PrintConfig => self.print_config(&cli, out, err),
             Mode::Visualize => self.visualize(&cli, err),
             Mode::WriteBaseline => self.write_baseline(&cli, out, err),
+            Mode::PruneBaseline => self.prune_baseline(&cli, out, err),
             Mode::Check => self.check(&cli, out, err),
         }
     }
@@ -167,6 +155,7 @@ impl CliRunner {
             Mode::PrintConfig => "--print-config",
             Mode::Visualize => "--visualize",
             Mode::WriteBaseline => "--write-baseline",
+            Mode::PruneBaseline => "--prune-baseline",
         };
         Err(fail(err, format!("`{not_a_cruise}` is not a cruise")))
     }
@@ -190,12 +179,51 @@ impl CliRunner {
         forced || (self.stdout_is_tty && std::env::var_os("NO_COLOR").is_none())
     }
 
+    fn list_rules(&self, args: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> CliRunResult {
+        let config = if args.config.is_some() || args.cwd.is_some() {
+            let cwd = match self.canonical_cwd(args) {
+                Ok(c) => c,
+                Err(e) => return fail(err, e),
+            };
+            match config_io::load(
+                &cwd,
+                args.config.as_deref(),
+                args.disable_nested_config,
+                self.js_loader.as_ref(),
+            ) {
+                Ok(l) => Some(l.config),
+                Err(e) => return fail(err, e),
+            }
+        } else {
+            None
+        };
+        match args.format.as_str() {
+            "json" => {
+                rules_list::json(out, config.as_ref());
+                CliRunResult::Success
+            }
+            "default" => {
+                rules_list::table(out, config.as_ref());
+                CliRunResult::Success
+            }
+            other => fail(
+                err,
+                format!("`--rules` supports `-f json`, not `-f {other}`"),
+            ),
+        }
+    }
+
     fn print_config(&self, args: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> CliRunResult {
         let cwd = match self.canonical_cwd(args) {
             Ok(c) => c,
             Err(e) => return fail(err, e),
         };
-        let loaded = match config_io::load(&cwd, args.config.as_deref(), self.js_loader.as_ref()) {
+        let loaded = match config_io::load(
+            &cwd,
+            args.config.as_deref(),
+            args.disable_nested_config,
+            self.js_loader.as_ref(),
+        ) {
             Ok(l) => l,
             Err(e) => return fail(err, e),
         };
@@ -456,6 +484,31 @@ impl CliRunner {
         CliRunResult::Success
     }
 
+    /// Remove stale entries from an existing baseline file without adding new violations.
+    fn prune_baseline(&self, args: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> CliRunResult {
+        let analysis = match self.analyze(args, false, err) {
+            Ok(a) => a,
+            Err(result) => return result,
+        };
+        let target_arg = args
+            .prune_baseline
+            .as_deref()
+            .expect("PruneBaseline requires --prune-baseline");
+        let target = baseline::resolve_path(&analysis.cwd, target_arg);
+        let (kept, removed) = match Baseline::prune(&target, &analysis.graph, &analysis.violations)
+        {
+            Ok(counts) => counts,
+            Err(e) => return fail(err, e),
+        };
+        let plural = if removed == 1 { "entry" } else { "entries" };
+        let _ = writeln!(
+            out,
+            "pruned {removed} stale baseline {plural} from {} ({kept} remaining)",
+            target.display()
+        );
+        CliRunResult::Success
+    }
+
     /// Write the architecture site. It shows the graph, so it does not gate: violations do not fail it.
     fn visualize(&self, args: &Cli, err: &mut dyn Write) -> CliRunResult {
         let analysis = match self.analyze(args, true, err) {
@@ -523,7 +576,12 @@ impl CliRunner {
             None => None,
         };
 
-        let loaded = match config_io::load(&cwd, args.config.as_deref(), self.js_loader.as_ref()) {
+        let loaded = match config_io::load(
+            &cwd,
+            args.config.as_deref(),
+            args.disable_nested_config,
+            self.js_loader.as_ref(),
+        ) {
             Ok(l) => l,
             Err(e) => {
                 pre_errors.push(e.to_string());
@@ -585,6 +643,9 @@ impl CliRunner {
 
         let engine = match (built_engine, parsed_overrides) {
             (Ok(mut e), Ok(overrides)) => {
+                if let Some(level) = args.report_unused_disable_directives {
+                    e.set_report_unused_disable_directives(level);
+                }
                 if let Err(errors) = e.apply_cli_overrides(args.production, &overrides) {
                     pre_errors.extend(errors);
                 }
@@ -607,6 +668,20 @@ impl CliRunner {
                 None
             }
         };
+        // Compute `--affected` / `--affected-files` changed list up front so git errors fail fast.
+        let affected_changed: Option<Vec<String>> =
+            if args.affected.is_some() || !args.affected_files.is_empty() {
+                let mut files = args.affected_files.clone();
+                if let Some(git_ref) = args.affected.as_deref() {
+                    match crate::affected::changed_files_from_git(&cwd, git_ref) {
+                        Ok(git_files) => files.extend(git_files),
+                        Err(e) => pre_errors.push(e),
+                    }
+                }
+                Some(files)
+            } else {
+                None
+            };
         if !pre_errors.is_empty() {
             for msg in pre_errors {
                 let _ = writeln!(err, "error: {msg}");
@@ -660,12 +735,19 @@ impl CliRunner {
             }
             return Err(CliRunResult::InvalidOptions);
         }
+        let raw_violations = match affected_changed {
+            Some(changed) => {
+                let set = crate::affected::affected_modules(&output.graph, &changed);
+                crate::affected::filter_violations(&output.graph, &set, run.violations)
+            }
+            None => run.violations,
+        };
         let (violations, baselined, stale_baseline) = match loaded_baseline {
             Some(b) => {
-                let applied = b.apply(&output.graph, run.violations);
+                let applied = b.apply(&output.graph, raw_violations);
                 (applied.remaining, applied.baselined, applied.stale)
             }
-            None => (run.violations, 0, vec![]),
+            None => (raw_violations, 0, vec![]),
         };
         let (errors, warnings) = (
             violations

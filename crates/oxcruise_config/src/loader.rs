@@ -18,6 +18,8 @@ pub enum ConfigError {
     Js { path: PathBuf, message: String },
     #[error("`extends` cycle through {}", .0.display())]
     ExtendsCycle(PathBuf),
+    #[error("multiple config files in {}: {}", dir.display(), files.join(", "))]
+    MultipleConfigs { dir: PathBuf, files: Vec<String> },
 }
 
 /// Evaluates a JS/TS config module and returns its default export as JSON.
@@ -38,7 +40,79 @@ let cfg = mod.default ?? mod;
 if (typeof cfg === "function") cfg = cfg();
 cfg = await cfg;
 if (cfg && typeof cfg === "object" && "default" in cfg && Object.keys(cfg).length === 1) cfg = cfg.default;
-process.stdout.write(JSON.stringify(cfg ?? {}));
+function pickArr(base, child) {
+  return child && child.length ? child : (base ?? []);
+}
+function concatUniq(base, child) {
+  const out = [...(base ?? [])];
+  for (const x of child ?? []) {
+    const s = JSON.stringify(x);
+    if (!out.some((y) => JSON.stringify(y) === s)) out.push(x);
+  }
+  return out;
+}
+function toArr(v) {
+  if (v == null) return [];
+  return Array.isArray(v) ? v : [v];
+}
+function layer(base, child) {
+  const out = { ...base, ...child };
+  if (base.entries || child.entries) out.entries = pickArr(toArr(base.entries), toArr(child.entries));
+  if (base.ignorePatterns || child.ignorePatterns) out.ignorePatterns = pickArr(toArr(base.ignorePatterns), toArr(child.ignorePatterns));
+  if (base.doNotFollow || child.doNotFollow) out.doNotFollow = pickArr(toArr(base.doNotFollow), toArr(child.doNotFollow));
+  if (base.categories || child.categories) out.categories = { ...base.categories, ...child.categories };
+  if (base.settings || child.settings) out.settings = { ...base.settings, ...child.settings };
+  if (base.rules || child.rules) out.rules = { ...base.rules, ...child.rules };
+  if (base.forbid || child.forbid) {
+    const forbid = [...(base.forbid ?? [])];
+    for (const c of child.forbid ?? []) {
+      const i = forbid.findIndex((r) => r.name === c.name);
+      if (i >= 0) forbid[i] = c;
+      else forbid.push(c);
+    }
+    out.forbid = forbid;
+  }
+  if (base.overrides || child.overrides) out.overrides = concatUniq(base.overrides, child.overrides);
+  if (base.resolve || child.resolve) {
+    out.resolve = {
+      ...(base.resolve ?? {}),
+      ...(child.resolve ?? {}),
+      conditions: pickArr(toArr(base.resolve?.conditions), toArr(child.resolve?.conditions)),
+      alias: { ...(base.resolve?.alias ?? {}), ...(child.resolve?.alias ?? {}) },
+    };
+  }
+  if (base.calls || child.calls) out.calls = concatUniq(toArr(base.calls), toArr(child.calls));
+  if (base.jsPlugins || child.jsPlugins) out.jsPlugins = concatUniq(base.jsPlugins, child.jsPlugins);
+  if (child.symbols !== undefined) out.symbols = child.symbols;
+  else if (base.symbols !== undefined) out.symbols = base.symbols;
+  return out;
+}
+function flatten(c) {
+  if (!c || typeof c !== "object") return {};
+  const rawExt = c.extends;
+  if (!rawExt) return c;
+  const list = Array.isArray(rawExt) ? rawExt : [rawExt];
+  const hasObjects = list.some((e) => e && typeof e === "object");
+  if (!hasObjects) return c;
+  const strExtends = [];
+  let acc = {};
+  for (const item of list) {
+    if (typeof item === "string") {
+      strExtends.push(item);
+    } else if (item && typeof item === "object") {
+      const flat = flatten(item);
+      for (const s of toArr(flat.extends)) if (typeof s === "string") strExtends.push(s);
+      const { extends: _, ...rest } = flat;
+      acc = layer(acc, rest);
+    }
+  }
+  const { extends: _, ...own } = c;
+  const merged = layer(acc, own);
+  if (strExtends.length) merged.extends = strExtends;
+  else delete merged.extends;
+  return merged;
+}
+process.stdout.write(JSON.stringify(flatten(cfg ?? {})));
 "#;
 
 impl JsConfigLoader for NodeSubprocessLoader {
@@ -85,14 +159,30 @@ pub struct LoadedConfig {
     pub warnings: Vec<String>,
 }
 
-const NATIVE_NAMES: &[&str] = &["oxcruise.config.ts", ".oxcruiserc.json"];
+const NATIVE_NAMES: &[&str] = &[
+    "oxcruise.config.ts",
+    "oxcruise.config.mts",
+    ".oxcruiserc.json",
+    ".oxcruiserc.jsonc",
+];
 
-/// Find a config file in `dir` (not its parents).
-pub fn discover(dir: &Path) -> Option<PathBuf> {
-    NATIVE_NAMES
+/// Find a config file in `dir` (not its parents). Errors if more than one native config exists.
+pub fn discover(dir: &Path) -> Result<Option<PathBuf>, ConfigError> {
+    let found: Vec<(&str, PathBuf)> = NATIVE_NAMES
         .iter()
-        .map(|n| dir.join(n))
-        .find(|p| p.is_file())
+        .filter_map(|&n| {
+            let p = dir.join(n);
+            p.is_file().then_some((n, p))
+        })
+        .collect();
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(Some(found.into_iter().next().unwrap().1)),
+        _ => Err(ConfigError::MultipleConfigs {
+            dir: dir.to_path_buf(),
+            files: found.into_iter().map(|(n, _)| n.to_string()).collect(),
+        }),
+    }
 }
 
 pub struct ConfigLoader<'a> {
@@ -187,7 +277,8 @@ impl<'a> ConfigLoader<'a> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut merged = OxcruiseConfig::default();
         for ext in &own.extends {
-            let base = self.load_rec(&dir.join(ext), true, stack)?;
+            let target = resolve_extends(dir, ext)?;
+            let base = self.load_rec(&target, true, stack)?;
             merged = merged.layered(&base);
         }
         if rebase {
@@ -196,6 +287,40 @@ impl<'a> ConfigLoader<'a> {
         let result = merged.layered(&own);
         stack.pop();
         Ok(result)
+    }
+}
+
+fn resolve_extends(dir: &Path, spec: &str) -> Result<PathBuf, ConfigError> {
+    if spec.starts_with('.') || Path::new(spec).is_absolute() {
+        return Ok(dir.join(spec));
+    }
+    let direct = dir.join(spec);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
+        condition_names: vec!["import".into(), "node".into(), "default".into()],
+        extensions: vec![
+            ".json".into(),
+            ".jsonc".into(),
+            ".ts".into(),
+            ".mts".into(),
+            ".js".into(),
+            ".mjs".into(),
+            ".cjs".into(),
+        ],
+        main_fields: vec!["module".into(), "main".into()],
+        ..Default::default()
+    });
+    match resolver.resolve(dir, spec) {
+        Ok(res) => Ok(res.into_path_buf()),
+        Err(_) => Err(ConfigError::Io {
+            path: direct,
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cannot resolve extended config `{spec}`"),
+            ),
+        }),
     }
 }
 
@@ -270,7 +395,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let found = discover(d.path()).unwrap();
+        let found = discover(d.path()).unwrap().unwrap();
         assert!(found.ends_with(".oxcruiserc.json"));
         let c = ConfigLoader::new(&NoJs).load(&found).unwrap().config;
         assert_eq!(c.entries, ["src"]);
@@ -282,11 +407,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_native_names_are_discovered() {
+    fn native_config_discovery_and_conflict() {
         let d = tempfile::tempdir().unwrap();
         for name in [
-            ".oxcruiserc.jsonc",
-            "oxcruise.config.mts",
             "oxcruise.config.js",
             "oxcruise.config.mjs",
             ".dependency-cruiser.json",
@@ -294,9 +417,45 @@ mod tests {
         ] {
             std::fs::write(d.path().join(name), "{}").unwrap();
         }
-        assert!(discover(d.path()).is_none());
+        assert!(discover(d.path()).unwrap().is_none());
+        std::fs::write(d.path().join(".oxcruiserc.jsonc"), "{}").unwrap();
+        assert!(
+            discover(d.path())
+                .unwrap()
+                .unwrap()
+                .ends_with(".oxcruiserc.jsonc")
+        );
+        // Adding a second native config in the same directory is an error.
         std::fs::write(d.path().join("oxcruise.config.ts"), "").unwrap();
-        assert!(discover(d.path()).unwrap().ends_with("oxcruise.config.ts"));
+        assert!(matches!(
+            discover(d.path()),
+            Err(ConfigError::MultipleConfigs { .. })
+        ));
+    }
+
+    #[test]
+    fn extends_resolves_npm_package() {
+        let d = tempfile::tempdir().unwrap();
+        let pkg = d.path().join("node_modules/@acme/oxcruise-config");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@acme/oxcruise-config","main":"index.json"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("index.json"),
+            r#"{"entries":["src"],"rules":{"circular-dependencies":"warn"}}"#,
+        )
+        .unwrap();
+        let cfg_path = d.path().join(".oxcruiserc.json");
+        std::fs::write(&cfg_path, r#"{"extends":["@acme/oxcruise-config"]}"#).unwrap();
+        let c = ConfigLoader::new(&NoJs).load(&cfg_path).unwrap().config;
+        assert_eq!(c.entries, ["src"]);
+        assert_eq!(
+            c.rules["circular-dependencies"].parts().0,
+            Some(crate::Level::Warn)
+        );
     }
 
     #[test]

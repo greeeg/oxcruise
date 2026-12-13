@@ -91,6 +91,12 @@ Type: [`Rules`](#rules).
 
 The built-in and plugin rules, by name. A rule listed here wins over its category.
 
+## settings
+
+Type: [`Settings`](#settings).
+
+Shared defaults inherited by built-in rules unless overridden per rule.
+
 ## symbols
 
 Type: `boolean`.
@@ -170,11 +176,32 @@ A dependency that the project does not allow. An import from a module that match
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `from` | `string` or a list |  | Globs of the importing module. `{name}` captures a path segment, and `to` can use the capture. |
+| `from` | [`FromSpec`](#fromspec) |  | The importing module: globs, or an object with conditions. `{name}` captures a path segment, and `to` and `message` can use the capture. |
 | `level` | [`Level`](#level) | `"error"` | The level of the rule. |
 | `message` | `string` |  | Why the dependency is forbidden. Oxcruise shows it instead of the generic message. |
 | `name` (required) | `string` |  | The name of the rule. Reports and `overrides` use it. |
 | `to` | [`ToSpec`](#tospec) |  | The target of the dependency: globs, or an object with conditions. |
+
+### FromCondition
+
+Conditions on the importing module in a `forbid` rule.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `kind` | [`ModuleKind`](#modulekind) or a list |  | What kind of module the importer is (`local`, `package`, `core`, `unresolved`). |
+| `notFollowed` | `boolean` |  | Matches modules excluded by `doNotFollow` (`true`) or followed modules (`false`). |
+| `orphan` | `boolean` |  | Matches modules with no incoming and no outgoing dependencies (`true`) or non-orphans (`false`). |
+| `package` | `string` or a list |  | Workspace package name globs of the importing module. |
+| `path` | `string` or a list |  | Globs of the importing module. `{name}` captures a path segment, and `to` can use the capture. |
+
+### FromSpec
+
+The importing module condition of a `forbid` rule: globs, or an object with conditions.
+
+One of:
+
+* `string` or a list: Globs of the importing module.
+* [`FromCondition`](#fromcondition): An object with conditions on the importing module.
 
 ### JsPlugin
 
@@ -184,6 +211,15 @@ One of:
 
 * `string`: A path, such as `"./tools/acme.ts"`, or a package name, such as `"acme"`. For a package name, oxcruise tries `oxcruise-plugin-acme` first and then `acme`.
 * [`AliasedPlugin`](#aliasedplugin): An object with the specifier of the plugin and the prefix of its rules.
+
+### LayerDefault
+
+How the rule handles unlisted layers and unmatched local targets.
+
+| Value | Description |
+|---|---|
+| `"allow"` | Unlisted layers and unmatched local targets are unrestricted (default). |
+| `"disallow"` | Unlisted layers cannot import other layers, and layers cannot import unmatched local modules. |
 
 ### Level
 
@@ -220,12 +256,20 @@ What a module is. The names are the ones the config (`to.kind`), the JSON and pl
 | `"builtin"` | A Node.js built-in module. |
 | `"unresolved"` | An import that oxcruise cannot resolve. |
 
+### ModuleSystem
+
+Allowed values: `"esm"` or `"cjs"` or `"amd"` or `"tsd"`.
+
+### OrderedLayers
+
+
 ### Override
 
 Changes the settings of rules for some modules.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `categories` | `object` |  | Rule categories to change for matched modules. |
 | `files` (required) | `string` or a list |  | Globs of the importing modules that this override applies to. |
 | `rules` | [`Rules`](#rules) |  | The built-in and forbid rules to change, by name. Plugin rules cannot be changed in overrides. |
 
@@ -268,15 +312,17 @@ The built-in and plugin rules, by name. A rule listed here wins over its categor
 | Rule | Type | Description |
 |---|---|---|
 | [`circular-dependencies`](/reference/rules/circular-dependencies) | [`Level`](#level) or object ([`CircularFolder`](#circularfolder)) | Reports dependencies that are part of a circular chain of imports. |
+| [`coupling`](/reference/rules/coupling) | [`Level`](#level) or object ([`StableDependenciesOption`](#stabledependenciesoption)) | Enforces Robert Martin's module coupling thresholds: maximum fan-out (`ce`), maximum fan-in (`ca`), and the Stable Dependencies Principle (`from.instability >= to.instability`). |
 | [`cross-package-relative-dependencies`](/reference/rules/cross-package-relative-dependencies) | [`Level`](#level) or object | Reports relative imports that reach into another workspace package, for example `../other-package/src/x`. |
 | [`dependencies-on-tests`](/reference/rules/dependencies-on-tests) | [`Level`](#level) or object | Reports a non-test module that imports a test file or a test directory. |
 | [`deprecated-dependencies`](/reference/rules/deprecated-dependencies) | [`Level`](#level) or object | Reports imports of deprecated Node.js built-in modules and deprecated npm packages. |
 | [`dev-dependencies-in-production`](/reference/rules/dev-dependencies-in-production) | [`Level`](#level) or object | Reports a production module that imports a package from `devDependencies` only. |
 | [`duplicate-packages`](/reference/rules/duplicate-packages) | [`Level`](#level) or object | Reports a package that more than one `package.json` section declares, for example both `dependencies` and `devDependencies`. |
 | [`folder-structure`](/reference/rules/folder-structure) | [`Level`](#level) or object ([`FolderStructureFolder`](#folderstructurefolder)) | Checks the shape of the file tree: the files that a folder must have, the names that it can have, and the case of its names. |
-| [`layers`](/reference/rules/layers) | [`Level`](#level) or object | Enforces a layered architecture: a layer can import only the layers that `allow` lists for it. |
+| [`layers`](/reference/rules/layers) | [`Level`](#level) or object ([`LayerDefault`](#layerdefault), [`OrderedLayers`](#orderedlayers)) | Enforces a layered architecture: a layer can import only the layers that `allow` lists for it. |
 | [`optional-dependencies`](/reference/rules/optional-dependencies) | [`Level`](#level) or object | Reports use of optional dependencies. |
 | [`orphan-modules`](/reference/rules/orphan-modules) | [`Level`](#level) or object | Reports modules that no other module imports and that import no module. |
+| [`package-exports`](/reference/rules/package-exports) | [`Level`](#level) or object | Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`). |
 | [`peer-dependencies`](/reference/rules/peer-dependencies) | [`Level`](#level) or object | Reports use of peer dependencies. |
 | [`undeclared-packages`](/reference/rules/undeclared-packages) | [`Level`](#level) or object | Reports imports of installed npm packages that no `package.json` section declares. |
 | [`unresolved-dependencies`](/reference/rules/unresolved-dependencies) | [`Level`](#level) or object | Reports an import that oxcruise cannot resolve to a file or a package. |
@@ -285,18 +331,44 @@ The built-in and plugin rules, by name. A rule listed here wins over its categor
 | [`unused-packages`](/reference/rules/unused-packages) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter), [`DepSectionName`](#depsectionname)) | Reports a package that a `package.json` declares and that nothing uses. |
 | [`visibility`](/reference/rules/visibility) | [`Level`](#level) or object ([`VisibilityFolder`](#visibilityfolder)) | Restricts what a folder shows to the code outside it. |
 
+### Settings
+
+Shared defaults inherited by built-in rules unless overridden per rule.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `conventions` | [`ConventionFilter`](#conventionfilter) |  | Active tool conventions filter (inherited by `unused-*` rules). |
+| `devEntries` | `string` or a list |  | Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules). |
+| `test` | `string` or a list |  | Globs of test files (inherited by `dependencies-on-tests`, `dev-dependencies-in-production`, `unused-exports`, `unused-modules`, `unused-packages`). |
+
+### StableDependenciesOption
+
+Configuration for Robert Martin's Stable Dependencies Principle check.
+
+One of:
+
+* `boolean`
+* `object`
+
 ### ToCondition
 
 Conditions on the dependency and the module it points to.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `dynamic` | `boolean` |  | The dependency is a dynamic `import()`. |
+| `depKinds` | `"core"` or `"local"` or `"npm"` or `"npm-dev"` or `"npm-optional"` or `"npm-peer"` or `"npm-bundled"` or `"npm-no-pkg"` or `"npm-unknown"` or `"deprecated"` or `"unknown"` or `"aliased"` or `"aliased-subpath-import"` or `"aliased-tsconfig"` or `"aliased-tsconfig-base-url"` or `"aliased-tsconfig-paths"` or `"aliased-config"` or `"aliased-workspace"` or `"type-only"` or `"import"` or `"export"` or `"require"` or `"dynamic-import"` or `"import-equals"` or `"type-import"` or `"triple-slash-directive"` or `"triple-slash-file-reference"` or `"triple-slash-type-reference"` or `"triple-slash-amd-dependency"` or `"amd-define"` or `"amd-require"` or `"jsdoc"` or `"jsdoc-import-tag"` or `"jsdoc-bracket-import"` or `"url"` or `"worker"` or `"call"` or list of `"core"` or `"local"` or `"npm"` or `"npm-dev"` or `"npm-optional"` or `"npm-peer"` or `"npm-bundled"` or `"npm-no-pkg"` or `"npm-unknown"` or `"deprecated"` or `"unknown"` or `"aliased"` or `"aliased-subpath-import"` or `"aliased-tsconfig"` or `"aliased-tsconfig-base-url"` or `"aliased-tsconfig-paths"` or `"aliased-config"` or `"aliased-workspace"` or `"type-only"` or `"import"` or `"export"` or `"require"` or `"dynamic-import"` or `"import-equals"` or `"type-import"` or `"triple-slash-directive"` or `"triple-slash-file-reference"` or `"triple-slash-type-reference"` or `"triple-slash-amd-dependency"` or `"amd-define"` or `"amd-require"` or `"jsdoc"` or `"jsdoc-import-tag"` or `"jsdoc-bracket-import"` or `"url"` or `"worker"` or `"call"` |  | Dependency kind flags (e.g. `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`). A dependency matches when it has any of these flags. |
+| `dynamic` | `boolean` |  | The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` edges. |
 | `kind` | [`ModuleKind`](#modulekind) or a list |  | What the dependency points to. A dependency matches when it has any of these kinds. By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules. |
+| `moduleSystem` | [`ModuleSystem`](#modulesystem) or a list |  | Module syntax of the dependency (`esm`, `cjs`, `amd`, `tsd`). |
+| `notFollowed` | `boolean` |  | Matches targets excluded by `doNotFollow` (`true`) or followed targets (`false`). |
+| `package` | `string` or a list |  | Workspace or npm package name globs of the target module. |
 | `path` | `string` or a list |  | Globs that the target of the dependency must match. |
-| `reachable` | `boolean` |  | `to` is reachable from `from` through other modules. Combine with `typeOnly: false` to ignore `import type` and `export type` dependencies along the path. |
+| `reachable` | `boolean` |  | `to` is reachable from `from` through other modules (`false`, the default, checks direct edges only). |
 | `relation` | [`Relation`](#relation) or a list |  | How `to` relates to `from`. A dependency matches when it has any of these relations. |
-| `typeOnly` | `boolean` |  | The dependency is only `import type` or `export type`. With `reachable: true`, `typeOnly: false` follows only non-type-only dependencies. |
+| `specifier` | `string` or a list |  | Globs matched against the raw import specifier as written in source (e.g. `"lodash/*"`). |
+| `typeOnly` | `boolean` |  | The dependency is only `import type` or `export type`. With `reachable: true`, `typeOnly: false` follows only non-type-only dependencies and `typeOnly: true` follows only type-only dependencies. |
+| `via` | `string` or a list |  | For `reachable: true`: paths from `from` to `to` must pass through at least one intermediate module matching these globs. |
+| `viaNot` | `string` or a list |  | For `reachable: true`: forbid paths from `from` to `to` that avoid all modules matching these globs. |
 
 ### ToSpec
 

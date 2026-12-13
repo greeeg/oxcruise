@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::regex_glob::{placeholders, regex_to_globs, regex_to_path_globs};
-use crate::{Category, ForbidRule, Kind, Level, OneOrMany, OxcruiseConfig, ToCondition, ToSpec};
+use crate::{
+    Category, ForbidRule, FromSpec, Kind, Level, OneOrMany, OxcruiseConfig, ToCondition, ToSpec,
+};
 
 /// dependency-cruiser's recommended rule names and the oxcruise built-in that does the same job.
 const BUILTIN_EQUIVALENTS: &[(&str, &str)] = &[
@@ -205,7 +207,7 @@ impl Importer {
                             unsupported.push("to.couldNotResolve".into());
                         }
                     }
-                    "reachable" if v.as_bool() == Some(true) => cond.reachable = Some(true),
+                    "reachable" if v.as_bool() == Some(true) => cond.reachable = true,
                     "dependencyTypes" => {
                         let types = strings(v);
                         let mut kinds = vec![];
@@ -271,7 +273,7 @@ impl Importer {
             }
         }
 
-        if cond.reachable == Some(true) {
+        if cond.reachable {
             if cond.type_only == Some(true) {
                 unsupported.push("to.reachable with type-only".into());
             }
@@ -331,7 +333,7 @@ impl Importer {
             level: self.severity(r, &name),
             name,
             message: r.get("comment").and_then(Value::as_str).map(str::to_string),
-            from: paths(from),
+            from: paths(from).map(FromSpec::Paths),
             to,
         })
     }

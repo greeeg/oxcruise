@@ -1,6 +1,7 @@
 //! Built-in rules.
 
 mod circular_dependencies;
+mod coupling;
 mod cross_package_relative_dependencies;
 mod dependencies_on_tests;
 mod dependency_types;
@@ -8,12 +9,14 @@ mod dev_dependencies_in_production;
 mod folder_structure;
 mod layers;
 mod orphan_modules;
+mod package_exports;
 mod unused_exports;
 mod unused_modules;
 mod unused_packages;
 mod visibility;
 
 pub use circular_dependencies::{CircularDependencies, CircularDependenciesConfig};
+pub use coupling::{Coupling, CouplingConfig};
 pub use cross_package_relative_dependencies::CrossPackageRelativeDependencies;
 pub use dependencies_on_tests::DependenciesOnTests;
 pub use dependency_types::*;
@@ -23,6 +26,7 @@ pub use dev_dependencies_in_production::{
 pub use folder_structure::{FolderStructure, FolderStructureConfig};
 pub use layers::{Layers, LayersConfig};
 pub use orphan_modules::{OrphanModules, OrphanModulesConfig};
+pub use package_exports::{PackageExports, PackageExportsConfig};
 pub use unused_exports::{UnusedExports, UnusedExportsConfig};
 pub use unused_modules::{UnusedModules, UnusedModulesConfig};
 pub use unused_packages::{UnusedPackages, UnusedPackagesConfig};

@@ -21,17 +21,25 @@ Mode Options:
       --print-config       Print the resolved config as JSON, with `extends` applied and the level of every category
 
 Config Options:
-  -c, --config <FILE>  The config file to read. With `--init` or `--migrate`, the file to write
-      --rule <SPEC>    Override a rule level (`<rule>=<level>`) or option (`<rule>:<option>=<value>`). Level overrides apply across all per-file `overrides`. Option values accept bare values or JSON (`{"enum":false}`), and rules that are `off` stay `off`. Repeat the flag for more rules
+  -c, --config <FILE>
+          The config file to read. With `--init` or `--migrate`, the file to write
+      --disable-nested-config
+          Opt out of automatic per-package nested config discovery in monorepos
+      --rule <SPEC>
+          Override a rule level (`<rule>=<level>`) or option (`<rule>:<option>=<value>`). Level overrides apply across all per-file `overrides`. Option values accept bare values or JSON (`{"enum":false}`), and rules that are `off` stay `off`. Repeat the flag for more rules
+      --report-unused-disable-directives [<LEVEL>]
+          Report unused or unknown `oxcruise-ignore-*` directives (`off`, `warn`, or `error`; default `warn` when passed without a value)
 
 Input Options:
       --ignore-pattern <GLOB>  Leave out modules that match these globs, in addition to `ignorePatterns`. Repeat the flag for more globs
       --max-depth <N>          Follow dependencies at most N hops from the entries. Deeper modules are not in the graph, so no output or rule sees them
+      --affected [<GIT_REF>]   Only report violations in files changed since GIT_REF (default: `HEAD`) and their transitive dependents
+      --affected-files <FILE>  Only report violations in these changed files and their transitive dependents (for non-git CI). Repeat the flag for more files
       --symbols                Extract exports and the names that each import uses, for `json` output and plugins. Rules that need them enable this flag
       --production             Production mode for `unused-exports`, `unused-packages` and `unused-modules`. The rules ignore tests and dev entries, and they do not check `devDependencies`
 
 Output Options:
-  -f, --format <FORMAT>  The output format: default, long, json, github, text, or plugin/reporter [default: default]
+  -f, --format <FORMAT>  The output format: default, long, json, github, sarif, text, or plugin/reporter [default: default]
       --fix              Apply the automatic fixes of `unused-exports` and `unused-packages`: remove an `export` keyword, a list entry or a `package.json` entry. Run again for the fixes that these changes unlock
       --quiet            Report errors only. Warnings still count for the warning limits
 
@@ -41,6 +49,7 @@ Handle warnings:
 Baseline Options:
       --baseline <FILE>         Ignore violations listed in FILE. Oxcruise reports only violations that are not in the baseline
       --write-baseline <FILE>   Write all current violations to FILE as a baseline, and overwrite FILE if it exists
+      --prune-baseline <FILE>   Remove stale entries from an existing baseline FILE without adding new violations
       --fail-on-stale-baseline  Exit with an error when the baseline contains entries that no longer match a violation. Requires `--baseline`
 
 Runtime Options:

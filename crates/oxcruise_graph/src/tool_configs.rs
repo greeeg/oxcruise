@@ -8,9 +8,10 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxcruise_core::{DeclaredManifest, ToolConfigFact, strip_jsonc};
 use oxcruise_extract::tool_config::{
-    JsConfigEval, eval_js_config, extract_babel_config, extract_html_script_entries,
-    extract_jest_config, extract_playwright_config, extract_storybook_config, extract_vite_config,
-    extract_vitest_config, vite_root,
+    JsConfigEval, eval_js_config, extract_babel_config, extract_generic_config,
+    extract_html_script_entries, extract_jest_config, extract_playwright_config,
+    extract_storybook_config, extract_tsconfig, extract_vite_config, extract_vitest_config,
+    vite_root,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
@@ -93,6 +94,22 @@ pub(crate) fn discover(
             }
             ConfigKind::Babel => {
                 push_fact(extract_babel_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::Tsconfig => {
+                push_fact(extract_tsconfig(&eval.value));
+            }
+            ConfigKind::Generic {
+                convention,
+                entry_keys,
+                pkg_keys,
+            } => {
+                push_fact(extract_generic_config(
+                    convention,
+                    &eval.value,
+                    &eval.imports,
+                    entry_keys,
+                    pkg_keys,
+                ));
             }
         }
     }
@@ -199,6 +216,12 @@ enum ConfigKind {
     Jest,
     Playwright,
     Babel,
+    Tsconfig,
+    Generic {
+        convention: &'static str,
+        entry_keys: &'static [&'static str],
+        pkg_keys: &'static [&'static str],
+    },
 }
 
 fn classify_config_file(name: &str) -> Option<ConfigKind> {
@@ -217,6 +240,117 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
         || is_js_or_json_config_stem(name, ".babelrc")
     {
         Some(ConfigKind::Babel)
+    } else if name == "tsconfig.json" || (name.starts_with("tsconfig.") && name.ends_with(".json"))
+    {
+        Some(ConfigKind::Tsconfig)
+    } else if is_js_config_stem(name, "eslint.config") {
+        Some(ConfigKind::Generic {
+            convention: "eslint",
+            entry_keys: &[],
+            pkg_keys: &["extends"],
+        })
+    } else if is_js_config_stem(name, "next.config") {
+        Some(ConfigKind::Generic {
+            convention: "next",
+            entry_keys: &[],
+            pkg_keys: &["transpilePackages", "serverExternalPackages"],
+        })
+    } else if is_js_config_stem(name, "astro.config") {
+        Some(ConfigKind::Generic {
+            convention: "astro",
+            entry_keys: &[],
+            pkg_keys: &[],
+        })
+    } else if is_js_config_stem(name, "nuxt.config") {
+        Some(ConfigKind::Generic {
+            convention: "nuxt",
+            entry_keys: &[],
+            pkg_keys: &["modules", "extends"],
+        })
+    } else if is_js_config_stem(name, "svelte.config") {
+        Some(ConfigKind::Generic {
+            convention: "sveltekit",
+            entry_keys: &[],
+            pkg_keys: &[],
+        })
+    } else if is_js_config_stem(name, "webpack.config") || is_js_config_stem(name, "rspack.config")
+    {
+        Some(ConfigKind::Generic {
+            convention: if name.starts_with("rspack") {
+                "rspack"
+            } else {
+                "webpack"
+            },
+            entry_keys: &["entry"],
+            pkg_keys: &[],
+        })
+    } else if is_js_config_stem(name, "rsbuild.config") {
+        Some(ConfigKind::Generic {
+            convention: "rsbuild",
+            entry_keys: &[],
+            pkg_keys: &[],
+        })
+    } else if is_js_config_stem(name, "rollup.config") || is_js_config_stem(name, "rolldown.config")
+    {
+        Some(ConfigKind::Generic {
+            convention: if name.starts_with("rolldown") {
+                "rolldown"
+            } else {
+                "rollup"
+            },
+            entry_keys: &["input"],
+            pkg_keys: &[],
+        })
+    } else if is_js_config_stem(name, "tsup.config") || is_js_config_stem(name, "tsdown.config") {
+        Some(ConfigKind::Generic {
+            convention: if name.starts_with("tsdown") {
+                "tsdown"
+            } else {
+                "tsup"
+            },
+            entry_keys: &["entry"],
+            pkg_keys: &[],
+        })
+    } else if is_js_or_json_config_stem(name, "postcss.config")
+        || is_js_config_stem(name, "tailwind.config")
+    {
+        Some(ConfigKind::Generic {
+            convention: "postcss",
+            entry_keys: &[],
+            pkg_keys: &["plugins"],
+        })
+    } else if is_js_or_json_config_stem(name, "prettier.config")
+        || name == ".prettierrc"
+        || is_js_or_json_config_stem(name, ".prettierrc")
+    {
+        Some(ConfigKind::Generic {
+            convention: "prettier",
+            entry_keys: &[],
+            pkg_keys: &["plugins"],
+        })
+    } else if is_js_or_json_config_stem(name, "stylelint.config")
+        || name == ".stylelintrc"
+        || is_js_or_json_config_stem(name, ".stylelintrc")
+    {
+        Some(ConfigKind::Generic {
+            convention: "stylelint",
+            entry_keys: &[],
+            pkg_keys: &["extends", "plugins"],
+        })
+    } else if is_js_or_json_config_stem(name, "commitlint.config")
+        || is_js_or_json_config_stem(name, ".commitlintrc")
+    {
+        Some(ConfigKind::Generic {
+            convention: "commitlint",
+            entry_keys: &[],
+            pkg_keys: &["extends", "plugins"],
+        })
+    } else if is_js_config_stem(name, "drizzle.config") {
+        Some(ConfigKind::Generic {
+            convention: "drizzle",
+            entry_keys: &["schema"],
+            pkg_keys: &[],
+        })
     } else {
         None
     }
@@ -237,5 +371,5 @@ fn is_js_or_json_config_stem(name: &str, stem: &str) -> bool {
 }
 
 fn is_json_config(name: &str) -> bool {
-    name == ".babelrc" || name.ends_with(".json")
+    matches!(name, ".babelrc" | ".prettierrc" | ".stylelintrc") || name.ends_with(".json")
 }

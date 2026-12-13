@@ -2,9 +2,32 @@
 //!
 //! Filled only when a rule, plugin or output asks for symbols; empty otherwise.
 
+use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
 use crate::{Loc, ModuleId};
+
+bitflags! {
+    /// JSDoc visibility/ignore tags attached to an exported declaration (1 byte).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct ExportFlags: u8 {
+        const PUBLIC   = 1 << 0;
+        const INTERNAL = 1 << 1;
+        const IGNORE   = 1 << 2;
+    }
+}
+
+impl Serialize for ExportFlags {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.bits().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for ExportFlags {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(ExportFlags::from_bits_truncate(u8::deserialize(d)?))
+    }
+}
 
 /// The names an importer uses from the module an edge points to.
 ///
@@ -77,6 +100,9 @@ pub struct Export {
     /// Byte range to delete to remove the export from its file, when that is safe.
     #[serde(default)]
     pub fix: Option<(u32, u32)>,
+    /// JSDoc tags (`@public`, `@internal`, `@ignore`) on the exported declaration.
+    #[serde(default)]
+    pub flags: ExportFlags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

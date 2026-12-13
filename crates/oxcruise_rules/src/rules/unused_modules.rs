@@ -224,7 +224,7 @@ impl Rule for UnusedModules {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: UnusedModulesConfig = parse_options(Self::NAME, value)?;
-        c.conventions.validate()?;
+        crate::conventions::validate_filter(&c.conventions)?;
         let ignore: Vec<String> = DEFAULT_IGNORE
             .iter()
             .map(|g| g.to_string())

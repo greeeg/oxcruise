@@ -4,6 +4,7 @@
 //! can be reset as soon as [`extract`] returns, because facts own all their data.
 
 mod comments;
+mod css;
 mod facts;
 mod mdx;
 mod sfc;
@@ -27,10 +28,24 @@ pub const SOURCE_EXTENSIONS: &[&str] = &[
     "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro", "mdx",
 ];
 
+/// Stylesheet extensions scanned for `@import`, `@use`, `@forward`, `@plugin`, `@config`, and `url(...)`.
+pub const STYLESHEET_EXTENSIONS: &[&str] = &["css", "scss", "sass", "less"];
+
 pub fn is_source_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e))
+}
+
+pub fn is_stylesheet_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| STYLESHEET_EXTENSIONS.contains(&e))
+}
+
+/// Whether `extract` can parse `path` (JS/TS/SFC/MDX source or stylesheet).
+pub fn is_parseable_path(path: &Path) -> bool {
+    is_source_path(path) || is_stylesheet_path(path)
 }
 
 /// Parse `source` and collect its dependencies.
@@ -57,6 +72,8 @@ pub fn extract(
         }
     } else if ext == "mdx" {
         mdx::extract(allocator, source, &mut builder);
+    } else if matches!(ext, "css" | "scss" | "sass" | "less") {
+        css::extract(source, &mut builder);
     } else {
         match SourceType::from_path(path) {
             Ok(st) => parse_block(allocator, source, 0, st, &mut builder),

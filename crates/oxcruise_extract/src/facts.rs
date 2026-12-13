@@ -1,5 +1,5 @@
 pub use oxcruise_core::ExportKind;
-use oxcruise_core::{DepKinds, ExportMember, LineIndex, Loc, ModuleSystem, Span};
+use oxcruise_core::{DepKinds, ExportFlags, ExportMember, LineIndex, Loc, ModuleSystem, Span};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
@@ -72,6 +72,9 @@ pub struct ExportFact {
     /// Byte range to delete to remove this export from the file; set when that is safe.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<(u32, u32)>,
+    /// JSDoc tags (`@public`, `@internal`, `@ignore`) on the exported declaration.
+    #[serde(skip_serializing_if = "ExportFlags::is_empty")]
+    pub flags: ExportFlags,
 }
 
 impl ExportFact {
@@ -89,6 +92,7 @@ impl ExportFact {
             used_in_file: false,
             duplicate_of: None,
             fix: None,
+            flags: ExportFlags::empty(),
         }
     }
 }
@@ -162,6 +166,8 @@ pub(crate) struct FactsBuilder<'s> {
     pub opts: &'s ExtractOptions,
     pub deps: Vec<PendingDep>,
     pub suppressions: Vec<PendingSuppression>,
+    /// JSDoc `@public` / `@internal` / `@ignore` tags: `(comment_end_offset, flags)`.
+    pub jsdoc_tags: Vec<(u32, ExportFlags)>,
     pub exports: Vec<ExportFact>,
     /// `(name start, statement start)` of each export, in step with `exports`.
     pub export_pos: Vec<(u32, u32)>,
@@ -178,6 +184,7 @@ impl<'s> FactsBuilder<'s> {
             opts,
             deps: vec![],
             suppressions: vec![],
+            jsdoc_tags: vec![],
             exports: vec![],
             export_pos: vec![],
             imports: vec![],
@@ -379,13 +386,31 @@ impl<'s> FactsBuilder<'s> {
         let mut exports = std::mem::take(&mut self.exports);
         if self.opts.symbols && !exports.is_empty() {
             let li = self.line_index();
+            let jsdoc_tag_lines: Vec<u32> = self
+                .jsdoc_tags
+                .iter()
+                .map(|&(end, _)| li.loc(end).line)
+                .collect();
             for (e, &(at, stmt)) in exports.iter_mut().zip(&self.export_pos) {
-                e.loc = Some(li.loc(at));
+                let loc = li.loc(at);
+                e.loc = Some(loc);
                 if has_suppressions {
                     e.suppressed = self.suppressions_at_cached(at, stmt, &supp_end_lines);
                     for m in &mut e.members {
                         m.suppressed =
                             self.suppressions_at_line(m.loc.line, m.loc.line, &supp_end_lines);
+                    }
+                }
+                if !jsdoc_tag_lines.is_empty() {
+                    let stmt_line = li.loc(stmt).line;
+                    for (&(_, flags), &end_line) in self.jsdoc_tags.iter().zip(&jsdoc_tag_lines) {
+                        if end_line == stmt_line
+                            || end_line + 1 == stmt_line
+                            || end_line == loc.line
+                            || end_line + 1 == loc.line
+                        {
+                            e.flags |= flags;
+                        }
                     }
                 }
             }

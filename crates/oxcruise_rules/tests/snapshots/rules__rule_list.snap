@@ -3,6 +3,7 @@ source: crates/oxcruise_rules/tests/rules.rs
 expression: "rules.iter().map(|r|\nformat!(\"{} {} {}\", r.name, r.category.as_str(),\nr.version)).collect::<Vec<_>>().join(\"\\n\")"
 ---
 circular-dependencies correctness 0.1.0
+coupling restriction 0.1.0
 cross-package-relative-dependencies correctness 0.1.0
 dependencies-on-tests correctness 0.1.0
 deprecated-dependencies suspicious 0.1.0
@@ -12,6 +13,7 @@ folder-structure style 0.1.0
 layers restriction 0.1.0
 optional-dependencies restriction 0.1.0
 orphan-modules suspicious 0.1.0
+package-exports restriction 0.1.0
 peer-dependencies restriction 0.1.0
 undeclared-packages correctness 0.1.0
 unresolved-dependencies correctness 0.1.0

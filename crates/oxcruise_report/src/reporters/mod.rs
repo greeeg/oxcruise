@@ -1,5 +1,6 @@
 mod err;
 mod github;
+mod sarif;
 mod text;
 
 use std::io::{self, Write};
@@ -102,6 +103,7 @@ pub fn render(
             w.finish()
         }
         OutputFormat::Github => github::render(result, out),
+        OutputFormat::Sarif => sarif::render(result, out),
         OutputFormat::Text => text::render(result, out),
         OutputFormat::External(name) => {
             let host = external.ok_or_else(|| {
@@ -142,6 +144,10 @@ pub fn render_graph(
         OutputFormat::Github => {
             let violations = violation_outs(report.graph, report.violations);
             github::render_violations(&violations, out)
+        }
+        OutputFormat::Sarif => {
+            let violations = violation_outs(report.graph, report.violations);
+            sarif::render_violations(&violations, out)
         }
         OutputFormat::Text => text::render_graph(report.graph, out),
         OutputFormat::Json => {

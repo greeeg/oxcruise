@@ -1482,7 +1482,7 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
     assert_eq!(with_new.result.code(), 1);
     assert_eq!(with_new.stderr, "");
     let parsed: serde_json::Value = serde_json::from_str(&with_new.stdout).unwrap();
-    assert_eq!(parsed["version"], 5);
+    assert_eq!(parsed["version"], 6);
     assert_eq!(parsed["summary"]["error"], 1);
     assert_eq!(parsed["summary"]["warn"], 0);
     let reported_froms: Vec<&str> = parsed["violations"]
@@ -1574,7 +1574,7 @@ fn baseline_workflow_ratcheting_and_line_invariance() {
     assert_eq!(clean_json.result, CliRunResult::Success);
     assert_eq!(clean_json.stderr, "");
     let parsed: serde_json::Value = serde_json::from_str(&clean_json.stdout).unwrap();
-    assert_eq!(parsed["version"], 5);
+    assert_eq!(parsed["version"], 6);
     assert_eq!(parsed["summary"]["error"], 0);
     assert_eq!(parsed["summary"]["warn"], 0);
     assert!(parsed["violations"].as_array().unwrap().is_empty());

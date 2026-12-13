@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use oxcruise_core::{ExportKind, MemberKind, ModuleId, ModuleKind};
+use oxcruise_core::{ExportFlags, ExportKind, MemberKind, ModuleId, ModuleKind};
 use oxcruise_graph::analyses::{BitSet, ExportUsage, Use};
 use oxcruise_macros::declare_rule;
 use schemars::JsonSchema;
@@ -148,6 +148,11 @@ pub struct UnusedExportsConfig {
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub test: Vec<String>,
+    /// JSDoc tags that mark an export as intentionally public or ignored (`@public`, `@internal`, `@ignore`).
+    /// Defaults to `["@public", "@ignore"]`.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
+    pub ignore_tagged: Vec<String>,
 }
 
 impl Default for UnusedExportsConfig {
@@ -164,6 +169,7 @@ impl Default for UnusedExportsConfig {
             conventions: ConventionFilter::default(),
             production: false,
             test: vec![],
+            ignore_tagged: vec!["@public".into(), "@ignore".into()],
         }
     }
 }
@@ -242,6 +248,7 @@ declare_rule! {
 #[derive(Debug, Default)]
 pub struct UnusedExports {
     config: UnusedExportsConfig,
+    ignore_flags: ExportFlags,
     entries: Option<Arc<PathPatterns>>,
     dev_entries: Option<Arc<PathPatterns>>,
     ignore: Option<Arc<PathPatterns>>,
@@ -257,6 +264,7 @@ impl UnusedExports {
     pub(crate) fn fresh(&self) -> Self {
         Self {
             config: self.config.clone(),
+            ignore_flags: self.ignore_flags,
             entries: self.entries.clone(),
             dev_entries: self.dev_entries.clone(),
             ignore: self.ignore.clone(),
@@ -357,8 +365,23 @@ impl Rule for UnusedExports {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let config: UnusedExportsConfig = parse_options(Self::NAME, value)?;
-        config.conventions.validate()?;
+        crate::conventions::validate_filter(&config.conventions)?;
+        let mut ignore_flags = ExportFlags::empty();
+        for tag in &config.ignore_tagged {
+            match tag.trim_start_matches('@') {
+                "public" => ignore_flags |= ExportFlags::PUBLIC,
+                "internal" => ignore_flags |= ExportFlags::INTERNAL,
+                "ignore" => ignore_flags |= ExportFlags::IGNORE,
+                other => {
+                    return Err(format!(
+                        "invalid options for `{}`: unknown JSDoc tag `@{other}` in `ignoreTagged` (expected `@public`, `@internal`, or `@ignore`)",
+                        Self::NAME
+                    ));
+                }
+            }
+        }
         Ok(Self {
+            ignore_flags,
             entries: Some(Arc::new(PathPatterns::new(
                 &config.entries,
                 Role::Referencing,
@@ -443,6 +466,7 @@ impl Rule for UnusedExports {
                 None => {
                     if (x.is_type && !self.config.types)
                         || (x.used_in_file && self.config.ignore_exports_used_in_file)
+                        || x.flags.intersects(self.ignore_flags)
                     {
                         continue;
                     }

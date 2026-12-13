@@ -2,26 +2,33 @@
 // Sections are `Uint32Array` views over the buffer itself, so nothing is copied or decoded
 // until a rule asks for it; strings are decoded on demand and memoised.
 
+import { compileGlob } from "../glob.ts";
 import { DEP_KINDS, type DepKind } from "./kinds.generated.ts";
 import type {
   Dependency,
   Export,
   ExportKind,
+  GlobPaths,
   Graph,
   Loc,
   Module,
   ModuleKind,
+  ModuleMetrics,
   ModuleSystem,
+  TraversalOptions,
+  WorkspacePackage,
 } from "./types.ts";
 
 const MAGIC = 0x5247584f;
-const VERSION = 5;
+const VERSION = 6;
 const NO_PACKAGE = 0xffffffff;
 const MODULE_KINDS: ModuleKind[] = ["local", "package", "builtin", "unresolved"];
 const MODULE_SYSTEMS: ModuleSystem[] = ["esm", "cjs", "amd", "tsd"];
-const HEADER_WORDS = 26;
+const HEADER_WORDS = 29;
+const MODULE_STRIDE = 6;
 const NO_REF = 0xffffffff;
 const EXPORT_KINDS: ExportKind[] = ["local", "reexport", "star", "namespace"];
+const DYNAMIC_IMPORT_BIT = DEP_KINDS.indexOf("dynamic-import");
 
 /** Typed views over the buffer. */
 export class GraphBuffer {
@@ -37,7 +44,10 @@ export class GraphBuffer {
   readonly inOffsets: Uint32Array;
   readonly inEdges: Uint32Array;
   readonly scc: Uint32Array;
+  readonly sccRuntime: Uint32Array;
   private readonly packageStrings: Uint32Array;
+  private readonly packageDirStrings: Uint32Array;
+  private readonly cwdStr: number;
   private readonly exportOffsets: Uint32Array;
   private readonly exports: Uint32Array;
   private readonly nameOffsets: Uint32Array;
@@ -70,7 +80,7 @@ export class GraphBuffer {
       this.words.subarray(byteOffset / 4, byteOffset / 4 + length);
     this.stringOffsets = view(h[6]!, stringCount + 1);
     this.stringBase = h[7]!;
-    this.modules = view(h[8]!, this.moduleCount * 5);
+    this.modules = view(h[8]!, this.moduleCount * MODULE_STRIDE);
     this.edges = view(h[9]!, this.edgeCount * 8);
     this.outOffsets = view(h[10]!, this.moduleCount + 1);
     this.inOffsets = view(h[11]!, this.moduleCount + 1);
@@ -84,6 +94,9 @@ export class GraphBuffer {
     this.symbols = h[22] === 1;
     this.memberOffsets = view(h[23]!, h[16]! + 1);
     this.members = view(h[24]!, this.memberOffsets[h[16]!]!);
+    this.cwdStr = h[25]!;
+    this.sccRuntime = view(h[26]!, this.moduleCount);
+    this.packageDirStrings = view(h[27]!, packageCount);
     this.strings = new Array<string | undefined>(stringCount).fill(undefined);
     this.nameLists = new Array<string[] | undefined>(this.edgeCount).fill(undefined);
   }
@@ -102,7 +115,7 @@ export class GraphBuffer {
     let hi = this.moduleCount;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      const cmp = this.compareStringBytes(this.modules[mid * 5]!, target);
+      const cmp = this.compareStringBytes(this.modules[mid * MODULE_STRIDE]!, target);
       if (cmp < 0) lo = mid + 1;
       else if (cmp > 0) hi = mid;
       else return mid;
@@ -172,28 +185,41 @@ export class GraphBuffer {
     return s;
   }
 
+  get cwd(): string {
+    return this.cwdStr === NO_REF ? "" : this.string(this.cwdStr);
+  }
   get packageCount(): number {
     return this.packageStrings.length;
   }
   packageName(i: number): string {
     return this.string(this.packageStrings[i]!);
   }
+  packageDir(i: number): string {
+    return this.string(this.packageDirStrings[i]!);
+  }
 
   modulePath(m: number): string {
-    return this.string(this.modules[m * 5]!);
+    return this.string(this.modules[m * MODULE_STRIDE]!);
   }
   moduleFlags(m: number): number {
-    return this.modules[m * 5 + 1]!;
+    return this.modules[m * MODULE_STRIDE + 1]!;
   }
   modulePackage(m: number): number {
-    return this.modules[m * 5 + 2]!;
+    return this.modules[m * MODULE_STRIDE + 2]!;
   }
   moduleDependents(m: number): number {
-    return this.modules[m * 5 + 3]!;
+    return this.modules[m * MODULE_STRIDE + 3]!;
   }
   moduleParseError(m: number): string | undefined {
-    const s = this.modules[m * 5 + 4]!;
+    const s = this.modules[m * MODULE_STRIDE + 4]!;
     return s === NO_REF ? undefined : this.string(s);
+  }
+  moduleDependenciesCount(m: number): number {
+    return this.modules[m * MODULE_STRIDE + 5]!;
+  }
+  edgeIsDynamic(e: number): boolean {
+    const word = DYNAMIC_IMPORT_BIT < 32 ? this.edgeKindsLo(e) : this.edgeKindsHi(e);
+    return ((word >>> (DYNAMIC_IMPORT_BIT & 31)) & 1) !== 0;
   }
 
   edgeFrom(e: number): number {
@@ -285,6 +311,17 @@ class ModuleFacade implements Module {
   }
   get dependentCount(): number {
     return this.g.buf.moduleDependents(this.index);
+  }
+  get metrics(): ModuleMetrics {
+    const ca = this.g.buf.moduleDependents(this.index);
+    const ce = this.g.buf.moduleDependenciesCount(this.index);
+    return { ca, ce, instability: ca + ce === 0 ? 0 : ce / (ca + ce) };
+  }
+  get isEntry(): boolean {
+    return (this.g.buf.moduleFlags(this.index) & (1 << 6)) !== 0;
+  }
+  get isDevEntry(): boolean {
+    return (this.g.buf.moduleFlags(this.index) & (1 << 7)) !== 0;
   }
   get exports(): readonly Export[] {
     if (!this.exportList) {
@@ -407,6 +444,7 @@ export class GraphFacade implements Graph {
   private allModules: Module[] | undefined;
   private allEdges: Dependency[] | undefined;
   private allPackages: string[] | undefined;
+  private allWorkspacePackages: WorkspacePackage[] | undefined;
   private allFolders: string[] | undefined;
 
   constructor(source: Uint8Array) {
@@ -434,10 +472,19 @@ export class GraphFacade implements Graph {
   get dependencies(): readonly Dependency[] {
     return (this.allEdges ??= Array.from({ length: this.buf.edgeCount }, (_, i) => this.edge(i)));
   }
+  get cwd(): string {
+    return this.buf.cwd;
+  }
   get packages(): readonly string[] {
     return (this.allPackages ??= Array.from({ length: this.buf.packageCount }, (_, i) =>
       this.buf.packageName(i),
     ));
+  }
+  get workspacePackages(): readonly WorkspacePackage[] {
+    return (this.allWorkspacePackages ??= Array.from({ length: this.buf.packageCount }, (_, i) => ({
+      name: this.buf.packageName(i),
+      dir: this.buf.packageDir(i),
+    })));
   }
   get folders(): readonly string[] {
     if (this.allFolders) return this.allFolders;
@@ -550,18 +597,24 @@ export class GraphFacade implements Graph {
     return [...found].sort((a, b) => a - b).map((m) => this.module_(m));
   }
 
+  private edgeAllowed(e: number, opts?: TraversalOptions): boolean {
+    if (opts?.includeTypeOnly === false && (this.buf.edgeFlags(e) & 1) !== 0) return false;
+    if (opts?.includeDynamic === false && this.buf.edgeIsDynamic(e)) return false;
+    return true;
+  }
+
   /** An edge from `m` to itself that lies on a cycle, read from the buffer without facades. */
-  private hasSelfLoop(m: number): boolean {
+  private hasSelfLoop(m: number, opts?: TraversalOptions): boolean {
     for (let e = this.buf.outOffsets[m]!; e < this.buf.outOffsets[m + 1]!; e++) {
-      if (this.buf.edgeTo(e) === m && (this.buf.edgeFlags(e) & 2) !== 0) return true;
+      if (this.buf.edgeTo(e) === m && this.edgeAllowed(e, opts)) return true;
     }
     return false;
   }
 
-  cycles(): Module[][] {
+  cycles(opts?: TraversalOptions): Module[][] {
     const n = this.buf.moduleCount;
     if (n === 0) return [];
-    const scc = this.buf.scc;
+    const scc = opts?.includeTypeOnly === false ? this.buf.sccRuntime : this.buf.scc;
     let maxId = 0;
     for (let m = 0; m < n; m++) {
       const id = scc[m]!;
@@ -583,14 +636,14 @@ export class GraphFacade implements Graph {
           out.push([]);
         }
         out[s]!.push(this.module_(m));
-      } else if (c === 1 && this.hasSelfLoop(m)) {
+      } else if (c === 1 && this.hasSelfLoop(m, opts)) {
         out.push([this.module_(m)]);
       }
     }
     return out;
   }
 
-  reach(from: Module | readonly Module[]): Module[] {
+  reach(from: Module | readonly Module[], opts?: TraversalOptions): Module[] {
     const n = this.buf.moduleCount;
     const starts = Array.isArray(from) ? from : [from as Module];
     const seen = new Uint8Array(n);
@@ -605,9 +658,11 @@ export class GraphFacade implements Graph {
     }
     const out: Module[] = [];
     const { outOffsets } = this.buf;
+    const filter = opts?.includeTypeOnly === false || opts?.includeDynamic === false;
     for (let head = 0; head < tail; head++) {
       const m = queue[head]!;
       for (let e = outOffsets[m]!; e < outOffsets[m + 1]!; e++) {
+        if (filter && !this.edgeAllowed(e, opts)) continue;
         const to = this.buf.edgeTo(e);
         if (seen[to] === 0) {
           seen[to] = 1;
@@ -617,6 +672,98 @@ export class GraphFacade implements Graph {
       }
     }
     return out;
+  }
+
+  shortestPath(from: Module, to: Module, opts?: TraversalOptions): Module[] | undefined {
+    const a = from.index;
+    const b = to.index;
+    if (a === b) return [from];
+    const n = this.buf.moduleCount;
+    const seen = new Uint8Array(n);
+    const pred = new Int32Array(n).fill(-1);
+    const queue = new Int32Array(n);
+    seen[a] = 1;
+    let tail = 0;
+    queue[tail++] = a;
+    const { outOffsets } = this.buf;
+    const filter = opts?.includeTypeOnly === false || opts?.includeDynamic === false;
+    let found = false;
+    bfs: for (let head = 0; head < tail; head++) {
+      const m = queue[head]!;
+      for (let e = outOffsets[m]!; e < outOffsets[m + 1]!; e++) {
+        if (filter && !this.edgeAllowed(e, opts)) continue;
+        const next = this.buf.edgeTo(e);
+        if (seen[next] !== 0) continue;
+        seen[next] = 1;
+        pred[next] = m;
+        if (next === b) {
+          found = true;
+          break bfs;
+        }
+        queue[tail++] = next;
+      }
+    }
+    if (!found) return undefined;
+    const path: Module[] = [];
+    for (let cur = b; cur !== -1; cur = pred[cur]!) {
+      path.push(this.module_(cur));
+      if (cur === a) break;
+    }
+    return path.reverse();
+  }
+
+  dependentsTransitively(target: Module | readonly Module[], opts?: TraversalOptions): Module[] {
+    const n = this.buf.moduleCount;
+    const starts = Array.isArray(target) ? target : [target as Module];
+    const seen = new Uint8Array(n);
+    const queue = new Int32Array(n);
+    let tail = 0;
+    for (let i = 0; i < starts.length; i++) {
+      const idx = starts[i]!.index;
+      if (seen[idx] === 0) {
+        seen[idx] = 1;
+        queue[tail++] = idx;
+      }
+    }
+    const out: Module[] = [];
+    const { inOffsets, inEdges } = this.buf;
+    const filter = opts?.includeTypeOnly === false || opts?.includeDynamic === false;
+    for (let head = 0; head < tail; head++) {
+      const m = queue[head]!;
+      for (let i = inOffsets[m]!; i < inOffsets[m + 1]!; i++) {
+        const e = inEdges[i]!;
+        if (filter && !this.edgeAllowed(e, opts)) continue;
+        const from = this.buf.edgeFrom(e);
+        if (seen[from] === 0) {
+          seen[from] = 1;
+          queue[tail++] = from;
+          out.push(this.module_(from));
+        }
+      }
+    }
+    return out;
+  }
+
+  affectedBy(paths: GlobPaths, opts?: TraversalOptions): Module[] {
+    const list = Array.isArray(paths) ? paths : [paths as string];
+    const positives: RegExp[] = [];
+    const negatives: RegExp[] = [];
+    for (const raw of list) {
+      if (raw.startsWith("!")) negatives.push(compileGlob(raw.slice(1)));
+      else positives.push(compileGlob(raw));
+    }
+    const seeds: Module[] = [];
+    for (let i = 0; i < this.buf.moduleCount; i++) {
+      const p = this.buf.modulePath(i);
+      const posOk = positives.length === 0 || positives.some((r) => r.test(p));
+      const negHit = negatives.some((r) => r.test(p));
+      if (posOk && !negHit) seeds.push(this.module_(i));
+    }
+    if (seeds.length === 0) return [];
+    const dependents = this.dependentsTransitively(seeds, opts);
+    const all = [...seeds, ...dependents];
+    all.sort((a, b) => a.index - b.index);
+    return all;
   }
 
   /** BFS from `to` back to `from` inside the component, as in the Rust analysis. */

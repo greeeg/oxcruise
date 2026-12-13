@@ -235,6 +235,67 @@ pub enum Relation {
 
 /// What a dependency points to.
 pub use oxcruise_core::ModuleKind as Kind;
+/// Module syntax (`esm`, `cjs`, `amd`, `tsd`).
+pub use oxcruise_core::ModuleSystem;
+
+fn dep_kinds_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let names: Vec<serde_json::Value> = oxcruise_core::KIND_NAMES
+        .iter()
+        .map(|(_, n)| serde_json::Value::String((*n).to_string()))
+        .collect();
+    let single = serde_json::json!({ "type": "string", "enum": names });
+    schemars::json_schema!({
+        "anyOf": [
+            single.clone(),
+            { "type": "array", "items": single }
+        ]
+    })
+}
+
+/// Conditions on the importing module in a `forbid` rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct FromCondition {
+    /// Globs of the importing module. `{name}` captures a path segment, and `to` can use the capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<Paths>,
+    /// Workspace package name globs of the importing module.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<Paths>,
+    /// What kind of module the importer is (`local`, `package`, `core`, `unresolved`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<OneOrMany<Kind>>,
+    /// Matches modules with no incoming and no outgoing dependencies (`true`) or non-orphans (`false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphan: Option<bool>,
+    /// Matches modules excluded by `doNotFollow` (`true`) or followed modules (`false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_followed: Option<bool>,
+}
+
+/// The importing module condition of a `forbid` rule: globs, or an object with conditions.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FromSpec {
+    /// Globs of the importing module.
+    Paths(Paths),
+    /// An object with conditions on the importing module.
+    Cond(FromCondition),
+}
+
+impl<'de> Deserialize<'de> for FromSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match serde_json::Value::deserialize(d)? {
+            v @ serde_json::Value::Object(_) => serde_json::from_value(v)
+                .map(FromSpec::Cond)
+                .map_err(D::Error::custom),
+            other => serde_json::from_value(other)
+                .map(FromSpec::Paths)
+                .map_err(D::Error::custom),
+        }
+    }
+}
 
 /// Conditions on the dependency and the module it points to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
@@ -243,26 +304,49 @@ pub struct ToCondition {
     /// Globs that the target of the dependency must match.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<Paths>,
+    /// Workspace or npm package name globs of the target module.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<Paths>,
+    /// Globs matched against the raw import specifier as written in source (e.g. `"lodash/*"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub specifier: Option<Paths>,
     /// What the dependency points to. A dependency matches when it has any of these kinds.
     /// By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<OneOrMany<Kind>>,
+    /// Dependency kind flags (e.g. `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`).
+    /// A dependency matches when it has any of these flags.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "dep_kinds_schema")]
+    pub dep_kinds: Option<OneOrMany<String>>,
+    /// Module syntax of the dependency (`esm`, `cjs`, `amd`, `tsd`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_system: Option<OneOrMany<ModuleSystem>>,
+    /// Matches targets excluded by `doNotFollow` (`true`) or followed targets (`false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_followed: Option<bool>,
     /// The dependency is only `import type` or `export type`. With `reachable: true`,
-    /// `typeOnly: false` follows only non-type-only dependencies.
+    /// `typeOnly: false` follows only non-type-only dependencies and `typeOnly: true` follows only type-only dependencies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub type_only: Option<bool>,
-    /// The dependency is a dynamic `import()`.
+    /// The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` edges.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<bool>,
     /// How `to` relates to `from`. A dependency matches when it has any of these relations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relation: Option<OneOrMany<Relation>>,
-    /// `to` is reachable from `from` through other modules. Combine with `typeOnly: false`
-    /// to ignore `import type` and `export type` dependencies along the path.
+    /// `to` is reachable from `from` through other modules (`false`, the default, checks direct edges only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reachable: bool,
+    /// For `reachable: true`: paths from `from` to `to` must pass through at least one intermediate module matching these globs.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reachable: Option<bool>,
+    pub via: Option<Paths>,
+    /// For `reachable: true`: forbid paths from `from` to `to` that avoid all modules matching these globs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_not: Option<Paths>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ToSpec {
@@ -299,10 +383,109 @@ pub struct ForbidRule {
     /// The level of the rule.
     #[serde(default)]
     pub level: Level,
-    /// Globs of the importing module. `{name}` captures a path segment, and `to` can use the capture.
-    pub from: Option<Paths>,
+    /// The importing module: globs, or an object with conditions. `{name}` captures a path segment, and `to` and `message` can use the capture.
+    pub from: Option<FromSpec>,
     /// The target of the dependency: globs, or an object with conditions.
     pub to: Option<ToSpec>,
+}
+
+/// Which conventions a rule takes into account: `true` (all, the default), `false` (none), a
+/// single name, or the names of the ones to use.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ConventionFilter {
+    Switch(bool),
+    Only(Vec<String>),
+}
+
+impl JsonSchema for ConventionFilter {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ConventionFilter".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Which conventions a rule takes into account: `true` (all, the default), `false` (none), a single name, or the names of the ones to use.",
+            "anyOf": [
+                { "type": "boolean" },
+                { "type": "string" },
+                { "type": "array", "items": { "type": "string" } }
+            ]
+        })
+    }
+}
+
+impl Serialize for ConventionFilter {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ConventionFilter::Switch(b) => s.serialize_bool(*b),
+            ConventionFilter::Only(names) => names.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ConventionFilter {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        match value {
+            serde_json::Value::Bool(b) => Ok(ConventionFilter::Switch(b)),
+            serde_json::Value::String(s) => Ok(ConventionFilter::Only(vec![s])),
+            serde_json::Value::Array(arr) => {
+                let mut names = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match item {
+                        serde_json::Value::String(s) => names.push(s),
+                        _ => {
+                            return Err(serde::de::Error::custom(
+                                "expected a boolean, convention name, or list of convention names",
+                            ));
+                        }
+                    }
+                }
+                Ok(ConventionFilter::Only(names))
+            }
+            _ => Err(serde::de::Error::custom(
+                "expected a boolean, convention name, or list of convention names",
+            )),
+        }
+    }
+}
+
+impl Default for ConventionFilter {
+    fn default() -> Self {
+        ConventionFilter::Switch(true)
+    }
+}
+
+impl ConventionFilter {
+    pub fn allows(&self, name: &str) -> bool {
+        match self {
+            ConventionFilter::Switch(on) => *on,
+            ConventionFilter::Only(names) => names.iter().any(|n| n == name),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            ConventionFilter::Switch(on) => *on,
+            ConventionFilter::Only(names) => !names.is_empty(),
+        }
+    }
+}
+
+/// Shared defaults inherited by built-in rules unless overridden per rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Settings {
+    /// Globs of test files (inherited by `dependencies-on-tests`,
+    /// `dev-dependencies-in-production`, `unused-exports`, `unused-modules`, `unused-packages`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test: Option<Paths>,
+    /// Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_entries: Option<Paths>,
+    /// Active tool conventions filter (inherited by `unused-*` rules).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conventions: Option<ConventionFilter>,
 }
 
 /// Changes the settings of rules for some modules.
@@ -313,6 +496,10 @@ pub struct Override {
     #[serde(deserialize_with = "deserialize_paths")]
     #[schemars(with = "Paths")]
     pub files: Vec<String>,
+    /// Rule categories to change for matched modules.
+    #[serde(default)]
+    #[schemars(schema_with = "categories_schema")]
+    pub categories: BTreeMap<Category, Level>,
     /// The rules to change, by name.
     #[serde(default)]
     pub rules: BTreeMap<String, RuleEntry>,
@@ -396,6 +583,8 @@ pub struct OxcruiseConfig {
     /// `style` and `restriction`. The default is `correctness: error, suspicious: warn`.
     #[schemars(schema_with = "categories_schema")]
     pub categories: BTreeMap<Category, Level>,
+    /// Shared defaults inherited by built-in rules unless overridden per rule.
+    pub settings: Settings,
     /// The built-in and plugin rules, by name. A rule listed here wins over its category.
     pub rules: BTreeMap<String, RuleEntry>,
     /// Forbidden dependencies, written as rules.
@@ -578,6 +767,7 @@ mod tests {
             "ignorePatterns",
             "doNotFollow",
             "categories",
+            "settings",
             "rules",
             "forbid",
             "overrides",
@@ -588,7 +778,7 @@ mod tests {
         ] {
             assert!(props.contains_key(k), "schema lacks {k}");
         }
-        assert_eq!(props.len(), 13, "unexpected extra keys: {props:?}");
+        assert_eq!(props.len(), 14, "unexpected extra keys: {props:?}");
     }
 
     #[test]

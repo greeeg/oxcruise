@@ -1,7 +1,7 @@
 //! Callback interface to out-of-process (JS) rules. No napi dependency lives here:
 //! the `oxcruise` app implements [`ExternalRules`] on top of its napi callbacks.
 
-use oxcruise_core::{EdgeId, Graph, ModuleId, ViolationLevel};
+use oxcruise_core::{CycleStep, EdgeId, Fix, Graph, Loc, ModuleId, ViolationLevel};
 use oxcruise_graph::analyses::ExportUsage;
 use oxcruise_resolve::WorkspacePackage;
 
@@ -19,12 +19,16 @@ pub struct ExternalRuleSpec {
     pub options: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalTarget {
     Module(ModuleId),
     Edge(EdgeId),
     /// Export number `.1` of the module (in `Module::exports`).
     Export(ModuleId, u32),
+    /// Non-module file path relative to `cwd`.
+    File(String),
+    /// Arbitrary path relative to `cwd` (folder or missing file).
+    Path(String),
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +36,10 @@ pub struct ExternalViolation {
     pub rule: ExternalRuleId,
     pub target: ExternalTarget,
     pub message: String,
+    pub detail: Option<String>,
+    pub loc: Option<Loc>,
+    pub path: Vec<CycleStep>,
+    pub fix: Option<Fix>,
 }
 
 /// One entry of `jsPlugins`.

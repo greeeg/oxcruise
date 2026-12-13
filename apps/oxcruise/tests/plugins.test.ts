@@ -199,9 +199,9 @@ describe("validation of bad plugin shapes", () => {
 
 describe("rule options", () => {
   const schema = {
-    max: { type: "number", default: 15 },
+    max: { type: "number" as const, default: 15 },
     name: { default: "x" },
-    plain: { type: "string" },
+    plain: { type: "string" as const },
   };
   test("defaults fill the gaps and configured values win", () => {
     expect(withDefaults(schema, undefined)).toEqual({ max: 15, name: "x" });

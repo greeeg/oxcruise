@@ -234,7 +234,7 @@ impl Rule for UnusedPackages {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: UnusedPackagesConfig = parse_options(Self::NAME, value)?;
-        c.conventions.validate()?;
+        crate::conventions::validate_filter(&c.conventions)?;
         Ok(Self {
             conventions: c.conventions,
             production: c.production,

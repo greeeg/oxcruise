@@ -1,40 +1,119 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use oxcruise_config::Paths;
+use oxcruise_config::{OneOrMany, Paths};
 use oxcruise_core::{EdgeId, Graph, ModuleKind};
 use oxcruise_graph::analyses::BitSet;
 use oxcruise_macros::declare_rule;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::meta::{Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
 
+/// An ordered map of layer names to globs, preserving declaration order for precedence.
+#[derive(Debug, Default, Clone)]
+pub struct OrderedLayers(pub Vec<(String, Paths)>);
+
+impl OrderedLayers {
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, _)| k == key)
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedLayers {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct MapVisitor;
+        impl<'de> serde::de::Visitor<'de> for MapVisitor {
+            type Value = OrderedLayers;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of layer names to path globs")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries: Vec<(String, Paths)> = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, Paths>()? {
+                    if let Some(existing) = entries.iter_mut().find(|(ek, _)| ek == &k) {
+                        existing.1 = v;
+                    } else {
+                        entries.push((k, v));
+                    }
+                }
+                Ok(OrderedLayers(entries))
+            }
+        }
+        d.deserialize_map(MapVisitor)
+    }
+}
+
+impl JsonSchema for OrderedLayers {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "OrderedLayers".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let paths = generator.subschema_for::<Paths>();
+        schemars::json_schema!({
+            "type": "object",
+            "additionalProperties": paths
+        })
+    }
+}
+
+/// How the rule handles unlisted layers and unmatched local targets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LayerDefault {
+    /// Unlisted layers and unmatched local targets are unrestricted (default).
+    #[default]
+    Allow,
+    /// Unlisted layers cannot import other layers, and layers cannot import unmatched local modules.
+    Disallow,
+}
+
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct LayersConfig {
-    /// Layer name to the paths it contains. Layers must not overlap; if they do the first by name wins.
-    pub layers: BTreeMap<String, Paths>,
-    /// Layer name to the layers it may import. A layer missing here is unrestricted.
-    /// Importing within the same layer is always allowed.
-    pub allow: BTreeMap<String, Paths>,
+    /// Layer name to the paths it contains. When layers overlap, the first declared layer wins.
+    /// Globs may include `{name}` captures for same-layer isolation (`isolate`).
+    pub layers: OrderedLayers,
+    /// Layer name to the layers it may import. A layer missing here follows `default`.
+    /// Importing within the same layer is always allowed unless listed in `isolate`.
+    pub allow: BTreeMap<String, OneOrMany<String>>,
+    /// `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
+    /// `"disallow"` denies unlisted layers and imports into unmatched local modules.
+    pub default: LayerDefault,
+    /// Optional per-layer package/builtin allowlists (e.g. `{ "domain": ["!react", "!node:*"] }`).
+    pub allow_external: BTreeMap<String, Paths>,
+    /// Ignore `import type` and `export type` edges (default: `false`).
+    pub ignore_type_only: bool,
+    /// Layer names whose `{capture}` slices are isolated from each other (imports within the
+    /// layer must share the same captured values).
+    #[serde(default, deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "OneOrMany<String>")]
+    pub isolate: Vec<String>,
 }
 
 declare_rule! {
     /// ### What it does
     ///
     /// Enforces a layered architecture: a layer can import only the layers that `allow` lists for it.
-    /// The rule checks dependencies on local modules. Packages and built-in modules have no layer.
+    /// By default, the rule checks dependencies on local modules; `allowExternal` adds per-layer
+    /// constraints on packages and built-in modules.
     ///
     /// ### Options
     ///
-    /// * `layers`: maps the name of a layer to the globs of its modules. When layers overlap, the first layer by name wins.
+    /// * `layers`: maps the name of a layer to the globs of its modules. When layers overlap, the first declared layer wins.
     /// * `allow`: maps the name of a layer to the layers that it can import.
-    ///   A layer that `allow` does not list has no limit.
-    ///   A module can always import a module in its own layer.
-    ///   A module in no layer has no limit.
+    ///   A module can import a module in its own layer unless `isolate` lists that layer.
     ///   If `allow` names a layer that `layers` does not define, the config is not valid.
+    /// * `default`: `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
+    ///   `"disallow"` denies unlisted layers and imports into unmatched local modules.
+    /// * `allowExternal`: maps a layer name to package/builtin globs it may import (supports `!` negations).
+    /// * `ignoreTypeOnly`: ignore `import type` and `export type` edges (default: `false`).
+    /// * `isolate`: layer names whose `{capture}` slices cannot import across different captured values.
     ///
     /// ### Example
     ///
@@ -47,13 +126,21 @@ declare_rule! {
     Layers, category = restriction, version = "0.1.0", config = LayersConfig
 }
 
+type ModuleLayer = Option<(u16, Option<Captures>)>;
+
 #[derive(Debug, Default)]
 pub struct Layers {
     layers: Arc<[(String, PathPatterns)]>,
-    /// Per layer index: `Some(allowed)` bitset of target layer indices, or `None` if unrestricted.
+    /// Per layer index: `Some(allowed)` bitset of target layer indices, or `None` if unlisted.
     allow: Arc<[Option<BitSet>]>,
-    /// Precomputed layer index per module (`None` if not in any layer), built once per run.
-    module_layers: OnceLock<Vec<Option<u16>>>,
+    /// Per layer index: optional external package/builtin allowlist.
+    allow_external: Arc<[Option<PathPatterns>]>,
+    /// Per layer index: whether `{capture}` slice isolation is enabled.
+    isolate: Arc<[bool]>,
+    default: LayerDefault,
+    ignore_type_only: bool,
+    /// Precomputed `(layer_idx, captures)` per module (`None` if not in any layer), built once per run.
+    module_layers: OnceLock<Vec<ModuleLayer>>,
 }
 
 impl Layers {
@@ -61,18 +148,29 @@ impl Layers {
         Self {
             layers: Arc::clone(&self.layers),
             allow: Arc::clone(&self.allow),
+            allow_external: Arc::clone(&self.allow_external),
+            isolate: Arc::clone(&self.isolate),
+            default: self.default,
+            ignore_type_only: self.ignore_type_only,
             module_layers: OnceLock::new(),
         }
     }
-    fn layer_of_path(&self, path: &str) -> Option<u16> {
+
+    fn layer_of_path(&self, path: &str) -> Option<(u16, Option<Captures>)> {
         let none = Captures::default();
-        self.layers
-            .iter()
-            .position(|(_, p)| p.is_match(path, &none))
-            .map(|i| i as u16)
+        for (i, (_, p)) in self.layers.iter().enumerate() {
+            if self.isolate[i] {
+                if let Some(caps) = p.capture(path) {
+                    return Some((i as u16, Some(caps)));
+                }
+            } else if p.is_match(path, &none) {
+                return Some((i as u16, None));
+            }
+        }
+        None
     }
 
-    fn module_layers(&self, g: &Graph) -> &[Option<u16>] {
+    fn module_layers(&self, g: &Graph) -> &[ModuleLayer] {
         self.module_layers.get_or_init(|| {
             g.modules()
                 .iter()
@@ -100,13 +198,38 @@ impl Rule for Layers {
                 }
             }
         }
-        let mut layers = Vec::with_capacity(c.layers.len());
+        for name in c.allow_external.keys() {
+            if !c.layers.contains_key(name) {
+                errors.push(format!("`allowExternal` refers to unknown layer `{name}`"));
+            }
+        }
+        for name in &c.isolate {
+            if !c.layers.contains_key(name) {
+                errors.push(format!("`isolate` refers to unknown layer `{name}`"));
+            }
+        }
+        let mut layers = Vec::with_capacity(c.layers.0.len());
         let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
-        for (idx, (name, specs)) in c.layers.iter().enumerate() {
+        for (idx, (name, specs)) in c.layers.0.iter().enumerate() {
             ids.insert(name.as_str(), idx);
-            match PathPatterns::new(&specs.to_vec(), Role::Referencing) {
+            let role = if c.isolate.iter().any(|i| i == name) {
+                Role::Capturing
+            } else {
+                Role::Referencing
+            };
+            match PathPatterns::new(&specs.to_vec(), role) {
                 Ok(p) => layers.push((name.clone(), p)),
                 Err(e) => errors.push(format!("layer `{name}`: {e}")),
+            }
+        }
+        let n_layers = layers.len();
+        let mut allow_external: Vec<Option<PathPatterns>> = (0..n_layers).map(|_| None).collect();
+        for (name, specs) in &c.allow_external {
+            if let Some(&idx) = ids.get(name.as_str()) {
+                match PathPatterns::new(&specs.to_vec(), Role::Referencing) {
+                    Ok(p) => allow_external[idx] = Some(p),
+                    Err(e) => errors.push(format!("allowExternal `{name}`: {e}")),
+                }
             }
         }
         if !errors.is_empty() {
@@ -116,7 +239,6 @@ impl Rule for Layers {
                 errors.join("; ")
             ));
         }
-        let n_layers = layers.len();
         let mut allow = vec![None; n_layers];
         for (from, tos) in &c.allow {
             let mut set = BitSet::new(n_layers);
@@ -125,11 +247,25 @@ impl Rule for Layers {
             }
             allow[ids[from.as_str()]] = Some(set);
         }
+        let mut isolate = vec![false; n_layers];
+        for name in &c.isolate {
+            isolate[ids[name.as_str()]] = true;
+        }
         Ok(Self {
             layers: layers.into(),
             allow: allow.into(),
+            allow_external: allow_external.into(),
+            isolate: isolate.into(),
+            default: c.default,
+            ignore_type_only: c.ignore_type_only,
             module_layers: OnceLock::new(),
         })
+    }
+
+    fn prepare(&self, cx: &RuleCtx<'_>) {
+        if !self.layers.is_empty() {
+            let _ = self.module_layers(cx.graph());
+        }
     }
 
     fn check_edge(&self, e: EdgeId, cx: &RuleCtx<'_>) {
@@ -137,18 +273,62 @@ impl Rule for Layers {
             return;
         }
         let edge = cx.edge(e);
+        if self.ignore_type_only && edge.is_type_only() {
+            return;
+        }
         let layers = self.module_layers(cx.graph());
-        let (Some(a), Some(b)) = (layers[edge.from.idx()], layers[edge.to.idx()]) else {
+        let Some((a, ref a_caps)) = layers[edge.from.idx()] else {
+            return;
+        };
+        let to = cx.module(edge.to);
+        if to.kind != ModuleKind::Local {
+            if let Some(ext_pat) = &self.allow_external[a as usize] {
+                let target_name = cx.package_name(to).unwrap_or(&to.path);
+                let none = Captures::default();
+                if !ext_pat.is_match(target_name, &none) && !ext_pat.is_match(&to.path, &none) {
+                    cx.report_edge(
+                        e,
+                        format!(
+                            "layer `{}` must not import external dependency `{}`",
+                            self.layers[a as usize].0, target_name
+                        ),
+                    );
+                }
+            }
+            return;
+        }
+        let Some((b, ref b_caps)) = layers[edge.to.idx()] else {
+            if self.default == LayerDefault::Disallow {
+                cx.report_edge(
+                    e,
+                    format!(
+                        "layer `{}` must not import unlayered module `{}`",
+                        self.layers[a as usize].0, to.path
+                    ),
+                );
+            }
             return;
         };
         if a == b {
+            if self.isolate[a as usize]
+                && let (Some(ca), Some(cb)) = (a_caps, b_caps)
+                && ca != cb
+            {
+                cx.report_edge(
+                    e,
+                    format!(
+                        "isolated layer `{}` must not import across slices (`{}`)",
+                        self.layers[a as usize].0, to.path
+                    ),
+                );
+            }
             return;
         }
-        let Some(allowed) = &self.allow[a as usize] else {
-            return;
+        let allowed = match &self.allow[a as usize] {
+            Some(set) => set.contains(b as usize),
+            None => self.default == LayerDefault::Allow,
         };
-        if !allowed.contains(b as usize) {
-            let to = cx.module(edge.to);
+        if !allowed {
             cx.report_edge(
                 e,
                 format!(

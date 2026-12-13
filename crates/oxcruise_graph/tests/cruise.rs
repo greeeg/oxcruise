@@ -434,8 +434,9 @@ fn non_source_local_assets_are_not_parsed() {
     let webp = g.module(g.find("src/logo.webp").unwrap());
     assert!(webp.not_followed);
     assert_eq!(webp.parse_error, None);
+    // Stylesheets are scanned for `@import` / `url(...)` references without error.
     let css = g.module(g.find("src/style.css").unwrap());
-    assert!(css.not_followed);
+    assert!(!css.not_followed);
     assert_eq!(css.parse_error, None);
     assert!(g.find("other/a.ts").is_some());
 }

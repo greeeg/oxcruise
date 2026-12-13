@@ -221,7 +221,10 @@ fn snippet(
     let src = text[start..end].trim_end_matches(['\r', '\n']);
     let gutter = line.to_string();
     let pad = " ".repeat(gutter.len());
-    let len = v.specifier_len.unwrap_or(1) as usize;
+    let len = v
+        .end_col
+        .and_then(|ec| v.col.map(|c| ec.saturating_sub(c).max(1)))
+        .unwrap_or(1) as usize;
     writeln!(out, " {pad} {}", p.dim("|"))?;
     writeln!(out, " {} {} {src}", p.dim(&gutter), p.dim("|"))?;
     writeln!(

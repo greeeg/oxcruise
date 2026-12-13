@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 /// baseline keys when `--baseline` is used.
 /// 5: `ViolationOut.path` replaces `cycle`; `moduleSystem` uses `"esm"`; `DepKinds` removes dead
 /// legacy names and renames `"aliased-webpack"` to `"aliased-config"`.
-pub const RESULT_VERSION: u32 = 5;
+/// 6: removes `ViolationOut.specifierLen` (replaced with optional `endLine`/`endCol`), omits
+/// invalid `DepOut.cycle` on folder cycles, unifies `staleBaseline` omission, and adds opt-in
+/// `ModuleOut.metrics`.
+pub const RESULT_VERSION: u32 = 6;
 
 /// Whether the export `name` of a module is used.
 pub type ExportUsed<'a> = dyn Fn(ModuleId, &str) -> bool + 'a;
@@ -36,6 +39,14 @@ pub struct CruiseResult {
     pub stale_baseline: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricsOut {
+    pub ca: u32,
+    pub ce: u32,
+    pub instability: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleOut {
@@ -53,6 +64,9 @@ pub struct ModuleOut {
     /// What the module exports and whether anything uses it (only when symbols were extracted).
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub exports: Vec<ExportOut>,
+    /// Opt-in coupling metrics when `Analyses::METRICS` ran.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub metrics: Option<MetricsOut>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,12 +196,13 @@ pub struct ViolationOut {
     pub line: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub col: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub end_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub end_col: Option<u32>,
     pub message: String,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub path: Vec<CycleHop>,
-    /// Length of the specifier as written, for underlining (including quotes).
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub specifier_len: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,7 +266,7 @@ fn edge_annotations(graph: &Graph, violations: &[Violation]) -> EdgeAnnotations 
             level: v.level,
         };
         match v.edge {
-            Some(_) if !v.path.is_empty() => {
+            Some(_) if !v.path.is_empty() && v.to.is_some() => {
                 // A cycle is reported once, but every edge on it is part of it.
                 let all = hops(graph, &v.path);
                 for (i, step) in v.path.iter().enumerate() {
@@ -390,6 +405,7 @@ impl CruiseResult {
                         })
                         .collect()
                 }),
+                metrics: None,
             });
         }
 
@@ -743,13 +759,17 @@ pub fn violation_outs(graph: &Graph, violations: &[Violation]) -> Vec<ViolationO
                 to: v.to.map(name),
                 line: v.loc.map(|l| l.line),
                 col: v.loc.map(|l| l.col),
+                end_line: v.loc.map(|l| l.line),
+                end_col: v.edge.and_then(|e| {
+                    v.loc
+                        .map(|l| l.col + graph.edge(e).specifier.len() as u32 + 2)
+                }),
                 message: v.message.clone(),
                 path: if kind == ViolationKind::Cycle || kind == ViolationKind::Reachability {
                     hops(graph, &v.path)
                 } else {
                     vec![]
                 },
-                specifier_len: v.edge.map(|e| graph.edge(e).specifier.len() as u32 + 2),
             }
         })
         .collect()

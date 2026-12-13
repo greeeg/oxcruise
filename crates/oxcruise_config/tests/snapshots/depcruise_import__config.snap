@@ -16,6 +16,7 @@ expression: cfg
   "categories": {
     "suspicious": "error"
   },
+  "settings": {},
   "rules": {},
   "forbid": [
     {

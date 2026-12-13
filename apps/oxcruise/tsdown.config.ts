@@ -4,7 +4,12 @@ import { defineConfig } from "tsdown";
 const out = "../../npm/oxcruise/dist";
 
 export default defineConfig({
-  entry: { cli: "src-js/cli.ts", index: "src-js/index.ts", plugin: "src-js/plugin.ts" },
+  entry: {
+    cli: "src-js/cli.ts",
+    index: "src-js/index.ts",
+    plugin: "src-js/plugin.ts",
+    presets: "src-js/presets.ts",
+  },
   format: "esm",
   platform: "node",
   target: "node22",

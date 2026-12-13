@@ -4,20 +4,33 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use oxcruise_config::{ForbidRule, Kind, OneOrMany, Relation, ToCondition, ToSpec};
+use oxcruise_config::{
+    ForbidRule, FromCondition, FromSpec, Kind, ModuleSystem, OneOrMany, Relation, ToCondition,
+    ToSpec,
+};
 use oxcruise_core::{DepKinds, EdgeId, Graph, Module, ModuleId, ModuleKind};
 use oxcruise_graph::analyses::{BitSet, Reach, can_reach, can_reach_runtime};
 
 use crate::meta::{Analyses, Hooks, RuleCtx};
-use crate::pattern::{Captures, PathPatterns, Role};
+use crate::pattern::{Captures, PathPatterns, Role, fill_captures};
 
 /// A `forbid` rule as configured: immutable, so an engine can run it on any number of graphs.
 #[derive(Debug)]
 pub struct ForbidSpec {
     pub name: String,
     message: Option<String>,
-    from: Option<PathPatterns>,
+    from: From,
     to: To,
+    has_to: bool,
+}
+
+#[derive(Debug, Default)]
+struct From {
+    path: Option<PathPatterns>,
+    package: Option<PathPatterns>,
+    kinds: Option<Vec<Kind>>,
+    orphan: Option<bool>,
+    not_followed: Option<bool>,
 }
 
 /// One run of a [`ForbidSpec`]: what the run has seen, for the warnings about dead rules and
@@ -39,15 +52,57 @@ thread_local! {
 #[derive(Debug, Default)]
 struct To {
     path: Option<PathPatterns>,
+    package: Option<PathPatterns>,
+    specifier: Option<PathPatterns>,
     kinds: Option<Vec<Kind>>,
+    dep_kinds: Option<DepKinds>,
+    module_systems: Option<Vec<ModuleSystem>>,
+    not_followed: Option<bool>,
     type_only: Option<bool>,
     dynamic: Option<bool>,
     relation: Option<Vec<Relation>>,
     reachable: bool,
+    via: Option<PathPatterns>,
+    via_not: Option<PathPatterns>,
 }
 
 fn many<T: Clone>(v: &OneOrMany<T>) -> Vec<T> {
     v.to_vec()
+}
+
+fn compile_from(spec: &Option<FromSpec>, rule: &str) -> Result<(From, Vec<String>), String> {
+    let c = match spec {
+        None => FromCondition::default(),
+        Some(FromSpec::Paths(p)) => FromCondition {
+            path: Some(p.clone()),
+            ..Default::default()
+        },
+        Some(FromSpec::Cond(c)) => c.clone(),
+    };
+    let from_globs = c.path.as_ref().map(many).unwrap_or_default();
+    if c.path.is_some() && from_globs.is_empty() {
+        return Err(format!("rule `{rule}`: `from` needs at least one glob"));
+    }
+    let path = c
+        .path
+        .as_ref()
+        .map(|p| PathPatterns::new(&many(p), Role::Capturing))
+        .transpose()?;
+    let package = c
+        .package
+        .as_ref()
+        .map(|p| PathPatterns::new(&many(p), Role::Referencing))
+        .transpose()?;
+    Ok((
+        From {
+            path,
+            package,
+            kinds: c.kind.as_ref().map(many),
+            orphan: c.orphan,
+            not_followed: c.not_followed,
+        },
+        from_globs,
+    ))
 }
 
 fn compile_to(spec: &Option<ToSpec>, rule: &str) -> Result<To, String> {
@@ -59,18 +114,10 @@ fn compile_to(spec: &Option<ToSpec>, rule: &str) -> Result<To, String> {
         },
         Some(ToSpec::Cond(c)) => c.clone(),
     };
-    let reachable = match c.reachable {
-        Some(true) => true,
-        Some(false) => {
-            return Err(format!(
-                "rule `{rule}`: `reachable: false` is not supported yet"
-            ));
-        }
-        None => false,
-    };
-    if reachable && (c.type_only == Some(true) || c.dynamic.is_some() || c.relation.is_some()) {
+    let reachable = c.reachable;
+    if !reachable && (c.via.is_some() || c.via_not.is_some()) {
         return Err(format!(
-            "rule `{rule}`: `reachable` can only be combined with `path`, `kind`, and `typeOnly: false`"
+            "rule `{rule}`: `via` and `viaNot` require `reachable: true`"
         ));
     }
     if let Some(p) = &c.path {
@@ -79,17 +126,53 @@ fn compile_to(spec: &Option<ToSpec>, rule: &str) -> Result<To, String> {
             return Err(format!("rule `{rule}`: `to.path` needs at least one glob"));
         }
     }
+    let dep_kinds = match &c.dep_kinds {
+        Some(list) => {
+            let mut flags = DepKinds::empty();
+            for name in many(list) {
+                let flag = DepKinds::from_depcruise_name(&name).ok_or_else(|| {
+                    format!("rule `{rule}`: unknown `to.depKinds` value `{name}`")
+                })?;
+                flags |= flag;
+            }
+            Some(flags)
+        }
+        None => None,
+    };
     Ok(To {
         path: c
             .path
             .as_ref()
             .map(|p| PathPatterns::new(&many(p), Role::Referencing))
             .transpose()?,
+        package: c
+            .package
+            .as_ref()
+            .map(|p| PathPatterns::new(&many(p), Role::Referencing))
+            .transpose()?,
+        specifier: c
+            .specifier
+            .as_ref()
+            .map(|p| PathPatterns::new(&many(p), Role::Referencing))
+            .transpose()?,
         kinds: c.kind.as_ref().map(many),
+        dep_kinds,
+        module_systems: c.module_system.as_ref().map(many),
+        not_followed: c.not_followed,
         type_only: c.type_only,
         dynamic: c.dynamic,
         relation: c.relation.as_ref().map(many),
         reachable,
+        via: c
+            .via
+            .as_ref()
+            .map(|p| PathPatterns::new(&many(p), Role::Referencing))
+            .transpose()?,
+        via_not: c
+            .via_not
+            .as_ref()
+            .map(|p| PathPatterns::new(&many(p), Role::Referencing))
+            .transpose()?,
     })
 }
 
@@ -102,17 +185,7 @@ impl ForbidSpec {
                 format!("rule `{}`: {e}", r.name)
             }
         };
-        if let Some(p) = &r.from
-            && many(p).is_empty()
-        {
-            return Err(err("`from` needs at least one glob".to_string()));
-        }
-        let from = r
-            .from
-            .as_ref()
-            .map(|p| PathPatterns::new(&many(p), Role::Capturing))
-            .transpose()
-            .map_err(err)?;
+        let (from, from_globs) = compile_from(&r.from, &r.name).map_err(err)?;
         let to = compile_to(&r.to, &r.name).map_err(err)?;
 
         // Validate that every `{name}` placeholder in `to.path` is captured by a positive glob in `from`.
@@ -122,7 +195,6 @@ impl ForbidSpec {
             None => None,
         };
         if let Some(globs) = to_globs {
-            let from_globs = r.from.as_ref().map(many).unwrap_or_default();
             let captured: Vec<&str> = from_globs
                 .iter()
                 .filter(|g| !g.starts_with('!'))
@@ -151,6 +223,7 @@ impl ForbidSpec {
             message: r.message.clone(),
             from,
             to,
+            has_to: r.to.is_some(),
         })
     }
 }
@@ -179,8 +252,33 @@ impl CompiledRule {
 
     /// The captures of `from` on `m`, or `None` if `m` is not a source of this rule.
     fn match_from(&self, m: ModuleId, cx: &RuleCtx<'_>) -> Option<Captures> {
-        match &self.spec.from {
-            Some(p) => p.capture(&cx.module(m).path),
+        let f = &self.spec.from;
+        let module = cx.module(m);
+        if let Some(kinds) = &f.kinds
+            && !kinds.contains(&module.kind)
+        {
+            return None;
+        }
+        if let Some(nf) = f.not_followed
+            && module.not_followed != nf
+        {
+            return None;
+        }
+        if let Some(orphan) = f.orphan {
+            let g = cx.graph();
+            let is_orphan = g.in_sources(m).is_empty() && g.out_targets(m).is_empty();
+            if is_orphan != orphan {
+                return None;
+            }
+        }
+        if let Some(pkg_pat) = &f.package {
+            let pkg = cx.package_name(module)?;
+            if !pkg_pat.is_match(pkg, &Captures::default()) {
+                return None;
+            }
+        }
+        match &f.path {
+            Some(p) => p.capture(&module.path),
             None => Some(Captures::default()),
         }
     }
@@ -208,11 +306,23 @@ impl CompiledRule {
             && t.kinds
                 .as_ref()
                 .is_none_or(|kinds| kinds.contains(&to.kind))
+            && t.dep_kinds.is_none_or(|dk| edge.kinds.intersects(dk))
+            && t.module_systems
+                .as_ref()
+                .is_none_or(|ms| ms.contains(&edge.module_system))
+            && t.not_followed.is_none_or(|b| to.not_followed == b)
             && t.relation
                 .as_ref()
                 .is_none_or(|any| any.iter().any(|r| relation_holds(*r, from, to)));
 
-        cheap_matches && t.path.as_ref().is_none_or(|p| p.is_match(&to.path, caps))
+        cheap_matches
+            && t.path.as_ref().is_none_or(|p| p.is_match(&to.path, caps))
+            && t.package
+                .as_ref()
+                .is_none_or(|p| cx.package_name(to).is_some_and(|pkg| p.is_match(pkg, caps)))
+            && t.specifier
+                .as_ref()
+                .is_none_or(|p| p.is_match(&edge.specifier, caps))
     }
 
     // ---- entry points used by the engine ---------------------------------------------------
@@ -230,26 +340,31 @@ impl CompiledRule {
             }
             return;
         }
+        let module_only = !self.spec.has_to && self.spec.from.orphan == Some(true);
         let edges = cx.graph().out_edge_ids(m);
-        if edges.len() == 0 && self.from_hits.load(Ordering::Relaxed) {
+        if !module_only && edges.len() == 0 && self.from_hits.load(Ordering::Relaxed) {
             return;
         }
         let Some(caps) = self.match_from(m, cx) else {
             return;
         };
         Self::hit(&self.from_hits);
+        if module_only {
+            cx.report_module(m, self.message("forbidden module", &caps));
+            return;
+        }
         if edges.len() == 0 {
             return;
         }
         for e in edges {
             if self.match_to(e, &caps, cx) {
-                cx.report_edge(e, self.message("forbidden dependency"));
+                cx.report_edge(e, self.message("forbidden dependency", &caps));
             }
         }
     }
 
     /// Does `t` count as a target of a `reachable` rule, given the captures of `from`?
-    fn is_target(&self, t: &Module, caps: &Captures) -> bool {
+    fn is_target(&self, t: &Module, caps: &Captures, cx: &RuleCtx<'_>) -> bool {
         let kind = t.kind;
         let wanted = match &self.spec.to.kinds {
             Some(kinds) => kinds.contains(&kind),
@@ -260,33 +375,46 @@ impl CompiledRule {
             && self
                 .spec
                 .to
+                .not_followed
+                .is_none_or(|b| t.not_followed == b)
+            && self
+                .spec
+                .to
                 .path
                 .as_ref()
                 .is_none_or(|p| p.is_match(&t.path, caps))
+            && self
+                .spec
+                .to
+                .package
+                .as_ref()
+                .is_none_or(|p| cx.package_name(t).is_some_and(|pkg| p.is_match(pkg, caps)))
     }
 
-    /// `(can_reach_target, targets)`. Only when the targets do not depend on `from`.
+    /// `(can_reach_target, targets)`. Only when the targets do not depend on `from` and no
+    /// custom edge filter (`dynamic`, `typeOnly: true`, `via`, `viaNot`) alters reachability.
     fn can_reach_target(&self, cx: &RuleCtx<'_>) -> Option<&(BitSet, BitSet)> {
         self.can_reach_target
             .get_or_init(|| {
-                if self
-                    .spec
-                    .to
-                    .path
-                    .as_ref()
-                    .is_some_and(|p| p.refers_to_captures())
+                let t = &self.spec.to;
+                if t.path.as_ref().is_some_and(|p| p.refers_to_captures())
+                    || t.package.as_ref().is_some_and(|p| p.refers_to_captures())
+                    || t.dynamic.is_some()
+                    || t.type_only == Some(true)
+                    || t.via.is_some()
+                    || t.via_not.is_some()
                 {
                     return None;
                 }
                 let g = cx.graph();
                 let none = Captures::default();
                 let mut targets = BitSet::new(g.module_count());
-                for (i, t) in g.modules().iter().enumerate() {
-                    if self.is_target(t, &none) {
+                for (i, m) in g.modules().iter().enumerate() {
+                    if self.is_target(m, &none, cx) {
                         targets.insert(i);
                     }
                 }
-                let reached = if self.spec.to.type_only == Some(false) {
+                let reached = if t.type_only == Some(false) {
                     can_reach_runtime(g, &targets)
                 } else {
                     can_reach(g, &targets)
@@ -294,6 +422,21 @@ impl CompiledRule {
                 Some((reached, targets))
             })
             .as_ref()
+    }
+
+    fn edge_allowed_for_reach(&self, e: &oxcruise_core::Edge) -> bool {
+        let t = &self.spec.to;
+        if let Some(to_only) = t.type_only
+            && e.is_type_only() != to_only
+        {
+            return false;
+        }
+        if let Some(dyn_only) = t.dynamic
+            && e.kinds.contains(DepKinds::DYNAMIC_IMPORT) != dyn_only
+        {
+            return false;
+        }
+        true
     }
 
     fn check_reachable(&self, m: ModuleId, cx: &RuleCtx<'_>) {
@@ -308,12 +451,110 @@ impl CompiledRule {
         }
         let static_targets = precomputed.map(|(_, targets)| targets);
         let g = cx.graph();
+        let from_mod = cx.module(m);
+        let t_spec = &self.spec.to;
+        let needs_custom_bfs = t_spec.dynamic.is_some()
+            || t_spec.type_only == Some(true)
+            || t_spec.via.is_some()
+            || t_spec.via_not.is_some();
+
+        if let Some(via_pat) = &t_spec.via {
+            // 2-state BFS: (module, passed_via) so we only report targets reached *through* `via`.
+            let n = g.module_count();
+            let mut visited = [BitSet::new(n), BitSet::new(n)];
+            let mut pred: [Vec<Option<(oxcruise_core::EdgeId, bool)>>; 2] =
+                [vec![None; n], vec![None; n]];
+            let mut queue = std::collections::VecDeque::new();
+            visited[0].insert(m.idx());
+            queue.push_back((m, false));
+            while let Some((cur, seen_via)) = queue.pop_front() {
+                for eid in g.out_edge_ids(cur) {
+                    let edge = g.edge(eid);
+                    if !self.edge_allowed_for_reach(edge) {
+                        continue;
+                    }
+                    let next = edge.to;
+                    let next_path = &g.module(next).path;
+                    if let Some(vn) = &t_spec.via_not
+                        && next != m
+                        && vn.is_match(next_path, &caps)
+                    {
+                        continue;
+                    }
+                    let next_via =
+                        seen_via || (cur != m && via_pat.is_match(&g.module(cur).path, &caps));
+                    let state = usize::from(next_via);
+                    if visited[state].insert(next.idx()) {
+                        pred[state][next.idx()] = Some((eid, seen_via));
+                        queue.push_back((next, next_via));
+                    }
+                }
+            }
+            for t in visited[1]
+                .iter()
+                .map(|i| ModuleId(i as u32))
+                .filter(|&t| t != m)
+            {
+                let to = cx.module(t);
+                if !self.is_target(to, &caps, cx) {
+                    continue;
+                }
+                if let Some(rels) = &t_spec.relation
+                    && !rels.iter().any(|r| relation_holds(*r, from_mod, to))
+                {
+                    continue;
+                }
+                let mut edges = vec![];
+                let mut cur = t;
+                let mut state = 1usize;
+                while let Some((eid, prev_via)) = pred[state][cur.idx()] {
+                    edges.push(eid);
+                    cur = g.edge(eid).from;
+                    state = usize::from(prev_via);
+                }
+                edges.reverse();
+                let mut path: Vec<oxcruise_core::CycleStep> = edges
+                    .into_iter()
+                    .map(|eid| oxcruise_core::CycleStep {
+                        module: g.edge(eid).from,
+                        edge: Some(eid),
+                    })
+                    .collect();
+                if !path.is_empty() {
+                    path.push(oxcruise_core::CycleStep {
+                        module: t,
+                        edge: None,
+                    });
+                }
+                let msg = self.message(&format!("`{}` is reachable from here", to.path), &caps);
+                let mut v = oxcruise_core::Violation::module(cx.rule, cx.level, m, msg);
+                v.to = Some(t);
+                v.path = path;
+                cx.push(v);
+            }
+            return;
+        }
+
         REACH.with_borrow_mut(|slot| {
             let reach = match slot {
                 Some(r) if r.reached.len() == g.module_count() => r,
                 _ => slot.insert(Reach::new(g.module_count())),
             };
-            if self.spec.to.type_only == Some(false) {
+            if needs_custom_bfs {
+                let via_not = t_spec.via_not.as_ref();
+                reach.run(g, &[m], &|edge| {
+                    if !self.edge_allowed_for_reach(edge) {
+                        return false;
+                    }
+                    if let Some(vn) = via_not
+                        && edge.from != m
+                        && vn.is_match(&g.module(edge.from).path, &caps)
+                    {
+                        return false;
+                    }
+                    true
+                });
+            } else if t_spec.type_only == Some(false) {
                 reach.run_runtime(g, &[m]);
             } else {
                 reach.run_all(g, &[m]);
@@ -326,17 +567,18 @@ impl CompiledRule {
             {
                 let hit = match static_targets {
                     Some(targets) => targets.contains(t.idx()),
-                    None => self.is_target(cx.module(t), &caps),
+                    None => self.is_target(cx.module(t), &caps, cx),
                 };
                 if !hit {
                     continue;
                 }
                 let to = cx.module(t);
-                let msg = self
-                    .spec
-                    .message
-                    .clone()
-                    .unwrap_or_else(|| format!("`{}` is reachable from here", to.path));
+                if let Some(rels) = &t_spec.relation
+                    && !rels.iter().any(|r| relation_holds(*r, from_mod, to))
+                {
+                    continue;
+                }
+                let msg = self.message(&format!("`{}` is reachable from here", to.path), &caps);
                 let mut v = oxcruise_core::Violation::module(cx.rule, cx.level, m, msg);
                 v.to = Some(t);
                 v.path = reach.path_to(g, t).unwrap_or_default();
@@ -346,18 +588,24 @@ impl CompiledRule {
     }
 
     /// What is wrong, in words. The reporter already prints `from -> to`, so the
-    /// message is the rule's own `message` when it has one.
-    fn message(&self, what: &str) -> String {
-        self.spec
-            .message
-            .clone()
-            .unwrap_or_else(|| what.to_string())
+    /// message is the rule's own `message` when it has one (with `{capture}` interpolated).
+    fn message(&self, what: &str, caps: &Captures) -> String {
+        match &self.spec.message {
+            Some(m) if caps.is_empty() => m.clone(),
+            Some(m) => fill_captures(m, caps),
+            None => what.to_string(),
+        }
     }
 
     /// Reasons this rule can never fire: a typo in a glob, or a path that does not exist.
     pub fn dead_reasons(&self, graph: &Graph) -> Vec<String> {
         let mut out = vec![];
-        if self.spec.from.is_some() && !self.from_hits.load(Ordering::Relaxed) {
+        let has_from = self.spec.from.path.is_some()
+            || self.spec.from.package.is_some()
+            || self.spec.from.kinds.is_some()
+            || self.spec.from.orphan.is_some()
+            || self.spec.from.not_followed.is_some();
+        if has_from && !self.from_hits.load(Ordering::Relaxed) {
             out.push(format!(
                 "rule `{}`: its `from` matched no module",
                 self.spec.name

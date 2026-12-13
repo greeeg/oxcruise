@@ -101,6 +101,7 @@ macro_rules! register_rules {
                         Arc::new(RuleEnum::CircularDependencies(r.fresh()))
                     }
                     RuleEnum::Layers(r) => Arc::new(RuleEnum::Layers(r.fresh())),
+                    RuleEnum::PackageExports(r) => Arc::new(RuleEnum::PackageExports(r.fresh())),
                     RuleEnum::UnusedExports(r) => Arc::new(RuleEnum::UnusedExports(r.fresh())),
                     RuleEnum::UnusedModules(r) => Arc::new(RuleEnum::UnusedModules(r.fresh())),
                     RuleEnum::Visibility(r) => Arc::new(RuleEnum::Visibility(r.fresh())),
@@ -150,6 +151,8 @@ register_rules! {
     OptionalDependencies,
     PeerDependencies,
     Layers,
+    Coupling,
+    PackageExports,
     FolderStructure,
     Visibility,
     CrossPackageRelativeDependencies,

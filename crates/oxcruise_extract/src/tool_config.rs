@@ -1306,6 +1306,158 @@ fn extract_src_attr(attrs: &str) -> Option<String> {
     None
 }
 
+/// Extract package references from `tsconfig.json` (`extends`, `compilerOptions.types`,
+/// `compilerOptions.plugins[].name`, `compilerOptions.jsxImportSource`).
+pub fn extract_tsconfig(val: &Value) -> ToolConfigFact {
+    let mut packages: Vec<String> = Vec::new();
+    let push_pkg = |pkgs: &mut Vec<String>, s: &str| {
+        if let Some(pkg) = bare_package_name(s) {
+            pkgs.push(pkg);
+        }
+    };
+
+    if let Some(ext) = val.get("extends") {
+        match ext {
+            Value::String(s) => push_pkg(&mut packages, s),
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_pkg(&mut packages, s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(co) = val.get("compilerOptions").and_then(Value::as_object) {
+        if let Some(types) = co.get("types").and_then(Value::as_array) {
+            for t in types {
+                if let Some(s) = t.as_str() {
+                    if s.starts_with('@') {
+                        push_pkg(&mut packages, s);
+                    } else if !s.is_empty() && !s.starts_with('.') {
+                        packages.push(format!("@types/{s}"));
+                        packages.push(s.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(plugins) = co.get("plugins").and_then(Value::as_array) {
+            for p in plugins {
+                if let Some(name) = p.get("name").and_then(Value::as_str) {
+                    push_pkg(&mut packages, name);
+                }
+            }
+        }
+        if let Some(jsx) = co.get("jsxImportSource").and_then(Value::as_str) {
+            push_pkg(&mut packages, jsx);
+        }
+    }
+
+    packages.sort();
+    packages.dedup();
+    ToolConfigFact {
+        convention: "typescript".to_string(),
+        entries: vec![],
+        packages,
+    }
+}
+
+/// Extract entries and packages from generic JS/TS/JSON tool configs (`eslint`, `next`, `astro`,
+/// `nuxt`, `svelte`, `webpack`, `rspack`, `rsbuild`, `rollup`, `rolldown`, `tsdown`, `tsup`,
+/// `postcss`, `tailwind`, `prettier`, `stylelint`, `commitlint`, `drizzle`).
+pub fn extract_generic_config(
+    convention: &str,
+    val: &Value,
+    imports: &[String],
+    entry_keys: &[&str],
+    pkg_keys: &[&str],
+) -> ToolConfigFact {
+    let mut entries: Vec<String> = Vec::new();
+    let mut packages: Vec<String> = imports.to_vec();
+
+    fn collect_entry_val(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                let norm = normalize_rel_path(s);
+                if !norm.is_empty() && !norm.starts_with("..") {
+                    out.push(norm);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_entry_val(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    collect_entry_val(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_pkg_val(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                if let Some(pkg) = bare_package_name(s) {
+                    out.push(pkg);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_pkg_val(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for k in map.keys() {
+                    if let Some(pkg) = bare_package_name(k) {
+                        out.push(pkg);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let inspect_obj =
+        |obj: &Map<String, Value>, entries: &mut Vec<String>, packages: &mut Vec<String>| {
+            for &k in entry_keys {
+                if let Some(v) = obj.get(k) {
+                    collect_entry_val(v, entries);
+                }
+            }
+            for &k in pkg_keys {
+                if let Some(v) = obj.get(k) {
+                    collect_pkg_val(v, packages);
+                }
+            }
+        };
+
+    match val {
+        Value::Object(map) => inspect_obj(map, &mut entries, &mut packages),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(map) = item.as_object() {
+                    inspect_obj(map, &mut entries, &mut packages);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let entries = normalize_and_dedup_entries(entries);
+    packages.sort();
+    packages.dedup();
+    ToolConfigFact {
+        convention: convention.to_string(),
+        entries,
+        packages,
+    }
+}
+
 fn resolve_html_src(src: &str, html_rel_dir: &str, vite_root: Option<&str>) -> Option<String> {
     let src = src.trim();
     if src.is_empty()
