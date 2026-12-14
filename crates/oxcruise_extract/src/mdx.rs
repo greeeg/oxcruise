@@ -19,6 +19,7 @@ pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBu
     let mut pos = skip_frontmatter(source);
     let mut fence: Option<(u8, usize)> = None;
     let mut may_have_mdx_comment_close = true;
+    let mut in_paragraph = false;
 
     while pos < source.len() {
         let (line, next_pos) = next_line(source, pos);
@@ -27,6 +28,7 @@ pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBu
         if let Some((fence_ch, fence_len)) = fence {
             if is_closing_fence(trimmed, fence_ch, fence_len) {
                 fence = None;
+                in_paragraph = false;
             }
             pos = next_pos;
             continue;
@@ -34,6 +36,13 @@ pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBu
 
         if let Some(open) = parse_opening_fence(trimmed) {
             fence = Some(open);
+            in_paragraph = false;
+            pos = next_pos;
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            in_paragraph = false;
             pos = next_pos;
             continue;
         }
@@ -48,14 +57,17 @@ pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBu
                 &mut may_have_mdx_comment_close,
                 builder,
             );
+            in_paragraph = false;
             continue;
         }
 
-        if starts_esm_statement(line) {
+        if !in_paragraph && starts_esm_statement(line) {
             pos = parse_esm_block(allocator, source, pos, next_pos, builder);
+            in_paragraph = false;
             continue;
         }
 
+        in_paragraph = !ends_without_paragraph(trimmed);
         pos = next_pos;
     }
 }
@@ -135,6 +147,40 @@ fn is_closing_fence(trimmed: &str, fence_ch: u8, min_len: usize) -> bool {
     len >= min_len && trimmed[len..].bytes().all(|b| b == b' ' || b == b'\t')
 }
 
+fn ends_without_paragraph(trimmed: &str) -> bool {
+    is_atx_heading(trimmed) || is_thematic_break(trimmed) || {
+        let line = trimmed.trim_end();
+        line == "/>" || (line.starts_with('<') && line.ends_with('>'))
+    }
+}
+
+fn is_atx_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .as_bytes()
+            .get(hashes)
+            .is_none_or(|&b| b == b' ' || b == b'\t')
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(first, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0;
+    for b in trimmed.bytes() {
+        if b == first {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
 /// Scans a top-level `{/* ... */}` comment for `oxcruise-ignore-*` directives.
 fn scan_mdx_comment(
     source: &str,
@@ -198,12 +244,23 @@ fn starts_esm_statement(line: &str) -> bool {
         }
         let after = after_word.trim_start_matches([' ', '\t']);
         return after.is_empty()
-            || after.starts_with([',', '='])
+            || after.starts_with('=')
+            || after.strip_prefix(',').is_some_and(|r| {
+                let r = r.trim_start_matches([' ', '\t']);
+                r.is_empty()
+                    || r.starts_with(['{', '*'])
+                    || r.starts_with("/*")
+                    || r.starts_with("//")
+            })
             || after.starts_with("/*")
             || after.starts_with("//")
-            || after
-                .strip_prefix("from")
-                .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t', '\'', '"', '/']));
+            || after.strip_prefix("from").is_some_and(|r| {
+                let r = r.trim_start_matches([' ', '\t']);
+                r.is_empty()
+                    || r.starts_with(['\'', '"'])
+                    || r.starts_with("/*")
+                    || r.starts_with("//")
+            });
     }
     if let Some(rest) = line.strip_prefix("export") {
         if rest.is_empty()
@@ -959,5 +1016,55 @@ import c from './c' // oxcruise-ignore-line no-restricted-imports
         let f = run(&comments);
         assert_eq!(f.parse_error, None);
         assert_eq!(specs(&f), ["./tail"]);
+    }
+
+    #[test]
+    fn ignores_esm_like_prose_in_paragraphs_and_validates_import_syntax() {
+        let src = "\
+For each collection, the ranker uses the first of these times that is set:
+import enqueue, unzip start, parse enqueue, import start, parse start, and
+collection creation.
+
+Another paragraph that wraps onto a line starting with
+export default settings or
+import type of data or
+import a from './not-esm-in-paragraph'
+
+import enqueue, unzip start, and parse enqueue at the start of a paragraph.
+
+import data from the database.
+
+# Heading
+import afterHeading from './after-heading'
+
+---
+import afterHr from './after-hr'
+
+<Callout>
+  Text
+</Callout>
+import afterJsx from './after-jsx'
+
+import Default, { named } from './default-and-named'
+import DefaultNs, * as ns from './default-and-ns'
+import Multiline,
+  { item } from './multiline-comma'
+import MultilineFrom from
+  './multiline-from'
+";
+        let f = run(src);
+        assert_eq!(f.parse_error, None);
+        assert_eq!(
+            specs(&f),
+            [
+                "./after-heading",
+                "./after-hr",
+                "./after-jsx",
+                "./default-and-named",
+                "./default-and-ns",
+                "./multiline-comma",
+                "./multiline-from",
+            ]
+        );
     }
 }
