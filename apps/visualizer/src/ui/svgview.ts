@@ -48,10 +48,12 @@ function arrows(): SVGDefsElement {
     marker("arrow", "arrow"),
     marker("arrow-error", "arrow arrow-error"),
     marker("arrow-warn", "arrow arrow-warn"),
+    marker("arrow-cut", "arrow arrow-cut"),
   ]);
 }
 
-export function arrowFor(error: boolean, warn: boolean): string {
+export function arrowFor(error: boolean, warn: boolean, cut = false): string {
+  if (cut) return "url(#arrow-cut)";
   return `url(#${error ? "arrow-error" : warn ? "arrow-warn" : "arrow"})`;
 }
 
@@ -111,6 +113,11 @@ export class Viewport {
     this.touched = false;
     select(this.svg).call(this.behavior.transform, t);
     this.touched = false;
+  }
+
+  zoomBy(factor: number): void {
+    this.touched = true;
+    select(this.svg).call(this.behavior.scaleBy, factor);
   }
 
   destroy(): void {

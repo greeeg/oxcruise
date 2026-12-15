@@ -59,7 +59,7 @@ The \`--write-baseline\` flag is also a mode flag.
 
 Most mode flags refuse check flags such as \`--fix\`, \`--quiet\` and \`--threads\`.
 The \`--rules\` flag accepts \`-f\` and refuses \`-c\`/\`--config\` and \`--cwd\`.
-The \`--visualize\` flag accepts input flags, \`--rule\`, \`--cwd\` and \`--threads\`.
+The \`--visualize\` flag accepts input flags, config flags, \`--baseline\`, \`--open\`, \`--cwd\` and \`--threads\`.
 The \`--write-baseline\` flag accepts input flags, \`--rule\`, \`--fix\` and \`--threads\`.
 
 The exit code is:

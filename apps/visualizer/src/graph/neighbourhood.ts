@@ -1,9 +1,20 @@
+import { adviseCycleCut } from "./analysis";
 import { groupByFolder, neighbourhood } from "./logic";
 import type { Direction } from "./logic";
 import { clip, textWidth } from "./layout";
 import type { Box } from "./layout";
 import type { Model } from "../data/model";
-import { EDGE_CIRCULAR, EDGE_ERROR, EDGE_TYPE_ONLY, EDGE_WARN } from "../data/types";
+import {
+  EDGE_CIRCULAR,
+  EDGE_ERROR,
+  EDGE_TYPE_ONLY,
+  EDGE_WARN,
+  MOD_AFFECTED,
+  MOD_CHANGED,
+  MOD_DEV_ENTRY,
+  MOD_ENTRY,
+} from "../data/types";
+import { formatNumber } from "../ui/format";
 
 /** Rows per column: the rest folds into a `+N more` row. */
 export const COLUMN_LIMIT = 30;
@@ -37,6 +48,13 @@ export interface NbItem extends Box {
   focus?: boolean;
   /** Reached in both directions: in a cycle with the focus. */
   cyclic?: boolean;
+  errors?: number;
+  warnings?: number;
+  isEntry?: boolean;
+  isDevEntry?: boolean;
+  changed?: boolean;
+  affected?: boolean;
+  layer?: number;
 }
 
 export interface NbEdge {
@@ -50,6 +68,10 @@ export interface NbEdge {
   error: boolean;
   warn: boolean;
   typeOnly: boolean;
+  /** Recommended edge to break in a cycle chain. */
+  recommendedCut?: boolean;
+  /** Optional label drawn near the edge midpoint (used in horizontal chain view). */
+  label?: string;
   /** An SVG path. */
   d: string;
 }
@@ -124,7 +146,7 @@ function columnRows(
       const rest = sorted.slice(take);
       rows.push({
         kind: "more",
-        label: `+${rest.length} more in ${model.dirPaths[g.dir] || "(project root)"}`,
+        label: `+${formatNumber(rest.length)} more in ${model.dirPaths[g.dir] || "(project root)"}`,
         members: rest.map((m) => model.nodeOfMod(m)),
         dir: g.dir,
       });
@@ -136,8 +158,8 @@ function columnRows(
       kind: "more",
       label:
         folded.length === 1
-          ? `+${rest.length} more in ${model.dirPaths[folded[0].dir] || "(project root)"}`
-          : `+${rest.length} more in ${folded.length} folders`,
+          ? `+${formatNumber(rest.length)} more in ${model.dirPaths[folded[0].dir] || "(project root)"}`
+          : `+${formatNumber(rest.length)} more in ${formatNumber(folded.length)} folders`,
       members: rest.map((m) => model.nodeOfMod(m)),
     });
   }
@@ -145,7 +167,7 @@ function columnRows(
     if (!pkgs) {
       rows.push({
         kind: "packages",
-        label: `${external.length} package${external.length === 1 ? "" : "s"}`,
+        label: `${formatNumber(external.length)} package${external.length === 1 ? "" : "s"}`,
         members: external.map((m) => model.nodeOfMod(m)),
       });
     } else {
@@ -163,7 +185,7 @@ function columnRows(
         const rest = sorted.slice(room);
         rows.push({
           kind: "more",
-          label: `+${rest.length} more packages`,
+          label: `+${formatNumber(rest.length)} more packages`,
           members: rest.map((m) => model.nodeOfMod(m)),
         });
       }
@@ -283,16 +305,25 @@ export function layoutNeighbourhood(model: Model, focus: number, opts: NbOptions
       const id =
         r.kind === "module" ? `m${r.module}` : r.kind === "more" ? `more${c}:${i}` : `pkgs${c}`;
       if (r.module !== undefined) itemOf.set(r.module, items.length);
+      const m = r.module;
+      const mf = m !== undefined ? model.modFlags[m] : 0;
       items.push({
         id,
         kind: r.kind,
         col: c,
         label: clip(r.label, w - 20),
-        module: r.module,
+        module: m,
         dir: r.dir,
         members: r.members,
-        focus: r.module === focus,
+        focus: m === focus,
         cyclic: r.cyclic,
+        errors: m !== undefined ? model.modErrors[m] : 0,
+        warnings: m !== undefined ? model.modWarnings[m] : 0,
+        isEntry: (mf & MOD_ENTRY) !== 0,
+        isDevEntry: (mf & MOD_DEV_ENTRY) !== 0,
+        changed: (mf & MOD_CHANGED) !== 0,
+        affected: (mf & MOD_AFFECTED) !== 0,
+        layer: m !== undefined ? model.modLayer(m) : -1,
         x,
         y,
         w,
@@ -305,6 +336,7 @@ export function layoutNeighbourhood(model: Model, focus: number, opts: NbOptions
   const width = Math.max(0, x - COLUMN_GAP);
 
   // edges between neighbouring columns, and those that touch the middle column
+  const recommendedCutEdge = chain.length > 1 ? adviseCycleCut(model, chain)[0]?.edge : undefined;
   const edges: NbEdge[] = [];
   const put = (e: number, back: boolean) => {
     const a = itemOf.get(model.edgeFrom[e]);
@@ -320,6 +352,7 @@ export function layoutNeighbourhood(model: Model, focus: number, opts: NbOptions
       error: (f & EDGE_ERROR) !== 0,
       warn: (f & EDGE_WARN) !== 0 && (f & EDGE_ERROR) === 0,
       typeOnly: (f & EDGE_TYPE_ONLY) !== 0,
+      recommendedCut: e === recommendedCutEdge,
       d: edgePath(items[a], items[b], back),
     });
   };
@@ -343,6 +376,101 @@ export function layoutNeighbourhood(model: Model, focus: number, opts: NbOptions
     }
   }
   return { focus, items, edges, columns, width, height };
+}
+
+/**
+ * Lay out a non-cyclic dependency chain (`step 0 → step 1 → ... → step k`) left-to-right with NO
+ * closing loop. Used for `reachability` violations and interactive `A → B` shortest-path results.
+ */
+export function layoutChain(model: Model, pathModules: readonly number[]): Neighbourhood {
+  const items: NbItem[] = [];
+  const columns: NbColumn[] = [];
+  const edges: NbEdge[] = [];
+  if (pathModules.length === 0) {
+    return { focus: -1, items, edges, columns, width: 0, height: 0 };
+  }
+  const CHAIN_GAP = 84;
+  const HEADER_OFFSET = HEADER_H + 6;
+  const totalH = HEADER_OFFSET + ROW_H + 16;
+  let x = 0;
+  const modItemIdx: number[] = [];
+
+  pathModules.forEach((m, step) => {
+    const modName = model.data.modules.name[m];
+    const dir = model.modDir[m];
+    const dirPath = model.dirPaths[dir] || "(root)";
+    const w = Math.min(MAX_W, Math.max(MIN_W, textWidth(modName) + 28, textWidth(dirPath) + 12));
+    columns.push({ col: step, x, w });
+    items.push({
+      id: `ch:${step}`,
+      kind: "header",
+      col: step,
+      label: clip(dirPath, w),
+      dir,
+      x,
+      y: 8,
+      w,
+      h: HEADER_H,
+    });
+    const mf = model.modFlags[m];
+    const idx = items.length;
+    modItemIdx.push(idx);
+    items.push({
+      id: `m${m}`,
+      kind: "module",
+      col: step,
+      label: clip(modName, w - 20),
+      module: m,
+      dir,
+      focus: step === 0 || step === pathModules.length - 1,
+      errors: model.modErrors[m],
+      warnings: model.modWarnings[m],
+      isEntry: (mf & MOD_ENTRY) !== 0,
+      isDevEntry: (mf & MOD_DEV_ENTRY) !== 0,
+      changed: (mf & MOD_CHANGED) !== 0,
+      affected: (mf & MOD_AFFECTED) !== 0,
+      layer: model.modLayer(m),
+      x,
+      y: 8 + HEADER_OFFSET,
+      w,
+      h: ROW_H,
+    });
+    x += w + CHAIN_GAP;
+  });
+
+  for (let i = 0; i < pathModules.length - 1; i++) {
+    const aMod = pathModules[i];
+    const bMod = pathModules[i + 1];
+    const e = model.findEdge(aMod, bMod);
+    if (e < 0) continue;
+    const f = model.edgeFlags[e];
+    const kinds = model.edgeKindLabels(model.edgeKinds[e]);
+    const line = model.edgeLine[e];
+    const parts: string[] = [];
+    if (kinds.length > 0) parts.push(kinds[0]);
+    if (line > 0) parts.push(`:${line}`);
+    edges.push({
+      from: modItemIdx[i],
+      to: modItemIdx[i + 1],
+      edge: e,
+      back: false,
+      circular: (f & EDGE_CIRCULAR) !== 0,
+      error: (f & EDGE_ERROR) !== 0,
+      warn: (f & EDGE_WARN) !== 0 && (f & EDGE_ERROR) === 0,
+      typeOnly: (f & EDGE_TYPE_ONLY) !== 0,
+      label: parts.join(" "),
+      d: edgePath(items[modItemIdx[i]], items[modItemIdx[i + 1]], false),
+    });
+  }
+
+  return {
+    focus: pathModules[0],
+    items,
+    edges,
+    columns,
+    width: Math.max(0, x - CHAIN_GAP),
+    height: totalH,
+  };
 }
 
 /** A curve from the side of `a` that faces `b`; in one column, a bow on the right, or on the left for a back edge. */

@@ -81,18 +81,21 @@ pub fn changed_files_from_git(cwd: &Path, git_ref: &str) -> Result<Vec<String>, 
     Ok(files)
 }
 
-/// Compute the affected module set: changed files plus all transitive dependents (reverse BFS).
-pub fn affected_modules(graph: &Graph, changed_paths: &[String]) -> BitSet {
+/// Compute both the directly changed modules and the full affected module set (changed plus all
+/// transitive dependents via reverse BFS).
+pub fn changed_and_affected_modules(graph: &Graph, changed_paths: &[String]) -> (BitSet, BitSet) {
     let n = graph.module_count();
+    let mut changed = BitSet::new(n);
     let mut affected = BitSet::new(n);
     let mut queue = VecDeque::new();
 
     for raw in changed_paths {
         let normalized = raw.trim().trim_start_matches("./").replace('\\', "/");
-        if let Some(id) = graph.find(&normalized)
-            && affected.insert(id.idx())
-        {
-            queue.push_back(id);
+        if let Some(id) = graph.find(&normalized) {
+            changed.insert(id.idx());
+            if affected.insert(id.idx()) {
+                queue.push_back(id);
+            }
         }
     }
 
@@ -104,7 +107,13 @@ pub fn affected_modules(graph: &Graph, changed_paths: &[String]) -> BitSet {
         }
     }
 
-    affected
+    (changed, affected)
+}
+
+/// Compute the affected module set: changed files plus all transitive dependents (reverse BFS).
+#[cfg(test)]
+pub fn affected_modules(graph: &Graph, changed_paths: &[String]) -> BitSet {
+    changed_and_affected_modules(graph, changed_paths).1
 }
 
 /// Filter `violations` down to those belonging to modules in `affected`.

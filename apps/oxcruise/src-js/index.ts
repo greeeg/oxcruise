@@ -1,8 +1,8 @@
 export { compileGlob, matchesGlob } from "./glob.ts";
 export { defineConfig, definePlugin, defineRule } from "./package/define.ts";
 export type { OxcruiseConfigInput } from "./package/define.ts";
-export { cruise, CruiseResult, ModuleHandle, OxcruiseError } from "./cruise.ts";
-export type { CruiseOptions, CruiseRules } from "./cruise.ts";
+export { cruise, CruiseResult, ModuleHandle, OxcruiseError, visualize } from "./cruise.ts";
+export type { CruiseOptions, CruiseRules, VisualizeOptions, VisualizeResult } from "./cruise.ts";
 export type {
   AliasedPlugin,
   Case,

@@ -1,12 +1,13 @@
 import type { Model } from "../data/model";
 import type { Neighbourhood, NbEdge } from "../graph/neighbourhood";
 import { arrowFor, ENTER_CLASS, pinHover, setHover, svgEl, svgText, Viewport } from "../ui/svgview";
+import { formatNumber, instabilityMeta, layerColor } from "../ui/ui";
 import type { Tooltip } from "../ui/ui";
 
 export interface NbCallbacks {
   /** A click on a module row (a node), a folded row (its id), or the background (`null`). */
   onSelect(node: number | null, box?: string): void;
-  onSelectLink(s: number, t: number): void;
+  onSelectLink(s: string, t: string): void;
   /** A double click on a module: put it in the middle. */
   onRecentre(node: number): void;
   /** A double click on a folder header: the map of that folder. */
@@ -16,12 +17,14 @@ export interface NbCallbacks {
 export interface NbPaint {
   selected?: number;
   selectedBox?: string;
-  selectedLink?: { s: number; t: number };
+  selectedLink?: { s: string; t: string };
 }
 
 export interface NbShow extends NbPaint {
   key: string;
   refit: boolean;
+  /** True when rendering a horizontal non-cyclic chain (reachability or shortest path). */
+  chainMode?: boolean;
 }
 
 const TOP = 30;
@@ -56,6 +59,10 @@ export class NeighbourhoodView {
     this.viewport.fit();
   }
 
+  zoomBy(factor: number): void {
+    this.viewport.zoomBy(factor);
+  }
+
   /** The nodes behind a folded row, for the side panel. */
   members(id: string): { title: string; nodes: number[] } | undefined {
     const item = this.nb?.items.find((i) => i.id === id);
@@ -79,12 +86,17 @@ export class NeighbourhoodView {
     const scene = svgEl("g", { class: o.refit ? `scene ${ENTER_CLASS}` : "scene" });
     // column titles
     for (const c of nb.columns) {
-      const title =
-        c.col === 0
+      const title = o.chainMode
+        ? c.col === 0
+          ? "Start"
+          : c.col === nb.columns.length - 1
+            ? "Target"
+            : `Hop ${formatNumber(c.col)}`
+        : c.col === 0
           ? nb.items.some((i) => i.col === 0 && i.module !== nb.focus)
             ? "Cycle"
             : "Module"
-          : `${c.col < 0 ? "Importers" : "Imports"} · ${Math.abs(c.col)} hop${Math.abs(c.col) === 1 ? "" : "s"}`;
+          : `${c.col < 0 ? "Importers" : "Imports"} · ${formatNumber(Math.abs(c.col))} hop${Math.abs(c.col) === 1 ? "" : "s"}`;
       scene.append(svgText(title, c.x + c.w / 2, 12, "lane-title", { "text-anchor": "middle" }));
     }
     const body = svgEl("g", { transform: `translate(0,${TOP})` });
@@ -111,22 +123,47 @@ export class NeighbourhoodView {
             e.stopPropagation();
             this.cb.onOpenFolder(it.dir!);
           });
-          g.addEventListener("pointermove", (e) =>
+          g.addEventListener("pointerenter", (e) =>
             this.tip.show(e.clientX, e.clientY, [
               it.label,
               "Double-click for the map of this folder",
             ]),
           );
+          g.addEventListener("pointermove", (e) => this.tip.move(e.clientX, e.clientY));
           g.addEventListener("pointerleave", () => this.tip.hide());
         }
         return g;
       }
       g.setAttribute("tabindex", "0");
       g.setAttribute("role", "button");
-      g.append(
-        svgEl("rect", { class: "nb-rect", width: it.w, height: it.h, rx: 6 }),
-        svgText(it.label, 10, it.h / 2 + 4, "nb-label"),
-      );
+      g.append(svgEl("rect", { class: "nb-rect", width: it.w, height: it.h, rx: 6 }));
+      if (it.layer !== undefined && it.layer >= 0) {
+        g.append(
+          svgEl("rect", {
+            x: 1,
+            y: 1,
+            width: 3,
+            height: it.h - 2,
+            rx: 1.5,
+            fill: layerColor(it.layer),
+          }),
+        );
+      }
+      g.append(svgText(it.label, 10, it.h / 2 + 4, "nb-label"));
+      if (it.errors && it.errors > 0) {
+        g.append(svgEl("circle", { cx: it.w - 9, cy: it.h / 2, r: 3.5, class: "nb-dot-error" }));
+      } else if (it.warnings && it.warnings > 0) {
+        g.append(svgEl("circle", { cx: it.w - 9, cy: it.h / 2, r: 3.5, class: "nb-dot-warn" }));
+      } else if (it.changed || it.affected) {
+        g.append(
+          svgEl("circle", {
+            cx: it.w - 9,
+            cy: it.h / 2,
+            r: 3.5,
+            class: it.changed ? "nb-dot-error" : "nb-dot-warn",
+          }),
+        );
+      }
       g.addEventListener("click", (e) => {
         e.stopPropagation();
         if (it.module !== undefined) this.cb.onSelect(model.nodeOfMod(it.module));
@@ -143,26 +180,37 @@ export class NeighbourhoodView {
           e.stopPropagation();
           this.cb.onRecentre(model.nodeOfMod(it.module!));
         });
-        g.addEventListener("pointermove", (e) => {
+        g.addEventListener("pointerenter", (e) => {
           const m = it.module!;
+          const met = model.moduleMetrics(m, true);
+          const im = instabilityMeta(met.instability);
+          const layerName =
+            it.layer !== undefined && it.layer >= 0
+              ? model.data.layers?.names[it.layer]
+              : undefined;
           const lines = [
             model.modPaths[m],
-            it.cyclic
-              ? "in a cycle with the module in the middle"
-              : `${Math.abs(it.col)} hop${Math.abs(it.col) === 1 ? "" : "s"} away`,
+            o.chainMode
+              ? `step ${formatNumber(it.col)}`
+              : it.cyclic
+                ? "in a cycle with the module in the middle"
+                : `${formatNumber(Math.abs(it.col))} hop${Math.abs(it.col) === 1 ? "" : "s"} away`,
+            `Incoming ${formatNumber(met.ca)} · Outgoing ${formatNumber(met.ce)} · Instability ${formatNumber(im.pct)}% (${im.label})${layerName ? ` · layer ${layerName}` : ""}`,
           ];
-          if (model.modErrors[m] || model.modViolations[m]) {
+          if (model.modErrors[m] || model.modWarnings[m]) {
             lines.push(
-              `${model.modViolations[m]} violation${model.modViolations[m] === 1 ? "" : "s"}`,
+              `${formatNumber(model.modErrors[m])} error${model.modErrors[m] === 1 ? "" : "s"}, ${formatNumber(model.modWarnings[m])} warning${model.modWarnings[m] === 1 ? "" : "s"}`,
             );
           }
           lines.push("Double-click to put it in the middle");
           this.tip.show(e.clientX, e.clientY, lines);
         });
+        g.addEventListener("pointermove", (e) => this.tip.move(e.clientX, e.clientY));
       } else {
-        g.addEventListener("pointermove", (e) =>
+        g.addEventListener("pointerenter", (e) =>
           this.tip.show(e.clientX, e.clientY, [it.label, "Click to list them"]),
         );
+        g.addEventListener("pointermove", (e) => this.tip.move(e.clientX, e.clientY));
       }
       g.addEventListener("pointerleave", () => {
         this.tip.hide();
@@ -173,42 +221,58 @@ export class NeighbourhoodView {
     const edgeLayer = svgEl("g", { class: "links" });
     this.edgeEls = nb.edges.map((e: NbEdge) => {
       const bad = e.circular || e.error || e.back;
-      const cls = ["link", bad ? "bad" : e.warn ? "warn" : "", e.typeOnly ? "type-only" : ""]
+      const cut = Boolean(e.recommendedCut);
+      const cls = [
+        "link",
+        cut ? "cut" : bad ? "bad" : e.warn ? "warn" : "",
+        e.typeOnly ? "type-only" : "",
+      ]
         .filter(Boolean)
         .join(" ");
-      const g = svgEl("g", { class: cls }, [
+      const children: SVGElement[] = [
         svgEl("path", { class: "hit", d: e.d }),
         svgEl("path", {
           class: "line",
           d: e.d,
-          "stroke-width": 1.5,
-          "marker-end": arrowFor(bad, e.warn && !bad),
+          "stroke-width": cut ? 2.4 : 1.5,
+          "marker-end": arrowFor(bad && !cut, e.warn && !bad && !cut, cut),
         }),
-      ]);
+      ];
+      if (e.label) {
+        const aIt = nb.items[e.from];
+        const bIt = nb.items[e.to];
+        const mx = (aIt.x + aIt.w + bIt.x) / 2;
+        const my = (aIt.y + aIt.h / 2 + bIt.y + bIt.h / 2) / 2 - 8;
+        children.push(svgText(e.label, mx, my, "edge-pill", { "text-anchor": "middle" }));
+      }
+      const g = svgEl("g", { class: cls }, children);
       const a = this.itemEls[e.from];
       const b = this.itemEls[e.to];
       touching(e.from, g, b);
       touching(e.to, g, a);
-      g.addEventListener("pointerenter", () => setHover(scene, [g, a, b]));
+      g.addEventListener("pointerenter", (ev) => {
+        setHover(scene, [g, a, b]);
+        const m1 = nb.items[e.from].module!;
+        const m2 = nb.items[e.to].module!;
+        const line = model.edgeLine[e.edge];
+        this.tip.show(ev.clientX, ev.clientY, [
+          `${model.data.modules.name[m1]} → ${model.data.modules.name[m2]}${line ? ` (line ${line})` : ""}`,
+          ...(e.typeOnly ? ["type-only import"] : []),
+          ...(e.back ? ["closes a cycle"] : []),
+          ...(cut ? ["Recommended edge to break this cycle"] : []),
+          "Click to see the import",
+        ]);
+      });
       g.addEventListener("pointerleave", () => {
         setHover(scene, null);
         this.tip.hide();
       });
-      g.addEventListener("pointermove", (ev) => {
-        const m1 = nb.items[e.from].module!;
-        const m2 = nb.items[e.to].module!;
-        this.tip.show(ev.clientX, ev.clientY, [
-          `${model.data.modules.name[m1]} → ${model.data.modules.name[m2]}`,
-          ...(e.typeOnly ? ["type-only import"] : []),
-          ...(e.back ? ["closes a cycle"] : []),
-          "Click to see the import",
-        ]);
-      });
+      g.addEventListener("pointermove", (ev) => this.tip.move(ev.clientX, ev.clientY));
       g.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.cb.onSelectLink(
-          model.nodeOfMod(nb.items[e.from].module!),
-          model.nodeOfMod(nb.items[e.to].module!),
+          model.modPaths[nb.items[e.from].module!],
+          model.modPaths[nb.items[e.to].module!],
         );
       });
       edgeLayer.append(g);
@@ -256,8 +320,8 @@ export class NeighbourhoodView {
     nb.edges.forEach((e, k) => {
       const on =
         sl !== undefined &&
-        this.model.nodeOfMod(nb.items[e.from].module!) === sl.s &&
-        this.model.nodeOfMod(nb.items[e.to].module!) === sl.t;
+        this.model.modPaths[nb.items[e.from].module!] === sl.s &&
+        this.model.modPaths[nb.items[e.to].module!] === sl.t;
       this.edgeEls[k]?.classList.toggle("selected", on);
     });
   }

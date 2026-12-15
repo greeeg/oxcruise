@@ -3,5 +3,7 @@
 mod data;
 mod site;
 
-pub use data::{VIZ_VERSION, VizData};
-pub use site::{data_script, write_site};
+pub use data::{
+    VIZ_VERSION, VizAffected, VizContext, VizData, VizLayers, VizLayersInput, VizWorkspacePackage,
+};
+pub use site::{data_script, write_site, write_site_with};

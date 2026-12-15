@@ -1,24 +1,97 @@
-import { boundaryDeps, groupByFolder, linkEdges } from "../graph/logic";
+import { adviseCycleCut, blastRadius } from "../graph/analysis";
+import type { BlastRadiusResult } from "../graph/analysis";
+import { boundaryDeps, linkEdgesForMembers, modulesUnder } from "../graph/logic";
 import type { Model } from "../data/model";
 import type { Nav } from "../state/nav";
-import { EDGE_CIRCULAR, MODULE_KIND_NAMES } from "../data/types";
-import { el, icon, nodeIcon } from "../ui/ui";
+import {
+  EDGE_CIRCULAR,
+  EDGE_ERROR,
+  EDGE_TYPE_ONLY,
+  EDGE_WARN,
+  EXP_JSDOC_IGNORE,
+  EXP_JSDOC_INTERNAL,
+  EXP_JSDOC_PUBLIC,
+  EXP_NAMESPACE,
+  EXP_REEXPORT,
+  EXP_STAR,
+  EXP_TYPE,
+  EXP_USED,
+  MOD_AFFECTED,
+  MOD_CHANGED,
+  MOD_DEV_ENTRY,
+  MOD_ENTRY,
+  MOD_NOT_FOLLOWED,
+  MOD_ORPHAN,
+  MOD_PARSE_ERROR,
+  MODULE_KIND_NAMES,
+} from "../data/types";
+import {
+  copyText,
+  el,
+  formatNumber,
+  icon,
+  ignoreDirective,
+  instabilityMeta,
+  layerColor,
+  nodeIcon,
+} from "../ui/ui";
+import { openViolationInGraph } from "./violations";
 
 const LIST_LIMIT = 60;
-/** A group of imports with at most this many items starts open. */
 const OPEN_LIMIT = 12;
 const GROUP_LIMIT = 80;
+
+const blastCache = new WeakMap<Model, Map<string, BlastRadiusResult>>();
+
+function cachedBlastRadius(
+  model: Model,
+  cacheKey: string,
+  types: boolean,
+): BlastRadiusResult | undefined {
+  return blastCache.get(model)?.get(`${cacheKey}|${types ? 1 : 0}`);
+}
+
+function computeAndCacheBlastRadius(
+  model: Model,
+  cacheKey: string,
+  seedMods: readonly number[],
+  types: boolean,
+): BlastRadiusResult {
+  let map = blastCache.get(model);
+  if (!map) {
+    map = new Map();
+    blastCache.set(model, map);
+  }
+  const fullKey = `${cacheKey}|${types ? 1 : 0}`;
+  let br = map.get(fullKey);
+  if (!br) {
+    br = blastRadius(model, seedMods, { types });
+    map.set(fullKey, br);
+  }
+  return br;
+}
+
+export interface LinkTarget {
+  labelS: string;
+  labelT: string;
+  pathS: string;
+  pathT: string;
+  nodeS: number;
+  nodeT: number;
+  membersS: number[];
+  membersT: number[];
+}
 
 /** What the panel shows: a module or a folder, or the imports behind a link. */
 export type PanelTarget =
   | { node: number | null }
-  | { link: { s: number; t: number } }
+  | { link: LinkTarget }
   | { members: { title: string; nodes: number[] } };
 
 /** The side panel of a module, a folder or a link. */
 export function renderPanel(host: HTMLElement, model: Model, target: PanelTarget, nav: Nav): void {
   host.replaceChildren();
-  if ("link" in target) return linkPanel(host, model, target.link.s, target.link.t, nav);
+  if ("link" in target) return linkPanel(host, model, target.link, nav);
   if ("members" in target) return membersPanel(host, model, target.members, nav);
   const node = target.node;
   if (node === null || node < 0) {
@@ -38,7 +111,6 @@ function row(label: string, value: string | Node): HTMLElement {
   ]);
 }
 
-/** A link that focuses the graph on a folder or module. */
 function nodeLink(model: Model, nav: Nav, node: number, text = model.path(node)): HTMLElement {
   const a = el("a", { class: "link", text, title: model.path(node), attrs: { href: "#" } });
   a.addEventListener("click", (e) => {
@@ -58,28 +130,39 @@ function button(text: string, run: () => void, title?: string): HTMLElement {
   return b;
 }
 
-/** Focus and Hide for a node. */
-function scopeButtons(nav: Nav, node: number): HTMLElement {
-  const hidden = new Set(nav.state().hide ?? []);
-  const isHidden = hidden.has(node);
-  return el("div", { class: "buttons" }, [
-    button(
-      "◎ Focus",
-      () => nav.focus(node),
-      "Show what is in this folder, or the neighbourhood of this module (F)",
-    ),
-    button(
-      isHidden ? "Show" : "⊘ Hide",
-      () => {
-        if (!hidden.delete(node)) hidden.add(node);
-        nav.go({ view: "graph", hide: hidden.size ? [...hidden] : undefined }, true);
-      },
-      "Remove it from the graph (H)",
-    ),
-  ]);
+function badge(text: string, cls = ""): HTMLElement {
+  return el("span", { class: `badge ${cls}`, text });
 }
 
-/** A `<details>` that starts open when the list is short. */
+function edgeBadges(model: Model, e: number): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  if (e < 0) return out;
+  for (const label of model.edgeKindLabels(model.edgeKinds[e])) {
+    out.push(badge(label));
+  }
+  const f = model.edgeFlags[e];
+  if (f & EDGE_CIRCULAR) out.push(badge("cycle", "bad"));
+  if (f & EDGE_ERROR) out.push(badge("error", "bad"));
+  else if (f & EDGE_WARN) out.push(badge("warn", "warn"));
+  return out;
+}
+
+function symbolPills(model: Model, e: number): HTMLElement | null {
+  const syms = model.edgeSymbolNames(e);
+  if (syms === null) return null;
+  if (syms === "*") return el("span", { class: "sym-list muted small", text: "import *" });
+  if (syms.length === 0) return null;
+  const shown = syms.slice(0, 6).join(", ");
+  const extra = syms.length > 6 ? ` +${formatNumber(syms.length - 6)}` : "";
+  return el("span", { class: "sym-list muted small", text: `{ ${shown}${extra} }` });
+}
+
+function relative(model: Model, node: number, base: number): string {
+  const path = model.path(node);
+  const prefix = base > 0 ? `${model.dirPaths[base]}/` : "";
+  return prefix && path.startsWith(prefix) ? path.slice(prefix.length) : path;
+}
+
 function group(summary: (Node | string)[], items: HTMLElement[], open: boolean): HTMLElement {
   const d = el("details", { class: "group" }, [
     el("summary", {}, summary),
@@ -90,49 +173,231 @@ function group(summary: (Node | string)[], items: HTMLElement[], open: boolean):
     ),
   ]);
   if (items.length > LIST_LIMIT) {
-    d.append(el("p", { class: "muted small", text: `and ${items.length - LIST_LIMIT} more` }));
+    d.append(
+      el("p", {
+        class: "muted small",
+        text: `and ${formatNumber(items.length - LIST_LIMIT)} more`,
+      }),
+    );
   }
   d.open = open;
   return d;
 }
 
-function badge(text: string, cls = ""): HTMLElement {
-  return el("span", { class: `badge ${cls}`, text });
+function metricsCard(
+  model: Model,
+  nav: Nav,
+  cacheKey: string,
+  ca: number,
+  ce: number,
+  instability: number,
+  getSeedMods: () => number[],
+): HTMLElement {
+  const types = nav.state().types;
+  const meta = instabilityMeta(instability);
+  const meterCls = `meter-${meta.cls}`;
+  const statusCls = meta.cls === "high" ? "bad" : meta.cls === "mid" ? "warn" : "ok";
+  const brSummary = el("summary", { class: "br-summary" });
+  const brBody = el("div", { class: "br-body" });
+
+  const renderBr = (br: BlastRadiusResult) => {
+    brSummary.replaceChildren(
+      el("span", { text: "Blast radius: " }),
+      el("b", { text: `${formatNumber(br.total)} transitive` }),
+      el("span", {
+        class: "muted small",
+        text: ` (${formatNumber(br.direct)} direct, depth ${formatNumber(br.maxDepth)})`,
+      }),
+    );
+    const bodyNodes: HTMLElement[] = [];
+    if (br.total === 0) {
+      bodyNodes.push(el("div", { class: "muted small", text: "No local modules depend on this." }));
+    } else {
+      if (br.affectedPackages.length > 0) {
+        bodyNodes.push(
+          el("div", {
+            class: "muted small",
+            text: `Packages: ${br.affectedPackages.join(", ")}`,
+          }),
+        );
+      }
+      if (br.topFolders.length > 0) {
+        bodyNodes.push(
+          el(
+            "div",
+            { class: "br-folders" },
+            br.topFolders.slice(0, 6).map((tf) => {
+              const dirPath = model.dirPaths[tf.dir] || "(root)";
+              const b = el(
+                "button",
+                {
+                  class: "btn small-btn br-folder-btn",
+                  title: `${dirPath} · ${formatNumber(tf.count)}`,
+                },
+                [
+                  el("span", { class: "br-folder-path", text: dirPath }),
+                  el("span", { class: "br-folder-count muted", text: formatNumber(tf.count) }),
+                ],
+              );
+              b.addEventListener("click", () => nav.focus(tf.dir));
+              return b;
+            }),
+          ),
+        );
+      }
+    }
+    brBody.replaceChildren(...bodyNodes);
+  };
+
+  let loaded = false;
+  const cached = cachedBlastRadius(model, cacheKey, types);
+  if (cached) {
+    loaded = true;
+    renderBr(cached);
+  } else {
+    brSummary.replaceChildren(
+      el("span", { text: "Blast radius " }),
+      el("span", { class: "muted small", text: "· expand to calculate" }),
+    );
+  }
+
+  const brDetails = el("details", { class: "br-details" }, [brSummary, brBody]);
+  brDetails.addEventListener("toggle", () => {
+    if (!loaded && brDetails.open) {
+      loaded = true;
+      renderBr(computeAndCacheBlastRadius(model, cacheKey, getSeedMods(), types));
+    }
+  });
+
+  return el("div", { class: "metrics-card" }, [
+    el("div", { class: "metrics-row" }, [
+      el("div", { class: "metric-box", title: "Number of modules that depend on this" }, [
+        el("span", { class: "metric-lbl", text: "Incoming" }),
+        el("b", { text: formatNumber(ca) }),
+      ]),
+      el("div", { class: "metric-box", title: "Number of modules this depends on" }, [
+        el("span", { class: "metric-lbl", text: "Outgoing" }),
+        el("b", { text: formatNumber(ce) }),
+      ]),
+    ]),
+    el(
+      "div",
+      {
+        class: "metric-instability",
+        title:
+          "Instability = Outgoing / (Incoming + Outgoing). 0% is a stable foundation; 100% depends only on others.",
+      },
+      [
+        el("div", { class: "metric-inst-head" }, [
+          el("span", { class: "metric-lbl", text: `Instability · ${formatNumber(meta.pct)}%` }),
+          badge(meta.label, statusCls),
+        ]),
+        el("div", { class: "meter" }, [
+          el("div", { class: `meter-fill ${meterCls}`, attrs: { style: `width:${meta.pct}%` } }),
+        ]),
+      ],
+    ),
+    brDetails,
+  ]);
 }
 
-/** What sets an import apart: type-only, dynamic, part of a cycle. */
-function badges(model: Model, e: number): HTMLElement[] {
-  const out: HTMLElement[] = [];
-  if (e < 0) return out;
-  if (model.edgeKinds[e] & 1) out.push(badge("type"));
-  if (model.edgeKinds[e] & 2) out.push(badge("dynamic"));
-  if (model.edgeFlags[e] & EDGE_CIRCULAR) out.push(badge("cycle", "bad"));
-  return out;
+function violationCard(model: Model, nav: Nav, vi: number): HTMLElement {
+  const v = model.data.violations[vi];
+  const ruleName = model.data.rules[v.rule];
+  const fromPath = v.from !== undefined ? model.modPaths[v.from] : (v.file ?? "");
+  const loc = v.line ? `:${v.line}` : "";
+  const copyLoc = el("button", { class: "btn small-btn", text: "Copy loc" });
+  copyLoc.addEventListener("click", () => copyText(`${fromPath}${loc}`, nav, "Copied location"));
+  const copyIgn = el("button", { class: "btn small-btn", text: "Copy ignore" });
+  copyIgn.addEventListener("click", () =>
+    copyText(ignoreDirective(ruleName, v.kind), nav, "Copied directive"),
+  );
+  const actions: HTMLElement[] = [copyLoc, copyIgn];
+  if (v.path?.length || v.dirs?.length) {
+    const showChain = el("button", {
+      class: "btn small-btn",
+      text: v.kind === "reachability" ? "Show path" : "Show cycle",
+    });
+    showChain.addEventListener("click", () => openViolationInGraph(model, nav, vi));
+    actions.unshift(showChain);
+  }
+  const targetNodes: (Node | string)[] = [];
+  if (v.to !== undefined) {
+    targetNodes.push(" → ", pathLink(model, nav, v.to));
+  } else if (v.toName) {
+    targetNodes.push(` → ${v.toName}`);
+  }
+
+  const card = el("div", { class: "v-card" }, [
+    el("div", { class: "v-card-head" }, [
+      el("b", { class: `sev-${v.level}`, text: ruleName }),
+      ...(loc ? [el("span", { class: "muted small", text: loc })] : []),
+      ...(v.fixable ? [badge("fixable", "ok")] : []),
+    ]),
+    el("div", { class: "v-card-msg", text: v.message }),
+    ...(targetNodes.length ? [el("div", { class: "small" }, targetNodes)] : []),
+    el("div", { class: "v-card-actions" }, actions),
+  ]);
+
+  // Cycle-Breaking Advisor when this violation is a module cycle
+  if (v.kind === "cycle" && v.path && v.path.length > 1) {
+    const cuts = adviseCycleCut(model, v.path);
+    if (cuts.length > 0) {
+      const best = cuts[0];
+      const cutEl = el("div", { class: "cut-advisor" }, [
+        el("div", { class: "cut-title", text: "Suggested cycle cut:" }),
+        el("div", { class: "small" }, [
+          pathLink(model, nav, best.from),
+          " → ",
+          pathLink(model, nav, best.to),
+        ]),
+        el("div", { class: "muted small", text: best.reason }),
+      ]);
+      card.append(cutEl);
+    }
+  }
+  return card;
 }
 
-/** The part of a path below the folder `base`; the whole path for anything else. */
-function relative(model: Model, node: number, base: number): string {
-  const path = model.path(node);
-  const prefix = base > 0 ? `${model.dirPaths[base]}/` : "";
-  return prefix && path.startsWith(prefix) ? path.slice(prefix.length) : path;
-}
+/** The module pairs behind one line of the graph (supports normal nodes AND pseudo-boxes). */
+function linkPanel(host: HTMLElement, model: Model, link: LinkTarget, nav: Nav): void {
+  const edges = linkEdgesForMembers(model, link.membersS, link.membersT, !nav.state().types);
+  const typeOnly = edges.filter((e) => model.edgeFlags[e] & EDGE_TYPE_ONLY).length;
+  const linkViols = model.violationsOnEdges(edges);
 
-/** The module pairs behind one line of the graph. */
-function linkPanel(host: HTMLElement, model: Model, s: number, t: number, nav: Nav): void {
-  const edges = linkEdges(model, s, t, !nav.state().types);
-  const typeOnly = edges.filter((e) => model.edgeFlags[e] & 2).length;
   host.append(
-    el("h2", { text: `${model.name(s)} → ${model.name(t)}` }),
-    el("div", { class: "path", text: `${model.path(s)} → ${model.path(t)}` }),
+    el("h2", { text: `${link.labelS} → ${link.labelT}` }),
+    el("div", { class: "path", text: `${link.pathS} → ${link.pathT}` }),
     el("div", {
-      text: `${edges.length} import${edges.length === 1 ? "" : "s"}${typeOnly ? ` (${typeOnly} type-only)` : ""}`,
+      text: `${formatNumber(edges.length)} import${edges.length === 1 ? "" : "s"}${typeOnly ? ` (${formatNumber(typeOnly)} type-only)` : ""}`,
     }),
   );
-  host.append(
-    el("div", { class: "buttons" }, [
-      button(model.isDir(s) ? "◎ Focus source folder" : "◎ Focus source", () => nav.focus(s)),
-    ]),
-  );
+
+  const btns: HTMLElement[] = [];
+  if (link.nodeS >= 0) {
+    btns.push(
+      button(model.isDir(link.nodeS) ? "◎ Focus source folder" : "◎ Focus source", () =>
+        nav.focus(link.nodeS),
+      ),
+    );
+  }
+  if (link.nodeT >= 0) {
+    btns.push(
+      button(model.isDir(link.nodeT) ? "◎ Focus target folder" : "◎ Focus target", () =>
+        nav.focus(link.nodeT),
+      ),
+    );
+  }
+  if (btns.length) host.append(el("div", { class: "buttons" }, btns));
+
+  if (linkViols.length > 0) {
+    host.append(
+      el("section", { class: "link-viols" }, [
+        el("h3", { text: `Violations on this link (${formatNumber(linkViols.length)})` }),
+        ...linkViols.map((vi) => violationCard(model, nav, vi)),
+      ]),
+    );
+  }
 
   const bySource = new Map<number, number[]>();
   for (const e of edges) {
@@ -144,20 +409,32 @@ function linkPanel(host: HTMLElement, model: Model, s: number, t: number, nav: N
   for (const [m, list] of sources.slice(0, GROUP_LIMIT)) {
     host.append(
       group(
-        [pathLink(model, nav, m), el("span", { class: "muted", text: ` · ${list.length}` })],
-        list.map((e) =>
-          el("span", { class: "dep-row" }, [
-            pathLink(model, nav, model.edgeTo[e]),
-            ...badges(model, e),
-          ]),
-        ),
+        [
+          pathLink(model, nav, m),
+          el("span", { class: "muted", text: ` · ${formatNumber(list.length)}` }),
+        ],
+        list.map((e) => {
+          const line = model.edgeLine[e];
+          const syms = symbolPills(model, e);
+          return el("div", { class: "dep-entry" }, [
+            el("span", { class: "dep-row" }, [
+              pathLink(model, nav, model.edgeTo[e]),
+              ...(line ? [el("span", { class: "muted small", text: `:${line}` })] : []),
+              ...edgeBadges(model, e),
+            ]),
+            ...(syms ? [syms] : []),
+          ]);
+        }),
         sources.length * 2 <= OPEN_LIMIT || list.length <= 3,
       ),
     );
   }
   if (sources.length > GROUP_LIMIT) {
     host.append(
-      el("p", { class: "muted", text: `and ${sources.length - GROUP_LIMIT} more modules` }),
+      el("p", {
+        class: "muted",
+        text: `and ${formatNumber(sources.length - GROUP_LIMIT)} more modules`,
+      }),
     );
   }
 }
@@ -166,17 +443,21 @@ function section(title: string, count: number, items: HTMLElement[]): HTMLElemen
   const shown = items.slice(0, LIST_LIMIT);
   const more =
     items.length > shown.length
-      ? [el("li", { class: "muted", text: `and ${items.length - shown.length} more` })]
+      ? [
+          el("li", {
+            class: "muted",
+            text: `and ${formatNumber(items.length - shown.length)} more`,
+          }),
+        ]
       : [];
   return el("section", {}, [
-    el("h3", { text: `${title} (${count})` }),
+    el("h3", { text: `${title} (${formatNumber(count)})` }),
     count === 0
       ? el("p", { class: "muted", text: "None" })
       : el("ul", { class: "plain" }, [...shown.map((i) => el("li", {}, [i])), ...more]),
   ]);
 }
 
-/** The folders and modules that a pseudo-box merges, or that a folded row hides. Each one can be focused. */
 function membersPanel(
   host: HTMLElement,
   model: Model,
@@ -186,21 +467,25 @@ function membersPanel(
   const sorted = [...members.nodes].sort((a, b) => model.path(a).localeCompare(model.path(b)));
   host.append(
     el("h2", { text: members.title }),
-    el("div", { class: "muted", text: `${sorted.length} in all. Click one to focus it.` }),
+    el("div", {
+      class: "muted",
+      text: `${formatNumber(sorted.length)} in all. Click one to focus it.`,
+    }),
     section(
       "Members",
       sorted.length,
       sorted.map((n) =>
         el("span", {}, [
           nodeLink(model, nav, n),
-          model.isDir(n) ? el("span", { class: "muted", text: ` · ${model.dirModules[n]}` }) : "",
+          model.isDir(n)
+            ? el("span", { class: "muted", text: ` · ${formatNumber(model.dirModules[n])}` })
+            : "",
         ]),
       ),
     ),
   );
 }
 
-/** One line of a dependency list, with the lower-case text that the filter searches. */
 interface ListRow {
   text: string;
   node: HTMLElement;
@@ -211,9 +496,8 @@ interface ListGroup {
   rows: ListRow[];
 }
 
-/** The list that stays selected while the selection changes, so the same side of the graph stays in view. */
-let depTab: "out" | "in" = "out";
-/** Lists with more rows than this get a filter. */
+type DepTabId = "out" | "in" | "viols";
+let depTab: DepTabId = "out";
 const FILTER_LIMIT = 10;
 
 function renderGroups(groups: ListGroup[], query: string): HTMLElement[] {
@@ -229,38 +513,38 @@ function renderGroups(groups: ListGroup[], query: string): HTMLElement[] {
   const open = words.length > 0 || total <= OPEN_LIMIT || shown.length === 1;
   const out = shown.slice(0, GROUP_LIMIT).map((g) =>
     group(
-      [...g.title, el("span", { class: "pill", text: String(g.rows.length) })],
+      [...g.title, el("span", { class: "pill", text: formatNumber(g.rows.length) })],
       g.rows.map((r) => r.node),
       open,
     ),
   );
   if (shown.length > GROUP_LIMIT) {
-    out.push(el("p", { class: "muted", text: `and ${shown.length - GROUP_LIMIT} more` }));
+    out.push(
+      el("p", { class: "muted", text: `and ${formatNumber(shown.length - GROUP_LIMIT)} more` }),
+    );
   }
   return out;
 }
 
 interface DepTabSpec {
-  id: "out" | "in";
+  id: DepTabId;
   label: string;
-  /** Imports behind the tab. */
   count: number;
-  groups: () => ListGroup[];
+  groups?: () => ListGroup[];
+  custom?: () => HTMLElement[];
 }
 
-/**
- * Two lists on tabs: what the node depends on, and what uses it. One is in view at a time, with a filter
- * when it is long and a button that opens or closes every group. The tab bar goes at the end of `top`,
- * and the returned section is the list.
- */
-function depBlock(tabs: [DepTabSpec, DepTabSpec], top: HTMLElement): HTMLElement {
+function depBlock(tabs: DepTabSpec[], top: HTMLElement): HTMLElement {
   const bar = el("div", { class: "seg", attrs: { role: "tablist" } });
   const body = el("div", { class: "dep-body" });
-  const buttons = new Map<string, HTMLButtonElement>();
+  const buttons = new Map<DepTabId, HTMLButtonElement>();
   for (const t of tabs) {
     const b = el("button", { class: "seg-tab", attrs: { role: "tab" } }, [
       t.label,
-      el("span", { class: "pill", text: String(t.count) }),
+      el("span", {
+        class: `pill${t.id === "viols" && t.count > 0 ? " pill-bad" : ""}`,
+        text: formatNumber(t.count),
+      }),
     ]);
     b.addEventListener("click", () => {
       depTab = t.id;
@@ -271,18 +555,17 @@ function depBlock(tabs: [DepTabSpec, DepTabSpec], top: HTMLElement): HTMLElement
   }
   bar.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    // the page reads the arrows too
     e.stopPropagation();
     e.preventDefault();
-    depTab = depTab === "out" ? "in" : "out";
+    const ids = tabs.map((t) => t.id);
+    const cur = ids.indexOf(depTab);
+    depTab = ids[(cur + (e.key === "ArrowRight" ? 1 : -1) + ids.length) % ids.length];
     paint(true);
     buttons.get(depTab)!.focus();
   });
 
-  /** `exact`: the user chose the tab just now, so show it even when it is empty. */
   const paint = (exact = false) => {
     let tab = tabs.find((t) => t.id === depTab) ?? tabs[0];
-    // a remembered side with nothing in it would show "None" when the other side has something
     if (!exact && tab.count === 0) tab = tabs.find((t) => t !== tab && t.count > 0) ?? tab;
     for (const [id, b] of buttons) {
       b.classList.toggle("active", id === tab.id);
@@ -293,14 +576,22 @@ function depBlock(tabs: [DepTabSpec, DepTabSpec], top: HTMLElement): HTMLElement
       body.replaceChildren(el("p", { class: "muted", text: "None" }));
       return;
     }
-    const groups = tab.groups();
+    if (tab.custom) {
+      body.replaceChildren(...tab.custom());
+      return;
+    }
+    const groups = tab.groups!();
     const list = el("div", { class: "dep-list" }, renderGroups(groups, ""));
     const tools = el("div", { class: "dep-tools" });
     const rows = groups.reduce((n, g) => n + g.rows.length, 0);
     if (rows > FILTER_LIMIT) {
       const filter = el("input", {
         class: "dep-filter",
-        attrs: { type: "search", placeholder: `Filter ${rows}…`, "aria-label": "Filter the list" },
+        attrs: {
+          type: "search",
+          placeholder: `Filter ${formatNumber(rows)}…`,
+          "aria-label": "Filter the list",
+        },
       });
       filter.addEventListener("input", () =>
         list.replaceChildren(...renderGroups(groups, filter.value)),
@@ -331,26 +622,84 @@ function depBlock(tabs: [DepTabSpec, DepTabSpec], top: HTMLElement): HTMLElement
     body.replaceChildren(...(tools.childElementCount ? [tools] : []), list);
   };
   paint();
-  // the tabs end the sticky top of the panel; the lists scroll under it
   top.append(bar);
   return el("section", { class: "deps" }, [body]);
 }
 
+function scopeButtons(model: Model, nav: Nav, node: number): HTMLElement {
+  const hidden = new Set(nav.state().hide ?? []);
+  const isHidden = hidden.has(node);
+  const path = model.path(node);
+  const btns: HTMLElement[] = [
+    button(
+      "◎ Focus",
+      () => nav.focus(node),
+      "Show what is in this folder, or the neighbourhood of this module (F)",
+    ),
+    button(
+      isHidden ? "Show" : "⊘ Hide",
+      () => {
+        if (!hidden.delete(node)) hidden.add(node);
+        nav.go({ view: "graph", hide: hidden.size ? [...hidden] : undefined }, true);
+      },
+      "Remove it from the graph (H)",
+    ),
+  ];
+  if (!model.isDir(node)) {
+    btns.push(
+      button(
+        "⇢ Trace",
+        () => nav.go({ view: "graph", path: `${path}>` }),
+        "Find shortest dependency path from this module",
+      ),
+    );
+  }
+  const copyBtn = el("button", { class: "btn icon-only", title: "Copy path" }, [icon("copy")]);
+  copyBtn.addEventListener("click", () => copyText(path, nav, "Copied path"));
+  btns.push(copyBtn);
+  return el("div", { class: "buttons" }, btns);
+}
+
 function folderPanel(host: HTMLElement, model: Model, d: number, nav: Nav): void {
+  const s = nav.state();
   const top = el("div", { class: "side-top" });
   host.append(top);
   top.append(
     el("h2", { class: "head" }, [icon("folder"), d === 0 ? "project" : model.name(d)]),
     el("div", { class: "path", text: model.dirPaths[d] || "." }),
-    row("Modules", String(model.dirModules[d])),
-    row("Errors", String(model.dirErrors[d])),
-    row("Warnings", String(model.dirViolations[d] - model.dirErrors[d])),
+    row("Modules", formatNumber(model.dirModules[d])),
+    row(
+      "Errors / Warnings",
+      `${formatNumber(model.dirErrors[d])} / ${formatNumber(model.dirWarnings[d])}`,
+    ),
   );
-  if (d > 0) top.append(scopeButtons(nav, d));
+  const wp = model.workspacePkgOfNode(d);
+  if (wp) top.append(row("Workspace", wp));
+  const layerIdx = model.dirDominantLayer(d);
+  if (layerIdx >= 0 && model.data.layers) {
+    top.append(
+      row(
+        "Layer",
+        el("span", { class: "layer-chip" }, [
+          el("span", {
+            class: "layer-swatch",
+            attrs: { style: `background:${layerColor(layerIdx)}` },
+          }),
+          model.data.layers.names[layerIdx],
+        ]),
+      ),
+    );
+  }
+  if (d > 0) top.append(scopeButtons(model, nav, d));
   if (d === 0) return;
 
-  const deps = boundaryDeps(model, d);
-  // the importer is on the first line and the imported module on the second, whichever way the tab looks
+  const hidden = new Set(s.hide ?? []);
+  const deps = boundaryDeps(model, d, { types: s.types, pkgs: s.pkgs, hidden });
+  const ce = deps.out.reduce((n, g) => n + g.edges.length, 0);
+  const ca = deps.in.reduce((n, g) => n + g.edges.length, 0);
+  const inst = ca + ce === 0 ? 0 : ce / (ca + ce);
+  top.append(metricsCard(model, nav, `d:${d}`, ca, ce, inst, () => modulesUnder(model, d)));
+
   const spec = (id: "out" | "in", label: string, groups: typeof deps.out): DepTabSpec => ({
     id,
     label,
@@ -364,6 +713,7 @@ function folderPanel(host: HTMLElement, model: Model, d: number, nav: Nav): void
             const from = model.nodeOfMod(model.edgeFrom[e]);
             const to = model.nodeOfMod(model.edgeTo[e]);
             const [fromBase, toBase] = id === "out" ? [d, base] : [base, d];
+            const line = model.edgeLine[e];
             return {
               text: `${model.path(from)} ${model.path(to)}`.toLowerCase(),
               node: el("span", { class: "pair" }, [
@@ -371,7 +721,8 @@ function folderPanel(host: HTMLElement, model: Model, d: number, nav: Nav): void
                 el("span", { class: "pair-to" }, [
                   "→ ",
                   nodeLink(model, nav, to, relative(model, to, toBase)),
-                  ...badges(model, e),
+                  ...(line ? [el("span", { class: "muted small", text: `:${line}` })] : []),
+                  ...edgeBadges(model, e),
                 ]),
               ]),
             };
@@ -379,95 +730,252 @@ function folderPanel(host: HTMLElement, model: Model, d: number, nav: Nav): void
         };
       }),
   });
-  host.append(depBlock([spec("out", "Depends on", deps.out), spec("in", "Used by", deps.in)], top));
+
+  const dirViols = model.dirViolationList(d);
+  host.append(
+    depBlock(
+      [
+        spec("out", "Depends on", deps.out),
+        spec("in", "Used by", deps.in),
+        {
+          id: "viols",
+          label: "Violations",
+          count: dirViols.length,
+          custom: () => dirViols.slice(0, LIST_LIMIT).map((vi) => violationCard(model, nav, vi)),
+        },
+      ],
+      top,
+    ),
+  );
 }
 
-/** The modules at the other end of some imports, one group per folder. */
-function moduleList(
+/** Group edges by folder of the `other` module, preserving every edge (including multi-edges). */
+function edgeGroups(
   model: Model,
   nav: Nav,
-  modules: number[],
-  edgeOf: (other: number) => number,
+  edges: number[],
+  otherOf: (e: number) => number,
 ): ListGroup[] {
-  return groupByFolder(model, modules).map((g) => ({
-    title: [icon("folder"), nodeLink(model, nav, g.dir, model.dirPaths[g.dir] || "(project root)")],
-    rows: g.modules.map((m) => {
-      const node = model.nodeOfMod(m);
-      const errors = model.modErrors[m];
-      return {
-        text: model.modPaths[m].toLowerCase(),
-        node: el("span", { class: "dep-row" }, [
-          nodeIcon(model, node),
-          nodeLink(model, nav, node, model.data.modules.name[m]),
-          ...badges(model, edgeOf(m)),
-          ...(errors ? [el("span", { class: "dot sev-error", title: `${errors} errors` })] : []),
-        ]),
-      };
-    }),
-  }));
+  const byDir = new Map<number, number[]>();
+  for (const e of edges) {
+    const other = otherOf(e);
+    const d = model.modDir[other];
+    const list = byDir.get(d);
+    if (list) list.push(e);
+    else byDir.set(d, [e]);
+  }
+  return [...byDir]
+    .sort((a, b) => model.dirPaths[a[0]].localeCompare(model.dirPaths[b[0]]))
+    .map(([dir, list]) => ({
+      title: [icon("folder"), nodeLink(model, nav, dir, model.dirPaths[dir] || "(project root)")],
+      rows: list.map((e) => {
+        const other = otherOf(e);
+        const node = model.nodeOfMod(other);
+        const errors = model.modErrors[other];
+        const line = model.edgeLine[e];
+        const syms = symbolPills(model, e);
+        return {
+          text: `${model.modPaths[other]} ${model.edgeKindLabels(model.edgeKinds[e]).join(" ")}`.toLowerCase(),
+          node: el("div", { class: "dep-entry" }, [
+            el("span", { class: "dep-row" }, [
+              nodeIcon(model, node),
+              nodeLink(model, nav, node, model.data.modules.name[other]),
+              ...(line ? [el("span", { class: "muted small", text: `:${line}` })] : []),
+              ...edgeBadges(model, e),
+              ...(errors
+                ? [el("span", { class: "dot sev-error", title: `${formatNumber(errors)} errors` })]
+                : []),
+            ]),
+            ...(syms ? [syms] : []),
+          ]),
+        };
+      }),
+    }));
 }
 
 function modulePanel(host: HTMLElement, model: Model, m: number, nav: Nav): void {
   const d = model.data;
+  const s = nav.state();
   const top = el("div", { class: "side-top" });
   host.append(top);
+  const mf = model.modFlags[m];
+  const metaPills: HTMLElement[] = [];
+  if (mf & MOD_ENTRY) metaPills.push(badge("entry", "ok"));
+  if (mf & MOD_DEV_ENTRY) metaPills.push(badge("dev-entry"));
+  if (mf & MOD_CHANGED) metaPills.push(badge("changed", "bad"));
+  else if (mf & MOD_AFFECTED) metaPills.push(badge("affected", "warn"));
+  if (mf & MOD_ORPHAN) metaPills.push(badge("orphan", "warn"));
+  if (mf & MOD_PARSE_ERROR) metaPills.push(badge("parse error", "bad"));
+  if (mf & MOD_NOT_FOLLOWED) metaPills.push(badge("not followed"));
+
   top.append(
     el("h2", { class: "head" }, [nodeIcon(model, model.nodeOfMod(m)), d.modules.name[m]]),
     el("div", { class: "path", text: model.modPaths[m] }),
+    ...(metaPills.length ? [el("div", { class: "pill-row" }, metaPills)] : []),
     row("Kind", MODULE_KIND_NAMES[d.modules.kind[m]] ?? "local"),
   );
   if (d.modules.package[m] >= 0) top.append(row("Package", d.packages[d.modules.package[m]]));
-  if (d.modules.flags[m] & 2)
-    top.append(row("Orphan", "nothing imports it, and it imports nothing"));
-  if (d.modules.flags[m] & 4) top.append(row("Parse error", "the file could not be parsed"));
-  if (d.modules.flags[m] & 1) top.append(row("Not followed", "the graph stops here"));
+  const layerIdx = model.modLayer(m);
+  if (layerIdx >= 0 && d.layers) {
+    top.append(
+      row(
+        "Layer",
+        el("span", { class: "layer-chip" }, [
+          el("span", {
+            class: "layer-swatch",
+            attrs: { style: `background:${layerColor(layerIdx)}` },
+          }),
+          d.layers.names[layerIdx],
+        ]),
+      ),
+    );
+  }
 
-  top.append(scopeButtons(nav, model.nodeOfMod(m)));
+  top.append(scopeButtons(model, nav, model.nodeOfMod(m)));
 
-  const imports: number[] = [];
-  for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++)
-    imports.push(model.edgeTo[model.outEdge[i]]);
-  const importers: number[] = [];
-  for (let i = model.inStart[m]; i < model.inStart[m + 1]; i++)
-    importers.push(model.edgeFrom[model.inEdge[i]]);
+  const met = model.moduleMetrics(m, s.types);
+  top.append(metricsCard(model, nav, `m:${m}`, met.ca, met.ce, met.instability, () => [m]));
 
-  const violations = (model.violationsOf.get(m) ?? []).map((i) => {
-    const v = d.violations[i];
-    const item = el("span", {}, [
-      el("b", { class: `sev-${v.level}`, text: d.rules[v.rule] }),
-      `: ${v.message}`,
-    ]);
-    return item;
-  });
+  const outEdges: number[] = [];
+  for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++) {
+    const e = model.outEdge[i];
+    if (!s.types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
+    if (!s.pkgs && model.modKind[model.edgeTo[e]] !== 0) continue;
+    outEdges.push(e);
+  }
+  const inEdges: number[] = [];
+  for (let i = model.inStart[m]; i < model.inStart[m + 1]; i++) {
+    const e = model.inEdge[i];
+    if (!s.types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
+    if (!s.pkgs && model.modKind[model.edgeFrom[e]] !== 0) continue;
+    inEdges.push(e);
+  }
+  const violIds = model.violationsOf.get(m) ?? [];
+
   host.append(
     depBlock(
       [
         {
           id: "out",
           label: "Imports",
-          count: imports.length,
-          groups: () => moduleList(model, nav, imports, (to) => model.findEdge(m, to)),
+          count: outEdges.length,
+          groups: () => edgeGroups(model, nav, outEdges, (e) => model.edgeTo[e]),
         },
         {
           id: "in",
           label: "Imported by",
-          count: importers.length,
-          groups: () => moduleList(model, nav, importers, (from) => model.findEdge(from, m)),
+          count: inEdges.length,
+          groups: () => edgeGroups(model, nav, inEdges, (e) => model.edgeFrom[e]),
+        },
+        {
+          id: "viols",
+          label: "Violations",
+          count: violIds.length,
+          custom: () => violIds.map((vi) => violationCard(model, nav, vi)),
         },
       ],
       top,
     ),
-    section("Violations", violations.length, violations),
   );
 
   const exports = d.exports?.[m];
-  if (d.symbols && exports) {
-    const items = exports.map(([name, used, isType]) =>
-      el("span", { class: used ? "" : "unused" }, [
-        `${name}${isType ? " (type)" : ""}`,
-        el("em", { text: used ? "" : "  unused" }),
-      ]),
-    );
-    host.append(section("Exports", items.length, items));
+  if (d.symbols && exports && exports.length > 0) {
+    host.append(exportsSection(model, nav, m, exports));
   }
+}
+
+function exportsSection(
+  model: Model,
+  nav: Nav,
+  m: number,
+  exports: [string, number, number][],
+): HTMLElement {
+  const list = el("ul", { class: "plain export-list" });
+  const renderList = (query: string) => {
+    const q = query.trim().toLowerCase();
+    const filtered = q ? exports.filter(([name]) => name.toLowerCase().includes(q)) : exports;
+    const rows = filtered.slice(0, LIST_LIMIT).map(([name, flags, line]) => {
+      const used = (flags & EXP_USED) !== 0;
+      const tags: HTMLElement[] = [];
+      if (flags & EXP_TYPE) tags.push(badge("type"));
+      if (flags & EXP_REEXPORT) tags.push(badge("re-export"));
+      if (flags & EXP_STAR) tags.push(badge("*"));
+      if (flags & EXP_NAMESPACE) tags.push(badge("namespace"));
+      if (flags & EXP_JSDOC_PUBLIC) tags.push(badge("@public", "ok"));
+      if (flags & EXP_JSDOC_INTERNAL) tags.push(badge("@internal", "warn"));
+      if (flags & EXP_JSDOC_IGNORE) tags.push(badge("@ignore"));
+      if (!used) tags.push(badge("unused", "warn"));
+
+      const importersBox = el("div", { class: "exp-importers" });
+      importersBox.hidden = true;
+      let loaded = false;
+
+      const head = el(
+        "div",
+        {
+          class: `exp-row clickable${used ? "" : " unused"}`,
+          title: "Click to see who imports this export",
+        },
+        [
+          el("span", { class: "exp-name", text: name }),
+          ...(line ? [el("span", { class: "muted small", text: `:${line}` })] : []),
+          ...tags,
+        ],
+      );
+      head.addEventListener("click", () => {
+        importersBox.hidden = !importersBox.hidden;
+        if (!loaded && !importersBox.hidden) {
+          loaded = true;
+          const imps = model.importersOfExport(m, name);
+          if (imps.length === 0) {
+            importersBox.replaceChildren(
+              el("div", { class: "muted small", text: "No direct importers found." }),
+            );
+          } else {
+            importersBox.replaceChildren(
+              ...imps.slice(0, 30).map((imp) => {
+                const impLine = model.edgeLine[imp.edge];
+                return el("div", { class: "exp-imp-row small" }, [
+                  pathLink(model, nav, imp.from),
+                  ...(impLine ? [el("span", { class: "muted", text: `:${impLine}` })] : []),
+                  ...(imp.viaStar ? [badge("via *")] : []),
+                ]);
+              }),
+              ...(imps.length > 30
+                ? [
+                    el("div", {
+                      class: "muted small",
+                      text: `and ${formatNumber(imps.length - 30)} more`,
+                    }),
+                  ]
+                : []),
+            );
+          }
+        }
+      });
+      return el("li", {}, [head, importersBox]);
+    });
+    if (filtered.length > LIST_LIMIT) {
+      rows.push(
+        el("li", {
+          class: "muted small",
+          text: `and ${formatNumber(filtered.length - LIST_LIMIT)} more`,
+        }),
+      );
+    }
+    list.replaceChildren(...rows);
+  };
+  renderList("");
+
+  const children: HTMLElement[] = [el("h3", { text: `Exports (${formatNumber(exports.length)})` })];
+  if (exports.length > 8) {
+    const filter = el("input", {
+      class: "dep-filter",
+      attrs: { type: "search", placeholder: `Filter ${formatNumber(exports.length)} exports…` },
+    });
+    filter.addEventListener("input", () => renderList(filter.value));
+    children.push(filter);
+  }
+  children.push(list);
+  return el("section", { class: "exports-sec" }, children);
 }

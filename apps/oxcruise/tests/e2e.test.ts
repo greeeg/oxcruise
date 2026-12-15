@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { cruise } from "../src-js/cruise.ts";
+import { cruise, OxcruiseError, visualize } from "../src-js/cruise.ts";
 import { defineConfig } from "../src-js/package/define.ts";
 import { fixtures, project, root, runCli } from "./helpers.ts";
 
@@ -757,5 +757,43 @@ describe("misc", () => {
     expect(deps).toHaveLength(1);
     expect(deps[0]!.path).toBe("src/a.ts");
     expect(deps[0]!.dependsOn("src/b.ts")).toBe(true);
+  });
+
+  test("visualize() writes a static site with custom outDir, in-memory config, and symbols", async () => {
+    const dir = project({
+      "package.json": '{ "name": "viz-test", "main": "src/index.ts" }',
+      "src/index.ts": 'import { greet } from "./util";\nconsole.log(greet);\n',
+      "src/util.ts": "export const greet = 'hi';\nexport const dead = 1;\n",
+    });
+    const res = await visualize({
+      cwd: dir,
+      entries: ["src"],
+      outDir: "custom-site",
+      symbols: true,
+      config: {
+        entries: ["src"],
+        rules: { "unused-exports": "warn" },
+      },
+    });
+    expect(res.outDir).toBe(join(dir, "custom-site"));
+    expect(res.indexHtml).toBe(join(dir, "custom-site", "index.html"));
+    for (const f of ["index.html", "app.js", "app.css", "data.js"]) {
+      expect(existsSync(join(res.outDir, f))).toBe(true);
+    }
+    const raw = readFileSync(join(res.outDir, "data.js"), "utf8");
+    const json = raw
+      .replace(/^globalThis\.OXCRUISE_DATA = JSON\.parse\('/, "")
+      .replace(/'\);\n?$/, "")
+      .replace(/\\\\/g, "\\");
+    const data = JSON.parse(json) as { version: number; symbols: boolean };
+    expect(data.version).toBe(3);
+    expect(data.symbols).toBe(true);
+  });
+
+  test("visualize() rejects invalid options with OxcruiseError", async () => {
+    const dir = project({ "src/a.ts": "export const a = 1;\n" });
+    await expect(
+      visualize({ cwd: dir, entries: ["src"], rules: { "no-such-rule": "error" } as never }),
+    ).rejects.toBeInstanceOf(OxcruiseError);
   });
 });

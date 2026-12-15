@@ -101,11 +101,10 @@ describe("resolveFolder", () => {
       dir: [2, 2],
       name: ["a.ts", "b.ts"],
       kind: [0, 0],
-      size: [1, 1],
       flags: [0, 0],
       package: [-1, -1],
     },
-    edges: { from: [0], to: [1], kinds: [16], flags: [0] },
+    edges: { from: [0], to: [1], kinds: [16], flags: [0], line: [1] },
     violations: [],
   });
   const chain = new Model(data());
@@ -163,6 +162,13 @@ describe("the box cap", () => {
     // and every module belongs to one box, so no import is lost
     const seen = new Set(members);
     expect(seen.size).toBe(members.length);
+  });
+
+  it("formats large merged counts in en-GB", () => {
+    const m = new Model(bigData({ top: 10, sub: 1, files: 1, loose: 1050, edgesPerModule: 0 }));
+    const s = mapScope(m, 0);
+    const files = s.boxes.find((b) => b.kind === "files")!;
+    expect(files.label).toBe("files (1,050)");
   });
 
   it("keeps the biggest folders", () => {

@@ -11,9 +11,9 @@
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-import { runCruise } from "./bindings.js";
+import { runCaptured, runCruise } from "./bindings.js";
 import { flattenConfigExtends } from "./config.ts";
 import type { Rules } from "./config.generated.ts";
 import { compileGlob } from "./glob.ts";
@@ -34,7 +34,7 @@ import type {
   ViolationJson,
 } from "./plugins/types.ts";
 
-/** Structured error thrown by `cruise()` when configuration, CLI options, or plugins fail. */
+/** Structured error thrown by `cruise()` and `visualize()` when configuration, CLI options, or plugins fail. */
 export class OxcruiseError extends Error {
   readonly exitCode: number;
   readonly errors: readonly string[];
@@ -115,9 +115,9 @@ export interface CruiseOptions {
   rules?: CruiseRules;
   /**
    * Also extract exports and the names each import uses (default `false`: costs an extra walk over
-   * every file). Needed for `ModuleHandle.exports`, `unusedExports()`, `importersOf()`, `isUsed()`
-   * and `CruiseResult.whoImports()`. Rules that read symbols, and plugins that
-   * declare `needs: ["symbols"]`, turn it on anyway.
+   * every file). Needed for `ModuleHandle.exports`, `unusedExports()`, `importersOf()`, `isUsed()`,
+   * `CruiseResult.whoImports()`, and symbol inspection in `visualize()`. Rules that read symbols,
+   * and plugins that declare `needs: ["symbols"]`, turn it on anyway.
    */
   symbols?: boolean;
 }
@@ -394,8 +394,27 @@ export class CruiseResult {
   }
 }
 
-export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult> {
-  const args: string[] = [];
+export interface VisualizeOptions extends CruiseOptions {
+  /** Output directory for the static site (default: `"oxcruise-report"` relative to `cwd`). */
+  outDir?: string;
+  /** Open the generated `index.html` in the default browser (default: `false`). */
+  open?: boolean;
+}
+
+export interface VisualizeResult {
+  /** Absolute path to the output directory. */
+  outDir: string;
+  /** Absolute path to the generated `index.html`. */
+  indexHtml: string;
+  /** Non-fatal warnings printed during the run. */
+  warnings: readonly string[];
+}
+
+function buildCliArgs(
+  options: CruiseOptions,
+  extraFlags: readonly string[] = [],
+): { args: string[]; tempDir: string | undefined } {
+  const args: string[] = [...extraFlags];
   const flag = (name: string, values: readonly string[] | undefined) =>
     values?.forEach((v) => args.push(`${name}=${v}`));
   let tempDir: string | undefined;
@@ -448,6 +467,7 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
       }
     }
     if (ruleErrors.length > 0) {
+      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
       throw new Error(ruleErrors.join("\n"));
     }
   }
@@ -457,6 +477,11 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
   // after `--`, so that a path starting with a dash is not taken for a flag
   const entries = toList(options.entries);
   if (entries?.length) args.push("--", ...entries);
+  return { args, tempDir };
+}
+
+export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult> {
+  const { args, tempDir } = buildCliArgs(options);
 
   try {
     const host = createHost();
@@ -475,6 +500,44 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
       );
     }
     return new CruiseResult(new GraphFacade(outcome.graph), JSON.parse(outcome.report) as Report);
+  } finally {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+/** Generate the static architecture site (`index.html`, `app.js`, `app.css`, `data.js`). */
+export async function visualize(options: VisualizeOptions = {}): Promise<VisualizeResult> {
+  const baseCwd = options.cwd ? resolve(options.cwd) : process.cwd();
+  const outDir = resolve(baseCwd, options.outDir ?? "oxcruise-report");
+  const extraFlags = [`--visualize=${outDir}`];
+  if (options.open) extraFlags.push("--open");
+  const { args, tempDir } = buildCliArgs(options, extraFlags);
+
+  try {
+    const host = createHost();
+    const outcome = await runCaptured(
+      args,
+      (r) => host.loadPlugin(r),
+      (r) => host.runRules(r),
+      (r) => host.renderReport(r),
+      (p) => host.loadJsConfig(p),
+    );
+    if (outcome.exitCode !== 0) {
+      throw new OxcruiseError(
+        outcome.stderr.trim() || `oxcruise exited with code ${outcome.exitCode}`,
+        outcome.exitCode,
+      );
+    }
+    const warnings = outcome.stderr
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("warning:"))
+      .map((l) => l.replace(/^warning:\s*/, ""));
+    return {
+      outDir,
+      indexHtml: join(outDir, "index.html"),
+      warnings,
+    };
   } finally {
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   }

@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use oxcruise_config::{Category, Level, OxcruiseConfig, RuleEntry, Settings};
 use oxcruise_core::{
-    DeclaredManifest, FileTree, Graph, Loc, ModuleId, Subject, Violation, ViolationLevel,
+    DeclaredManifest, FileTree, Graph, Loc, ModuleId, ModuleKind, Subject, Violation,
+    ViolationLevel,
 };
 use oxcruise_graph::PathMatcher;
 use oxcruise_graph::analyses::{BitSet, ExportUsage, Scc};
@@ -13,10 +14,12 @@ use rayon::prelude::*;
 
 use crate::conventions::ConventionFilter;
 use crate::declarative::{CompiledRule, ForbidSpec};
-use crate::entries::EntryInputs;
+use crate::entries::{EntryInputs, EntrySet};
 use crate::external::{ExternalRuleId, ExternalRuleSpec, ExternalRules, ExternalTarget};
 use crate::meta::{Analyses, AnalysisCache, Hooks, RuleCtx, Shared};
+use crate::pattern::{Captures, PathPatterns, Role};
 use crate::registry::{RuleEnum, builtin_rules};
+use crate::rules::LayersInfo;
 
 /// The setting of a rule in `rules`, in its category or in `forbid`.
 #[derive(Clone)]
@@ -76,6 +79,8 @@ pub struct Engine {
     report_unused_disable_directives: Level,
     /// `wanted()`, which parses every rule's options; cleared when they change.
     wanted: OnceLock<Analyses>,
+    /// Compiled `settings.devEntries` pattern, built lazily once when visualize requests entries.
+    dev_entries_pat: OnceLock<Option<PathPatterns>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -99,7 +104,19 @@ pub struct RunResult {
     pub usage: Option<ExportUsage>,
     /// All-edges strongly connected components, when already computed during the run.
     pub scc_all: Option<Scc>,
+    /// Default entry points, populated only when requested (e.g. `--visualize`).
+    pub entries: Option<EntrySet>,
+    /// Active `layers` rule summary, populated only when requested (e.g. `--visualize`).
+    pub layers: Option<LayersInfo>,
     pub timings: RunTimings,
+}
+
+/// Optional extra metadata a caller can ask [`Engine`] to return in [`RunResult`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReportNeeds {
+    pub usage: bool,
+    pub entries: bool,
+    pub layers: bool,
 }
 
 impl RunResult {
@@ -462,6 +479,7 @@ impl Engine {
                 next_external,
                 report_unused_disable_directives: Level::Off,
                 wanted: OnceLock::new(),
+                dev_entries_pat: OnceLock::new(),
             })
         } else {
             Err(errors)
@@ -789,6 +807,59 @@ impl Engine {
         symbols: bool,
         need_report_usage: bool,
     ) -> RunResult {
+        self.run_with_needs(
+            graph,
+            root,
+            workspace,
+            manifests,
+            file_tree,
+            symbols,
+            ReportNeeds {
+                usage: need_report_usage,
+                entries: false,
+                layers: false,
+            },
+        )
+    }
+
+    /// Like [`Engine::run_for_report`], additionally returning opt-in visualization metadata
+    /// (`entries` and active `layers` summary).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_for_visualize(
+        &self,
+        graph: &Graph,
+        root: &Path,
+        workspace: &[WorkspacePackage],
+        manifests: &[DeclaredManifest],
+        file_tree: Option<&FileTree>,
+        symbols: bool,
+    ) -> RunResult {
+        self.run_with_needs(
+            graph,
+            root,
+            workspace,
+            manifests,
+            file_tree,
+            symbols,
+            ReportNeeds {
+                usage: symbols,
+                entries: true,
+                layers: true,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_needs(
+        &self,
+        graph: &Graph,
+        root: &Path,
+        workspace: &[WorkspacePackage],
+        manifests: &[DeclaredManifest],
+        file_tree: Option<&FileTree>,
+        symbols: bool,
+        needs: ReportNeeds,
+    ) -> RunResult {
         let mut warnings = vec![];
         let mut fatal = vec![];
         let mut resolved: Vec<Resolved<'_>> = vec![];
@@ -888,8 +959,8 @@ impl Engine {
             .collect();
         let plugin_entries = self.external.as_ref().map_or(vec![], |x| x.entries());
         let plugin_dev_entries = self.external.as_ref().map_or(vec![], |x| x.dev_entries());
-        let need_usage = symbols
-            && (need_report_usage || resolved.iter().any(|r| r.rule.is_plain_unused_exports()));
+        let need_usage =
+            symbols && (needs.usage || resolved.iter().any(|r| r.rule.is_plain_unused_exports()));
         let t_analyses = std::time::Instant::now();
         let mut analyses = AnalysisCache::compute(
             graph,
@@ -901,6 +972,7 @@ impl Engine {
                 plugin_dev_entries: &plugin_dev_entries,
             },
             need_usage,
+            needs.entries,
         );
         let analyses_elapsed = t_analyses.elapsed();
         let shared = Shared {
@@ -1055,6 +1127,39 @@ impl Engine {
 
         let plugins_elapsed = t_plugins.elapsed();
         let scc_all = analyses.scc_all.take();
+        let entries = if needs.entries {
+            let mut set = analyses.default_entries.take();
+            let dev_pat = self.dev_entries_pat.get_or_init(|| {
+                self.settings
+                    .dev_entries
+                    .as_ref()
+                    .and_then(|p| PathPatterns::new(&p.to_vec(), Role::Referencing).ok())
+            });
+            if let (Some(entry_set), Some(pat)) = (&mut set, dev_pat.as_ref()) {
+                let none = Captures::default();
+                for m in graph.module_ids() {
+                    let module = graph.module(m);
+                    if module.kind == ModuleKind::Local && pat.is_match(&module.path, &none) {
+                        entry_set.dev_declared.insert(m.idx());
+                    }
+                }
+            }
+            set
+        } else {
+            None
+        };
+        let layers = if needs.layers {
+            resolved
+                .iter()
+                .filter_map(|r| match r.rule.as_ref() {
+                    RuleEnum::Layers(l) => Some((r.modules.is_none(), l)),
+                    _ => None,
+                })
+                .max_by_key(|(is_base, _)| *is_base)
+                .and_then(|(_, l)| l.summary(graph))
+        } else {
+            None
+        };
         // Suppressions, then one violation per cycle, then ordering.
         let (cycle_violations, mut violations): (Vec<_>, Vec<_>) =
             violations.into_iter().partition(is_cycle_violation);
@@ -1091,6 +1196,8 @@ impl Engine {
             fatal,
             usage,
             scc_all,
+            entries,
+            layers,
             timings: RunTimings {
                 analyses: analyses_elapsed,
                 rules: rules_elapsed,

@@ -6,13 +6,15 @@ use std::time::Instant;
 use clap::Parser;
 use oxcruise_config::{Category, JsConfigLoader, NodeSubprocessLoader};
 use oxcruise_core::ViolationLevel;
-use oxcruise_graph::analyses::{ExportUsage, Scc};
+use oxcruise_graph::analyses::{BitSet, ExportUsage, Scc};
 use oxcruise_graph::{CruiseTimings, cruise_in_pool};
 use oxcruise_report::{
     CruiseResult, ExternalReporters, GraphReport, OutputFormat, ReporterOptions, Totals,
     render_graph,
 };
-use oxcruise_rules::{Engine, ExternalRules, PluginRef, RunTimings, builtin_rules};
+use oxcruise_rules::{
+    Engine, EntrySet, ExternalRules, LayersInfo, PluginRef, RunTimings, builtin_rules,
+};
 
 use crate::args::{Cli, Mode};
 use crate::baseline::{self, Baseline};
@@ -35,6 +37,18 @@ pub struct Analysis {
     pub usage: Option<ExportUsage>,
     /// All-edges strongly connected components, when already computed during the run.
     pub scc_all: Option<Scc>,
+    /// Default entry points (only populated for `--visualize`).
+    pub entries: Option<EntrySet>,
+    /// Active `layers` rule summary (only populated for `--visualize`).
+    pub layers: Option<LayersInfo>,
+    /// Directly changed modules when `--affected` or `--affected-files` was used.
+    pub changed_modules: Option<BitSet>,
+    /// Changed modules plus transitive dependents when `--affected` or `--affected-files` was used.
+    pub affected_modules: Option<BitSet>,
+    /// Git ref passed to `--affected`, if any.
+    pub affected_ref: Option<String>,
+    /// Whether `--production` was passed.
+    pub production: bool,
     pub errors: usize,
     pub warnings: usize,
     /// Config and engine warnings (dead `forbid` rules, no-entry warnings, etc.).
@@ -277,6 +291,7 @@ impl CliRunner {
             report_warnings,
             cruise_timings,
             run_timings,
+            ..
         } = analysis;
         let (violations, errors, warnings) = if args.fix {
             match crate::fix::apply(&cwd, violations) {
@@ -515,7 +530,7 @@ impl CliRunner {
             Ok(a) => a,
             Err(result) => return result,
         };
-        let result = result_of(
+        let mut result = result_of(
             &analysis.cwd,
             &analysis.graph,
             &analysis.workspace,
@@ -528,22 +543,67 @@ impl CliRunner {
             },
             analysis.scc_all.as_ref(),
             analysis.usage.as_ref(),
-        );
+        )
+        .with_stale_baseline(analysis.stale_baseline);
+        result.warnings = analysis.report_warnings;
+
+        let workspace: Vec<(String, String)> = analysis
+            .workspace
+            .iter()
+            .map(|p| {
+                let dir = p
+                    .dir
+                    .strip_prefix(&analysis.cwd)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| p.rel_dir.clone());
+                (p.name.clone(), dir)
+            })
+            .collect();
+        let layers = analysis.layers.map(|l| oxcruise_visualize::VizLayersInput {
+            names: l.names,
+            allow: l.allow,
+            default_allow: l.default_allow,
+            module_layer: l.module_layer,
+        });
+        let ctx = oxcruise_visualize::VizContext {
+            graph: Some(&analysis.graph),
+            workspace,
+            raw_violations: &analysis.violations,
+            is_entry: analysis.entries.as_ref().map(|e| &e.declared),
+            is_dev_entry: analysis.entries.as_ref().map(|e| &e.dev_declared),
+            is_changed: analysis.changed_modules.as_ref(),
+            is_affected: analysis.affected_modules.as_ref(),
+            affected_ref: analysis.affected_ref.as_deref(),
+            layers,
+            production: analysis.production,
+        };
+
         let dir = match args.visualize.as_ref().and_then(|d| d.as_deref()) {
             Some(d) if d.is_absolute() => d.to_path_buf(),
             Some(d) => analysis.cwd.join(d),
             None => analysis.cwd.join("oxcruise-report"),
         };
-        if let Err(e) = oxcruise_visualize::write_site(&dir, &result) {
+        if let Err(e) = oxcruise_visualize::write_site_with(&dir, &result, &ctx) {
             return fail(err, format!("cannot write {}: {e}", dir.display()));
         }
+        let index_html = dir.join("index.html");
         let _ = writeln!(
             err,
             "wrote {} ({} modules, {} violations)",
-            dir.join("index.html").display(),
+            index_html.display(),
             result.modules.len(),
             result.violations.len()
         );
+        if args.open
+            && let Err(e) = open_in_browser(&index_html)
+        {
+            let _ = writeln!(
+                err,
+                "warning: could not open {} in browser: {e}",
+                index_html.display()
+            );
+        }
         CliRunResult::Success
     }
 
@@ -692,6 +752,7 @@ impl CliRunner {
         let mut opts = opts.expect("no errors implies opts");
         // symbols cost a second walk over every file, so they are extracted only when asked for
         // (`symbols`, `--symbols`), or when a rule or a plugin reads them
+        let is_visualize = args.mode() == Mode::Visualize;
         let plugins_need_symbols = self
             .external_rules
             .as_ref()
@@ -700,11 +761,12 @@ impl CliRunner {
         opts.extract.symbols =
             engine.wants_symbols() || config.symbols() || args.symbols || plugins_need_symbols;
         // what is used depends on the manifests (entry points), whichever rules are on
-        opts.manifests = engine.wants_manifests() || opts.extract.symbols;
+        opts.manifests = engine.wants_manifests() || opts.extract.symbols || is_visualize;
         opts.manifest_peers = engine.wants_peers();
-        opts.manifest_tool_configs = engine.wants_tool_configs() || opts.extract.symbols;
+        opts.manifest_tool_configs =
+            engine.wants_tool_configs() || opts.extract.symbols || is_visualize;
         opts.manifest_tool_config_entries =
-            engine.wants_tool_config_entries() || opts.extract.symbols;
+            engine.wants_tool_config_entries() || opts.extract.symbols || is_visualize;
         opts.file_tree = engine.wants_file_tree();
         let symbols = opts.extract.symbols;
         let pool = match rayon::ThreadPoolBuilder::new()
@@ -719,15 +781,26 @@ impl CliRunner {
             Err(e) => return Err(fail(err, e)),
         };
         let run = pool.install(|| {
-            engine.run_for_report(
-                &output.graph,
-                &cwd,
-                &output.workspace,
-                &output.manifests,
-                output.file_tree.as_ref(),
-                symbols,
-                need_report_usage,
-            )
+            if is_visualize {
+                engine.run_for_visualize(
+                    &output.graph,
+                    &cwd,
+                    &output.workspace,
+                    &output.manifests,
+                    output.file_tree.as_ref(),
+                    symbols,
+                )
+            } else {
+                engine.run_for_report(
+                    &output.graph,
+                    &cwd,
+                    &output.workspace,
+                    &output.manifests,
+                    output.file_tree.as_ref(),
+                    symbols,
+                    need_report_usage,
+                )
+            }
         });
         if !run.fatal.is_empty() {
             for f in &run.fatal {
@@ -735,12 +808,18 @@ impl CliRunner {
             }
             return Err(CliRunResult::InvalidOptions);
         }
-        let raw_violations = match affected_changed {
+        let (raw_violations, changed_modules, affected_modules) = match affected_changed {
             Some(changed) => {
-                let set = crate::affected::affected_modules(&output.graph, &changed);
-                crate::affected::filter_violations(&output.graph, &set, run.violations)
+                let (changed_set, affected_set) =
+                    crate::affected::changed_and_affected_modules(&output.graph, &changed);
+                let filtered = crate::affected::filter_violations(
+                    &output.graph,
+                    &affected_set,
+                    run.violations,
+                );
+                (filtered, Some(changed_set), Some(affected_set))
             }
-            None => run.violations,
+            None => (run.violations, None, None),
         };
         let (violations, baselined, stale_baseline) = match loaded_baseline {
             Some(b) => {
@@ -780,6 +859,12 @@ impl CliRunner {
             stale_baseline,
             usage,
             scc_all: run.scc_all,
+            entries: run.entries,
+            layers: run.layers,
+            changed_modules,
+            affected_modules,
+            affected_ref: args.affected.clone(),
+            production: args.production,
             errors,
             warnings,
             report_warnings,
@@ -819,4 +904,30 @@ fn threads(n: Option<usize>) -> usize {
 fn fail(err: &mut dyn Write, msg: impl std::fmt::Display) -> CliRunResult {
     let _ = writeln!(err, "error: {msg}");
     CliRunResult::InvalidOptions
+}
+
+fn open_in_browser(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "start", ""]).arg(path);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    Ok(())
 }

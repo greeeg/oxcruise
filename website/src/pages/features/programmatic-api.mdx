@@ -1,6 +1,6 @@
 ---
 title: "Programmatic API"
-description: "Use cruise() in tests and scripts to ask questions about the module graph."
+description: "Use cruise() and visualize() in tests and scripts to query the module graph or write a static site."
 ---
 
 # Programmatic API
@@ -169,9 +169,32 @@ const report = await result.format((json: CruiseResultJson, ctx?: ReporterContex
 console.log(report);
 ```
 
+## Generate a site with `visualize()`
+
+The `visualize()` function writes the same static site as `--visualize`. It accepts all `CruiseOptions`, plus `outDir` (default `"oxcruise-report"`, resolved relative to `cwd`) and `open` (default `false`).
+
+```ts
+import { visualize } from "oxcruise";
+
+const site = await visualize({
+  entries: ["src"],
+  outDir: "dist/architecture",
+  symbols: true,
+});
+console.log(site.indexHtml);
+```
+
+It returns a `VisualizeResult`:
+
+| Member | Meaning |
+|---|---|
+| `outDir` | Absolute path to the output directory. |
+| `indexHtml` | Absolute path to the generated `index.html`. |
+| `warnings` | Non-fatal config and engine warnings from the run. |
+
 ## Errors
 
-`cruise()` returns violations as a result. It throws an `OxcruiseError` when the run cannot produce a graph, for example with a bad config file or a failing plugin.
+`cruise()` returns violations as a result, and `visualize()` writes the site even when violations exist. Both throw an `OxcruiseError` when the run cannot produce a graph, for example with a bad config file or a failing plugin.
 
 ```ts
 import { cruise, OxcruiseError } from "oxcruise";

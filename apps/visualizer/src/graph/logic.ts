@@ -84,8 +84,24 @@ export interface DepGroup {
   edges: number[];
 }
 
+export interface BoundaryOpts {
+  types?: boolean;
+  pkgs?: boolean;
+  hidden?: ReadonlySet<number>;
+}
+
 /** What a folder depends on and what uses it, grouped by the node at the other end, biggest first. */
-export function boundaryDeps(model: Model, d: number): { out: DepGroup[]; in: DepGroup[] } {
+export function boundaryDeps(
+  model: Model,
+  d: number,
+  opts: BoundaryOpts = {},
+): { out: DepGroup[]; in: DepGroup[] } {
+  const { types = true, pkgs = true, hidden } = opts;
+  const isHidden = (node: number): boolean => {
+    if (!hidden || hidden.size === 0) return false;
+    if (hidden.has(node)) return true;
+    return model.ancestors(node).some((a) => hidden.has(a));
+  };
   const out = new Map<number, number[]>();
   const into = new Map<number, number[]>();
   const add = (groups: Map<number, number[]>, node: number, e: number) => {
@@ -94,14 +110,21 @@ export function boundaryDeps(model: Model, d: number): { out: DepGroup[]; in: De
     else groups.set(node, [e]);
   };
   for (const m of modulesUnder(model, d)) {
+    if (isHidden(model.nodeOfMod(m))) continue;
     for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++) {
       const e = model.outEdge[i];
+      if (!types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
       const to = model.edgeTo[e];
+      if (!pkgs && model.modKind[to] !== 0) continue;
+      if (isHidden(model.nodeOfMod(to))) continue;
       if (!model.isUnder(model.nodeOfMod(to), d)) add(out, outsideNode(model, d, to), e);
     }
     for (let i = model.inStart[m]; i < model.inStart[m + 1]; i++) {
       const e = model.inEdge[i];
+      if (!types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
       const from = model.edgeFrom[e];
+      if (!pkgs && model.modKind[from] !== 0) continue;
+      if (isHidden(model.nodeOfMod(from))) continue;
       if (!model.isUnder(model.nodeOfMod(from), d)) add(into, outsideNode(model, d, from), e);
     }
   }
@@ -110,6 +133,34 @@ export function boundaryDeps(model: Model, d: number): { out: DepGroup[]; in: De
       .map(([node, edges]) => ({ node, edges }))
       .sort((a, b) => b.edges.length - a.edges.length || a.node - b.node);
   return { out: sorted(out), in: sorted(into) };
+}
+
+/** Edges between two sets of member nodes (supports pseudo-boxes like `files (N)` and `+N folders`). */
+export function linkEdgesForMembers(
+  model: Model,
+  srcMembers: readonly number[],
+  dstMembers: readonly number[],
+  skipTypeOnly = false,
+): number[] {
+  const sources = new Set<number>();
+  for (const n of srcMembers) {
+    if (model.isDir(n)) for (const m of modulesUnder(model, n)) sources.add(m);
+    else sources.add(model.modOf(n));
+  }
+  const dstSet = new Set<number>();
+  for (const n of dstMembers) {
+    if (model.isDir(n)) for (const m of modulesUnder(model, n)) dstSet.add(m);
+    else dstSet.add(model.modOf(n));
+  }
+  const out: number[] = [];
+  for (const m of sources) {
+    for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++) {
+      const e = model.outEdge[i];
+      if (skipTypeOnly && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
+      if (dstSet.has(model.edgeTo[e])) out.push(e);
+    }
+  }
+  return out;
 }
 
 /** Modules grouped by the folder they are in, folders in path order. */
