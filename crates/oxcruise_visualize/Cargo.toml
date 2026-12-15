@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 oxcruise_core = { workspace = true }
+oxcruise_graph = { workspace = true }
 oxcruise_report = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
@@ -19,6 +20,5 @@ serde_json = { workspace = true }
 [dev-dependencies]
 insta = { workspace = true }
 oxcruise_config = { workspace = true }
-oxcruise_graph = { workspace = true }
 oxcruise_rules = { workspace = true }
 tempfile = { workspace = true }

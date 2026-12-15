@@ -79,6 +79,8 @@ pub struct Engine {
     report_unused_disable_directives: Level,
     /// `wanted()`, which parses every rule's options; cleared when they change.
     wanted: OnceLock<Analyses>,
+    /// Compiled `settings.devEntries` pattern, built lazily once when visualize requests entries.
+    dev_entries_pat: OnceLock<Option<PathPatterns>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -477,6 +479,7 @@ impl Engine {
                 next_external,
                 report_unused_disable_directives: Level::Off,
                 wanted: OnceLock::new(),
+                dev_entries_pat: OnceLock::new(),
             })
         } else {
             Err(errors)
@@ -1126,9 +1129,13 @@ impl Engine {
         let scc_all = analyses.scc_all.take();
         let entries = if needs.entries {
             let mut set = analyses.default_entries.take();
-            if let (Some(entry_set), Some(dev_paths)) = (&mut set, &self.settings.dev_entries)
-                && let Ok(pat) = PathPatterns::new(&dev_paths.to_vec(), Role::Referencing)
-            {
+            let dev_pat = self.dev_entries_pat.get_or_init(|| {
+                self.settings
+                    .dev_entries
+                    .as_ref()
+                    .and_then(|p| PathPatterns::new(&p.to_vec(), Role::Referencing).ok())
+            });
+            if let (Some(entry_set), Some(pat)) = (&mut set, dev_pat.as_ref()) {
                 let none = Captures::default();
                 for m in graph.module_ids() {
                     let module = graph.module(m);

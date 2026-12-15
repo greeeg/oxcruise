@@ -18,7 +18,7 @@ The `--write-baseline` flag is also a mode flag.
 
 Most mode flags refuse check flags such as `--fix`, `--quiet` and `--threads`.
 The `--rules` flag accepts `-f` and refuses `-c`/`--config` and `--cwd`.
-The `--visualize` flag accepts input flags, `--rule`, `--cwd` and `--threads`.
+The `--visualize` flag accepts input flags, config flags, `--baseline`, `--open`, `--cwd` and `--threads`.
 The `--write-baseline` flag accepts input flags, `--rule`, `--fix` and `--threads`.
 
 The exit code is:
@@ -48,7 +48,7 @@ The exit code is:
 |---|---|
 | `--init` | Write a starter config file. The default is `oxcruise.config.ts`. Use `-c` to choose the file and its format |
 | `--migrate[=<FILE>]` | Convert a dependency-cruiser config (found automatically, or FILE) to the `-c` file. The default target is `oxcruise.config.ts` |
-| `--visualize[=<DIR>]` | Write an interactive architecture site (graph and violations) to DIR. The default is `oxcruise-report` |
+| `--visualize[=<DIR>]` | Write an interactive architecture site (graph, insights and violations) to DIR. The default is `oxcruise-report` |
 | `--open` | Open the generated site in the default browser. Requires `--visualize` |
 | `--rules` | List the built-in rules by category. Use `-f json` to print them as JSON |
 | `--print-config` | Print the resolved config as JSON, with `extends` applied and the level of every category |
@@ -70,7 +70,7 @@ The exit code is:
 | `--max-depth <N>` | Follow dependencies at most N hops from the entries. Deeper modules are not in the graph, so no output or rule sees them |
 | `--affected [<GIT_REF>]` | Only report violations in files changed since GIT_REF (default: `HEAD`) and their transitive dependents |
 | `--affected-files <FILE>` | Only report violations in these changed files and their transitive dependents (for non-git CI). Repeat the flag for more files |
-| `--symbols` | Extract exports and the names that each import uses, for `json` output and plugins. Rules that need them enable this flag |
+| `--symbols` | Extract exports and the names that each import uses, for `json` output, `--visualize` and plugins. Rules that need them enable this flag |
 | `--production` | Production mode for `unused-exports`, `unused-packages` and `unused-modules`. The rules ignore tests and dev entries, and they do not check `devDependencies` |
 
 ## Output

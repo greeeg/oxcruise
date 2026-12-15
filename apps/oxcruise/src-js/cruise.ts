@@ -34,7 +34,7 @@ import type {
   ViolationJson,
 } from "./plugins/types.ts";
 
-/** Structured error thrown by `cruise()` when configuration, CLI options, or plugins fail. */
+/** Structured error thrown by `cruise()` and `visualize()` when configuration, CLI options, or plugins fail. */
 export class OxcruiseError extends Error {
   readonly exitCode: number;
   readonly errors: readonly string[];
@@ -115,9 +115,9 @@ export interface CruiseOptions {
   rules?: CruiseRules;
   /**
    * Also extract exports and the names each import uses (default `false`: costs an extra walk over
-   * every file). Needed for `ModuleHandle.exports`, `unusedExports()`, `importersOf()`, `isUsed()`
-   * and `CruiseResult.whoImports()`. Rules that read symbols, and plugins that
-   * declare `needs: ["symbols"]`, turn it on anyway.
+   * every file). Needed for `ModuleHandle.exports`, `unusedExports()`, `importersOf()`, `isUsed()`,
+   * `CruiseResult.whoImports()`, and symbol inspection in `visualize()`. Rules that read symbols,
+   * and plugins that declare `needs: ["symbols"]`, turn it on anyway.
    */
   symbols?: boolean;
 }

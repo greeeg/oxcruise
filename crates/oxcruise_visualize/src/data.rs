@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxcruise_core::{DepKinds, ExportFlags, ExportKind, Graph, ModuleKind, ViolationLevel};
+use oxcruise_graph::analyses::BitSet;
 use oxcruise_report::{CruiseResult, ExportOut, NamesOut, Summary, ViolationKind, ViolationOut};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
@@ -74,10 +75,10 @@ pub struct VizContext<'a> {
     /// Raw violations parallel to `result.violations` (for `fixable` and folder-cycle `dirs`).
     pub raw_violations: &'a [oxcruise_core::Violation],
     /// Per-module flags indexed by `Graph` `ModuleId` (or `result.modules` index when `graph` is `None`).
-    pub is_entry: Vec<bool>,
-    pub is_dev_entry: Vec<bool>,
-    pub is_changed: Vec<bool>,
-    pub is_affected: Vec<bool>,
+    pub is_entry: Option<&'a BitSet>,
+    pub is_dev_entry: Option<&'a BitSet>,
+    pub is_changed: Option<&'a BitSet>,
+    pub is_affected: Option<&'a BitSet>,
     pub affected_ref: Option<&'a str>,
     pub layers: Option<VizLayersInput>,
     pub production: bool,
@@ -235,9 +236,7 @@ impl VizData {
             parent: vec![0],
             name: vec![String::new()],
         };
-        let mut dir_index: FxHashMap<(u32, String), u32> = FxHashMap::default();
-        let mut dir_by_path: FxHashMap<String, u32> = FxHashMap::default();
-        dir_by_path.insert(String::new(), 0);
+        let mut dir_index: FxHashMap<(u32, &str), u32> = FxHashMap::default();
 
         let n_mod = result.modules.len();
         let mut modules = Modules {
@@ -254,16 +253,32 @@ impl VizData {
 
         // Map each `result.modules[i]` to its `Graph` module index (when `ctx.graph` is present)
         // so optional arrays stay aligned even when `CruiseResult` skips unresolved modules.
+        // `result.modules` follows `Graph` order, so a linear cursor avoids O(N log N) lookups.
         let mut graph_idx_of: Vec<usize> = Vec::with_capacity(n_mod);
+        let mut graph_cursor = 0usize;
         let mut changed_count = 0u32;
         let mut affected_count = 0u32;
-        let has_affected = !ctx.is_changed.is_empty() || !ctx.is_affected.is_empty();
+        let has_affected = ctx.is_changed.is_some() || ctx.is_affected.is_some();
 
         for (i, m) in result.modules.iter().enumerate() {
-            let g_idx = ctx
-                .graph
-                .and_then(|g| g.find(&m.path))
-                .map_or(i, |id| id.idx());
+            let g_idx = match ctx.graph {
+                Some(g) => {
+                    let g_mods = g.modules();
+                    while graph_cursor < g_mods.len()
+                        && g_mods[graph_cursor].path.as_str() < m.path.as_str()
+                    {
+                        graph_cursor += 1;
+                    }
+                    if graph_cursor < g_mods.len() && g_mods[graph_cursor].path == m.path {
+                        let idx = graph_cursor;
+                        graph_cursor += 1;
+                        idx
+                    } else {
+                        g.find(&m.path).map_or(i, |id| id.idx())
+                    }
+                }
+                None => i,
+            };
             graph_idx_of.push(g_idx);
 
             let external = m.kind != ModuleKind::Local;
@@ -279,18 +294,11 @@ impl VizData {
                 .then_some(EXTERNAL_DIR)
                 .into_iter()
                 .chain(parts.iter().copied());
-            let mut cur_path = String::new();
             for part in folders {
-                if !cur_path.is_empty() {
-                    cur_path.push('/');
-                }
-                cur_path.push_str(part);
-                let key = (parent, part.to_string());
-                parent = *dir_index.entry(key).or_insert_with(|| {
+                parent = *dir_index.entry((parent, part)).or_insert_with(|| {
                     let id = dirs.parent.len() as u32;
                     dirs.parent.push(parent);
                     dirs.name.push(part.to_string());
-                    dir_by_path.insert(cur_path.clone(), id);
                     id
                 });
             }
@@ -316,17 +324,17 @@ impl VizData {
             if m.parse_error.is_some() {
                 flags |= MODULE_PARSE_ERROR;
             }
-            if ctx.is_entry.get(g_idx).copied().unwrap_or(false) {
+            if ctx.is_entry.is_some_and(|bs| bs.contains(g_idx)) {
                 flags |= MODULE_ENTRY;
             }
-            if ctx.is_dev_entry.get(g_idx).copied().unwrap_or(false) {
+            if ctx.is_dev_entry.is_some_and(|bs| bs.contains(g_idx)) {
                 flags |= MODULE_DEV_ENTRY;
             }
-            if ctx.is_changed.get(g_idx).copied().unwrap_or(false) {
+            if ctx.is_changed.is_some_and(|bs| bs.contains(g_idx)) {
                 flags |= MODULE_CHANGED;
                 changed_count += 1;
             }
-            if ctx.is_affected.get(g_idx).copied().unwrap_or(false) {
+            if ctx.is_affected.is_some_and(|bs| bs.contains(g_idx)) {
                 flags |= MODULE_AFFECTED;
                 affected_count += 1;
             }
@@ -347,8 +355,8 @@ impl VizData {
             .iter()
             .any(|m| !m.exports.is_empty() || m.dependencies.iter().any(|d| d.names.is_some()));
 
-        let mut symbol_names: Vec<String> = vec![];
-        let mut sym_index: FxHashMap<String, i32> = FxHashMap::default();
+        let mut sym_refs: Vec<&str> = vec![];
+        let mut sym_index: FxHashMap<&str, i32> = FxHashMap::default();
         if has_symbols {
             for m in &result.modules {
                 for d in &m.dependencies {
@@ -357,21 +365,34 @@ impl VizData {
                     }
                     if let Some(NamesOut::Some(names)) = &d.names {
                         for n in names {
-                            if !sym_index.contains_key(n) {
-                                sym_index.insert(n.clone(), 0);
-                                symbol_names.push(n.clone());
+                            let s = n.as_str();
+                            if sym_index.insert(s, 0).is_none() {
+                                sym_refs.push(s);
                             }
                         }
                     }
                 }
             }
-            symbol_names.sort();
-            for (i, n) in symbol_names.iter().enumerate() {
-                sym_index.insert(n.clone(), i as i32);
+            sym_refs.sort_unstable();
+            for (i, &s) in sym_refs.iter().enumerate() {
+                sym_index.insert(s, i as i32);
             }
         }
+        let symbol_names: Vec<String> = sym_refs.into_iter().map(ToOwned::to_owned).collect();
 
-        let mut edges = Edges::default();
+        let n_edges_est: usize = result.modules.iter().map(|m| m.dependencies.len()).sum();
+        let mut edges = Edges {
+            from: Vec::with_capacity(n_edges_est),
+            to: Vec::with_capacity(n_edges_est),
+            kinds: Vec::with_capacity(n_edges_est),
+            flags: Vec::with_capacity(n_edges_est),
+            line: Vec::with_capacity(n_edges_est),
+            names: if has_symbols {
+                Vec::with_capacity(n_edges_est)
+            } else {
+                vec![]
+            },
+        };
         for (from, m) in result.modules.iter().enumerate() {
             for d in &m.dependencies {
                 let Some(&to) = index_of.get(d.to.as_str()) else {
@@ -401,7 +422,7 @@ impl VizData {
                         Some(NamesOut::Any) => vec![-1],
                         Some(NamesOut::Some(names)) => names
                             .iter()
-                            .filter_map(|n| sym_index.get(n).copied())
+                            .filter_map(|n| sym_index.get(n.as_str()).copied())
                             .collect(),
                         None => vec![],
                     };
@@ -409,6 +430,32 @@ impl VizData {
                 }
             }
         }
+
+        // Only build `dir_by_path` if a folder-cycle violation actually needs it.
+        let need_dir_paths = ctx.raw_violations.iter().any(|rv| {
+            rv.detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("folders:"))
+        });
+        let dir_by_path: FxHashMap<String, u32> = if need_dir_paths {
+            let mut full_paths: Vec<String> = Vec::with_capacity(dirs.name.len());
+            let mut map = FxHashMap::with_capacity_and_hasher(dirs.name.len(), Default::default());
+            full_paths.push(String::new());
+            map.insert(String::new(), 0);
+            for id in 1..dirs.name.len() {
+                let p = dirs.parent[id] as usize;
+                let path = if p == 0 {
+                    dirs.name[id].clone()
+                } else {
+                    format!("{}/{}", full_paths[p], dirs.name[id])
+                };
+                map.insert(path.clone(), id as u32);
+                full_paths.push(path);
+            }
+            map
+        } else {
+            FxHashMap::default()
+        };
 
         let mut rules: Vec<String> = vec![];
         let mut rule_index: FxHashMap<&str, u32> = FxHashMap::default();

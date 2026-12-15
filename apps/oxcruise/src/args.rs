@@ -97,7 +97,7 @@ pub struct Cli {
         conflicts_with_all = CHECK_ONLY
     )]
     pub migrate: Option<Option<PathBuf>>,
-    /// Write an interactive architecture site (graph and violations) to DIR. The default is `oxcruise-report`
+    /// Write an interactive architecture site (graph, insights and violations) to DIR. The default is `oxcruise-report`
     #[arg(
         long,
         value_name = "DIR",
@@ -167,7 +167,7 @@ pub struct Cli {
         help_heading = "Output Options"
     )]
     pub format: String,
-    /// Extract exports and the names that each import uses, for `json` output and plugins.
+    /// Extract exports and the names that each import uses, for `json` output, `--visualize` and plugins.
     /// Rules that need them enable this flag
     #[arg(long, help_heading = "Input Options")]
     pub symbols: bool,

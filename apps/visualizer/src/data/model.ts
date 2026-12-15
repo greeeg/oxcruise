@@ -77,7 +77,7 @@ export class Model {
   readonly dirFileViolations: Map<number, number[]>;
   private readonly dirByPath: Map<string, number>;
   private readonly modByPath: Map<string, number>;
-  private readonly lowerPaths: string[];
+  readonly lowerPaths: string[];
   private readonly dirLayerCache: Int32Array | null;
 
   constructor(readonly data: VizData) {

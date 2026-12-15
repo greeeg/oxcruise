@@ -8,7 +8,7 @@ import {
 } from "../graph/analysis";
 import type { Nav } from "../state/nav";
 import { MOD_CHANGED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
-import { copyText, el, icon, instabilityMeta, layerColor } from "../ui/ui";
+import { copyText, el, formatNumber, icon, instabilityMeta, layerColor } from "../ui/ui";
 
 type HotspotTab = "hubs" | "fanout" | "instability" | "cycles" | "entries" | "orphans";
 
@@ -16,7 +16,6 @@ type HotspotTab = "hubs" | "fanout" | "instability" | "cycles" | "entries" | "or
 export class InsightsView {
   readonly root = el("div", { class: "insights" });
   private hotspotTab: HotspotTab = "hubs";
-  private hotspotMinHeight = 0;
   private built = false;
 
   constructor(
@@ -76,30 +75,40 @@ export class InsightsView {
     };
 
     const kpiGrid = el("div", { class: "kpi-grid" }, [
-      kpi("Modules", String(s.totalModules), `${localCount} local · ${extCount} external`, "", () =>
-        nav.go({ view: "graph" }),
+      kpi(
+        "Modules",
+        formatNumber(s.totalModules),
+        `${formatNumber(localCount)} local · ${formatNumber(extCount)} external`,
+        "",
+        () => nav.go({ view: "graph" }),
       ),
-      kpi("Dependencies", String(s.totalDependencies), `${d.packages.length} packages`, "", () =>
-        nav.go({ view: "graph" }),
+      kpi(
+        "Dependencies",
+        formatNumber(s.totalDependencies),
+        `${formatNumber(d.packages.length)} packages`,
+        "",
+        () => nav.go({ view: "graph" }),
       ),
       kpi(
         "Errors",
-        String(s.error),
+        formatNumber(s.error),
         s.error === 0 ? "Clean" : "Click to triage",
         s.error > 0 ? "kpi-error" : "kpi-ok",
         () => nav.go({ view: "violations", sev: "error" }),
       ),
       kpi(
         "Warnings",
-        String(s.warn),
+        formatNumber(s.warn),
         s.warn === 0 ? "None" : "Click to review",
         s.warn > 0 ? "kpi-warn" : "",
         () => nav.go({ view: "violations", sev: "warn" }),
       ),
       kpi(
         "Circular groups",
-        String(cycles.length),
-        cycles.length === 0 ? "Acyclic" : `Largest: ${cycles[0].modules.length} modules`,
+        formatNumber(cycles.length),
+        cycles.length === 0
+          ? "Acyclic"
+          : `Largest: ${formatNumber(cycles[0].modules.length)} modules`,
         cycles.length > 0 ? "kpi-warn" : "kpi-ok",
         () => {
           this.hotspotTab = "cycles";
@@ -109,7 +118,7 @@ export class InsightsView {
       ),
       kpi(
         "Orphans",
-        String(hotspots.orphans.length),
+        formatNumber(hotspots.orphans.length),
         hotspots.orphans.length === 0 ? "None" : "Unconnected modules",
         "",
         () => {
@@ -120,8 +129,8 @@ export class InsightsView {
       ),
       kpi(
         "Entry points",
-        String(prodEntries + devEntries),
-        `${prodEntries} prod · ${devEntries} dev`,
+        formatNumber(prodEntries + devEntries),
+        `${formatNumber(prodEntries)} prod · ${formatNumber(devEntries)} dev`,
         "",
         () => {
           this.hotspotTab = "entries";
@@ -131,7 +140,7 @@ export class InsightsView {
       ),
       kpi(
         "Suppressed / Baselined",
-        `${s.suppressed} / ${s.baselined}`,
+        `${formatNumber(s.suppressed)} / ${formatNumber(s.baselined)}`,
         d.production ? "Production mode" : "Full workspace",
       ),
     ]);
@@ -150,7 +159,7 @@ export class InsightsView {
         el("div", { class: "alert-bar alert-info" }, [
           icon("bolt"),
           el("span", {
-            text: `${fixableCount} violation${fixableCount === 1 ? "" : "s"} can be auto-fixed.`,
+            text: `${formatNumber(fixableCount)} violation${fixableCount === 1 ? "" : "s"} can be auto-fixed.`,
           }),
           el("div", { class: "alert-actions" }, [filterBtn, copyBtn]),
         ]),
@@ -168,7 +177,7 @@ export class InsightsView {
         el("div", { class: "alert-bar alert-warn" }, [
           icon("warning"),
           el("span", {
-            text: `${d.staleBaseline.length} stale baseline entr${d.staleBaseline.length === 1 ? "y" : "ies"} no longer match any violation.`,
+            text: `${formatNumber(d.staleBaseline.length)} stale baseline entr${d.staleBaseline.length === 1 ? "y" : "ies"} no longer match any violation.`,
           }),
           el("div", { class: "alert-actions" }, [copyBtn]),
         ]),
@@ -192,9 +201,7 @@ export class InsightsView {
         class: "btn",
         text: "Inspect affected in Graph",
       });
-      inspectBtn.addEventListener("click", () =>
-        nav.go({ view: "graph", color: "affected", onlyAffected: true }),
-      );
+      inspectBtn.addEventListener("click", () => nav.go({ view: "graph", onlyAffected: true }));
       const body = el("div", { class: "ins-card" }, [
         el("div", { class: "ins-card-head" }, [
           el("h3", {
@@ -203,10 +210,16 @@ export class InsightsView {
           inspectBtn,
         ]),
         el("div", { class: "ins-meta-row" }, [
-          el("span", { class: "chip", text: `${d.affected.changed} directly changed` }),
-          el("span", { class: "chip", text: `${d.affected.affected} total affected` }),
-          el("span", { class: "chip", text: `${br.direct} direct dependents` }),
-          el("span", { class: "chip", text: `max depth ${br.maxDepth}` }),
+          el("span", {
+            class: "chip",
+            text: `${formatNumber(d.affected.changed)} directly changed`,
+          }),
+          el("span", {
+            class: "chip",
+            text: `${formatNumber(d.affected.affected)} total affected`,
+          }),
+          el("span", { class: "chip", text: `${formatNumber(br.direct)} direct dependents` }),
+          el("span", { class: "chip", text: `max depth ${formatNumber(br.maxDepth)}` }),
           ...(br.affectedPackages.length
             ? [
                 el("span", {
@@ -224,9 +237,9 @@ export class InsightsView {
                 br.topFolders.map((tf) => {
                   const b = el("button", {
                     class: "btn small-btn",
-                    text: `${model.dirPaths[tf.dir] || "(root)"} (${tf.count})`,
+                    text: `${model.dirPaths[tf.dir] || "(root)"} (${formatNumber(tf.count)})`,
                   });
-                  b.addEventListener("click", () => nav.focus(tf.dir, { color: "affected" }));
+                  b.addEventListener("click", () => nav.focus(tf.dir));
                   return b;
                 }),
               ),
@@ -245,16 +258,19 @@ export class InsightsView {
         const tr = el("tr", { class: "clickable" }, [
           el("td", { text: p.name }),
           el("td", { class: "muted", text: p.dir || "." }),
-          el("td", { class: "num", text: String(p.modules) }),
-          el("td", { class: "num", text: String(p.ca) }),
-          el("td", { class: "num", text: String(p.ce) }),
+          el("td", { class: "num", text: formatNumber(p.modules) }),
+          el("td", { class: "num", text: formatNumber(p.ca) }),
+          el("td", { class: "num", text: formatNumber(p.ce) }),
           el("td", { class: "num" }, [
-            el("span", { text: `${meta.pct}% ` }),
+            el("span", { text: `${formatNumber(meta.pct)}% ` }),
             el("span", { class: `badge ${statusCls}`, text: meta.label }),
           ]),
           el("td", {
             class: `num${p.errors ? " sev-error" : p.warnings ? " sev-warn" : ""}`,
-            text: p.errors || p.warnings ? `${p.errors}E / ${p.warnings}W` : "0",
+            text:
+              p.errors || p.warnings
+                ? `${formatNumber(p.errors)}E / ${formatNumber(p.warnings)}W`
+                : "0",
           }),
         ]);
         tr.addEventListener("click", () => nav.focus(p.dirId));
@@ -262,12 +278,12 @@ export class InsightsView {
       });
       const card = el("div", { class: "ins-card" }, [
         el("div", { class: "ins-card-head" }, [
-          el("h3", { text: `Workspace Packages (${wpMat.packages.length})` }),
+          el("h3", { text: `Workspace Packages (${formatNumber(wpMat.packages.length)})` }),
           ...(wpMat.mutualCycles.length
             ? [
                 el("span", {
                   class: "badge bad",
-                  text: `${wpMat.mutualCycles.length} mutual package cycle${wpMat.mutualCycles.length === 1 ? "" : "s"}`,
+                  text: `${formatNumber(wpMat.mutualCycles.length)} mutual package cycle${wpMat.mutualCycles.length === 1 ? "" : "s"}`,
                 }),
               ]
             : []),
@@ -295,8 +311,6 @@ export class InsightsView {
     // 5. Architecture Layers Matrix
     const lMat = layerMatrix(model, { types: true });
     if (lMat) {
-      const colorBtn = el("button", { class: "btn", text: "Color Graph by Layer" });
-      colorBtn.addEventListener("click", () => nav.go({ view: "graph", color: "layer" }));
       const headerCells = [
         el("th", { text: "From \\ To" }),
         ...lMat.names.map((n, i) =>
@@ -317,7 +331,10 @@ export class InsightsView {
               attrs: { style: `background:${layerColor(r)}` },
             }),
             `${name} `,
-            el("span", { class: "muted small", text: `(${lMat.moduleCounts[r]})` }),
+            el("span", {
+              class: "muted small",
+              text: `(${formatNumber(lMat.moduleCounts[r])})`,
+            }),
           ]),
           ...lMat.cells[r].map((cell) => {
             const cls = [
@@ -337,17 +354,14 @@ export class InsightsView {
             ].join(" ");
             return el("td", {
               class: cls,
-              text: cell.count > 0 ? String(cell.count) : cell.allowed ? "·" : "×",
-              title: `${lMat.names[cell.from]} → ${lMat.names[cell.to]}: ${cell.count} dep(s) (${cell.allowed ? "allowed" : "forbidden"}${cell.violations ? `, ${cell.violations} violation(s)` : ""})`,
+              text: cell.count > 0 ? formatNumber(cell.count) : cell.allowed ? "·" : "×",
+              title: `${lMat.names[cell.from]} → ${lMat.names[cell.to]}: ${formatNumber(cell.count)} dep(s) (${cell.allowed ? "allowed" : "forbidden"}${cell.violations ? `, ${formatNumber(cell.violations)} violation(s)` : ""})`,
             });
           }),
         ]),
       );
       const card = el("div", { class: "ins-card" }, [
-        el("div", { class: "ins-card-head" }, [
-          el("h3", { text: "Architecture Layers Matrix" }),
-          colorBtn,
-        ]),
+        el("div", { class: "ins-card-head" }, [el("h3", { text: "Architecture Layers Matrix" })]),
         el("div", { class: "table-wrap" }, [
           el("table", { class: "ins-table matrix-table" }, [
             el("thead", {}, [el("tr", {}, headerCells)]),
@@ -363,17 +377,6 @@ export class InsightsView {
     sections.push(el("section", { class: "ins-section" }, [hotspotHost]));
 
     this.root.replaceChildren(...sections);
-
-    // Measure the tallest tab once in the live DOM so switching tabs never makes the scrollbar jump.
-    const tabIds: HotspotTab[] = ["hubs", "fanout", "instability", "cycles", "entries", "orphans"];
-    let tallest = 0;
-    for (const id of tabIds) {
-      const list = this.buildHotspotList(id, hotspots, cycles);
-      hotspotHost.replaceChildren(list);
-      const h = list.getBoundingClientRect().height;
-      if (h > tallest) tallest = h;
-    }
-    this.hotspotMinHeight = Math.ceil(tallest);
     this.paintHotspots(hotspotHost, hotspots, cycles);
   }
 
@@ -384,9 +387,6 @@ export class InsightsView {
   ): HTMLElement {
     const { model, nav } = this;
     const listEl = el("div", { class: "hotspot-list" });
-    if (this.hotspotMinHeight > 0) {
-      listEl.style.minHeight = `${this.hotspotMinHeight}px`;
-    }
 
     if (tab === "cycles") {
       if (cycles.length === 0) {
@@ -395,10 +395,10 @@ export class InsightsView {
         for (const scc of cycles.slice(0, 30)) {
           const row = el("div", { class: "hotspot-row clickable" }, [
             el("div", { class: "hotspot-main" }, [
-              el("b", { text: `${scc.modules.length} modules` }),
+              el("b", { text: `${formatNumber(scc.modules.length)} modules` }),
               el("span", {
                 class: "muted small",
-                text: ` · ${scc.internalEdges} internal edges · ${scc.folders} folder${scc.folders === 1 ? "" : "s"}`,
+                text: ` · ${formatNumber(scc.internalEdges)} internal edges · ${formatNumber(scc.folders)} folder${scc.folders === 1 ? "" : "s"}`,
               }),
               el("div", {
                 class: "muted small",
@@ -443,12 +443,12 @@ export class InsightsView {
             ...(f & MOD_DEV_ENTRY ? [el("span", { class: "badge", text: "dev-entry" })] : []),
           ]),
           el("div", { class: "hotspot-metrics muted small" }, [
-            el("span", { text: `In ${met.ca}` }),
-            el("span", { text: `Out ${met.ce}` }),
-            el("span", { text: `${inst.pct}%` }),
+            el("span", { text: `In ${formatNumber(met.ca)}` }),
+            el("span", { text: `Out ${formatNumber(met.ce)}` }),
+            el("span", { text: `${formatNumber(inst.pct)}%` }),
             el("span", { class: `badge ${statusCls}`, text: inst.label }),
             ...(model.modErrors[m]
-              ? [el("span", { class: "badge bad", text: `${model.modErrors[m]}E` })]
+              ? [el("span", { class: "badge bad", text: `${formatNumber(model.modErrors[m])}E` })]
               : []),
           ]),
         ]);
@@ -479,7 +479,7 @@ export class InsightsView {
       tabs.map(([id, label, count]) => {
         const b = el("button", { class: `seg-tab${this.hotspotTab === id ? " active" : ""}` }, [
           label,
-          el("span", { class: "pill", text: String(count) }),
+          el("span", { class: "pill", text: formatNumber(count) }),
         ]);
         b.addEventListener("click", () => {
           this.hotspotTab = id;

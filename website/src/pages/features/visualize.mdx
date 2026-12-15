@@ -1,6 +1,6 @@
 ---
 title: "Visualize the graph"
-description: "Write an interactive site with a map of your architecture, the neighborhood of a module and a list of violations."
+description: "Write an interactive site with a map of your architecture, project insights, the neighborhood of a module and a list of violations."
 ---
 
 # Visualize the graph
@@ -55,13 +55,11 @@ Boxes are in rows from top to bottom by dependency level. The foundations, which
 * When a folder has more than 40 children, the loose files become one `files (N)` box. If that is not enough, the smallest folders become one `+K folders (N modules)` box.
   Select it to list what is inside. You can focus each item in the list.
 * When the map has more than 150 lines, the weakest are hidden, and a chip in the toolbar says how many. Lines with errors or cycles are always shown. Click the chip to show all lines.
-
-* Use the **Color** menu in the toolbar to color boxes by **Violations**, **Instability**, **Layer** (when the config defines `layers`) or **Affected** (when you pass `--affected`).
 * Click **Path** (or press `P`) to trace the shortest dependency path between any two modules as a horizontal chain.
-* Open **Settings** in the toolbar to adjust hops, direction, **Packages**, **Type-only**, **Affected only** and zoom (`-`, `Fit`, `+`).
+* Open **Settings** in the toolbar to toggle **Packages**, **Type-only** and **Affected only** (when `--affected` or `--affected-files` is set), and to adjust zoom (`-`, `Fit`, `+`).
 
 Hover a box to see only its lines and the boxes they touch. Click a line to see what is behind it, for example `src/ui → lib · 14 imports (3 type-only)`.
-The panel pins violations on that link at the top and lists the module pairs grouped by the importing module.
+The panel pins violations on that dependency at the top and lists the module pairs grouped by the importing module.
 
 Click a folder box to show the map of that folder, or click a module box to show its neighborhood. `Enter` does the same for the selection.
 Shift-click a box to select it and read its details without opening it.
@@ -72,19 +70,19 @@ Each change of scope is a step of the browser history, so the Back button works 
 
 Click a module box in a map, or search for a module, to see where it fits.
 The module is in the middle. The modules that import it are in columns to the left, by hop distance, and the modules that it imports are in columns to the right.
-The hop count (up to 3) and the direction are in the toolbar.
+Open **Settings** in the toolbar to set the hop count (up to 3) and the direction.
 
 * Inside a column, the modules sit in groups by folder, with the folder as a header. A column shows at most 30 modules; the rest is one `+N more in <folder>` row, and the panel lists them.
 * A column lists each package on its own row. With the **Packages** toggle off, a column folds them into one `N packages` row.
 * The graph draws only the lines between neighboring columns and the lines that touch the middle module.
 * A module that is both imported and importing, because of a cycle, has a red ring and sits on the imports side.
-* When you open a module cycle from the Violations view, its modules form a chain in the middle. The panel shows a suggested edge to break the cycle.
+* When you open a module cycle from the Violations view, its modules form a chain in the middle. The panel shows a suggested dependency to break the cycle.
 * When you open a reachability violation or a shortest path, the modules form a horizontal chain from start to target with no closing loop.
 
 Double-click another module to put it in the middle. Double-click a folder header to show the map of that folder.
 
 **Hide.** The ⊘ button in the tree, `H`, and the panel hide a folder or a module, and the lines to it. The tree shows hidden items with a strike-through.
-A chip in the toolbar counts them and shows them all again. The toggle **Type-only** counts the type-only dependencies or leaves them out, and **Packages** shows or hides the packages.
+A chip in the toolbar counts them and shows them all again. Inside **Settings**, **Type-only** counts the type-only dependencies or leaves them out, and **Packages** shows or hides the packages.
 
 | Key | Action |
 |---|---|
@@ -101,18 +99,19 @@ A chip in the toolbar counts them and shows them all again. The toggle **Type-on
 | `Home`, `End`, `Enter` | In the tree: first row, last row, open the row in the graph. |
 
 The panel of a folder or a module shows incoming and outgoing counts, an instability rating (`Stable`, `Moderate` or `Unstable`), an expandable blast radius, and tabs for dependencies and violations.
-When `--symbols` is set, the module panel lists imported symbols on each edge and lets you click any export to see which modules import it.
+When `--symbols` is set, the module panel lists imported symbols on each dependency and lets you click any export to see which modules import it.
 Quick actions let you copy the file path or copy an `oxcruise-ignore` comment.
 
 ### Insights
 
-The Insights view gives a project overview: module and dependency counts, errors, warnings, circular groups, orphans, entry points and auto-fixable counts.
-When `--affected`, workspace packages or `layers` are present, it adds a PR impact card, a workspace package table and a layer matrix.
-Click any row in the Hotspots Explorer to focus that module or cycle in the Graph view.
+The Insights view gives a project overview: module and dependency counts, errors, warnings, circular groups, orphans, entry points, and suppressed or baselined counts.
+When auto-fixable violations, stale baseline entries or warnings exist, alert banners appear at the top.
+When `--affected`, `--affected-files`, workspace packages or an active `layers` rule are present, it adds a PR impact card, a workspace package table and a layer matrix.
+Click any row in the Hotspots Explorer to focus that module (or the first module of a circular group) in the Graph view.
 
 ### Violations
 
-Search by rule, path or message, filter by severity, rule, kind, workspace package or fixable status, and group by rule, folder or file.
+Search by rule, path or message, filter by level, rule, kind, workspace package or fixable status, and group by rule, folder or file.
 Click any violation to open it in the Graph view with **Prev** and **Next** controls to step through the list.
 
 ## Search and links

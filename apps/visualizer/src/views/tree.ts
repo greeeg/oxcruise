@@ -1,6 +1,6 @@
 import type { Model } from "../data/model";
 import { MOD_AFFECTED, MOD_CHANGED } from "../data/types";
-import { el } from "../ui/ui";
+import { el, formatNumber } from "../ui/ui";
 
 export interface TreeActions {
   /** A click or Enter on a row: show the folder's map, or the module's neighbourhood. */
@@ -76,6 +76,8 @@ const KEYS = new Set(["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home",
 
 /** Modules listed per folder: more would make a huge page for little use. */
 const MODULE_LIMIT = 200;
+/** Max rows rendered when filtering the tree so broad queries stay responsive on huge repos. */
+const FILTER_ROW_LIMIT = 500;
 
 /**
  * The folders as a tree that navigates: a click on a row shows that folder. The folders around the focus
@@ -91,8 +93,6 @@ export class FolderTree {
   private forced = new Set<number>();
   private rows: TreeRow[] = [];
   private filterQuery = "";
-  private onlyViolations = false;
-  private onlyAffected = false;
 
   constructor(
     private readonly model: Model,
@@ -103,10 +103,10 @@ export class FolderTree {
     this.root.addEventListener("keydown", (e) => this.onKey(e));
   }
 
-  setFilter(opts: { query?: string; onlyViolations?: boolean; onlyAffected?: boolean }): void {
-    if (opts.query !== undefined) this.filterQuery = opts.query.trim().toLowerCase();
-    if (opts.onlyViolations !== undefined) this.onlyViolations = opts.onlyViolations;
-    if (opts.onlyAffected !== undefined) this.onlyAffected = opts.onlyAffected;
+  setFilter(query: string): void {
+    const next = query.trim().toLowerCase();
+    if (next === this.filterQuery) return;
+    this.filterQuery = next;
     if (this.state) this.paint();
   }
 
@@ -162,43 +162,30 @@ export class FolderTree {
     const keyRows: TreeRow[] = [];
     let selectedRow: HTMLElement | undefined;
     const q = this.filterQuery;
-    const filterActive = q.length > 0 || this.onlyViolations || this.onlyAffected;
-
-    const matchesNode = (node: number): boolean => {
-      const isDir = model.isDir(node);
-      if (this.onlyViolations) {
-        const v = isDir ? model.dirViolations[node] : model.modViolations[model.modOf(node)];
-        if (v === 0) return false;
-      }
-      if (this.onlyAffected) {
-        const a = isDir
-          ? model.dirAffected[node] + model.dirChanged[node]
-          : model.modFlags[model.modOf(node)] & (MOD_AFFECTED | MOD_CHANGED);
-        if (!a) return false;
-      }
-      if (!q) return true;
-      if (model.path(node).toLowerCase().includes(q)) return true;
-      if (!isDir) return false;
-      // Check if any descendant matches `q`
-      const st = [node];
-      while (st.length > 0) {
-        const cur = st.pop()!;
-        for (const m of model.childMods[cur]) {
-          if (model.modPaths[m].toLowerCase().includes(q)) return true;
-        }
-        for (const c of model.childDirs[cur]) {
-          if (model.dirPaths[c].toLowerCase().includes(q)) return true;
-          st.push(c);
+    const filterActive = q.length > 0;
+    // O(N) precomputed match bitset using pre-lowercased paths, marking ancestor dirs once.
+    let matched: Uint8Array | null = null;
+    if (filterActive) {
+      matched = new Uint8Array(model.nodeCount);
+      for (let node = 1; node < model.nodeCount; node++) {
+        if (matched[node] || !model.lowerPaths[node].includes(q)) continue;
+        matched[node] = 1;
+        for (let p = model.parent(node); p > 0 && !matched[p]; p = model.parent(p)) {
+          matched[p] = 1;
         }
       }
-      return false;
-    };
+    }
+    let truncated = false;
 
     const add = (node: number, depth: number, hidden: boolean) => {
-      if (filterActive && !matchesNode(node)) return;
+      if (matched && !matched[node]) return;
+      if (filterActive && rows.length >= FILTER_ROW_LIMIT) {
+        truncated = true;
+        return;
+      }
       const isDir = model.isDir(node);
       const isHidden = hidden || state.hidden.has(node);
-      const open = isDir && (q.length > 0 || this.isOpen(node));
+      const open = isDir && (filterActive || this.isOpen(node));
       const errors = isDir ? model.dirErrors[node] : model.modErrors[model.modOf(node)];
       const warnings = isDir ? model.dirWarnings[node] : model.modWarnings[model.modOf(node)];
       const affected = isDir
@@ -234,21 +221,21 @@ export class FolderTree {
               ]
             : []),
           ...(isDir
-            ? [el("span", { class: "tree-count", text: String(model.dirModules[node]) })]
+            ? [el("span", { class: "tree-count", text: formatNumber(model.dirModules[node]) })]
             : []),
           ...(affected ? [el("span", { class: "dot sev-affected", title: "Affected" })] : []),
           ...(errors
             ? [
                 el("span", {
                   class: "dot sev-error",
-                  title: `${errors} error${errors === 1 ? "" : "s"}`,
+                  title: `${formatNumber(errors)} error${errors === 1 ? "" : "s"}`,
                 }),
               ]
             : warnings
               ? [
                   el("span", {
                     class: "dot sev-warn",
-                    title: `${warnings} warning${warnings === 1 ? "" : "s"}`,
+                    title: `${formatNumber(warnings)} warning${warnings === 1 ? "" : "s"}`,
                   }),
                 ]
               : []),
@@ -277,13 +264,21 @@ export class FolderTree {
         rows.push(
           el("div", {
             class: "tree-row muted",
-            text: `and ${mods.length - MODULE_LIMIT} more modules`,
+            text: `and ${formatNumber(mods.length - MODULE_LIMIT)} more modules`,
             attrs: { style: `padding-left:${6 + depth * 14}px` },
           }),
         );
       }
     };
     children(0, 0, false);
+    if (truncated) {
+      rows.push(
+        el("div", {
+          class: "tree-row muted",
+          text: `Showing first ${formatNumber(FILTER_ROW_LIMIT)} matches — refine filter…`,
+        }),
+      );
+    }
     this.root.replaceChildren(...rows);
     this.rows = keyRows;
     if (selectedRow) this.root.setAttribute("aria-activedescendant", selectedRow.id);

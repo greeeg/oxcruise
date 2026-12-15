@@ -7,6 +7,7 @@ import {
   MOD_ENTRY,
   MOD_ORPHAN,
 } from "../data/types";
+import { formatNumber } from "../ui/format";
 
 export interface TraversalOpts {
   /** Include type-only edges (default: true). */
@@ -303,10 +304,10 @@ export function adviseCycleCut(model: Model, cycleModules: readonly number[]): C
         reasons.push("1 symbol imported");
       } else if (symbolCount <= 3) {
         score -= 15;
-        reasons.push(`${symbolCount} symbols imported`);
+        reasons.push(`${formatNumber(symbolCount)} symbols imported`);
       } else {
         score += Math.min(20, symbolCount);
-        reasons.push(`${symbolCount} symbols imported`);
+        reasons.push(`${formatNumber(symbolCount)} symbols imported`);
       }
     } else if (syms === "*") {
       score += 20;
@@ -318,7 +319,7 @@ export function adviseCycleCut(model: Model, cycleModules: readonly number[]): C
     }
     score += Math.min(30, fanIn);
     if (reasons.length === 0) {
-      reasons.push(`${fanIn} incoming dependent${fanIn === 1 ? "" : "s"}`);
+      reasons.push(`${formatNumber(fanIn)} incoming dependent${fanIn === 1 ? "" : "s"}`);
     }
 
     candidates.push({
@@ -342,8 +343,6 @@ export interface CouplingHotspots {
   highFanOut: number[];
   /** High instability with meaningful dependents (Ca >= 3 && I >= 0.7). */
   instabilityRisk: number[];
-  /** Modules with the most violations. */
-  mostViolations: number[];
   /** Declared production + dev entry points. */
   entries: number[];
   /** Orphan local modules. */
@@ -385,6 +384,12 @@ export function couplingHotspots(
       .sort((a, b) => cmp(a, b) || a - b)
       .slice(0, limit);
 
+  const byPath = (a: number, b: number) => {
+    const pa = model.modPaths[a];
+    const pb = model.modPaths[b];
+    return pa < pb ? -1 : pa > pb ? 1 : 0;
+  };
+
   return {
     coreHubs: topBy(
       locals,
@@ -401,14 +406,8 @@ export function couplingHotspots(
       (m) => ca[m] >= 3 && inst[m] >= 0.7,
       (a, b) => inst[b] - inst[a] || ca[b] - ca[a],
     ),
-    mostViolations: topBy(
-      locals,
-      (m) => model.modViolations[m] > 0,
-      (a, b) =>
-        model.modErrors[b] - model.modErrors[a] || model.modViolations[b] - model.modViolations[a],
-    ),
-    entries: entries.sort((a, b) => model.modPaths[a].localeCompare(model.modPaths[b])),
-    orphans: orphans.sort((a, b) => model.modPaths[a].localeCompare(model.modPaths[b])),
+    entries: entries.sort(byPath),
+    orphans: orphans.sort(byPath),
   };
 }
 

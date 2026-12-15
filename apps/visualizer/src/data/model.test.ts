@@ -42,7 +42,6 @@ describe("Model v3", () => {
     const s = {
       ...DEFAULT_STATE,
       view: "insights" as const,
-      color: "layer" as const,
       onlyAffected: true,
       vidx: 3,
       group: "folder" as const,

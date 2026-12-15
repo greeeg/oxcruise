@@ -547,22 +547,6 @@ impl CliRunner {
         .with_stale_baseline(analysis.stale_baseline);
         result.warnings = analysis.report_warnings;
 
-        let n = analysis.graph.module_count();
-        let bitset_to_vec = |bs: &BitSet| -> Vec<bool> { (0..n).map(|i| bs.contains(i)).collect() };
-        let (is_entry, is_dev_entry) = match &analysis.entries {
-            Some(e) => (bitset_to_vec(&e.declared), bitset_to_vec(&e.dev_declared)),
-            None => (vec![], vec![]),
-        };
-        let is_changed = analysis
-            .changed_modules
-            .as_ref()
-            .map(bitset_to_vec)
-            .unwrap_or_default();
-        let is_affected = analysis
-            .affected_modules
-            .as_ref()
-            .map(bitset_to_vec)
-            .unwrap_or_default();
         let workspace: Vec<(String, String)> = analysis
             .workspace
             .iter()
@@ -586,10 +570,10 @@ impl CliRunner {
             graph: Some(&analysis.graph),
             workspace,
             raw_violations: &analysis.violations,
-            is_entry,
-            is_dev_entry,
-            is_changed,
-            is_affected,
+            is_entry: analysis.entries.as_ref().map(|e| &e.declared),
+            is_dev_entry: analysis.entries.as_ref().map(|e| &e.dev_declared),
+            is_changed: analysis.changed_modules.as_ref(),
+            is_affected: analysis.affected_modules.as_ref(),
             affected_ref: analysis.affected_ref.as_deref(),
             layers,
             production: analysis.production,

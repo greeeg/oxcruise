@@ -1,7 +1,6 @@
 import type { Direction } from "../graph/logic";
 
 export type View = "graph" | "insights" | "violations";
-export type ColorMode = "default" | "violations" | "instability" | "layer" | "affected";
 export type GroupBy = "rule" | "folder" | "file";
 
 /** Everything the URL hash remembers, so a link restores the view. */
@@ -18,8 +17,6 @@ export interface ViewState {
   pkgs: boolean;
   /** Graph: show the type-only dependencies. */
   types: boolean;
-  /** Graph: box color overlay mode. */
-  color: ColorMode;
   /** Graph: filter to affected/changed modules only (when `--affected` ran). */
   onlyAffected: boolean;
   /** Graph: interactive shortest path `fromPath>toPath`. */
@@ -48,13 +45,11 @@ export const DEFAULT_STATE: ViewState = {
   dir: "both",
   pkgs: true,
   types: true,
-  color: "default",
   onlyAffected: false,
 };
 
 const VIEWS: View[] = ["graph", "insights", "violations"];
 const DIRECTIONS: Direction[] = ["imports", "importers", "both"];
-const COLORS: ColorMode[] = ["default", "violations", "instability", "layer", "affected"];
 const GROUPS: GroupBy[] = ["rule", "folder", "file"];
 
 /** `hasHops` tells whether a focus path is a module: only then do hops and direction matter. */
@@ -71,7 +66,6 @@ export function formatHash(s: ViewState, hasHops: (focus: string) => boolean = (
   }
   if (!s.pkgs) p.set("pkgs", "0");
   if (!s.types) p.set("types", "0");
-  if (s.color && s.color !== "default") p.set("color", s.color);
   if (s.onlyAffected) p.set("affected", "1");
   if (s.path) p.set("path", s.path);
   if (s.sel) p.set("sel", s.sel);
@@ -100,7 +94,6 @@ export function parseHash(hash: string): ViewState {
   const view = (raw === "focus" || raw === "treemap" ? "graph" : raw) as View;
   const dir = p.get("dir") as Direction;
   const hops = Number(p.get("hops"));
-  const color = p.get("color") as ColorMode;
   const group = p.get("group") as GroupBy;
   // legacy `#cycle=N` maps cleanly to `vidx=N`
   const rawVidx = p.get("vidx") ?? p.get("cycle");
@@ -113,7 +106,6 @@ export function parseHash(hash: string): ViewState {
     dir: DIRECTIONS.includes(dir) ? dir : DEFAULT_STATE.dir,
     pkgs: p.get("pkgs") !== "0",
     types: p.get("types") !== "0",
-    color: COLORS.includes(color) ? color : "default",
     onlyAffected: p.get("affected") === "1",
     path: raw === "treemap" ? undefined : p.get("path") || undefined,
     sel: p.get("sel") || undefined,

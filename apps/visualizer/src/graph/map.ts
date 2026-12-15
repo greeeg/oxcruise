@@ -2,6 +2,7 @@ import { aggregate, boundaryDeps, modulesUnder } from "./logic";
 import type { Link } from "./logic";
 import type { Model } from "../data/model";
 import { EDGE_TYPE_ONLY, MOD_AFFECTED, MOD_CHANGED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
+import { formatNumber } from "../ui/format";
 
 /** A map never draws more boxes than this: the rest is merged into a pseudo-box. */
 export const MAX_BOXES = 40;
@@ -131,20 +132,6 @@ function chainLabel(model: Model, d: number, hidden: ReadonlySet<number> | undef
   return names.join("/");
 }
 
-function folderInstability(model: Model, d: number): number {
-  let out = 0;
-  let into = 0;
-  for (const m of modulesUnder(model, d)) {
-    for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++) {
-      if (!model.isUnder(model.nodeOfMod(model.edgeTo[model.outEdge[i]]), d)) out++;
-    }
-    for (let i = model.inStart[m]; i < model.inStart[m + 1]; i++) {
-      if (!model.isUnder(model.nodeOfMod(model.edgeFrom[model.inEdge[i]]), d)) into++;
-    }
-  }
-  return out + into === 0 ? 0 : out / (out + into);
-}
-
 function nodeBox(model: Model, node: number, label: string): MapBox {
   if (model.isDir(node)) {
     const wpIdx = model.dirWorkspacePkg[node];
@@ -158,7 +145,7 @@ function nodeBox(model: Model, node: number, label: string): MapBox {
       errors: model.dirErrors[node],
       warnings: model.dirWarnings[node],
       violations: model.dirViolations[node],
-      instability: folderInstability(model, node),
+      instability: 0,
       layer: model.dirDominantLayer(node),
       workspacePkg: isWpRoot ? wp.name : undefined,
       changed: model.dirChanged[node],
@@ -197,7 +184,9 @@ function merged(kind: "files" | "folders", boxes: MapBox[]): MapBox {
     kind,
     node: -1,
     label:
-      kind === "files" ? `files (${modules})` : `+${boxes.length} folders (${modules} modules)`,
+      kind === "files"
+        ? `files (${formatNumber(modules)})`
+        : `+${formatNumber(boxes.length)} folders (${formatNumber(modules)} modules)`,
     modules,
     errors: sum((b) => b.errors),
     warnings: sum((b) => b.warnings),
@@ -287,18 +276,28 @@ export function mapScope(model: Model, requested: number, opts: MapOptions = {})
   const inner: number[] = [];
   const pkgByName = new Map<string, PackageChip>();
   const fileCounts = new Map<string, Map<string, number>>();
+  const boxOut = new Int32Array(boxes.length);
+  const boxIn = new Int32Array(boxes.length);
   let packageImports = 0;
   for (const m of modulesUnder(model, folder)) {
-    if (kind[m] !== 0 || boxOf(m) < 0) continue;
+    if (kind[m] !== 0) continue;
+    const sBox = boxOf(m);
+    if (sBox < 0) continue;
     for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++) {
       const e = model.outEdge[i];
       if (!types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
       const t = model.edgeTo[e];
       if (kind[t] === 0) {
         inner.push(e);
+        const tBox = boxOf(t);
+        if (tBox !== sBox) {
+          boxOut[sBox]++;
+          if (tBox >= 0) boxIn[tBox]++;
+        }
         continue;
       }
       if (!pkgs || hiddenMod?.[t]) continue;
+      boxOut[sBox]++;
       const label = pkgOf[t] >= 0 ? model.data.packages[pkgOf[t]] : name[t];
       const chip = pkgByName.get(label);
       if (chip) chip.count++;
@@ -334,6 +333,7 @@ export function mapScope(model: Model, requested: number, opts: MapOptions = {})
       groups: typeof deps.out,
       end: (e: number) => number,
       target: MapPort[],
+      countIn?: boolean,
     ): void => {
       const ports: MapPort[] = [];
       for (const g of groups) {
@@ -347,7 +347,10 @@ export function mapScope(model: Model, requested: number, opts: MapOptions = {})
         const byBox = new Map<number, number>();
         for (const e of edges) {
           const b = boxOf(end(e));
-          if (b >= 0) byBox.set(b, (byBox.get(b) ?? 0) + 1);
+          if (b >= 0) {
+            byBox.set(b, (byBox.get(b) ?? 0) + 1);
+            if (countIn) boxIn[b]++;
+          }
         }
         ports.push({
           node: g.node,
@@ -365,7 +368,7 @@ export function mapScope(model: Model, requested: number, opts: MapOptions = {})
           for (const b of p.boxes) byBox.set(b.box, (byBox.get(b.box) ?? 0) + b.count);
         target.push({
           node: -1,
-          label: `+${rest.length}`,
+          label: `+${formatNumber(rest.length)}`,
           count: rest.reduce((s, p) => s + p.count, 0),
           boxes: [...byBox].map(([box, count]) => ({ box, count })).sort((a, b) => a.box - b.box),
           nodes: rest.map((p) => p.node),
@@ -373,7 +376,13 @@ export function mapScope(model: Model, requested: number, opts: MapOptions = {})
       }
     };
     build(deps.out, (e) => model.edgeFrom[e], portsOut);
-    build(deps.in, (e) => model.edgeTo[e], portsIn);
+    build(deps.in, (e) => model.edgeTo[e], portsIn, true);
+  }
+
+  for (let i = 0; i < boxes.length; i++) {
+    const out = boxOut[i];
+    const into = boxIn[i];
+    boxes[i].instability = out + into === 0 ? 0 : out / (out + into);
   }
 
   return {

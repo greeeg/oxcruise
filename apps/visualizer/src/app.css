@@ -1246,9 +1246,6 @@ header .btn,
   stroke: var(--error);
   stroke-width: 2.2;
 }
-.box.overlay-dim {
-  opacity: 0.35;
-}
 .arrow-cut {
   fill: var(--ok);
 }

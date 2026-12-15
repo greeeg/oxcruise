@@ -14,6 +14,7 @@ import {
   MOD_DEV_ENTRY,
   MOD_ENTRY,
 } from "../data/types";
+import { formatNumber } from "../ui/format";
 
 /** Rows per column: the rest folds into a `+N more` row. */
 export const COLUMN_LIMIT = 30;
@@ -145,7 +146,7 @@ function columnRows(
       const rest = sorted.slice(take);
       rows.push({
         kind: "more",
-        label: `+${rest.length} more in ${model.dirPaths[g.dir] || "(project root)"}`,
+        label: `+${formatNumber(rest.length)} more in ${model.dirPaths[g.dir] || "(project root)"}`,
         members: rest.map((m) => model.nodeOfMod(m)),
         dir: g.dir,
       });
@@ -157,8 +158,8 @@ function columnRows(
       kind: "more",
       label:
         folded.length === 1
-          ? `+${rest.length} more in ${model.dirPaths[folded[0].dir] || "(project root)"}`
-          : `+${rest.length} more in ${folded.length} folders`,
+          ? `+${formatNumber(rest.length)} more in ${model.dirPaths[folded[0].dir] || "(project root)"}`
+          : `+${formatNumber(rest.length)} more in ${formatNumber(folded.length)} folders`,
       members: rest.map((m) => model.nodeOfMod(m)),
     });
   }
@@ -166,7 +167,7 @@ function columnRows(
     if (!pkgs) {
       rows.push({
         kind: "packages",
-        label: `${external.length} package${external.length === 1 ? "" : "s"}`,
+        label: `${formatNumber(external.length)} package${external.length === 1 ? "" : "s"}`,
         members: external.map((m) => model.nodeOfMod(m)),
       });
     } else {
@@ -184,7 +185,7 @@ function columnRows(
         const rest = sorted.slice(room);
         rows.push({
           kind: "more",
-          label: `+${rest.length} more packages`,
+          label: `+${formatNumber(rest.length)} more packages`,
           members: rest.map((m) => model.nodeOfMod(m)),
         });
       }

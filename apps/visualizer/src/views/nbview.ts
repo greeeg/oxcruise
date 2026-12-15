@@ -1,7 +1,7 @@
 import type { Model } from "../data/model";
 import type { Neighbourhood, NbEdge } from "../graph/neighbourhood";
 import { arrowFor, ENTER_CLASS, pinHover, setHover, svgEl, svgText, Viewport } from "../ui/svgview";
-import { instabilityMeta, layerColor } from "../ui/ui";
+import { formatNumber, instabilityMeta, layerColor } from "../ui/ui";
 import type { Tooltip } from "../ui/ui";
 
 export interface NbCallbacks {
@@ -63,10 +63,6 @@ export class NeighbourhoodView {
     this.viewport.zoomBy(factor);
   }
 
-  exportSvg(filename: string): void {
-    this.viewport.exportSvg(filename);
-  }
-
   /** The nodes behind a folded row, for the side panel. */
   members(id: string): { title: string; nodes: number[] } | undefined {
     const item = this.nb?.items.find((i) => i.id === id);
@@ -95,12 +91,12 @@ export class NeighbourhoodView {
           ? "Start"
           : c.col === nb.columns.length - 1
             ? "Target"
-            : `Hop ${c.col}`
+            : `Hop ${formatNumber(c.col)}`
         : c.col === 0
           ? nb.items.some((i) => i.col === 0 && i.module !== nb.focus)
             ? "Cycle"
             : "Module"
-          : `${c.col < 0 ? "Importers" : "Imports"} · ${Math.abs(c.col)} hop${Math.abs(c.col) === 1 ? "" : "s"}`;
+          : `${c.col < 0 ? "Importers" : "Imports"} · ${formatNumber(Math.abs(c.col))} hop${Math.abs(c.col) === 1 ? "" : "s"}`;
       scene.append(svgText(title, c.x + c.w / 2, 12, "lane-title", { "text-anchor": "middle" }));
     }
     const body = svgEl("g", { transform: `translate(0,${TOP})` });
@@ -127,12 +123,13 @@ export class NeighbourhoodView {
             e.stopPropagation();
             this.cb.onOpenFolder(it.dir!);
           });
-          g.addEventListener("pointermove", (e) =>
+          g.addEventListener("pointerenter", (e) =>
             this.tip.show(e.clientX, e.clientY, [
               it.label,
               "Double-click for the map of this folder",
             ]),
           );
+          g.addEventListener("pointermove", (e) => this.tip.move(e.clientX, e.clientY));
           g.addEventListener("pointerleave", () => this.tip.hide());
         }
         return g;
@@ -183,7 +180,7 @@ export class NeighbourhoodView {
           e.stopPropagation();
           this.cb.onRecentre(model.nodeOfMod(it.module!));
         });
-        g.addEventListener("pointermove", (e) => {
+        g.addEventListener("pointerenter", (e) => {
           const m = it.module!;
           const met = model.moduleMetrics(m, true);
           const im = instabilityMeta(met.instability);
@@ -194,24 +191,26 @@ export class NeighbourhoodView {
           const lines = [
             model.modPaths[m],
             o.chainMode
-              ? `step ${it.col}`
+              ? `step ${formatNumber(it.col)}`
               : it.cyclic
                 ? "in a cycle with the module in the middle"
-                : `${Math.abs(it.col)} hop${Math.abs(it.col) === 1 ? "" : "s"} away`,
-            `Incoming ${met.ca} · Outgoing ${met.ce} · Instability ${im.pct}% (${im.label})${layerName ? ` · layer ${layerName}` : ""}`,
+                : `${formatNumber(Math.abs(it.col))} hop${Math.abs(it.col) === 1 ? "" : "s"} away`,
+            `Incoming ${formatNumber(met.ca)} · Outgoing ${formatNumber(met.ce)} · Instability ${formatNumber(im.pct)}% (${im.label})${layerName ? ` · layer ${layerName}` : ""}`,
           ];
           if (model.modErrors[m] || model.modWarnings[m]) {
             lines.push(
-              `${model.modErrors[m]} error${model.modErrors[m] === 1 ? "" : "s"}, ${model.modWarnings[m]} warning${model.modWarnings[m] === 1 ? "" : "s"}`,
+              `${formatNumber(model.modErrors[m])} error${model.modErrors[m] === 1 ? "" : "s"}, ${formatNumber(model.modWarnings[m])} warning${model.modWarnings[m] === 1 ? "" : "s"}`,
             );
           }
           lines.push("Double-click to put it in the middle");
           this.tip.show(e.clientX, e.clientY, lines);
         });
+        g.addEventListener("pointermove", (e) => this.tip.move(e.clientX, e.clientY));
       } else {
-        g.addEventListener("pointermove", (e) =>
+        g.addEventListener("pointerenter", (e) =>
           this.tip.show(e.clientX, e.clientY, [it.label, "Click to list them"]),
         );
+        g.addEventListener("pointermove", (e) => this.tip.move(e.clientX, e.clientY));
       }
       g.addEventListener("pointerleave", () => {
         this.tip.hide();
@@ -251,12 +250,8 @@ export class NeighbourhoodView {
       const b = this.itemEls[e.to];
       touching(e.from, g, b);
       touching(e.to, g, a);
-      g.addEventListener("pointerenter", () => setHover(scene, [g, a, b]));
-      g.addEventListener("pointerleave", () => {
-        setHover(scene, null);
-        this.tip.hide();
-      });
-      g.addEventListener("pointermove", (ev) => {
+      g.addEventListener("pointerenter", (ev) => {
+        setHover(scene, [g, a, b]);
         const m1 = nb.items[e.from].module!;
         const m2 = nb.items[e.to].module!;
         const line = model.edgeLine[e.edge];
@@ -268,6 +263,11 @@ export class NeighbourhoodView {
           "Click to see the import",
         ]);
       });
+      g.addEventListener("pointerleave", () => {
+        setHover(scene, null);
+        this.tip.hide();
+      });
+      g.addEventListener("pointermove", (ev) => this.tip.move(ev.clientX, ev.clientY));
       g.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.cb.onSelectLink(

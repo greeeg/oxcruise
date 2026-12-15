@@ -11,7 +11,7 @@ import { focusPatch } from "./state/scope";
 import { DEFAULT_STATE, formatHash, parseHash } from "./state/state";
 import type { View, ViewState } from "./state/state";
 import type { VizData } from "./data/types";
-import { el, icon, Toast, Tooltip } from "./ui/ui";
+import { el, formatNumber, icon, Toast, Tooltip } from "./ui/ui";
 import { ViolationsView } from "./views/violations";
 
 const TABS: [View, string][] = [
@@ -85,7 +85,7 @@ function boot(): void {
       children.push(
         el("span", {
           class: `tab-badge ${summary.error > 0 ? "sev-error" : "sev-warn"}`,
-          text: String(totalViols),
+          text: formatNumber(totalViols),
         }),
       );
     }
@@ -99,29 +99,29 @@ function boot(): void {
   const summaryChips: HTMLElement[] = [
     metricChip(
       "file",
-      String(summary.totalModules),
-      `${summary.totalModules} modules — open Insights`,
+      formatNumber(summary.totalModules),
+      `${formatNumber(summary.totalModules)} modules — open Insights`,
       "",
       () => nav.go({ view: "insights" }),
     ),
     metricChip(
       "link",
-      String(summary.totalDependencies),
-      `${summary.totalDependencies} dependencies — open Graph`,
+      formatNumber(summary.totalDependencies),
+      `${formatNumber(summary.totalDependencies)} dependencies — open Graph`,
       "",
       () => nav.go({ view: "graph" }),
     ),
     metricChip(
       "error",
-      String(summary.error),
-      `${summary.error} error${summary.error === 1 ? "" : "s"} — filter Violations`,
+      formatNumber(summary.error),
+      `${formatNumber(summary.error)} error${summary.error === 1 ? "" : "s"} — filter Violations`,
       summary.error ? "sev-error" : "",
       () => nav.go({ view: "violations", sev: "error" }),
     ),
     metricChip(
       "warning",
-      String(summary.warn),
-      `${summary.warn} warning${summary.warn === 1 ? "" : "s"} — filter Violations`,
+      formatNumber(summary.warn),
+      `${formatNumber(summary.warn)} warning${summary.warn === 1 ? "" : "s"} — filter Violations`,
       summary.warn ? "sev-warn" : "",
       () => nav.go({ view: "violations", sev: "warn" }),
     ),
@@ -130,8 +130,8 @@ function boot(): void {
     summaryChips.push(
       metricChip(
         "eyeOff",
-        String(summary.suppressed),
-        `${summary.suppressed} suppressed violation${summary.suppressed === 1 ? "" : "s"}`,
+        formatNumber(summary.suppressed),
+        `${formatNumber(summary.suppressed)} suppressed violation${summary.suppressed === 1 ? "" : "s"}`,
         "muted",
       ),
     );
@@ -140,8 +140,8 @@ function boot(): void {
     summaryChips.push(
       metricChip(
         "bookmark",
-        String(summary.baselined),
-        `${summary.baselined} baselined violation${summary.baselined === 1 ? "" : "s"}`,
+        formatNumber(summary.baselined),
+        `${formatNumber(summary.baselined)} baselined violation${summary.baselined === 1 ? "" : "s"}`,
         "muted",
       ),
     );
@@ -150,10 +150,10 @@ function boot(): void {
     summaryChips.push(
       metricChip(
         "bolt",
-        `${data.affected.changed}/${data.affected.affected}`,
-        `Affected: ${data.affected.changed} changed, ${data.affected.affected} impacted — click to filter Graph`,
+        `${formatNumber(data.affected.changed)}/${formatNumber(data.affected.affected)}`,
+        `Affected: ${formatNumber(data.affected.changed)} changed, ${formatNumber(data.affected.affected)} impacted — click to filter Graph`,
         "chip-affected",
-        () => nav.go({ view: "graph", color: "affected", onlyAffected: true }),
+        () => nav.go({ view: "graph", onlyAffected: true }),
       ),
     );
   }
@@ -170,8 +170,8 @@ function boot(): void {
     summaryChips.push(
       metricChip(
         "warning",
-        `${data.warnings.length}`,
-        `${data.warnings.length} config/engine note${data.warnings.length === 1 ? "" : "s"} — view in Insights`,
+        formatNumber(data.warnings.length),
+        `${formatNumber(data.warnings.length)} config/engine note${data.warnings.length === 1 ? "" : "s"} — view in Insights`,
         "sev-warn",
         () => nav.go({ view: "insights" }),
       ),
@@ -202,9 +202,15 @@ function boot(): void {
   treeToggle.addEventListener("click", () => {
     graph?.toggleTree();
   });
+  let lastPanelKey = "";
+  let pendingPanel: { key: string; target: PanelTarget } | null = null;
   sideToggle.addEventListener("click", () => {
     const collapsed = side.classList.toggle("collapsed");
     sideGrip.hidden = collapsed;
+    if (!collapsed && pendingPanel && pendingPanel.key !== lastPanelKey) {
+      lastPanelKey = pendingPanel.key;
+      renderPanel(side, model, pendingPanel.target, nav);
+    }
   });
 
   sideGrip.addEventListener("pointerdown", (e) => {
@@ -270,7 +276,21 @@ function boot(): void {
       : members
         ? { members }
         : { node: shown !== null && shown >= 0 ? shown : null };
-    renderPanel(side, model, target, nav);
+    const panelKey = [
+      link
+        ? `L:${state.link}:${link.membersS.length}:${link.membersT.length}`
+        : members
+          ? `M:${state.box}:${members.nodes.length}`
+          : `N:${shown ?? ""}`,
+      state.types,
+      state.pkgs,
+      (state.hide ?? []).join(","),
+    ].join("|");
+    pendingPanel = { key: panelKey, target };
+    if (!side.classList.contains("collapsed") && panelKey !== lastPanelKey) {
+      lastPanelKey = panelKey;
+      renderPanel(side, model, target, nav);
+    }
     document.title = `oxcruise · ${TABS.find(([v]) => v === state.view)![1]}`;
   };
 

@@ -1,6 +1,6 @@
 import type { Model } from "../data/model";
 import { MOD_AFFECTED, MOD_CHANGED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
-import { el, icon, nodeIcon } from "../ui/ui";
+import { el, formatNumber, icon, nodeIcon } from "../ui/ui";
 
 const RESULT_LIMIT = 50;
 const isMac = /Mac|iPhone|iPad/i.test(
@@ -230,7 +230,8 @@ export class Palette {
         const mf = m >= 0 ? model.modFlags[m] : 0;
         const layerIdx = m >= 0 ? model.modLayer(m) : model.dirDominantLayer(node);
         const layerName = layerIdx >= 0 ? model.data.layers?.names[layerIdx] : undefined;
-        const wp = model.workspacePkgOfNode(node);
+        const wpIdx = isDir ? model.dirWorkspacePkg[node] : -1;
+        const wpObj = wpIdx >= 0 ? model.data.workspacePackages?.[wpIdx] : undefined;
         const pills: HTMLElement[] = [];
         if (mf & MOD_ENTRY) pills.push(el("span", { class: "badge", text: "entry" }));
         else if (mf & MOD_DEV_ENTRY) pills.push(el("span", { class: "badge", text: "dev" }));
@@ -242,8 +243,8 @@ export class Palette {
             }),
           );
         if (layerName) pills.push(el("span", { class: "badge", text: layerName }));
-        if (wp && isDir && model.data.workspacePackages?.some((p) => p.dir === path)) {
-          pills.push(el("span", { class: "badge", text: wp }));
+        if (wpObj && wpObj.dir === path) {
+          pills.push(el("span", { class: "badge", text: wpObj.name }));
         }
         const li = el(
           "li",
@@ -262,15 +263,20 @@ export class Palette {
             el("span", { class: "palette-dir muted" }, highlighted(dir, words)),
             ...pills,
             ...(errors
-              ? [el("span", { class: "dot sev-error", title: `${errors} errors` })]
+              ? [el("span", { class: "dot sev-error", title: `${formatNumber(errors)} errors` })]
               : warnings
-                ? [el("span", { class: "dot sev-warn", title: `${warnings} warnings` })]
+                ? [
+                    el("span", {
+                      class: "dot sev-warn",
+                      title: `${formatNumber(warnings)} warnings`,
+                    }),
+                  ]
                 : []),
             ...(isDir
               ? [
                   el("span", {
                     class: "palette-kind muted",
-                    text: `${model.dirModules[node]} modules`,
+                    text: `${formatNumber(model.dirModules[node])} modules`,
                   }),
                 ]
               : []),
@@ -284,7 +290,7 @@ export class Palette {
       this.list.replaceChildren(
         el("li", {
           class: "palette-empty muted",
-          text: `${model.nMods} modules and ${model.nDirs - 1} folders. Type a name or part of a path.`,
+          text: `${formatNumber(model.nMods)} modules and ${formatNumber(model.nDirs - 1)} folders. Type a name or part of a path.`,
         }),
       );
     } else if (this.hits.length === 0) {

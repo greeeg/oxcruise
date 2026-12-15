@@ -109,15 +109,15 @@ fn v3_context_populates_entries_layers_affected_workspace_and_symbols() {
     res.warnings = vec!["sample warning".into()];
 
     let n = out.graph.module_count();
-    let mut is_changed = vec![false; n];
-    let mut is_affected = vec![false; n];
+    let mut is_changed = oxcruise_graph::analyses::BitSet::new(n);
+    let mut is_affected = oxcruise_graph::analyses::BitSet::new(n);
     if let Some(first_local) = out
         .graph
         .module_ids()
         .find(|&id| out.graph.module(id).kind == oxcruise_core::ModuleKind::Local)
     {
-        is_changed[first_local.idx()] = true;
-        is_affected[first_local.idx()] = true;
+        is_changed.insert(first_local.idx());
+        is_affected.insert(first_local.idx());
     }
     let ctx = VizContext {
         graph: Some(&out.graph),
@@ -127,18 +127,10 @@ fn v3_context_populates_entries_layers_affected_workspace_and_symbols() {
             .map(|p| (p.name.clone(), p.rel_dir.clone()))
             .collect(),
         raw_violations: &run.violations,
-        is_entry: run
-            .entries
-            .as_ref()
-            .map(|e| (0..n).map(|i| e.declared.contains(i)).collect())
-            .unwrap_or_default(),
-        is_dev_entry: run
-            .entries
-            .as_ref()
-            .map(|e| (0..n).map(|i| e.dev_declared.contains(i)).collect())
-            .unwrap_or_default(),
-        is_changed,
-        is_affected,
+        is_entry: run.entries.as_ref().map(|e| &e.declared),
+        is_dev_entry: run.entries.as_ref().map(|e| &e.dev_declared),
+        is_changed: Some(&is_changed),
+        is_affected: Some(&is_affected),
         affected_ref: Some("HEAD~1"),
         layers: Some(VizLayersInput {
             names: vec!["pkg".into()],

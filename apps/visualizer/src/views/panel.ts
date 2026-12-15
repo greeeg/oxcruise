@@ -1,4 +1,5 @@
 import { adviseCycleCut, blastRadius } from "../graph/analysis";
+import type { BlastRadiusResult } from "../graph/analysis";
 import { boundaryDeps, linkEdgesForMembers, modulesUnder } from "../graph/logic";
 import type { Model } from "../data/model";
 import type { Nav } from "../state/nav";
@@ -27,6 +28,7 @@ import {
 import {
   copyText,
   el,
+  formatNumber,
   icon,
   ignoreDirective,
   instabilityMeta,
@@ -38,6 +40,36 @@ import { openViolationInGraph } from "./violations";
 const LIST_LIMIT = 60;
 const OPEN_LIMIT = 12;
 const GROUP_LIMIT = 80;
+
+const blastCache = new WeakMap<Model, Map<string, BlastRadiusResult>>();
+
+function cachedBlastRadius(
+  model: Model,
+  cacheKey: string,
+  types: boolean,
+): BlastRadiusResult | undefined {
+  return blastCache.get(model)?.get(`${cacheKey}|${types ? 1 : 0}`);
+}
+
+function computeAndCacheBlastRadius(
+  model: Model,
+  cacheKey: string,
+  seedMods: readonly number[],
+  types: boolean,
+): BlastRadiusResult {
+  let map = blastCache.get(model);
+  if (!map) {
+    map = new Map();
+    blastCache.set(model, map);
+  }
+  const fullKey = `${cacheKey}|${types ? 1 : 0}`;
+  let br = map.get(fullKey);
+  if (!br) {
+    br = blastRadius(model, seedMods, { types });
+    map.set(fullKey, br);
+  }
+  return br;
+}
 
 export interface LinkTarget {
   labelS: string;
@@ -121,7 +153,7 @@ function symbolPills(model: Model, e: number): HTMLElement | null {
   if (syms === "*") return el("span", { class: "sym-list muted small", text: "import *" });
   if (syms.length === 0) return null;
   const shown = syms.slice(0, 6).join(", ");
-  const extra = syms.length > 6 ? ` +${syms.length - 6}` : "";
+  const extra = syms.length > 6 ? ` +${formatNumber(syms.length - 6)}` : "";
   return el("span", { class: "sym-list muted small", text: `{ ${shown}${extra} }` });
 }
 
@@ -141,7 +173,12 @@ function group(summary: (Node | string)[], items: HTMLElement[], open: boolean):
     ),
   ]);
   if (items.length > LIST_LIMIT) {
-    d.append(el("p", { class: "muted small", text: `and ${items.length - LIST_LIMIT} more` }));
+    d.append(
+      el("p", {
+        class: "muted small",
+        text: `and ${formatNumber(items.length - LIST_LIMIT)} more`,
+      }),
+    );
   }
   d.open = open;
   return d;
@@ -150,67 +187,97 @@ function group(summary: (Node | string)[], items: HTMLElement[], open: boolean):
 function metricsCard(
   model: Model,
   nav: Nav,
+  cacheKey: string,
   ca: number,
   ce: number,
   instability: number,
-  seedMods: number[],
+  getSeedMods: () => number[],
 ): HTMLElement {
-  const br = blastRadius(model, seedMods, { types: nav.state().types });
+  const types = nav.state().types;
   const meta = instabilityMeta(instability);
   const meterCls = `meter-${meta.cls}`;
   const statusCls = meta.cls === "high" ? "bad" : meta.cls === "mid" ? "warn" : "ok";
-  const brSummary = el("summary", { class: "br-summary" }, [
-    el("span", { text: "Blast radius: " }),
-    el("b", { text: `${br.total} transitive` }),
-    el("span", { class: "muted small", text: ` (${br.direct} direct, depth ${br.maxDepth})` }),
-  ]);
+  const brSummary = el("summary", { class: "br-summary" });
   const brBody = el("div", { class: "br-body" });
-  if (br.total === 0) {
-    brBody.append(el("div", { class: "muted small", text: "No local modules depend on this." }));
+
+  const renderBr = (br: BlastRadiusResult) => {
+    brSummary.replaceChildren(
+      el("span", { text: "Blast radius: " }),
+      el("b", { text: `${formatNumber(br.total)} transitive` }),
+      el("span", {
+        class: "muted small",
+        text: ` (${formatNumber(br.direct)} direct, depth ${formatNumber(br.maxDepth)})`,
+      }),
+    );
+    const bodyNodes: HTMLElement[] = [];
+    if (br.total === 0) {
+      bodyNodes.push(el("div", { class: "muted small", text: "No local modules depend on this." }));
+    } else {
+      if (br.affectedPackages.length > 0) {
+        bodyNodes.push(
+          el("div", {
+            class: "muted small",
+            text: `Packages: ${br.affectedPackages.join(", ")}`,
+          }),
+        );
+      }
+      if (br.topFolders.length > 0) {
+        bodyNodes.push(
+          el(
+            "div",
+            { class: "br-folders" },
+            br.topFolders.slice(0, 6).map((tf) => {
+              const dirPath = model.dirPaths[tf.dir] || "(root)";
+              const b = el(
+                "button",
+                {
+                  class: "btn small-btn br-folder-btn",
+                  title: `${dirPath} · ${formatNumber(tf.count)}`,
+                },
+                [
+                  el("span", { class: "br-folder-path", text: dirPath }),
+                  el("span", { class: "br-folder-count muted", text: formatNumber(tf.count) }),
+                ],
+              );
+              b.addEventListener("click", () => nav.focus(tf.dir));
+              return b;
+            }),
+          ),
+        );
+      }
+    }
+    brBody.replaceChildren(...bodyNodes);
+  };
+
+  let loaded = false;
+  const cached = cachedBlastRadius(model, cacheKey, types);
+  if (cached) {
+    loaded = true;
+    renderBr(cached);
   } else {
-    if (br.affectedPackages.length > 0) {
-      brBody.append(
-        el("div", {
-          class: "muted small",
-          text: `Packages: ${br.affectedPackages.join(", ")}`,
-        }),
-      );
-    }
-    if (br.topFolders.length > 0) {
-      const chips = el(
-        "div",
-        { class: "br-folders" },
-        br.topFolders.slice(0, 6).map((tf) => {
-          const dirPath = model.dirPaths[tf.dir] || "(root)";
-          const b = el(
-            "button",
-            {
-              class: "btn small-btn br-folder-btn",
-              title: `${dirPath} · ${tf.count}`,
-            },
-            [
-              el("span", { class: "br-folder-path", text: dirPath }),
-              el("span", { class: "br-folder-count muted", text: String(tf.count) }),
-            ],
-          );
-          b.addEventListener("click", () => nav.focus(tf.dir));
-          return b;
-        }),
-      );
-      brBody.append(chips);
-    }
+    brSummary.replaceChildren(
+      el("span", { text: "Blast radius " }),
+      el("span", { class: "muted small", text: "· expand to calculate" }),
+    );
   }
+
   const brDetails = el("details", { class: "br-details" }, [brSummary, brBody]);
+  brDetails.addEventListener("toggle", () => {
+    if (!loaded && brDetails.open) {
+      loaded = true;
+      renderBr(computeAndCacheBlastRadius(model, cacheKey, getSeedMods(), types));
+    }
+  });
 
   return el("div", { class: "metrics-card" }, [
     el("div", { class: "metrics-row" }, [
       el("div", { class: "metric-box", title: "Number of modules that depend on this" }, [
         el("span", { class: "metric-lbl", text: "Incoming" }),
-        el("b", { text: String(ca) }),
+        el("b", { text: formatNumber(ca) }),
       ]),
       el("div", { class: "metric-box", title: "Number of modules this depends on" }, [
         el("span", { class: "metric-lbl", text: "Outgoing" }),
-        el("b", { text: String(ce) }),
+        el("b", { text: formatNumber(ce) }),
       ]),
     ]),
     el(
@@ -222,7 +289,7 @@ function metricsCard(
       },
       [
         el("div", { class: "metric-inst-head" }, [
-          el("span", { class: "metric-lbl", text: `Instability · ${meta.pct}%` }),
+          el("span", { class: "metric-lbl", text: `Instability · ${formatNumber(meta.pct)}%` }),
           badge(meta.label, statusCls),
         ]),
         el("div", { class: "meter" }, [
@@ -302,7 +369,7 @@ function linkPanel(host: HTMLElement, model: Model, link: LinkTarget, nav: Nav):
     el("h2", { text: `${link.labelS} → ${link.labelT}` }),
     el("div", { class: "path", text: `${link.pathS} → ${link.pathT}` }),
     el("div", {
-      text: `${edges.length} import${edges.length === 1 ? "" : "s"}${typeOnly ? ` (${typeOnly} type-only)` : ""}`,
+      text: `${formatNumber(edges.length)} import${edges.length === 1 ? "" : "s"}${typeOnly ? ` (${formatNumber(typeOnly)} type-only)` : ""}`,
     }),
   );
 
@@ -326,7 +393,7 @@ function linkPanel(host: HTMLElement, model: Model, link: LinkTarget, nav: Nav):
   if (linkViols.length > 0) {
     host.append(
       el("section", { class: "link-viols" }, [
-        el("h3", { text: `Violations on this link (${linkViols.length})` }),
+        el("h3", { text: `Violations on this link (${formatNumber(linkViols.length)})` }),
         ...linkViols.map((vi) => violationCard(model, nav, vi)),
       ]),
     );
@@ -342,7 +409,10 @@ function linkPanel(host: HTMLElement, model: Model, link: LinkTarget, nav: Nav):
   for (const [m, list] of sources.slice(0, GROUP_LIMIT)) {
     host.append(
       group(
-        [pathLink(model, nav, m), el("span", { class: "muted", text: ` · ${list.length}` })],
+        [
+          pathLink(model, nav, m),
+          el("span", { class: "muted", text: ` · ${formatNumber(list.length)}` }),
+        ],
         list.map((e) => {
           const line = model.edgeLine[e];
           const syms = symbolPills(model, e);
@@ -361,7 +431,10 @@ function linkPanel(host: HTMLElement, model: Model, link: LinkTarget, nav: Nav):
   }
   if (sources.length > GROUP_LIMIT) {
     host.append(
-      el("p", { class: "muted", text: `and ${sources.length - GROUP_LIMIT} more modules` }),
+      el("p", {
+        class: "muted",
+        text: `and ${formatNumber(sources.length - GROUP_LIMIT)} more modules`,
+      }),
     );
   }
 }
@@ -370,10 +443,15 @@ function section(title: string, count: number, items: HTMLElement[]): HTMLElemen
   const shown = items.slice(0, LIST_LIMIT);
   const more =
     items.length > shown.length
-      ? [el("li", { class: "muted", text: `and ${items.length - shown.length} more` })]
+      ? [
+          el("li", {
+            class: "muted",
+            text: `and ${formatNumber(items.length - shown.length)} more`,
+          }),
+        ]
       : [];
   return el("section", {}, [
-    el("h3", { text: `${title} (${count})` }),
+    el("h3", { text: `${title} (${formatNumber(count)})` }),
     count === 0
       ? el("p", { class: "muted", text: "None" })
       : el("ul", { class: "plain" }, [...shown.map((i) => el("li", {}, [i])), ...more]),
@@ -389,14 +467,19 @@ function membersPanel(
   const sorted = [...members.nodes].sort((a, b) => model.path(a).localeCompare(model.path(b)));
   host.append(
     el("h2", { text: members.title }),
-    el("div", { class: "muted", text: `${sorted.length} in all. Click one to focus it.` }),
+    el("div", {
+      class: "muted",
+      text: `${formatNumber(sorted.length)} in all. Click one to focus it.`,
+    }),
     section(
       "Members",
       sorted.length,
       sorted.map((n) =>
         el("span", {}, [
           nodeLink(model, nav, n),
-          model.isDir(n) ? el("span", { class: "muted", text: ` · ${model.dirModules[n]}` }) : "",
+          model.isDir(n)
+            ? el("span", { class: "muted", text: ` · ${formatNumber(model.dirModules[n])}` })
+            : "",
         ]),
       ),
     ),
@@ -430,13 +513,15 @@ function renderGroups(groups: ListGroup[], query: string): HTMLElement[] {
   const open = words.length > 0 || total <= OPEN_LIMIT || shown.length === 1;
   const out = shown.slice(0, GROUP_LIMIT).map((g) =>
     group(
-      [...g.title, el("span", { class: "pill", text: String(g.rows.length) })],
+      [...g.title, el("span", { class: "pill", text: formatNumber(g.rows.length) })],
       g.rows.map((r) => r.node),
       open,
     ),
   );
   if (shown.length > GROUP_LIMIT) {
-    out.push(el("p", { class: "muted", text: `and ${shown.length - GROUP_LIMIT} more` }));
+    out.push(
+      el("p", { class: "muted", text: `and ${formatNumber(shown.length - GROUP_LIMIT)} more` }),
+    );
   }
   return out;
 }
@@ -458,7 +543,7 @@ function depBlock(tabs: DepTabSpec[], top: HTMLElement): HTMLElement {
       t.label,
       el("span", {
         class: `pill${t.id === "viols" && t.count > 0 ? " pill-bad" : ""}`,
-        text: String(t.count),
+        text: formatNumber(t.count),
       }),
     ]);
     b.addEventListener("click", () => {
@@ -502,7 +587,11 @@ function depBlock(tabs: DepTabSpec[], top: HTMLElement): HTMLElement {
     if (rows > FILTER_LIMIT) {
       const filter = el("input", {
         class: "dep-filter",
-        attrs: { type: "search", placeholder: `Filter ${rows}…`, "aria-label": "Filter the list" },
+        attrs: {
+          type: "search",
+          placeholder: `Filter ${formatNumber(rows)}…`,
+          "aria-label": "Filter the list",
+        },
       });
       filter.addEventListener("input", () =>
         list.replaceChildren(...renderGroups(groups, filter.value)),
@@ -578,8 +667,11 @@ function folderPanel(host: HTMLElement, model: Model, d: number, nav: Nav): void
   top.append(
     el("h2", { class: "head" }, [icon("folder"), d === 0 ? "project" : model.name(d)]),
     el("div", { class: "path", text: model.dirPaths[d] || "." }),
-    row("Modules", String(model.dirModules[d])),
-    row("Errors / Warnings", `${model.dirErrors[d]} / ${model.dirWarnings[d]}`),
+    row("Modules", formatNumber(model.dirModules[d])),
+    row(
+      "Errors / Warnings",
+      `${formatNumber(model.dirErrors[d])} / ${formatNumber(model.dirWarnings[d])}`,
+    ),
   );
   const wp = model.workspacePkgOfNode(d);
   if (wp) top.append(row("Workspace", wp));
@@ -606,7 +698,7 @@ function folderPanel(host: HTMLElement, model: Model, d: number, nav: Nav): void
   const ce = deps.out.reduce((n, g) => n + g.edges.length, 0);
   const ca = deps.in.reduce((n, g) => n + g.edges.length, 0);
   const inst = ca + ce === 0 ? 0 : ce / (ca + ce);
-  top.append(metricsCard(model, nav, ca, ce, inst, modulesUnder(model, d)));
+  top.append(metricsCard(model, nav, `d:${d}`, ca, ce, inst, () => modulesUnder(model, d)));
 
   const spec = (id: "out" | "in", label: string, groups: typeof deps.out): DepTabSpec => ({
     id,
@@ -691,7 +783,7 @@ function edgeGroups(
               ...(line ? [el("span", { class: "muted small", text: `:${line}` })] : []),
               ...edgeBadges(model, e),
               ...(errors
-                ? [el("span", { class: "dot sev-error", title: `${errors} errors` })]
+                ? [el("span", { class: "dot sev-error", title: `${formatNumber(errors)} errors` })]
                 : []),
             ]),
             ...(syms ? [syms] : []),
@@ -742,7 +834,7 @@ function modulePanel(host: HTMLElement, model: Model, m: number, nav: Nav): void
   top.append(scopeButtons(model, nav, model.nodeOfMod(m)));
 
   const met = model.moduleMetrics(m, s.types);
-  top.append(metricsCard(model, nav, met.ca, met.ce, met.instability, [m]));
+  top.append(metricsCard(model, nav, `m:${m}`, met.ca, met.ce, met.instability, () => [m]));
 
   const outEdges: number[] = [];
   for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++) {
@@ -850,7 +942,12 @@ function exportsSection(
                 ]);
               }),
               ...(imps.length > 30
-                ? [el("div", { class: "muted small", text: `and ${imps.length - 30} more` })]
+                ? [
+                    el("div", {
+                      class: "muted small",
+                      text: `and ${formatNumber(imps.length - 30)} more`,
+                    }),
+                  ]
                 : []),
             );
           }
@@ -860,18 +957,21 @@ function exportsSection(
     });
     if (filtered.length > LIST_LIMIT) {
       rows.push(
-        el("li", { class: "muted small", text: `and ${filtered.length - LIST_LIMIT} more` }),
+        el("li", {
+          class: "muted small",
+          text: `and ${formatNumber(filtered.length - LIST_LIMIT)} more`,
+        }),
       );
     }
     list.replaceChildren(...rows);
   };
   renderList("");
 
-  const children: HTMLElement[] = [el("h3", { text: `Exports (${exports.length})` })];
+  const children: HTMLElement[] = [el("h3", { text: `Exports (${formatNumber(exports.length)})` })];
   if (exports.length > 8) {
     const filter = el("input", {
       class: "dep-filter",
-      attrs: { type: "search", placeholder: `Filter ${exports.length} exports…` },
+      attrs: { type: "search", placeholder: `Filter ${formatNumber(exports.length)} exports…` },
     });
     filter.addEventListener("input", () => renderList(filter.value));
     children.push(filter);

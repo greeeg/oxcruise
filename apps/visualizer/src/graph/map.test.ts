@@ -164,6 +164,13 @@ describe("the box cap", () => {
     expect(seen.size).toBe(members.length);
   });
 
+  it("formats large merged counts in en-GB", () => {
+    const m = new Model(bigData({ top: 10, sub: 1, files: 1, loose: 1050, edgesPerModule: 0 }));
+    const s = mapScope(m, 0);
+    const files = s.boxes.find((b) => b.kind === "files")!;
+    expect(files.label).toBe("files (1,050)");
+  });
+
   it("keeps the biggest folders", () => {
     const data = bigData({ top: 60, sub: 1, files: 1 });
     // the first folder gets five more modules

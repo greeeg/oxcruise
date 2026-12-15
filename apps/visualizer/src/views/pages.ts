@@ -4,7 +4,6 @@ import type { MapScope } from "../graph/map";
 import type { Direction } from "../graph/logic";
 import type { Model } from "../data/model";
 import type { Nav } from "../state/nav";
-import type { ColorMode } from "../state/state";
 import { NeighbourhoodView } from "./nbview";
 import { layoutChain, layoutNeighbourhood } from "../graph/neighbourhood";
 import type { Neighbourhood } from "../graph/neighbourhood";
@@ -12,7 +11,7 @@ import { scopeInfo } from "../state/scope";
 import { FolderTree } from "./tree";
 import type { LinkTarget } from "./panel";
 import { filteredViolationIndices, openViolationInGraph } from "./violations";
-import { el, icon, Tooltip } from "../ui/ui";
+import { el, formatNumber, icon, Tooltip } from "../ui/ui";
 
 /** What the panel lists for a pseudo-box or a folded row. */
 export interface Members {
@@ -41,7 +40,6 @@ export class GraphPage {
     el("option", { text: "Importers only", attrs: { value: "importers" } }),
   ]);
   private readonly nbSettingsGroup: HTMLElement;
-  private readonly colorSelect: HTMLSelectElement;
   private readonly affectedOnly: HTMLButtonElement | null;
   private readonly packages = el("button", {
     class: "btn toggle",
@@ -91,6 +89,11 @@ export class GraphPage {
   private lastMap: MapScope | null = null;
   private lastNb: Neighbourhood | null = null;
   private current: number | undefined;
+  private modListPopulated = false;
+  private readonly modList = el("datalist", { attrs: { id: "ox-mod-list" } });
+  private treeFilterTimer = 0;
+  private lastTriageFilterKey = "";
+  private lastTriageList: number[] = [];
 
   constructor(
     host: HTMLElement,
@@ -98,22 +101,6 @@ export class GraphPage {
     private readonly nav: Nav,
     tip: Tooltip,
   ) {
-    const colorOptions: [ColorMode, string][] = [
-      ["default", "Color: Default"],
-      ["violations", "Color: Violations"],
-      ["instability", "Color: Instability"],
-    ];
-    if (model.data.layers?.names.length) colorOptions.push(["layer", "Color: Layer"]);
-    if (model.data.affected) colorOptions.push(["affected", "Color: Affected"]);
-    this.colorSelect = el(
-      "select",
-      { class: "toolbar-select", title: "Box color overlay" },
-      colorOptions.map(([v, label]) => el("option", { text: label, attrs: { value: v } })),
-    );
-    this.colorSelect.addEventListener("change", () =>
-      nav.go({ color: this.colorSelect.value as ColorMode }, true),
-    );
-
     this.affectedOnly = model.data.affected
       ? el("button", {
           class: "btn toggle",
@@ -183,12 +170,7 @@ export class GraphPage {
       }
     });
 
-    // Path finder bar
-    const modList = el(
-      "datalist",
-      { attrs: { id: "ox-mod-list" } },
-      model.modPaths.slice(0, 2000).map((p) => el("option", { attrs: { value: p } })),
-    );
+    // Path finder bar (datalist populated lazily when first opened)
     const runPath = () => {
       const a = this.pathFrom.value.trim();
       const b = this.pathTo.value.trim();
@@ -221,7 +203,7 @@ export class GraphPage {
       traceBtn,
       clearPathBtn,
       this.pathStatus,
-      modList,
+      this.modList,
     );
     this.pathBar.hidden = true;
     this.pathBtn.addEventListener("click", () => {
@@ -231,7 +213,10 @@ export class GraphPage {
       } else {
         this.pathBar.hidden = !this.pathBarOpen;
         this.pathBtn.classList.toggle("on", this.pathBarOpen);
-        if (this.pathBarOpen) this.pathFrom.focus();
+        if (this.pathBarOpen) {
+          this.ensureModList();
+          this.pathFrom.focus();
+        }
       }
     });
 
@@ -254,7 +239,12 @@ export class GraphPage {
       class: "tree-filter-input",
       attrs: { type: "search", placeholder: "Filter folders…", "aria-label": "Filter folder tree" },
     });
-    treeFilter.addEventListener("input", () => this.tree.setFilter({ query: treeFilter.value }));
+    treeFilter.addEventListener("input", () => {
+      clearTimeout(this.treeFilterTimer);
+      this.treeFilterTimer = window.setTimeout(() => {
+        this.tree.setFilter(treeFilter.value);
+      }, 120);
+    });
     const collapse = el(
       "button",
       {
@@ -297,7 +287,6 @@ export class GraphPage {
     ]);
     const toolbarItems: HTMLElement[] = [
       this.crumbs,
-      this.colorSelect,
       this.info,
       this.pathBtn,
       this.weakChip,
@@ -353,13 +342,14 @@ export class GraphPage {
     // Sync path finder bar with URL state
     if (s.path) {
       this.pathBarOpen = true;
+      this.ensureModList();
       const [a, b] = s.path.split(">");
       if (document.activeElement !== this.pathFrom) this.pathFrom.value = a ?? "";
       if (document.activeElement !== this.pathTo) this.pathTo.value = b ?? "";
       if (a && b) {
         this.pathStatus.textContent =
           info.chain.length > 0
-            ? `${info.chain.length - 1} hop${info.chain.length - 1 === 1 ? "" : "s"}`
+            ? `${formatNumber(info.chain.length - 1)} hop${info.chain.length - 1 === 1 ? "" : "s"}`
             : "No path found";
       } else {
         this.pathStatus.textContent = "Pick destination module";
@@ -403,7 +393,7 @@ export class GraphPage {
       this.lastKey = key;
       this.nbView.show(this.lastNb, { ...paint, key, refit, chainMode: true });
       this.current = info.focus;
-      this.info.textContent = `${info.chain.length} modules · ${Math.max(0, info.chain.length - 1)} hops`;
+      this.info.textContent = `${formatNumber(info.chain.length)} modules · ${formatNumber(Math.max(0, info.chain.length - 1))} hops`;
       this.weakChip.hidden = true;
     } else if (moduleScope) {
       const m = model.modOf(info.focus!);
@@ -422,7 +412,7 @@ export class GraphPage {
       this.nbView.show(this.lastNb, { ...paint, key, refit, chainMode: false });
       this.current = info.focus;
       const modules = this.lastNb.items.filter((i) => i.module !== undefined).length;
-      this.info.textContent = `${modules} modules · ${this.lastNb.edges.length} lines`;
+      this.info.textContent = `${formatNumber(modules)} modules · ${formatNumber(this.lastNb.edges.length)} lines`;
       this.weakChip.hidden = true;
     } else {
       const requested = info.focus ?? 0;
@@ -438,19 +428,18 @@ export class GraphPage {
       this.lastKey = key;
       this.map.show(this.lastMap, {
         ...paint,
-        key: `${key}|${this.showWeak}|${s.color}|${info.folderCycle.join(",")}`,
+        key: `${key}|${this.showWeak}`,
         refit,
         showWeak: this.showWeak,
-        color: s.color,
         folderCycle: info.folderCycle,
       });
       this.current = this.lastMap.folder;
-      this.info.textContent = `${this.lastMap.boxes.length} boxes · ${this.lastMap.links.length} links`;
+      this.info.textContent = `${formatNumber(this.lastMap.boxes.length)} boxes · ${formatNumber(this.lastMap.links.length)} links`;
       const weak = this.map.weakHidden;
       this.weakChip.hidden = weak === 0;
       this.weakChip.textContent = this.showWeak
         ? "Show only the strong links"
-        : `${weak} weak link${weak === 1 ? "" : "s"} hidden · show`;
+        : `${formatNumber(weak)} weak link${weak === 1 ? "" : "s"} hidden · show`;
     }
 
     this.tree.update({
@@ -461,8 +450,6 @@ export class GraphPage {
 
     // toolbar & settings popover visibility/values
     this.nbSettingsGroup.hidden = !moduleScope || chainMode;
-    this.colorSelect.hidden = moduleScope;
-    this.colorSelect.value = s.color;
     if (this.affectedOnly) {
       this.affectedOnly.hidden = moduleScope;
       this.affectedOnly.classList.toggle("on", s.onlyAffected);
@@ -472,7 +459,7 @@ export class GraphPage {
     this.packages.classList.toggle("on", s.pkgs);
     this.types.classList.toggle("on", s.types);
     this.hiddenChip.hidden = hidden.size === 0;
-    this.hiddenChip.textContent = `${hidden.size} hidden · show all`;
+    this.hiddenChip.textContent = `${formatNumber(hidden.size)} hidden · show all`;
     this.paintCrumbs(this.current, info.cycle.length, info.chain.length, info.folderCycle.length);
   }
 
@@ -549,9 +536,16 @@ export class GraphPage {
       case "p":
       case "P":
         this.pathBarOpen = !this.pathBarOpen;
-        this.pathBar.hidden = !this.pathBarOpen;
-        this.pathBtn.classList.toggle("on", this.pathBarOpen);
-        if (this.pathBarOpen) this.pathFrom.focus();
+        if (!this.pathBarOpen && s.path) {
+          nav.go({ path: undefined });
+        } else {
+          this.pathBar.hidden = !this.pathBarOpen;
+          this.pathBtn.classList.toggle("on", this.pathBarOpen);
+          if (this.pathBarOpen) {
+            this.ensureModList();
+            this.pathFrom.focus();
+          }
+        }
         return true;
       case "[":
         return this.stepViolation(-1);
@@ -561,10 +555,38 @@ export class GraphPage {
     return false;
   }
 
+  private ensureModList(): void {
+    if (this.modListPopulated) return;
+    this.modListPopulated = true;
+    const frag = document.createDocumentFragment();
+    const limit = Math.min(this.model.nMods, 2000);
+    for (let m = 0; m < limit; m++) {
+      frag.append(el("option", { attrs: { value: this.model.modPaths[m] } }));
+    }
+    this.modList.append(frag);
+  }
+
+  private triageList(): number[] {
+    const s = this.nav.state();
+    const key = [
+      s.sev ?? "",
+      s.rule ?? "",
+      s.kind ?? "",
+      s.fixable ? "1" : "",
+      s.pkg ?? "",
+      s.q ?? "",
+    ].join("|");
+    if (key !== this.lastTriageFilterKey) {
+      this.lastTriageFilterKey = key;
+      this.lastTriageList = filteredViolationIndices(this.model, s);
+    }
+    return this.lastTriageList;
+  }
+
   private stepViolation(delta: -1 | 1): boolean {
     const s = this.nav.state();
     if (s.vidx === undefined) return false;
-    const list = filteredViolationIndices(this.model, s);
+    const list = this.triageList();
     if (list.length === 0) return false;
     const cur = list.indexOf(s.vidx);
     const nextIdx = list[(cur + delta + list.length) % list.length];
@@ -582,7 +604,7 @@ export class GraphPage {
       this.triageBar.hidden = true;
       return;
     }
-    const list = filteredViolationIndices(this.model, this.nav.state());
+    const list = this.triageList();
     const pos = list.indexOf(vidx);
     const prev = el("button", {
       class: "btn small-btn",
@@ -609,7 +631,7 @@ export class GraphPage {
       el("span", { class: "triage-msg", text: v.message }),
       el("span", {
         class: "muted small",
-        text: pos >= 0 ? `${pos + 1} / ${list.length}` : "",
+        text: pos >= 0 ? `${formatNumber(pos + 1)} / ${formatNumber(list.length)}` : "",
       }),
       prev,
       next,
@@ -661,11 +683,19 @@ export class GraphPage {
         crumb(model.name(n), n, n === focus),
       );
     }
-    if (cycle) parts.push(el("span", { class: "muted small", text: ` · cycle of ${cycle}` }));
+    if (cycle)
+      parts.push(el("span", { class: "muted small", text: ` · cycle of ${formatNumber(cycle)}` }));
     else if (chain)
-      parts.push(el("span", { class: "muted small", text: ` · path (${chain - 1} hops)` }));
+      parts.push(
+        el("span", { class: "muted small", text: ` · path (${formatNumber(chain - 1)} hops)` }),
+      );
     else if (folderCycle)
-      parts.push(el("span", { class: "muted small", text: ` · folder cycle of ${folderCycle}` }));
+      parts.push(
+        el("span", {
+          class: "muted small",
+          text: ` · folder cycle of ${formatNumber(folderCycle)}`,
+        }),
+      );
     this.crumbs.replaceChildren(...parts);
   }
 }

@@ -1,5 +1,6 @@
 import type { Model } from "../data/model";
 import type { Nav } from "../state/nav";
+export { formatNumber } from "./format";
 
 /** Small DOM helpers shared by the views. */
 
@@ -21,6 +22,8 @@ export function el<K extends keyof HTMLElementTagNameMap>(
 export class Tooltip {
   private readonly node = el("div", { class: "tooltip" });
   private activeEl: Element | null = null;
+  private width = 0;
+  private height = 0;
   constructor() {
     this.node.hidden = true;
     document.body.append(this.node);
@@ -68,8 +71,15 @@ export class Tooltip {
     );
     this.node.hidden = false;
     const r = this.node.getBoundingClientRect();
-    const left = Math.min(x + 14, window.innerWidth - r.width - 8);
-    const top = Math.min(y + 14, window.innerHeight - r.height - 8);
+    this.width = r.width;
+    this.height = r.height;
+    this.move(x, y);
+  }
+  /** Reposition an already-shown tooltip without rebuilding DOM or forcing layout. */
+  move(x: number, y: number): void {
+    if (this.node.hidden) return;
+    const left = Math.min(x + 14, window.innerWidth - this.width - 8);
+    const top = Math.min(y + 14, window.innerHeight - this.height - 8);
     this.node.style.transform = `translate(${Math.max(8, left)}px, ${Math.max(8, top)}px)`;
   }
   hide(): void {
