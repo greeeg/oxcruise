@@ -1,4 +1,5 @@
 import type { Model } from "../data/model";
+import { MOD_AFFECTED, MOD_CHANGED } from "../data/types";
 import { el } from "../ui/ui";
 
 export interface TreeActions {
@@ -89,6 +90,9 @@ export class FolderTree {
   private readonly closed = new Set<number>();
   private forced = new Set<number>();
   private rows: TreeRow[] = [];
+  private filterQuery = "";
+  private onlyViolations = false;
+  private onlyAffected = false;
 
   constructor(
     private readonly model: Model,
@@ -97,6 +101,13 @@ export class FolderTree {
     // the tree itself has the focus and points at a row, because a repaint replaces the rows
     this.root.tabIndex = 0;
     this.root.addEventListener("keydown", (e) => this.onKey(e));
+  }
+
+  setFilter(opts: { query?: string; onlyViolations?: boolean; onlyAffected?: boolean }): void {
+    if (opts.query !== undefined) this.filterQuery = opts.query.trim().toLowerCase();
+    if (opts.onlyViolations !== undefined) this.onlyViolations = opts.onlyViolations;
+    if (opts.onlyAffected !== undefined) this.onlyAffected = opts.onlyAffected;
+    if (this.state) this.paint();
   }
 
   private onKey(e: KeyboardEvent): void {
@@ -150,11 +161,52 @@ export class FolderTree {
     const rows: HTMLElement[] = [];
     const keyRows: TreeRow[] = [];
     let selectedRow: HTMLElement | undefined;
+    const q = this.filterQuery;
+    const filterActive = q.length > 0 || this.onlyViolations || this.onlyAffected;
+
+    const matchesNode = (node: number): boolean => {
+      const isDir = model.isDir(node);
+      if (this.onlyViolations) {
+        const v = isDir ? model.dirViolations[node] : model.modViolations[model.modOf(node)];
+        if (v === 0) return false;
+      }
+      if (this.onlyAffected) {
+        const a = isDir
+          ? model.dirAffected[node] + model.dirChanged[node]
+          : model.modFlags[model.modOf(node)] & (MOD_AFFECTED | MOD_CHANGED);
+        if (!a) return false;
+      }
+      if (!q) return true;
+      if (model.path(node).toLowerCase().includes(q)) return true;
+      if (!isDir) return false;
+      // Check if any descendant matches `q`
+      const st = [node];
+      while (st.length > 0) {
+        const cur = st.pop()!;
+        for (const m of model.childMods[cur]) {
+          if (model.modPaths[m].toLowerCase().includes(q)) return true;
+        }
+        for (const c of model.childDirs[cur]) {
+          if (model.dirPaths[c].toLowerCase().includes(q)) return true;
+          st.push(c);
+        }
+      }
+      return false;
+    };
+
     const add = (node: number, depth: number, hidden: boolean) => {
+      if (filterActive && !matchesNode(node)) return;
       const isDir = model.isDir(node);
       const isHidden = hidden || state.hidden.has(node);
-      const open = isDir && this.isOpen(node);
+      const open = isDir && (q.length > 0 || this.isOpen(node));
       const errors = isDir ? model.dirErrors[node] : model.modErrors[model.modOf(node)];
+      const warnings = isDir ? model.dirWarnings[node] : model.modWarnings[model.modOf(node)];
+      const affected = isDir
+        ? model.dirAffected[node] > 0 || model.dirChanged[node] > 0
+        : (model.modFlags[model.modOf(node)] & (MOD_AFFECTED | MOD_CHANGED)) !== 0;
+      const wpIdx = isDir ? model.dirWorkspacePkg[node] : -1;
+      const isWpRoot =
+        isDir && wpIdx >= 0 && model.data.workspacePackages?.[wpIdx]?.dir === model.dirPaths[node];
       const attrs: Record<string, string> = {
         id: `tree-row-${node}`,
         role: "treeitem",
@@ -172,10 +224,34 @@ export class FolderTree {
         [
           el("span", { class: "tree-chevron", text: isDir ? (open ? "▾" : "▸") : "" }),
           el("span", { class: "tree-name", text: model.name(node), title: model.path(node) }),
+          ...(isWpRoot
+            ? [
+                el("span", {
+                  class: "tree-pkg",
+                  text: "pkg",
+                  title: model.data.workspacePackages![wpIdx].name,
+                }),
+              ]
+            : []),
           ...(isDir
             ? [el("span", { class: "tree-count", text: String(model.dirModules[node]) })]
             : []),
-          ...(errors ? [el("span", { class: "dot sev-error", title: `${errors} errors` })] : []),
+          ...(affected ? [el("span", { class: "dot sev-affected", title: "Affected" })] : []),
+          ...(errors
+            ? [
+                el("span", {
+                  class: "dot sev-error",
+                  title: `${errors} error${errors === 1 ? "" : "s"}`,
+                }),
+              ]
+            : warnings
+              ? [
+                  el("span", {
+                    class: "dot sev-warn",
+                    title: `${warnings} warning${warnings === 1 ? "" : "s"}`,
+                  }),
+                ]
+              : []),
           this.button("⊘", state.hidden.has(node) ? "Show" : "Hide", () =>
             this.actions.onHide(node),
           ),

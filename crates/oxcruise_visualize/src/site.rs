@@ -3,7 +3,7 @@ use std::path::Path;
 
 use oxcruise_report::CruiseResult;
 
-use crate::VizData;
+use crate::{VizContext, VizData};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -12,6 +12,11 @@ const APP_CSS: &str = include_str!("../assets/app.css");
 /// Write the site into `dir`. Only our four files are replaced; other files stay.
 pub fn write_site(dir: &Path, result: &CruiseResult) -> io::Result<()> {
     write_data_site(dir, &VizData::from_result(result))
+}
+
+/// Write the site into `dir`, enriching the payload with extra analysis context.
+pub fn write_site_with(dir: &Path, result: &CruiseResult, ctx: &VizContext<'_>) -> io::Result<()> {
+    write_data_site(dir, &VizData::from_result_with(result, ctx))
 }
 
 pub(crate) fn write_data_site(dir: &Path, data: &VizData) -> io::Result<()> {

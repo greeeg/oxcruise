@@ -5,13 +5,15 @@ import { weakThreshold } from "../graph/map";
 import type { MapBox, MapPort, MapScope } from "../graph/map";
 import type { Model } from "../data/model";
 import { arrowFor, ENTER_CLASS, pinHover, setHover, svgEl, svgText, Viewport } from "../ui/svgview";
+import { instabilityMeta, layerColor } from "../ui/ui";
 import type { Tooltip } from "../ui/ui";
+import type { ColorMode } from "../state/state";
 
 export interface MapCallbacks {
   /** A click on a box (a node, or a pseudo-box id), a package, or the background (`null`). */
   onSelect(node: number | null, box?: string): void;
-  /** A click on a line between two single boxes. */
-  onSelectLink(s: number, t: number): void;
+  /** A click on a line between two boxes (supports pseudo-boxes via `box:files` / `box:folders`). */
+  onSelectLink(s: string, t: string): void;
   /** A double click or Enter on a box: show the folder, or the neighbourhood of the module. */
   onDrill(node: number): void;
   /** A click on a port: show that folder. */
@@ -22,7 +24,7 @@ export interface MapPaint {
   selected?: number;
   /** A pseudo-box or folded port that is selected. */
   selectedBox?: string;
-  selectedLink?: { s: number; t: number };
+  selectedLink?: { s: string; t: string };
 }
 
 export interface MapShow extends MapPaint {
@@ -32,6 +34,10 @@ export interface MapShow extends MapPaint {
   refit: boolean;
   /** Draw the weak links too. */
   showWeak: boolean;
+  /** Box color overlay mode. */
+  color: ColorMode;
+  /** Highlighted folder ids from a folder-cycle violation. */
+  folderCycle?: readonly number[];
 }
 
 const BOX_H = 44;
@@ -84,10 +90,24 @@ export class MapView {
     this.viewport.fit();
   }
 
-  /** The nodes behind a pseudo-box or a folded port, for the side panel. */
+  zoomBy(factor: number): void {
+    this.viewport.zoomBy(factor);
+  }
+
+  exportSvg(filename: string): void {
+    this.viewport.exportSvg(filename);
+  }
+
+  /** The nodes behind a pseudo-box, folded port, or overflow packages chip, for the side panel. */
   members(id: string): { title: string; nodes: number[] } | undefined {
     const s = this.scope;
     if (!s) return undefined;
+    if (id === "more-packages" && s.morePackages.length > 0) {
+      return {
+        title: `More packages (${s.morePackages.length})`,
+        nodes: s.morePackages.map((p) => this.model.nodeOfMod(p.module)),
+      };
+    }
     const box = s.boxes.find((b) => pseudoId(b) === id);
     if (box) return { title: box.label, nodes: box.members };
     const side = id === "ports-out" ? s.portsOut : id === "ports-in" ? s.portsIn : undefined;
@@ -95,6 +115,20 @@ export class MapView {
     if (port?.nodes) {
       return { title: id === "ports-out" ? "Also depends on" : "Also used by", nodes: port.nodes };
     }
+    return undefined;
+  }
+
+  /** Resolve a link endpoint string (`path` or `box:files`/`box:folders`) to member node ids and label. */
+  boxEndpoint(key: string): { label: string; node: number; members: number[] } | undefined {
+    const s = this.scope;
+    if (!s) return undefined;
+    if (key.startsWith("box:")) {
+      const id = key.slice(4);
+      const box = s.boxes.find((b) => pseudoId(b) === id);
+      if (box) return { label: box.label, node: -1, members: box.members };
+    }
+    const node = this.model.nodeByPath(key);
+    if (node >= 0) return { label: this.model.name(node), node, members: [node] };
     return undefined;
   }
 
@@ -178,27 +212,101 @@ export class MapView {
       else touch.set(box, [...els]);
     };
 
+    const folderCycleSet = new Set(o.folderCycle ?? []);
+    const boxInFolderCycle = (b: MapBox): boolean => {
+      if (folderCycleSet.size === 0) return false;
+      for (const d of folderCycleSet) {
+        if (b.node >= 0 && this.model.isDir(b.node)) {
+          if (b.node === d || this.model.isUnder(d, b.node)) return true;
+        }
+      }
+      return false;
+    };
+
+    const overlayAccent = (b: MapBox): string | null => {
+      switch (o.color) {
+        case "violations":
+          if (b.errors > 0) return "var(--error)";
+          if (b.warnings > 0) return "var(--warn)";
+          return "var(--ok)";
+        case "instability": {
+          const i = b.instability;
+          if (i >= 0.75) return "var(--error)";
+          if (i >= 0.45) return "var(--warn)";
+          return "var(--accent)";
+        }
+        case "layer":
+          return b.layer >= 0 ? layerColor(b.layer) : null;
+        case "affected":
+          if (b.changed > 0) return "var(--error)";
+          if (b.affected > 0) return "var(--warn)";
+          return null;
+        default:
+          return null;
+      }
+    };
+
     // boxes (made first so that links can name them, added last so that they sit on top)
     this.boxEls = scope.boxes.map((b, i) => {
       const r = lay.boxes[i];
+      const inFolderCycle = boxInFolderCycle(b);
+      const dimmed = o.color === "affected" && b.changed === 0 && b.affected === 0;
+      const cls = [
+        "box",
+        `kind-${b.kind}`,
+        inFolderCycle ? "folder-cycle" : "",
+        dimmed ? "overlay-dim" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
       const g = svgEl("g", {
-        class: `box kind-${b.kind}`,
+        class: cls,
         transform: `translate(${r.x + ox},${r.y + oy})`,
         tabindex: 0,
         role: "button",
         "aria-label": b.label,
       });
       g.append(svgEl("rect", { class: "box-rect", width: r.w, height: r.h, rx: 7 }));
+      const accent = overlayAccent(b);
+      if (accent) {
+        g.append(
+          svgEl("rect", {
+            class: "box-accent",
+            x: 1,
+            y: 1,
+            width: 4,
+            height: r.h - 2,
+            rx: 2,
+            fill: accent,
+          }),
+        );
+      }
       const badge = b.errors > 0 ? b.errors : b.violations;
       const badgeText = badge > 0 ? String(badge) : "";
+      const subParts: string[] = [
+        b.kind === "mod" ? "module" : `${b.modules} module${b.modules === 1 ? "" : "s"}`,
+      ];
+      if (b.workspacePkg) subParts.push(b.workspacePkg);
+      else if (o.color === "instability") {
+        const im = instabilityMeta(b.instability);
+        subParts.push(`${im.pct}% ${im.label}`);
+      } else if (o.color === "layer" && b.layer >= 0) {
+        const ln = this.model.data.layers?.names[b.layer];
+        if (ln) subParts.push(ln);
+      } else if (o.color === "affected" && (b.changed || b.affected)) {
+        subParts.push(b.changed ? `${b.changed} changed` : `${b.affected} impacted`);
+      } else if (b.isEntry) {
+        subParts.push("entry");
+      }
+      const padLeft = accent ? 12 : 10;
       g.append(
-        svgText(clip(b.label, r.w - 20 - textWidth(badgeText) - 4), 10, 18, "box-name"),
         svgText(
-          b.kind === "mod" ? "module" : `${b.modules} module${b.modules === 1 ? "" : "s"}`,
-          10,
-          33,
-          "box-sub",
+          clip(b.label, r.w - padLeft - 10 - textWidth(badgeText) - 4),
+          padLeft,
+          18,
+          "box-name",
         ),
+        svgText(clip(subParts.join(" · "), r.w - padLeft - 10), padLeft, 33, "box-sub"),
       );
       if (badge > 0) {
         g.append(
@@ -213,7 +321,12 @@ export class MapView {
 
     // lines
     const linkLayer = svgEl("g", { class: "links" });
-    const nodeOf = (box: number) => scope.boxes[box].node;
+    const endpointKey = (boxIdx: number): string | null => {
+      const b = scope.boxes[boxIdx];
+      if (b.node >= 0) return this.model.path(b.node);
+      const pid = pseudoId(b);
+      return pid ? `box:${pid}` : null;
+    };
     this.linkEls = links.map((l, k) => {
       const route = lay.routes[k];
       const pts = route.points.map(shift);
@@ -250,7 +363,9 @@ export class MapView {
       });
       g.addEventListener("click", (e) => {
         e.stopPropagation();
-        if (nodeOf(l.s) >= 0 && nodeOf(l.t) >= 0) this.cb.onSelectLink(nodeOf(l.s), nodeOf(l.t));
+        const sk = endpointKey(l.s);
+        const tk = endpointKey(l.t);
+        if (sk && tk) this.cb.onSelectLink(sk, tk);
       });
       linkLayer.append(g);
       return { el: g, s: l.s, t: l.t };
@@ -341,8 +456,15 @@ export class MapView {
       );
       let x = 0;
       let y = y0 + 10;
-      const place = (label: string, count: number, module: number, files: string[] = []) => {
-        const w = Math.min(220, textWidth(`${label} · ${count}`) + 20);
+      const place = (
+        label: string,
+        count: number | null,
+        module: number,
+        files: string[] = [],
+        boxId?: string,
+      ) => {
+        const text = count !== null ? `${label} · ${count}` : label;
+        const w = Math.min(220, textWidth(text) + 20);
         if (x > 0 && x + w > width) {
           x = 0;
           y += CHIP_H + 6;
@@ -352,27 +474,34 @@ export class MapView {
           { class: "pkg-chip", transform: `translate(${x},${y})`, tabindex: 0, role: "button" },
           [
             svgEl("rect", { class: "pkg-rect", width: w, height: CHIP_H, rx: 6 }),
-            svgText(`${clip(label, w - 36)} · ${count}`, 8, 15, "pkg-text"),
+            svgText(clip(text, w - 14), 8, 15, "pkg-text"),
           ],
         );
         g.addEventListener("click", (e) => {
           e.stopPropagation();
           if (module >= 0) this.cb.onSelect(this.model.nodeOfMod(module));
+          else if (boxId) this.cb.onSelect(null, boxId);
         });
         g.addEventListener("pointermove", (e) =>
-          this.tip.show(e.clientX, e.clientY, [
-            label,
-            `${count} import${count === 1 ? "" : "s"}`,
-            ...files.slice(0, 5),
-            ...(files.length > 5 ? [`+${files.length - 5} more files`] : []),
-          ]),
+          this.tip.show(
+            e.clientX,
+            e.clientY,
+            count !== null
+              ? [
+                  label,
+                  `${count} import${count === 1 ? "" : "s"}`,
+                  ...files.slice(0, 5),
+                  ...(files.length > 5 ? [`+${files.length - 5} more files`] : []),
+                ]
+              : [label, "Click to list remaining packages in the side panel"],
+          ),
         );
         g.addEventListener("pointerleave", () => this.tip.hide());
         scene.append(g);
         x += w + 6;
       };
       for (const p of scope.packages) place(p.name, p.count, p.module, p.files);
-      if (extra > 0) place(`+${extra} more`, 0, -1);
+      if (extra > 0) place(`+${extra} more`, null, -1, [], "more-packages");
       bottom = y + CHIP_H;
     }
 
@@ -470,8 +599,14 @@ export class MapView {
     for (const p of this.portEls)
       p.el.classList.toggle("selected", p.id !== "" && p.id === o.selectedBox);
     const sl = o.selectedLink;
+    const keyOf = (boxIdx: number): string | null => {
+      const b = s.boxes[boxIdx];
+      if (b.node >= 0) return this.model.path(b.node);
+      const pid = pseudoId(b);
+      return pid ? `box:${pid}` : null;
+    };
     for (const l of this.linkEls) {
-      const on = sl !== undefined && s.boxes[l.s].node === sl.s && s.boxes[l.t].node === sl.t;
+      const on = sl !== undefined && keyOf(l.s) === sl.s && keyOf(l.t) === sl.t;
       l.el.classList.toggle("selected", on);
     }
   }

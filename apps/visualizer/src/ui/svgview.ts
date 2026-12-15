@@ -48,10 +48,12 @@ function arrows(): SVGDefsElement {
     marker("arrow", "arrow"),
     marker("arrow-error", "arrow arrow-error"),
     marker("arrow-warn", "arrow arrow-warn"),
+    marker("arrow-cut", "arrow arrow-cut"),
   ]);
 }
 
-export function arrowFor(error: boolean, warn: boolean): string {
+export function arrowFor(error: boolean, warn: boolean, cut = false): string {
+  if (cut) return "url(#arrow-cut)";
   return `url(#${error ? "arrow-error" : warn ? "arrow-warn" : "arrow"})`;
 }
 
@@ -111,6 +113,71 @@ export class Viewport {
     this.touched = false;
     select(this.svg).call(this.behavior.transform, t);
     this.touched = false;
+  }
+
+  zoomBy(factor: number): void {
+    this.touched = true;
+    select(this.svg).call(this.behavior.scaleBy, factor);
+  }
+
+  /** Export the current SVG scene as a standalone `.svg` file with computed theme variables inlined. */
+  exportSvg(filename: string): void {
+    const { w, h } = this.size;
+    if (w <= 0 || h <= 0) return;
+    const pad = 24;
+    const clone = this.svg.cloneNode(true) as SVGSVGElement;
+    clone.setAttribute("xmlns", NS);
+    clone.setAttribute("width", String(Math.ceil(w + pad * 2)));
+    clone.setAttribute("height", String(Math.ceil(h + pad * 2)));
+    clone.setAttribute(
+      "viewBox",
+      `${-pad} ${-pad} ${Math.ceil(w + pad * 2)} ${Math.ceil(h + pad * 2)}`,
+    );
+    const panClone = clone.querySelector("g");
+    if (panClone) panClone.removeAttribute("transform");
+
+    const cs = getComputedStyle(document.documentElement);
+    const vars = [
+      "--bg",
+      "--panel",
+      "--fg",
+      "--muted",
+      "--edge",
+      "--line",
+      "--error",
+      "--warn",
+      "--accent",
+      "--ok",
+    ]
+      .map((v) => `${v}:${cs.getPropertyValue(v).trim() || ""};`)
+      .join("");
+    const cssTexts: string[] = [
+      `:root{${vars}}svg{background:var(--bg);font:13px/1.45 system-ui,-apple-system,sans-serif;}`,
+    ];
+    for (const sheet of document.styleSheets) {
+      try {
+        for (const rule of sheet.cssRules) {
+          cssTexts.push(rule.cssText);
+        }
+      } catch {
+        // ignore cross-origin sheets if any
+      }
+    }
+    const style = document.createElementNS(NS, "style");
+    style.textContent = cssTexts.join("\n");
+    clone.prepend(style);
+
+    const blob = new Blob([new XMLSerializer().serializeToString(clone)], {
+      type: "image/svg+xml;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   destroy(): void {

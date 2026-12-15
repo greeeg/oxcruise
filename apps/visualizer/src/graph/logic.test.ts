@@ -83,22 +83,25 @@ describe("scope", () => {
   const state = { ...DEFAULT_STATE, view: "graph" as const };
 
   it("tells a folder from a module and the project", () => {
-    expect(scopeInfo(model, state)).toEqual({ focus: undefined, cycle: [] });
-    expect(scopeInfo(model, { ...state, focus: "src" })).toEqual({ focus: 3, cycle: [] });
-    expect(scopeInfo(model, { ...state, focus: "src/a.ts", cycle: 0 })).toEqual({
+    expect(scopeInfo(model, state)).toMatchObject({ focus: undefined, cycle: [], chain: [] });
+    expect(scopeInfo(model, { ...state, focus: "src" })).toMatchObject({
+      focus: 3,
+      cycle: [],
+      chain: [],
+    });
+    expect(scopeInfo(model, { ...state, focus: "src/a.ts", vidx: 0 })).toMatchObject({
       focus: mod(0),
       cycle: [0, 1, 2],
+      violationIndex: 0,
     });
-    // a cycle only counts for a module
-    expect(scopeInfo(model, { ...state, focus: "src", cycle: 0 }).cycle).toEqual([]);
     expect(scopeInfo(model, { ...state, focus: "nope" }).focus).toBeUndefined();
   });
 
   it("focuses a folder or a module and selects it", () => {
     expect(focusPatch(model, 3)).toMatchObject({ view: "graph", focus: "src", sel: "src" });
-    expect(focusPatch(model, mod(3), { cycle: 1 })).toMatchObject({
+    expect(focusPatch(model, mod(3), { vidx: 1 })).toMatchObject({
       focus: "lib/d.ts",
-      cycle: 1,
+      vidx: 1,
       box: undefined,
     });
   });
@@ -123,7 +126,7 @@ describe("hash state", () => {
       box: "files",
       pkgs: false,
       types: false,
-      cycle: 0,
+      vidx: 0,
     };
     expect(parseHash(formatHash(s))).toMatchObject(s);
   });

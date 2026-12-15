@@ -1,4 +1,26 @@
 import type { VizData } from "./types";
+import {
+  EDGE_TYPE_ONLY,
+  KIND_ALIASED,
+  KIND_CALL,
+  KIND_DYNAMIC,
+  KIND_EXPORT,
+  KIND_JSDOC,
+  KIND_REQUIRE,
+  KIND_TYPE_ONLY,
+  KIND_URL,
+  KIND_WORKER,
+  MOD_AFFECTED,
+  MOD_CHANGED,
+  MOD_DEV_ENTRY,
+  MOD_ENTRY,
+} from "./types";
+
+export interface ExportImporter {
+  from: number;
+  edge: number;
+  viaStar: boolean;
+}
 
 /**
  * The decoded payload. Folders and modules share one id space ("nodes"): folder `d` is node `d`,
@@ -9,6 +31,9 @@ export class Model {
   readonly nMods: number;
   readonly dirParent: Int32Array;
   readonly modDir: Int32Array;
+  readonly modFlags: Uint8Array;
+  readonly modKind: Uint8Array;
+  readonly modPackage: Int32Array;
   readonly dirPaths: string[];
   readonly modPaths: string[];
   readonly childDirs: number[][];
@@ -22,8 +47,19 @@ export class Model {
   readonly dirModules: Int32Array;
   readonly dirViolations: Int32Array;
   readonly dirErrors: Int32Array;
+  readonly dirWarnings: Int32Array;
+  readonly dirAffected: Int32Array;
+  readonly dirChanged: Int32Array;
+  readonly dirEntries: Int32Array;
+  /** Index into `data.workspacePackages` if `dir` is inside one, or -1. */
+  readonly dirWorkspacePkg: Int32Array;
   readonly modViolations: Int32Array;
   readonly modErrors: Int32Array;
+  readonly modWarnings: Int32Array;
+  /** Coupling metrics per module (all edges, distinct modules, self-imports excluded). */
+  readonly modCa: Int32Array;
+  readonly modCe: Int32Array;
+  readonly modInstability: Float32Array;
   /** Edge ids that leave / enter each module, `outStart[m]..outStart[m + 1]`. */
   readonly outStart: Int32Array;
   readonly outEdge: Int32Array;
@@ -33,11 +69,16 @@ export class Model {
   readonly edgeTo: Int32Array;
   readonly edgeFlags: Uint8Array;
   readonly edgeKinds: Uint16Array;
+  readonly edgeLine: Int32Array;
   readonly violationsOf: Map<number, number[]>;
+  /** Violation indices associated with each edge id (dependency, cycle hops, reachability hops). */
+  readonly edgeViolations: Map<number, number[]>;
+  /** `file`-kind violations anchored to their nearest folder id. */
+  readonly dirFileViolations: Map<number, number[]>;
   private readonly dirByPath: Map<string, number>;
   private readonly modByPath: Map<string, number>;
-  /** Lower-case paths of all nodes, for the search. */
   private readonly lowerPaths: string[];
+  private readonly dirLayerCache: Int32Array | null;
 
   constructor(readonly data: VizData) {
     const { dirs, modules, edges } = data;
@@ -45,6 +86,9 @@ export class Model {
     const nMods = (this.nMods = modules.name.length);
     this.dirParent = Int32Array.from(dirs.parent);
     this.modDir = Int32Array.from(modules.dir);
+    this.modFlags = Uint8Array.from(modules.flags);
+    this.modKind = Uint8Array.from(modules.kind);
+    this.modPackage = Int32Array.from(modules.package);
 
     this.dirPaths = new Array(nDirs);
     this.childDirs = Array.from({ length: nDirs }, () => []);
@@ -61,6 +105,7 @@ export class Model {
       this.modPaths[m] = d === 0 ? modules.name[m] : `${this.dirPaths[d]}/${modules.name[m]}`;
       this.childMods[d].push(m);
     }
+
     // pre-order ranges: a folder holds exactly the folders whose index lies in [pre, post]
     this.dirPre = new Int32Array(nDirs);
     this.dirPost = new Int32Array(nDirs);
@@ -85,42 +130,13 @@ export class Model {
     this.modByPath = new Map(this.modPaths.map((p, i) => [p, i]));
     this.lowerPaths = [...this.dirPaths, ...this.modPaths].map((p) => p.toLowerCase());
 
-    // violations
-    this.modViolations = new Int32Array(nMods);
-    this.modErrors = new Int32Array(nMods);
-    this.violationsOf = new Map();
-    data.violations.forEach((v, i) => {
-      if (v.from === undefined) return;
-      this.modViolations[v.from]++;
-      if (v.level === "error") this.modErrors[v.from]++;
-      const list = this.violationsOf.get(v.from);
-      if (list) list.push(i);
-      else this.violationsOf.set(v.from, [i]);
-    });
-
-    // rolled-up counts: a folder always has a smaller index than its children
-    this.dirModules = new Int32Array(nDirs);
-    this.dirViolations = new Int32Array(nDirs);
-    this.dirErrors = new Int32Array(nDirs);
-    for (let m = 0; m < nMods; m++) {
-      const d = modules.dir[m];
-      this.dirModules[d]++;
-      this.dirViolations[d] += this.modViolations[m];
-      this.dirErrors[d] += this.modErrors[m];
-    }
-    for (let d = nDirs - 1; d > 0; d--) {
-      const p = dirs.parent[d];
-      this.dirModules[p] += this.dirModules[d];
-      this.dirViolations[p] += this.dirViolations[d];
-      this.dirErrors[p] += this.dirErrors[d];
-    }
-
     // CSR adjacency
     const nEdges = edges.from.length;
     this.edgeFrom = Int32Array.from(edges.from);
     this.edgeTo = Int32Array.from(edges.to);
     this.edgeFlags = Uint8Array.from(edges.flags);
     this.edgeKinds = Uint16Array.from(edges.kinds);
+    this.edgeLine = edges.line ? Int32Array.from(edges.line) : new Int32Array(nEdges);
     this.outStart = new Int32Array(nMods + 1);
     this.inStart = new Int32Array(nMods + 1);
     for (let e = 0; e < nEdges; e++) {
@@ -138,6 +154,167 @@ export class Model {
     for (let e = 0; e < nEdges; e++) {
       this.outEdge[outAt[this.edgeFrom[e]]++] = e;
       this.inEdge[inAt[this.edgeTo[e]]++] = e;
+    }
+
+    // Coupling metrics (Ca, Ce, Instability) matching crates/oxcruise_graph/src/analyses/metrics.rs
+    this.modCa = new Int32Array(nMods);
+    this.modCe = new Int32Array(nMods);
+    this.modInstability = new Float32Array(nMods);
+    const seen = new Int32Array(nMods).fill(-1);
+    for (let m = 0; m < nMods; m++) {
+      let ce = 0;
+      const markOut = m * 2;
+      for (let i = this.outStart[m]; i < this.outStart[m + 1]; i++) {
+        const to = this.edgeTo[this.outEdge[i]];
+        if (to !== m && seen[to] !== markOut) {
+          seen[to] = markOut;
+          ce++;
+        }
+      }
+      let ca = 0;
+      const markIn = m * 2 + 1;
+      for (let i = this.inStart[m]; i < this.inStart[m + 1]; i++) {
+        const from = this.edgeFrom[this.inEdge[i]];
+        if (from !== m && seen[from] !== markIn) {
+          seen[from] = markIn;
+          ca++;
+        }
+      }
+      this.modCa[m] = ca;
+      this.modCe[m] = ce;
+      this.modInstability[m] = ca + ce === 0 ? 0 : ce / (ca + ce);
+    }
+
+    // Violations indexing (modules, edges, file-anchored folders)
+    this.modViolations = new Int32Array(nMods);
+    this.modErrors = new Int32Array(nMods);
+    this.modWarnings = new Int32Array(nMods);
+    this.violationsOf = new Map();
+    this.edgeViolations = new Map();
+    this.dirFileViolations = new Map();
+    const addEdgeViol = (e: number, vi: number) => {
+      const list = this.edgeViolations.get(e);
+      if (list) {
+        if (!list.includes(vi)) list.push(vi);
+      } else {
+        this.edgeViolations.set(e, [vi]);
+      }
+    };
+
+    data.violations.forEach((v, i) => {
+      if (v.from !== undefined) {
+        this.modViolations[v.from]++;
+        if (v.level === "error") this.modErrors[v.from]++;
+        else this.modWarnings[v.from]++;
+        const list = this.violationsOf.get(v.from);
+        if (list) list.push(i);
+        else this.violationsOf.set(v.from, [i]);
+
+        if (v.to !== undefined) {
+          for (const e of this.findEdges(v.from, v.to)) {
+            if (v.line && this.edgeLine[e] && this.edgeLine[e] !== v.line) continue;
+            addEdgeViol(e, i);
+          }
+        }
+      } else if (v.file) {
+        const d = this.nearestDirOfPath(v.file);
+        const list = this.dirFileViolations.get(d);
+        if (list) list.push(i);
+        else this.dirFileViolations.set(d, [i]);
+      }
+
+      if (v.path && v.path.length > 1) {
+        const isCycle = v.kind === "cycle";
+        const hops = isCycle ? v.path.length : v.path.length - 1;
+        for (let k = 0; k < hops; k++) {
+          const a = v.path[k];
+          const b = v.path[(k + 1) % v.path.length];
+          for (const e of this.findEdges(a, b)) addEdgeViol(e, i);
+        }
+      }
+    });
+
+    // Rolled-up folder counts (bottom-up: a folder always has a smaller index than its children)
+    this.dirModules = new Int32Array(nDirs);
+    this.dirViolations = new Int32Array(nDirs);
+    this.dirErrors = new Int32Array(nDirs);
+    this.dirWarnings = new Int32Array(nDirs);
+    this.dirAffected = new Int32Array(nDirs);
+    this.dirChanged = new Int32Array(nDirs);
+    this.dirEntries = new Int32Array(nDirs);
+    for (let m = 0; m < nMods; m++) {
+      const d = modules.dir[m];
+      const f = this.modFlags[m];
+      this.dirModules[d]++;
+      this.dirViolations[d] += this.modViolations[m];
+      this.dirErrors[d] += this.modErrors[m];
+      this.dirWarnings[d] += this.modWarnings[m];
+      if (f & MOD_AFFECTED) this.dirAffected[d]++;
+      if (f & MOD_CHANGED) this.dirChanged[d]++;
+      if (f & (MOD_ENTRY | MOD_DEV_ENTRY)) this.dirEntries[d]++;
+    }
+    for (const [d, list] of this.dirFileViolations) {
+      this.dirViolations[d] += list.length;
+      for (const vi of list) {
+        if (data.violations[vi].level === "error") this.dirErrors[d]++;
+        else this.dirWarnings[d]++;
+      }
+    }
+    for (let d = nDirs - 1; d > 0; d--) {
+      const p = dirs.parent[d];
+      this.dirModules[p] += this.dirModules[d];
+      this.dirViolations[p] += this.dirViolations[d];
+      this.dirErrors[p] += this.dirErrors[d];
+      this.dirWarnings[p] += this.dirWarnings[d];
+      this.dirAffected[p] += this.dirAffected[d];
+      this.dirChanged[p] += this.dirChanged[d];
+      this.dirEntries[p] += this.dirEntries[d];
+    }
+
+    // Workspace packages per directory
+    this.dirWorkspacePkg = new Int32Array(nDirs).fill(-1);
+    if (data.workspacePackages?.length) {
+      for (let i = 0; i < data.workspacePackages.length; i++) {
+        const pkgDir = this.dirByPath.get(data.workspacePackages[i].dir);
+        if (pkgDir === undefined) continue;
+        const st = [pkgDir];
+        while (st.length > 0) {
+          const cur = st.pop()!;
+          this.dirWorkspacePkg[cur] = i;
+          for (const c of this.childDirs[cur]) st.push(c);
+        }
+      }
+    }
+
+    // Dominant layer per directory (if layers configured)
+    if (data.layers && data.layers.names.length > 0) {
+      const nLayers = data.layers.names.length;
+      const counts = Array.from({ length: nDirs }, () => new Int32Array(nLayers));
+      for (let m = 0; m < nMods; m++) {
+        const l = data.layers.moduleLayer[m] ?? -1;
+        if (l >= 0 && l < nLayers) counts[modules.dir[m]][l]++;
+      }
+      for (let d = nDirs - 1; d > 0; d--) {
+        const p = dirs.parent[d];
+        const cd = counts[d];
+        const cp = counts[p];
+        for (let l = 0; l < nLayers; l++) cp[l] += cd[l];
+      }
+      this.dirLayerCache = new Int32Array(nDirs).fill(-1);
+      for (let d = 0; d < nDirs; d++) {
+        let best = -1;
+        let bestCount = 0;
+        const cd = counts[d];
+        for (let l = 0; l < nLayers; l++) {
+          if (cd[l] > bestCount) {
+            bestCount = cd[l];
+            best = l;
+          }
+        }
+        this.dirLayerCache[d] = best;
+      }
+    } else {
+      this.dirLayerCache = null;
     }
   }
 
@@ -201,16 +378,143 @@ export class Model {
   dirByPathOrRoot(path: string | undefined): number {
     return (path && this.dirByPath.get(path)) || 0;
   }
+  /** Nearest existing directory in the tree for any relative path (e.g. `packages/a/package.json`). */
+  nearestDirOfPath(filePath: string): number {
+    const norm = filePath.replace(/^\/+|\/+$/g, "");
+    const direct = this.dirByPath.get(norm);
+    if (direct !== undefined) return direct;
+    let cur = norm;
+    while (cur.includes("/")) {
+      cur = cur.slice(0, cur.lastIndexOf("/"));
+      const hit = this.dirByPath.get(cur);
+      if (hit !== undefined) return hit;
+    }
+    return 0;
+  }
   findEdge(from: number, to: number): number {
     for (let i = this.outStart[from]; i < this.outStart[from + 1]; i++) {
       if (this.edgeTo[this.outEdge[i]] === to) return this.outEdge[i];
     }
     return -1;
   }
+  /** All edges between `from` and `to` (handles multi-edge pairs like runtime + type-only imports). */
+  findEdges(from: number, to: number): number[] {
+    const out: number[] = [];
+    for (let i = this.outStart[from]; i < this.outStart[from + 1]; i++) {
+      const e = this.outEdge[i];
+      if (this.edgeTo[e] === to) out.push(e);
+    }
+    return out;
+  }
+  modLayer(m: number): number {
+    return this.data.layers?.moduleLayer[m] ?? -1;
+  }
+  dirDominantLayer(d: number): number {
+    return this.dirLayerCache ? this.dirLayerCache[d] : -1;
+  }
+  workspacePkgOfNode(node: number): string | undefined {
+    const d = this.isDir(node) ? node : this.modDir[this.modOf(node)];
+    const idx = this.dirWorkspacePkg[d];
+    return idx >= 0 ? this.data.workspacePackages?.[idx]?.name : undefined;
+  }
+  /** Coupling metrics for a module, optionally excluding type-only edges. */
+  moduleMetrics(m: number, types = true): { ca: number; ce: number; instability: number } {
+    if (types) {
+      return {
+        ca: this.modCa[m],
+        ce: this.modCe[m],
+        instability: this.modInstability[m],
+      };
+    }
+    const outSet = new Set<number>();
+    for (let i = this.outStart[m]; i < this.outStart[m + 1]; i++) {
+      const e = this.outEdge[i];
+      if (this.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
+      const to = this.edgeTo[e];
+      if (to !== m) outSet.add(to);
+    }
+    const inSet = new Set<number>();
+    for (let i = this.inStart[m]; i < this.inStart[m + 1]; i++) {
+      const e = this.inEdge[i];
+      if (this.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
+      const from = this.edgeFrom[e];
+      if (from !== m) inSet.add(from);
+    }
+    const ca = inSet.size;
+    const ce = outSet.size;
+    return { ca, ce, instability: ca + ce === 0 ? 0 : ce / (ca + ce) };
+  }
+  /** All violation indices inside folder `dir` (including `file`-kind violations under `dir`). */
+  dirViolationList(dir: number): number[] {
+    const out: number[] = [];
+    const stack = [dir];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      const fileVs = this.dirFileViolations.get(cur);
+      if (fileVs) out.push(...fileVs);
+      for (const m of this.childMods[cur]) {
+        const vs = this.violationsOf.get(m);
+        if (vs) out.push(...vs);
+      }
+      for (const c of this.childDirs[cur]) stack.push(c);
+    }
+    out.sort((a, b) => a - b);
+    return out;
+  }
+  /** Violation indices attached to any edge in `edges`. */
+  violationsOnEdges(edges: readonly number[]): number[] {
+    const seen = new Set<number>();
+    for (const e of edges) {
+      const list = this.edgeViolations.get(e);
+      if (list) for (const vi of list) seen.add(vi);
+    }
+    return [...seen].sort((a, b) => a - b);
+  }
+  /** Decoded imported symbol names for edge `e`: `"*"` for namespace/all, `string[]` for named, `null` when symbols unavailable. */
+  edgeSymbolNames(e: number): "*" | string[] | null {
+    const names = this.data.edges.names;
+    const table = this.data.symbolNames;
+    if (!names || !names[e]) return null;
+    const ids = names[e];
+    if (ids.length === 1 && ids[0] === -1) return "*";
+    if (!table) return [];
+    return ids.map((id) => table[id]).filter((s): s is string => s !== undefined);
+  }
+  /** Modules that import `exportName` from module `m` (when `symbols` is enabled). */
+  importersOfExport(m: number, exportName: string): ExportImporter[] {
+    if (!this.data.symbols || !this.data.edges.names) return [];
+    const out: ExportImporter[] = [];
+    for (let i = this.inStart[m]; i < this.inStart[m + 1]; i++) {
+      const e = this.inEdge[i];
+      const decoded = this.edgeSymbolNames(e);
+      if (decoded === null) continue;
+      if (decoded === "*") {
+        out.push({ from: this.edgeFrom[e], edge: e, viaStar: true });
+      } else if (decoded.some((n) => n === exportName || n.startsWith(`${exportName}.`))) {
+        out.push({ from: this.edgeFrom[e], edge: e, viaStar: false });
+      }
+    }
+    out.sort(
+      (a, b) => this.modPaths[a.from].localeCompare(this.modPaths[b.from]) || a.edge - b.edge,
+    );
+    return out;
+  }
+  /** Human-readable badges for `edgeKinds[e]`. */
+  edgeKindLabels(kinds: number): string[] {
+    const labels: string[] = [];
+    if (kinds & KIND_TYPE_ONLY) labels.push("type");
+    if (kinds & KIND_DYNAMIC) labels.push("dynamic");
+    if (kinds & KIND_REQUIRE) labels.push("require");
+    if (kinds & KIND_EXPORT) labels.push("re-export");
+    if (kinds & KIND_ALIASED) labels.push("aliased");
+    if (kinds & KIND_URL) labels.push("url");
+    if (kinds & KIND_WORKER) labels.push("worker");
+    if (kinds & KIND_JSDOC) labels.push("jsdoc");
+    if (kinds & KIND_CALL) labels.push("call");
+    return labels;
+  }
   /**
-   * Folders and modules whose path contains every word of `query`, best first. A word that is the whole
-   * name or starts it beats a word inside the name, which beats a word in a folder of the path. A plain
-   * scan: fast enough for large graphs.
+   * Folders and modules whose path contains every word of `query`, best first.
    */
   searchNodes(query: string, limit = 50): number[] {
     const parts = query.toLowerCase().split(/\s+/).filter(Boolean);

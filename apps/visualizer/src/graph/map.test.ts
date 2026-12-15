@@ -101,11 +101,10 @@ describe("resolveFolder", () => {
       dir: [2, 2],
       name: ["a.ts", "b.ts"],
       kind: [0, 0],
-      size: [1, 1],
       flags: [0, 0],
       package: [-1, -1],
     },
-    edges: { from: [0], to: [1], kinds: [16], flags: [0] },
+    edges: { from: [0], to: [1], kinds: [16], flags: [0], line: [1] },
     violations: [],
   });
   const chain = new Model(data());

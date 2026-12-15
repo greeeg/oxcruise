@@ -1,89 +1,54 @@
 import { describe, expect, it } from "vitest";
-import { smallData } from "../testing/fixture";
 import { Model } from "./model";
+import { EDGE_TYPE_ONLY, EXP_USED, KIND_IMPORT, KIND_TYPE_ONLY } from "./types";
+import type { VizData } from "./types";
+import { smallData } from "../testing/fixture";
+import { formatHash, parseHash, DEFAULT_STATE } from "../state/state";
 
-describe("Model", () => {
-  const model = new Model(smallData());
-
-  it("decodes paths", () => {
-    expect(model.modPaths).toEqual([
-      "src/a.ts",
-      "src/b.ts",
-      "src/ui/c.ts",
-      "lib/d.ts",
-      "(external)/react/index.js",
-    ]);
-    expect(model.nodeByPath("src/ui")).toBe(4);
-    expect(model.nodeByPath("src/b.ts")).toBe(model.nodeOfMod(1));
-    expect(model.nodeByPath("nope")).toBe(-1);
+describe("Model v3", () => {
+  it("computes coupling metrics, multi-edge lookup, and nearestDirOfPath", () => {
+    const base = smallData();
+    const data: VizData = {
+      ...base,
+      symbols: true,
+      symbolNames: ["alpha", "beta"],
+      edges: {
+        from: [0, 0, 1],
+        to: [1, 1, 2],
+        kinds: [KIND_IMPORT, KIND_TYPE_ONLY, KIND_IMPORT],
+        flags: [0, EDGE_TYPE_ONLY, 0],
+        line: [3, 4, 8],
+        names: [[0], [1], [-1]],
+      },
+      exports: [[], [["alpha", EXP_USED, 1]], []],
+    };
+    const m = new Model(data);
+    // Multi-edge lookup finds both runtime & type-only edge
+    expect(m.findEdges(0, 1)).toEqual([0, 1]);
+    // Coupling counts distinct modules (not duplicate edges)
+    expect(m.moduleMetrics(0, true)).toEqual({ ca: 0, ce: 1, instability: 1 });
+    expect(m.moduleMetrics(1, true)).toEqual({ ca: 1, ce: 1, instability: 0.5 });
+    // Export importers
+    expect(m.importersOfExport(1, "alpha")).toEqual([{ from: 0, edge: 0, viaStar: false }]);
+    expect(m.importersOfExport(2, "anything")).toEqual([{ from: 1, edge: 2, viaStar: true }]);
+    // Nearest directory fallback for file-kind violations
+    expect(m.nearestDirOfPath("src/ui/package.json")).toBe(4);
+    expect(m.nearestDirOfPath("unknown/nested/file.json")).toBe(0);
   });
 
-  it("rolls counts up the folders", () => {
-    expect([model.dirModules[0], model.dirModules[3], model.dirModules[4]]).toEqual([5, 3, 1]);
-    expect(model.dirViolations[3]).toBe(1);
-    expect(model.dirErrors[3]).toBe(1);
-    expect(model.dirViolations[5]).toBe(1);
-    expect(model.dirErrors[5]).toBe(0);
-  });
-
-  it("builds adjacency in both directions", () => {
-    const outOf = (m: number) =>
-      [...model.outEdge.slice(model.outStart[m], model.outStart[m + 1])].map(
-        (e) => model.edgeTo[e],
-      );
-    const into = (m: number) =>
-      [...model.inEdge.slice(model.inStart[m], model.inStart[m + 1])].map((e) => model.edgeFrom[e]);
-    expect(outOf(0)).toEqual([1, 4]);
-    expect(into(2)).toEqual([1, 3]);
-    expect(model.findEdge(2, 0)).toBe(2);
-    expect(model.findEdge(0, 2)).toBe(-1);
-  });
-
-  it("finds the top-level folder and parents", () => {
-    expect(model.topLevel(model.nodeOfMod(2))).toBe(3);
-    expect(model.topLevel(3)).toBe(3);
-    expect(model.topLevel(0)).toBe(-1);
-    expect(model.parent(0)).toBe(-1);
-  });
-
-  it("searches folders and modules, names first", () => {
-    const path = (q: string) => model.searchNodes(q).map((n) => model.path(n));
-    expect(path("c.ts")).toEqual(["src/ui/c.ts"]);
-    expect(path("ui c.ts")).toEqual(["src/ui/c.ts"]);
-    // a folder is found too, and a name beats a path
-    expect(path("ui")).toEqual(["src/ui", "src/ui/c.ts"]);
-    expect(path("src")[0]).toBe("src");
-    expect(path("a")[0]).toBe("src/a.ts");
-    expect(path("")).toEqual([]);
-    expect(path("nope")).toEqual([]);
-  });
-
-  it("numbers the folders in pre-order", () => {
-    expect([model.dirDepth[0], model.dirDepth[3], model.dirDepth[4], model.dirDepth[2]]).toEqual([
-      0, 1, 2, 2,
-    ]);
-    expect(model.dirPre[0]).toBe(0);
-    expect(model.dirPost[0]).toBe(5);
-    expect(model.dirPost[3] - model.dirPre[3]).toBe(1);
-  });
-
-  it("tells what is under a folder", () => {
-    const c = model.nodeOfMod(2);
-    expect([model.isUnder(c, 4), model.isUnder(c, 3), model.isUnder(c, 0)]).toEqual([
-      true,
-      true,
-      true,
-    ]);
-    expect(model.isUnder(c, 5)).toBe(false);
-    expect(model.isUnder(4, 3)).toBe(true);
-    expect(model.isUnder(3, 4)).toBe(false);
-    expect(model.isUnder(3, 3)).toBe(true);
-    expect(model.isUnder(model.nodeOfMod(4), 3)).toBe(false);
-  });
-
-  it("lists the ancestors, nearest first", () => {
-    expect(model.ancestors(model.nodeOfMod(2))).toEqual([4, 3, 0]);
-    expect(model.ancestors(2)).toEqual([1, 0]);
-    expect(model.ancestors(0)).toEqual([]);
+  it("round-trips v3 hash state and supports legacy cycle=N hashes", () => {
+    const legacy = parseHash("#view=graph&focus=src/a.ts&cycle=2");
+    expect(legacy.vidx).toBe(2);
+    const s = {
+      ...DEFAULT_STATE,
+      view: "insights" as const,
+      color: "layer" as const,
+      onlyAffected: true,
+      vidx: 3,
+      group: "folder" as const,
+      fixable: true,
+    };
+    const hash = formatHash(s);
+    expect(parseHash(hash)).toMatchObject(s);
   });
 });

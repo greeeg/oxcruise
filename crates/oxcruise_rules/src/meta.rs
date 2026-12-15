@@ -103,6 +103,7 @@ impl AnalysisCache {
         wanted: Analyses,
         entries: &EntryInputs<'_>,
         need_usage: bool,
+        need_entries: bool,
     ) -> Self {
         // Independent analyses run in parallel: SCC/dependents alongside entries/export_usage.
         let default = ConventionFilter::default();
@@ -148,19 +149,20 @@ impl AnalysisCache {
                     )
                 },
                 || {
-                    // Only compute `default_entries` when shared `usage` needs it or a rule with default
-                    // conventions will reuse it.
-                    let default_entries = (need_usage || has_default_conv).then(|| {
-                        entries::compute(
-                            graph,
-                            &EntryInputs {
-                                manifests: entries.manifests,
-                                conventions: std::slice::from_ref(&default),
-                                plugin_entries: entries.plugin_entries,
-                                plugin_dev_entries: entries.plugin_dev_entries,
-                            },
-                        )
-                    });
+                    // Only compute `default_entries` when shared `usage` needs it, a rule with
+                    // default conventions will reuse it, or the caller explicitly asked for it.
+                    let default_entries =
+                        (need_usage || has_default_conv || need_entries).then(|| {
+                            entries::compute(
+                                graph,
+                                &EntryInputs {
+                                    manifests: entries.manifests,
+                                    conventions: std::slice::from_ref(&default),
+                                    plugin_entries: entries.plugin_entries,
+                                    plugin_dev_entries: entries.plugin_dev_entries,
+                                },
+                            )
+                        });
                     let (usage, usage_reached) =
                         match default_entries.as_ref().filter(|_| need_usage) {
                             Some(e) => {

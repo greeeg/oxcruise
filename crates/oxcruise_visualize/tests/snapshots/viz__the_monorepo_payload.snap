@@ -3,7 +3,7 @@ source: crates/oxcruise_visualize/tests/viz.rs
 expression: data
 ---
 {
-  "version": 2,
+  "version": 3,
   "root": "<root>",
   "generatedAt": 0,
   "summary": {
@@ -116,29 +116,6 @@ expression: data
       0,
       0,
       2
-    ],
-    "size": [
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      29,
-      27,
-      27,
-      27,
-      25,
-      35,
-      24,
-      26,
-      30,
-      30,
-      29,
-      24,
-      25,
-      25,
-      0
     ],
     "flags": [
       0,
@@ -262,15 +239,15 @@ expression: data
       16,
       4,
       16,
-      16,
-      16,
+      48,
+      48,
       2,
       16,
+      48,
       16,
       16,
       16,
-      16,
-      16
+      48
     ],
     "flags": [
       5,
@@ -293,6 +270,28 @@ expression: data
       4,
       1,
       0
+    ],
+    "line": [
+      1,
+      1,
+      1,
+      9,
+      7,
+      8,
+      4,
+      6,
+      5,
+      14,
+      13,
+      2,
+      3,
+      15,
+      1,
+      12,
+      10,
+      1,
+      1,
+      1
     ]
   },
   "violations": [
@@ -303,8 +302,9 @@ expression: data
       "from": 7,
       "to": 8,
       "line": 1,
+      "col": 19,
       "message": "circular dependency: packages/app/src/cycle-a.ts → packages/app/src/cycle-b.ts → packages/app/src/cycle-a.ts",
-      "cycle": [
+      "path": [
         7,
         8
       ]
@@ -316,6 +316,7 @@ expression: data
       "from": 10,
       "to": 5,
       "line": 5,
+      "col": 22,
       "message": "production code imports dev dependency `vitest`"
     },
     {
@@ -325,6 +326,7 @@ expression: data
       "from": 10,
       "to": 2,
       "line": 8,
+      "col": 21,
       "message": "`left-pad` is not declared in package.json"
     },
     {
@@ -332,7 +334,9 @@ expression: data
       "level": "error",
       "kind": "dependency",
       "from": 10,
+      "toName": "./missing",
       "line": 11,
+      "col": 22,
       "message": "cannot resolve `./missing`"
     },
     {
@@ -340,7 +344,9 @@ expression: data
       "level": "error",
       "kind": "dependency",
       "from": 14,
+      "toName": "./also-nope",
       "line": 3,
+      "col": 8,
       "message": "cannot resolve `./also-nope`"
     },
     {
@@ -350,6 +356,7 @@ expression: data
       "from": 16,
       "to": 15,
       "line": 1,
+      "col": 19,
       "message": "production code imports test code `packages/app/src/thing.test.ts`"
     },
     {
@@ -357,7 +364,9 @@ expression: data
       "level": "error",
       "kind": "dependency",
       "from": 18,
+      "toName": "@app/helpers",
       "line": 2,
+      "col": 24,
       "message": "cannot resolve `@app/helpers`"
     },
     {
@@ -367,6 +376,7 @@ expression: data
       "from": 10,
       "to": 2,
       "line": 8,
+      "col": 21,
       "message": "`left-pad` is deprecated by its maintainers"
     },
     {
@@ -376,6 +386,7 @@ expression: data
       "from": 10,
       "to": 20,
       "line": 10,
+      "col": 17,
       "message": "`sys` is a deprecated Node.js module"
     },
     {
@@ -385,5 +396,8 @@ expression: data
       "from": 13,
       "message": "this module is not imported by any module and imports nothing"
     }
+  ],
+  "warnings": [
+    "unused-modules: no entry point found (package.json entries, conventions, `entries`/`devEntries` options); nothing is reported"
   ]
 }

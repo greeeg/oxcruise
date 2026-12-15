@@ -16,12 +16,14 @@ pub mod schema;
 pub mod testing;
 
 pub use conventions::ConventionFilter;
-pub use engine::{Engine, RuleOverride, RunResult, RunTimings};
+pub use engine::{Engine, ReportNeeds, RuleOverride, RunResult, RunTimings};
+pub use entries::EntrySet;
 pub use external::{
     ExternalRuleId, ExternalRuleSpec, ExternalRules, ExternalTarget, ExternalViolation, PluginRef,
 };
 pub use meta::{Analyses, AnalysisCache, Category, Hooks, Rule, RuleCtx, RuleMeta};
 pub use registry::{RuleEnum, RuleInfo, builtin_rules};
+pub use rules::LayersInfo;
 
 /// Validate glob patterns used for plugin `entries` / `devEntries`.
 pub fn validate_entry_globs(globs: &[String]) -> Result<(), String> {

@@ -768,8 +768,58 @@ fn visualize_writes_the_site_and_does_not_gate() {
         .and_then(|d| d.trim_end().strip_suffix("');"))
         .expect("data.js shape");
     let v: serde_json::Value = serde_json::from_str(&json.replace("\\\\", "\\")).unwrap();
-    assert_eq!(v["version"], 2);
+    assert_eq!(v["version"], 3);
     assert!(v["modules"]["name"].as_array().unwrap().len() > 5);
+    assert!(
+        v["workspacePackages"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty())
+    );
+}
+
+#[test]
+fn visualize_supports_affected_files_symbols_and_production() {
+    let d = project(&[
+        ("package.json", r#"{ "name": "p", "main": "src/a.ts" }"#),
+        (
+            "src/a.ts",
+            "import { x } from './b';\nexport const a = x;\n",
+        ),
+        (
+            "src/b.ts",
+            "export const x = 1;\nexport const unused = 2;\n",
+        ),
+    ]);
+    let out = d.path().join("site");
+    let vis_arg = format!("--visualize={}", out.display());
+    let o = run_in(
+        d.path(),
+        &[
+            "src",
+            &vis_arg,
+            "--symbols",
+            "--production",
+            "--affected-files",
+            "src/b.ts",
+        ],
+    );
+    assert_eq!(o.result, CliRunResult::Success, "{}", o.stderr);
+    let data = std::fs::read_to_string(out.join("data.js")).unwrap();
+    let json = data
+        .strip_prefix("globalThis.OXCRUISE_DATA = JSON.parse('")
+        .and_then(|s| s.trim_end().strip_suffix("');"))
+        .expect("data.js shape");
+    let v: serde_json::Value = serde_json::from_str(&json.replace("\\\\", "\\")).unwrap();
+    assert_eq!(v["version"], 3);
+    assert_eq!(v["symbols"], true);
+    assert_eq!(v["production"], true);
+    assert_eq!(v["affected"]["changed"], 1);
+    assert_eq!(v["affected"]["affected"], 2);
+}
+
+#[test]
+fn open_flag_requires_visualize() {
+    assert_eq!(run(&["--open"]).result, CliRunResult::InvalidOptions);
 }
 
 #[test]

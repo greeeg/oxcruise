@@ -128,6 +128,19 @@ declare_rule! {
 
 type ModuleLayer = Option<(u16, Option<Captures>)>;
 
+/// Summary of an active `layers` rule for visualization and reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayersInfo {
+    /// Layer names in declaration order.
+    pub names: Vec<String>,
+    /// Per-layer allowed target layer indices, or `None` if unlisted (follows `default_allow`).
+    pub allow: Vec<Option<Vec<u32>>>,
+    /// Whether unlisted layers and unlayered targets are allowed by default.
+    pub default_allow: bool,
+    /// Layer index per `Graph` module (`-1` if unlayered or non-local).
+    pub module_layer: Vec<i32>,
+}
+
 #[derive(Debug, Default)]
 pub struct Layers {
     layers: Arc<[(String, PathPatterns)]>,
@@ -180,6 +193,36 @@ impl Layers {
                         .flatten()
                 })
                 .collect()
+        })
+    }
+
+    pub(crate) fn summary(&self, g: &Graph) -> Option<LayersInfo> {
+        if self.layers.is_empty() {
+            return None;
+        }
+        let ml = self.module_layers(g);
+        let names = self.layers.iter().map(|(n, _)| n.clone()).collect();
+        let allow = self
+            .allow
+            .iter()
+            .map(|opt| {
+                opt.as_ref().map(|bs| {
+                    (0..self.layers.len())
+                        .filter(|&i| bs.contains(i))
+                        .map(|i| i as u32)
+                        .collect()
+                })
+            })
+            .collect();
+        let module_layer = ml
+            .iter()
+            .map(|entry| entry.as_ref().map_or(-1, |(idx, _)| i32::from(*idx)))
+            .collect();
+        Some(LayersInfo {
+            names,
+            allow,
+            default_allow: self.default == LayerDefault::Allow,
+            module_layer,
         })
     }
 }

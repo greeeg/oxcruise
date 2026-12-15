@@ -24,7 +24,7 @@ pub use dev_dependencies_in_production::{
     DevDependenciesInProduction, DevDependenciesInProductionConfig,
 };
 pub use folder_structure::{FolderStructure, FolderStructureConfig};
-pub use layers::{Layers, LayersConfig};
+pub use layers::{Layers, LayersConfig, LayersInfo};
 pub use orphan_modules::{OrphanModules, OrphanModulesConfig};
 pub use package_exports::{PackageExports, PackageExportsConfig};
 pub use unused_exports::{UnusedExports, UnusedExportsConfig};

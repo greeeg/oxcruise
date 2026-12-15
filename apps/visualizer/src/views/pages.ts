@@ -4,29 +4,15 @@ import type { MapScope } from "../graph/map";
 import type { Direction } from "../graph/logic";
 import type { Model } from "../data/model";
 import type { Nav } from "../state/nav";
+import type { ColorMode } from "../state/state";
 import { NeighbourhoodView } from "./nbview";
-import { layoutNeighbourhood } from "../graph/neighbourhood";
+import { layoutChain, layoutNeighbourhood } from "../graph/neighbourhood";
 import type { Neighbourhood } from "../graph/neighbourhood";
 import { scopeInfo } from "../state/scope";
 import { FolderTree } from "./tree";
+import type { LinkTarget } from "./panel";
+import { filteredViolationIndices, openViolationInGraph } from "./violations";
 import { el, icon, Tooltip } from "../ui/ui";
-
-const HELP: [string, string][] = [
-  ["Click", "a box on the map: open it. A module in a neighbourhood, or a line: select it."],
-  ["Shift-click", "a box on the map: select it without opening it."],
-  ["Double-click", "a module in a neighbourhood: put it in the middle."],
-  ["Enter", "open the selection."],
-  ["Esc, Backspace, ←", "go up one level."],
-  ["F", "focus the selection, like a double click."],
-  ["H", "hide the selection, or show it again."],
-  ["Drag, wheel", "pan and zoom the picture."],
-  ["Ctrl K, ⌘K, /", "search for a file or a folder."],
-  [
-    "Tab, ↑ ↓ → ←",
-    "in the tree: Tab goes to it, ↑ ↓ select a row, → opens a folder, ← closes it or selects its parent.",
-  ],
-  ["Home, End, Enter", "in the tree: first row, last row, open the row."],
-];
 
 /** What the panel lists for a pseudo-box or a folded row. */
 export interface Members {
@@ -36,7 +22,7 @@ export interface Members {
 
 /**
  * The dependency graph: a folder tree, the picture, and the toolbar that limits it.
- * A folder shows the map of its children; a module shows what it imports and what imports it.
+ * A folder shows the map of its children; a module shows its neighbourhood or a horizontal chain.
  */
 export class GraphPage {
   readonly root = el("div", { class: "graph-page" });
@@ -54,6 +40,9 @@ export class GraphPage {
     el("option", { text: "Imports only", attrs: { value: "imports" } }),
     el("option", { text: "Importers only", attrs: { value: "importers" } }),
   ]);
+  private readonly nbSettingsGroup: HTMLElement;
+  private readonly colorSelect: HTMLSelectElement;
+  private readonly affectedOnly: HTMLButtonElement | null;
   private readonly packages = el("button", {
     class: "btn toggle",
     text: "Packages",
@@ -64,39 +53,43 @@ export class GraphPage {
     text: "Type-only",
     title: "Count the type-only dependencies",
   });
+  private readonly settingsBtn = el(
+    "button",
+    { class: "btn toggle settings-btn", title: "View & display settings" },
+    [icon("sliders"), " Settings"],
+  );
+  private readonly settingsPop = el("div", { class: "settings-pop" });
+  private readonly pathBtn = el(
+    "button",
+    { class: "btn toggle", title: "Find shortest dependency path between two modules (P)" },
+    [icon("path"), " Path"],
+  );
+  private readonly pathBar = el("div", { class: "path-bar" });
+  private readonly pathFrom = el("input", {
+    class: "toolbar-input path-input",
+    attrs: { type: "text", placeholder: "From module path…", list: "ox-mod-list" },
+  });
+  private readonly pathTo = el("input", {
+    class: "toolbar-input path-input",
+    attrs: { type: "text", placeholder: "To module path…", list: "ox-mod-list" },
+  });
+  private readonly pathStatus = el("span", { class: "muted small" });
+  private readonly triageBar = el("div", { class: "triage-bar" });
   private readonly hiddenChip = el("button", { class: "btn" });
   private readonly weakChip = el("button", { class: "btn" });
-  private readonly help = el("div", { class: "help-pop" }, [
-    el("h3", { text: "Keys and mouse" }),
-    ...HELP.map(([k, v]) => el("div", { class: "kv" }, [el("b", { class: "k", text: k }), v])),
-    el("h3", { text: "Map" }),
-    el("div", {
-      text: "What is imported is on top, the modules that import it below. One line joins a pair of boxes, with an arrow to the imported one.",
-    }),
-    el("div", { text: "A thick line has more imports. A dashed line has only type-only imports." }),
-    el("div", { text: "Red: part of a cycle, or an error. Orange: warnings only." }),
-    el("div", { text: "A red frame groups folders that import each other." }),
-    el("div", {
-      text: "Pills above the frame are folders that the map imports. Pills below it are folders that import into it.",
-    }),
-    el("h3", { text: "Neighbourhood" }),
-    el("div", {
-      text: "The module is in the middle. Importers are on the left, imports on the right, by hops.",
-    }),
-    el("div", {
-      text: "A red ring is a module that imports the middle module, and is imported by it too.",
-    }),
-  ]);
+  private readonly treePane: HTMLElement;
+  private readonly treeGrip: HTMLElement;
   private readonly tree: FolderTree;
   private readonly map: MapView;
   private readonly nbView: NeighbourhoodView;
   private active: "map" | "nb" = "map";
   private lastKey = "";
   private shownFocus: string | undefined | null = null;
+  private shownChain = "";
   private showWeak = false;
+  private pathBarOpen = false;
   private lastMap: MapScope | null = null;
   private lastNb: Neighbourhood | null = null;
-  /** The folder or module the picture shows, after skipping folders that hold one folder. */
   private current: number | undefined;
 
   constructor(
@@ -105,6 +98,33 @@ export class GraphPage {
     private readonly nav: Nav,
     tip: Tooltip,
   ) {
+    const colorOptions: [ColorMode, string][] = [
+      ["default", "Color: Default"],
+      ["violations", "Color: Violations"],
+      ["instability", "Color: Instability"],
+    ];
+    if (model.data.layers?.names.length) colorOptions.push(["layer", "Color: Layer"]);
+    if (model.data.affected) colorOptions.push(["affected", "Color: Affected"]);
+    this.colorSelect = el(
+      "select",
+      { class: "toolbar-select", title: "Box color overlay" },
+      colorOptions.map(([v, label]) => el("option", { text: label, attrs: { value: v } })),
+    );
+    this.colorSelect.addEventListener("change", () =>
+      nav.go({ color: this.colorSelect.value as ColorMode }, true),
+    );
+
+    this.affectedOnly = model.data.affected
+      ? el("button", {
+          class: "btn toggle",
+          text: "Affected only",
+          title: "Show only affected and changed folders/modules",
+        })
+      : null;
+    this.affectedOnly?.addEventListener("click", () =>
+      nav.go({ onlyAffected: !nav.state().onlyAffected }, true),
+    );
+
     const change = () =>
       nav.go({ hops: Number(this.hops.value), dir: this.dir.value as Direction }, true);
     this.hops.addEventListener("change", change);
@@ -116,16 +136,111 @@ export class GraphPage {
       this.showWeak = !this.showWeak;
       this.show();
     });
-    const fit = el("button", { class: "btn", text: "Fit" });
+
+    // Zoom inside Settings popover
+    const zoomOut = el("button", { class: "btn icon-only", text: "−", title: "Zoom out" });
+    zoomOut.addEventListener("click", () => this.zoomBy(0.8));
+    const fit = el("button", { class: "btn", text: "Fit", title: "Fit picture to screen" });
     fit.addEventListener("click", () => this.fit());
-    const helpButton = el("button", { class: "btn", text: "?", title: "Keys and mouse" });
-    helpButton.addEventListener("click", () => (this.help.hidden = !this.help.hidden));
-    this.help.hidden = true;
+    const zoomIn = el("button", { class: "btn icon-only", text: "+", title: "Zoom in" });
+    zoomIn.addEventListener("click", () => this.zoomBy(1.25));
+
+    this.nbSettingsGroup = el("div", { class: "settings-group" }, [
+      el("div", { class: "settings-label", text: "Neighbourhood" }),
+      el("div", { class: "settings-row" }, [this.hops, this.dir]),
+    ]);
+
+    this.settingsPop.append(
+      this.nbSettingsGroup,
+      el("div", { class: "settings-group" }, [
+        el("div", { class: "settings-label", text: "Display" }),
+        el("div", { class: "settings-row" }, [
+          this.packages,
+          this.types,
+          ...(this.affectedOnly ? [this.affectedOnly] : []),
+        ]),
+      ]),
+      el("div", { class: "settings-group" }, [
+        el("div", { class: "settings-label", text: "Canvas" }),
+        el("div", { class: "settings-row" }, [
+          el("div", { class: "zoom-group" }, [zoomOut, fit, zoomIn]),
+        ]),
+      ]),
+    );
+    this.settingsPop.hidden = true;
+
+    this.settingsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const open = Boolean(this.settingsPop.hidden);
+      this.settingsPop.hidden = !open;
+      this.settingsBtn.classList.toggle("on", open);
+    });
+    this.settingsPop.addEventListener("click", (e) => e.stopPropagation());
+    document.addEventListener("click", () => {
+      if (!this.settingsPop.hidden) {
+        this.settingsPop.hidden = true;
+        this.settingsBtn.classList.remove("on");
+      }
+    });
+
+    // Path finder bar
+    const modList = el(
+      "datalist",
+      { attrs: { id: "ox-mod-list" } },
+      model.modPaths.slice(0, 2000).map((p) => el("option", { attrs: { value: p } })),
+    );
+    const runPath = () => {
+      const a = this.pathFrom.value.trim();
+      const b = this.pathTo.value.trim();
+      if (!a || !b) return;
+      nav.go({ path: `${a}>${b}`, vidx: undefined });
+    };
+    const swapBtn = el("button", { class: "btn path-btn", text: "⇄", title: "Swap from and to" });
+    swapBtn.addEventListener("click", () => {
+      const tmp = this.pathFrom.value;
+      this.pathFrom.value = this.pathTo.value;
+      this.pathTo.value = tmp;
+      if (this.pathFrom.value && this.pathTo.value) runPath();
+    });
+    const traceBtn = el("button", { class: "btn path-btn", text: "Trace" });
+    traceBtn.addEventListener("click", runPath);
+    const clearPathBtn = el("button", { class: "btn path-btn", text: "Clear" });
+    clearPathBtn.addEventListener("click", () => {
+      this.pathBarOpen = false;
+      this.pathFrom.value = "";
+      this.pathTo.value = "";
+      nav.go({ path: undefined });
+    });
+    this.pathFrom.addEventListener("keydown", (e) => e.key === "Enter" && runPath());
+    this.pathTo.addEventListener("keydown", (e) => e.key === "Enter" && runPath());
+    this.pathBar.append(
+      el("span", { class: "muted small path-label", text: "Path:" }),
+      this.pathFrom,
+      swapBtn,
+      this.pathTo,
+      traceBtn,
+      clearPathBtn,
+      this.pathStatus,
+      modList,
+    );
+    this.pathBar.hidden = true;
+    this.pathBtn.addEventListener("click", () => {
+      this.pathBarOpen = !this.pathBarOpen;
+      if (!this.pathBarOpen && nav.state().path) {
+        nav.go({ path: undefined });
+      } else {
+        this.pathBar.hidden = !this.pathBarOpen;
+        this.pathBtn.classList.toggle("on", this.pathBarOpen);
+        if (this.pathBarOpen) this.pathFrom.focus();
+      }
+    });
+
+    this.triageBar.hidden = true;
 
     const select = (node: number | null, box?: string) =>
       nav.go({ sel: node === null ? undefined : model.path(node), link: undefined, box }, true);
-    const selectLink = (s: number, t: number) =>
-      nav.go({ link: `${model.path(s)}>${model.path(t)}`, sel: undefined, box: undefined }, true);
+    const selectLink = (s: string, t: string) =>
+      nav.go({ link: `${s}>${t}`, sel: undefined, box: undefined }, true);
 
     const canvasHost = el("div", { class: "graph-host" });
     this.tree = new FolderTree(model, {
@@ -133,51 +248,71 @@ export class GraphPage {
       onSelect: (n) => select(n),
       onHide: (n) => this.hide(n),
     });
+
+    // Folder tree header & filter bar (styled like the right inspector)
+    const treeFilter = el("input", {
+      class: "tree-filter-input",
+      attrs: { type: "search", placeholder: "Filter folders…", "aria-label": "Filter folder tree" },
+    });
+    treeFilter.addEventListener("input", () => this.tree.setFilter({ query: treeFilter.value }));
     const collapse = el(
       "button",
       {
-        class: "tree-action",
+        class: "btn icon-only",
         title: "Collapse all folders",
         attrs: { "aria-label": "Collapse all folders" },
       },
       [icon("collapse")],
     );
     collapse.addEventListener("click", () => this.tree.collapseAll());
-    const treePane = el("div", { class: "tree-pane" }, [
-      el("div", { class: "tree-head" }, [el("span", { text: "Folders" }), collapse]),
+    this.treePane = el("div", { class: "tree-pane" }, [
+      el("div", { class: "tree-top" }, [
+        el("div", { class: "tree-head" }, [
+          el("h2", { class: "head" }, [icon("folder"), "Folders"]),
+          collapse,
+        ]),
+        treeFilter,
+      ]),
       this.tree.root,
     ]);
-    const grip = el("div", { class: "tree-grip", title: "Drag to resize" });
-    grip.addEventListener("pointerdown", (e) => {
-      grip.setPointerCapture(e.pointerId);
+
+    this.treeGrip = el("div", { class: "tree-grip", title: "Drag to resize" });
+    this.treeGrip.addEventListener("pointerdown", (e) => {
+      this.treeGrip.setPointerCapture(e.pointerId);
       const move = (m: PointerEvent) => {
-        const left = treePane.getBoundingClientRect().left;
-        treePane.style.width = `${Math.max(140, Math.min(600, m.clientX - left))}px`;
+        const left = this.treePane.getBoundingClientRect().left;
+        this.treePane.style.width = `${Math.max(140, Math.min(600, m.clientX - left))}px`;
       };
       const up = () => {
-        grip.removeEventListener("pointermove", move);
-        grip.removeEventListener("pointerup", up);
+        this.treeGrip.removeEventListener("pointermove", move);
+        this.treeGrip.removeEventListener("pointerup", up);
       };
-      grip.addEventListener("pointermove", move);
-      grip.addEventListener("pointerup", up);
+      this.treeGrip.addEventListener("pointermove", move);
+      this.treeGrip.addEventListener("pointerup", up);
     });
 
-    this.root.append(
-      el("div", { class: "toolbar" }, [
-        this.crumbs,
-        this.hops,
-        this.dir,
-        this.packages,
-        this.types,
-        this.weakChip,
-        this.hiddenChip,
-        this.info,
-        fit,
-        helpButton,
-      ]),
-      this.help,
-      el("div", { class: "graph-body" }, [treePane, grip, canvasHost]),
-    );
+    const settingsWrap = el("div", { class: "settings-wrap" }, [
+      this.settingsBtn,
+      this.settingsPop,
+    ]);
+    const toolbarItems: HTMLElement[] = [
+      this.crumbs,
+      this.colorSelect,
+      this.info,
+      this.pathBtn,
+      this.weakChip,
+      this.hiddenChip,
+      settingsWrap,
+    ];
+
+    const graphMain = el("div", { class: "graph-main" }, [
+      el("div", { class: "toolbar" }, toolbarItems),
+      this.pathBar,
+      this.triageBar,
+      canvasHost,
+    ]);
+
+    this.root.append(this.treePane, this.treeGrip, graphMain);
     host.append(this.root);
 
     this.map = new MapView(
@@ -204,32 +339,73 @@ export class GraphPage {
     );
   }
 
+  toggleTree(): void {
+    const collapsed = this.treePane.classList.toggle("collapsed");
+    this.treeGrip.hidden = collapsed;
+  }
+
   show(): void {
     const { model, nav } = this;
     const s = nav.state();
     const info = scopeInfo(model, s);
     const hidden = new Set(s.hide ?? []);
-    const moduleScope = info.focus !== undefined && !model.isDir(info.focus);
+
+    // Sync path finder bar with URL state
+    if (s.path) {
+      this.pathBarOpen = true;
+      const [a, b] = s.path.split(">");
+      if (document.activeElement !== this.pathFrom) this.pathFrom.value = a ?? "";
+      if (document.activeElement !== this.pathTo) this.pathTo.value = b ?? "";
+      if (a && b) {
+        this.pathStatus.textContent =
+          info.chain.length > 0
+            ? `${info.chain.length - 1} hop${info.chain.length - 1 === 1 ? "" : "s"}`
+            : "No path found";
+      } else {
+        this.pathStatus.textContent = "Pick destination module";
+      }
+    } else {
+      this.pathStatus.textContent = "";
+    }
+    this.pathBar.hidden = !this.pathBarOpen;
+    this.pathBtn.classList.toggle("on", this.pathBarOpen || Boolean(s.path));
+
+    // Sync Violation Triage Strip
+    this.paintTriageBar(info.violationIndex);
+
+    const chainMode = info.chain.length > 0;
+    const moduleScope = chainMode || (info.focus !== undefined && !model.isDir(info.focus));
     this.active = moduleScope ? "nb" : "map";
     this.map.root.hidden = moduleScope;
     this.nbView.root.hidden = !moduleScope;
 
-    // a new focus is a new picture: fit it, and forget the weak links the user asked for
-    const refit = this.shownFocus !== s.focus;
+    const chainKey = info.chain.join(",");
+    const refit = this.shownFocus !== s.focus || this.shownChain !== chainKey;
     if (refit) this.showWeak = false;
     this.shownFocus = s.focus;
+    this.shownChain = chainKey;
 
     const sel = s.sel ? model.nodeByPath(s.sel) : -1;
     const selected = sel >= 0 ? sel : undefined;
-    let selectedLink: { s: number; t: number } | undefined;
+    let selectedLink: { s: string; t: string } | undefined;
     if (s.link) {
-      const [a, b] = s.link.split(">").map((p) => model.nodeByPath(p));
-      if (a >= 0 && b >= 0) selectedLink = { s: a, t: b };
+      const idx = s.link.indexOf(">");
+      if (idx > 0) selectedLink = { s: s.link.slice(0, idx), t: s.link.slice(idx + 1) };
     }
     const paint = { selected, selectedBox: s.box, selectedLink };
     const hide = (s.hide ?? []).join(",");
 
-    if (moduleScope) {
+    if (chainMode) {
+      const key = ["chain", chainKey, s.types].join("|");
+      if (key !== this.lastKey || !this.lastNb) {
+        this.lastNb = layoutChain(model, info.chain);
+      }
+      this.lastKey = key;
+      this.nbView.show(this.lastNb, { ...paint, key, refit, chainMode: true });
+      this.current = info.focus;
+      this.info.textContent = `${info.chain.length} modules · ${Math.max(0, info.chain.length - 1)} hops`;
+      this.weakChip.hidden = true;
+    } else if (moduleScope) {
       const m = model.modOf(info.focus!);
       const key = ["nb", m, s.hops, s.dir, s.types, s.pkgs, hide, info.cycle.join(",")].join("|");
       if (key !== this.lastKey || !this.lastNb) {
@@ -243,23 +419,30 @@ export class GraphPage {
         });
       }
       this.lastKey = key;
-      this.nbView.show(this.lastNb, { ...paint, key, refit });
+      this.nbView.show(this.lastNb, { ...paint, key, refit, chainMode: false });
       this.current = info.focus;
       const modules = this.lastNb.items.filter((i) => i.module !== undefined).length;
       this.info.textContent = `${modules} modules · ${this.lastNb.edges.length} lines`;
       this.weakChip.hidden = true;
     } else {
       const requested = info.focus ?? 0;
-      const key = ["map", requested, s.types, s.pkgs, hide].join("|");
+      const key = ["map", requested, s.types, s.pkgs, s.onlyAffected, hide].join("|");
       if (key !== this.lastKey || !this.lastMap) {
-        this.lastMap = mapScope(model, requested, { hidden, types: s.types, pkgs: s.pkgs });
+        this.lastMap = mapScope(model, requested, {
+          hidden,
+          types: s.types,
+          pkgs: s.pkgs,
+          onlyAffected: s.onlyAffected,
+        });
       }
       this.lastKey = key;
       this.map.show(this.lastMap, {
         ...paint,
-        key: `${key}|${this.showWeak}`,
+        key: `${key}|${this.showWeak}|${s.color}|${info.folderCycle.join(",")}`,
         refit,
         showWeak: this.showWeak,
+        color: s.color,
+        folderCycle: info.folderCycle,
       });
       this.current = this.lastMap.folder;
       this.info.textContent = `${this.lastMap.boxes.length} boxes · ${this.lastMap.links.length} links`;
@@ -276,27 +459,64 @@ export class GraphPage {
       selected,
     });
 
-    // toolbar
-    this.hops.hidden = this.dir.hidden = !moduleScope;
+    // toolbar & settings popover visibility/values
+    this.nbSettingsGroup.hidden = !moduleScope || chainMode;
+    this.colorSelect.hidden = moduleScope;
+    this.colorSelect.value = s.color;
+    if (this.affectedOnly) {
+      this.affectedOnly.hidden = moduleScope;
+      this.affectedOnly.classList.toggle("on", s.onlyAffected);
+    }
     this.hops.value = String(s.hops);
     this.dir.value = s.dir;
     this.packages.classList.toggle("on", s.pkgs);
     this.types.classList.toggle("on", s.types);
     this.hiddenChip.hidden = hidden.size === 0;
     this.hiddenChip.textContent = `${hidden.size} hidden · show all`;
-    this.paintCrumbs(this.current, info.cycle.length);
+    this.paintCrumbs(this.current, info.cycle.length, info.chain.length, info.folderCycle.length);
   }
 
   fit(): void {
     (this.active === "nb" ? this.nbView : this.map).fit();
   }
 
-  /** The nodes behind a pseudo-box or a folded row of the picture, for the side panel. */
+  zoomBy(factor: number): void {
+    (this.active === "nb" ? this.nbView : this.map).zoomBy(factor);
+  }
+
   members(id: string): Members | undefined {
     return (this.active === "nb" ? this.nbView : this.map).members(id);
   }
 
-  /** Keys of the page. Returns true when it used the key. */
+  /** Resolve a `link` hash (`s>t`) into a `LinkTarget` (supporting pseudo-boxes). */
+  linkTarget(rawLink: string): LinkTarget | undefined {
+    const idx = rawLink.indexOf(">");
+    if (idx <= 0) return undefined;
+    const sk = rawLink.slice(0, idx);
+    const tk = rawLink.slice(idx + 1);
+    const a = this.map.boxEndpoint(sk) ?? this.nodeEndpoint(sk);
+    const b = this.map.boxEndpoint(tk) ?? this.nodeEndpoint(tk);
+    if (!a || !b) return undefined;
+    return {
+      labelS: a.label,
+      labelT: b.label,
+      pathS: a.node >= 0 ? this.model.path(a.node) : a.label,
+      pathT: b.node >= 0 ? this.model.path(b.node) : b.label,
+      nodeS: a.node,
+      nodeT: b.node,
+      membersS: a.members,
+      membersT: b.members,
+    };
+  }
+
+  private nodeEndpoint(
+    key: string,
+  ): { label: string; node: number; members: number[] } | undefined {
+    const node = this.model.nodeByPath(key);
+    if (node < 0) return undefined;
+    return { label: this.model.name(node), node, members: [node] };
+  }
+
   onKey(e: KeyboardEvent): boolean {
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
     const { model, nav } = this;
@@ -306,8 +526,14 @@ export class GraphPage {
       case "Escape":
       case "Backspace":
       case "ArrowLeft":
-        if (e.key === "Escape" && !this.help.hidden) {
-          this.help.hidden = true;
+        if (e.key === "Escape" && !this.settingsPop.hidden) {
+          this.settingsPop.hidden = true;
+          this.settingsBtn.classList.remove("on");
+          return true;
+        }
+        if (e.key === "Escape" && (this.pathBarOpen || s.path)) {
+          this.pathBarOpen = false;
+          nav.go({ path: undefined });
           return true;
         }
         return this.up();
@@ -320,14 +546,77 @@ export class GraphPage {
       case "H":
         if (sel > 0) this.hide(sel);
         return sel > 0;
-      case "?":
-        this.help.hidden = !this.help.hidden;
+      case "p":
+      case "P":
+        this.pathBarOpen = !this.pathBarOpen;
+        this.pathBar.hidden = !this.pathBarOpen;
+        this.pathBtn.classList.toggle("on", this.pathBarOpen);
+        if (this.pathBarOpen) this.pathFrom.focus();
         return true;
+      case "[":
+        return this.stepViolation(-1);
+      case "]":
+        return this.stepViolation(1);
     }
     return false;
   }
 
-  /** One level out: the folder of a module, or the nearest folder above the map that shows something else. */
+  private stepViolation(delta: -1 | 1): boolean {
+    const s = this.nav.state();
+    if (s.vidx === undefined) return false;
+    const list = filteredViolationIndices(this.model, s);
+    if (list.length === 0) return false;
+    const cur = list.indexOf(s.vidx);
+    const nextIdx = list[(cur + delta + list.length) % list.length];
+    openViolationInGraph(this.model, this.nav, nextIdx);
+    return true;
+  }
+
+  private paintTriageBar(vidx: number | undefined): void {
+    if (vidx === undefined) {
+      this.triageBar.hidden = true;
+      return;
+    }
+    const v = this.model.data.violations[vidx];
+    if (!v) {
+      this.triageBar.hidden = true;
+      return;
+    }
+    const list = filteredViolationIndices(this.model, this.nav.state());
+    const pos = list.indexOf(vidx);
+    const prev = el("button", {
+      class: "btn small-btn",
+      text: "‹ Prev",
+      title: "Previous violation ([)",
+    });
+    prev.addEventListener("click", () => this.stepViolation(-1));
+    const next = el("button", {
+      class: "btn small-btn",
+      text: "Next ›",
+      title: "Next violation (])",
+    });
+    next.addEventListener("click", () => this.stepViolation(1));
+    const close = el("button", {
+      class: "btn small-btn",
+      text: "×",
+      title: "Exit violation triage",
+    });
+    close.addEventListener("click", () => this.nav.go({ vidx: undefined }));
+    this.triageBar.hidden = false;
+    this.triageBar.replaceChildren(
+      el("span", { class: `dot sev-${v.level}` }),
+      el("b", { class: `sev-${v.level}`, text: this.model.data.rules[v.rule] }),
+      el("span", { class: "triage-msg", text: v.message }),
+      el("span", {
+        class: "muted small",
+        text: pos >= 0 ? `${pos + 1} / ${list.length}` : "",
+      }),
+      prev,
+      next,
+      close,
+    );
+  }
+
   private up(): boolean {
     const { model, nav } = this;
     const hidden = new Set(nav.state().hide ?? []);
@@ -335,7 +624,6 @@ export class GraphPage {
     if (node === undefined || node === 0) return false;
     let p = model.parent(node);
     if (model.isDir(node)) {
-      // folders that hold only this folder would draw the same map again
       while (p > 0 && resolveFolder(model, p, hidden) === node) p = model.parent(p);
       if (p === 0 && resolveFolder(model, 0, hidden) === node) return false;
     }
@@ -349,9 +637,14 @@ export class GraphPage {
     this.nav.go({ hide: hide.size ? [...hide] : undefined, sel: undefined, box: undefined }, true);
   }
 
-  private paintCrumbs(focus: number | undefined, cycle: number): void {
+  private paintCrumbs(
+    focus: number | undefined,
+    cycle: number,
+    chain: number,
+    folderCycle: number,
+  ): void {
     const { model, nav } = this;
-    const chain =
+    const chainNodes =
       focus === undefined || focus === 0
         ? []
         : [...model.ancestors(focus).reverse().slice(1), focus];
@@ -362,13 +655,17 @@ export class GraphPage {
       return b;
     };
     const parts: (Node | string)[] = [crumb("project", null, focus === undefined || focus === 0)];
-    for (const n of chain) {
+    for (const n of chainNodes) {
       parts.push(
         el("span", { class: "crumb-sep", text: "›" }),
         crumb(model.name(n), n, n === focus),
       );
     }
     if (cycle) parts.push(el("span", { class: "muted small", text: ` · cycle of ${cycle}` }));
+    else if (chain)
+      parts.push(el("span", { class: "muted small", text: ` · path (${chain - 1} hops)` }));
+    else if (folderCycle)
+      parts.push(el("span", { class: "muted small", text: ` · folder cycle of ${folderCycle}` }));
     this.crumbs.replaceChildren(...parts);
   }
 }

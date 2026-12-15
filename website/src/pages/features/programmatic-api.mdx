@@ -169,6 +169,21 @@ const report = await result.format((json: CruiseResultJson, ctx?: ReporterContex
 console.log(report);
 ```
 
+## Generating a site with `visualize()`
+
+The `visualize()` function generates the same static site as `--visualize` and accepts all `CruiseOptions`, plus `outDir` (default `"oxcruise-report"`) and `open` (default `false`).
+
+```ts
+import { visualize } from "oxcruise";
+
+const site = await visualize({
+  entries: ["src"],
+  outDir: "dist/architecture",
+  symbols: true,
+});
+console.log(site.indexHtml);
+```
+
 ## Errors
 
 `cruise()` returns violations as a result. It throws an `OxcruiseError` when the run cannot produce a graph, for example with a bad config file or a failing plugin.

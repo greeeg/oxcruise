@@ -6,7 +6,7 @@ import type { VizData } from "../data/types";
  */
 export function smallData(): VizData {
   return {
-    version: 2,
+    version: 3,
     root: "/p",
     generatedAt: 0,
     summary: {
@@ -27,7 +27,6 @@ export function smallData(): VizData {
       dir: [3, 3, 4, 5, 2],
       name: ["a.ts", "b.ts", "c.ts", "d.ts", "index.js"],
       kind: [0, 0, 0, 0, 1],
-      size: [100, 200, 300, 50, 0],
       flags: [0, 0, 0, 2, 0],
       package: [-1, -1, -1, -1, 0],
     },
@@ -38,6 +37,7 @@ export function smallData(): VizData {
       to: [1, 2, 0, 4, 2],
       kinds: [16, 16, 16, 16, 1],
       flags: [1 | 4, 1 | 4, 1 | 4, 0, 2],
+      line: [1, 2, 3, 4, 5],
     },
     violations: [
       {
@@ -47,7 +47,7 @@ export function smallData(): VizData {
         from: 0,
         to: 1,
         message: "cycle",
-        cycle: [0, 1, 2],
+        path: [0, 1, 2],
       },
       { rule: 1, level: "warn", kind: "module", from: 3, message: "orphan" },
     ],
@@ -92,13 +92,11 @@ export function bigData(opts: {
   const mDir: number[] = [];
   const mName: string[] = [];
   const mKind: number[] = [];
-  const mSize: number[] = [];
   const mPkg: number[] = [];
   const add = (dir: number, name: string, kind: number, pkg: number) => {
     mDir.push(dir);
     mName.push(name);
     mKind.push(kind);
-    mSize.push(kind === 0 ? 100 : 0);
     mPkg.push(pkg);
   };
   for (let i = 0; i < loose; i++) add(0, `loose${i}.ts`, 0, -1);
@@ -127,7 +125,7 @@ export function bigData(opts: {
     }
   }
   return {
-    version: 2,
+    version: 3,
     root: "/p",
     generatedAt: 0,
     summary: {
@@ -144,7 +142,6 @@ export function bigData(opts: {
       dir: mDir,
       name: mName,
       kind: mKind,
-      size: mSize,
       flags: mDir.map(() => 0),
       package: mPkg,
     },
@@ -155,6 +152,7 @@ export function bigData(opts: {
       to,
       kinds: from.map(() => 16),
       flags: from.map(() => 0),
+      line: from.map(() => 1),
     },
     violations: [],
   };

@@ -107,6 +107,9 @@ pub struct Cli {
         conflicts_with_all = NOT_FOR_VISUALIZE
     )]
     pub visualize: Option<Option<PathBuf>>,
+    /// Open the generated site in the default browser. Requires `--visualize`
+    #[arg(long, help_heading = "Mode Options", requires = "visualize")]
+    pub open: bool,
     /// List the built-in rules by category. Use `-f json` to print them as JSON
     #[arg(long, help_heading = "Mode Options", conflicts_with_all = NOT_FOR_RULES)]
     pub rules: bool,

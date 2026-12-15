@@ -8,16 +8,16 @@ description: "Write an interactive site with a map of your architecture, the nei
 The `--visualize` mode writes a static site that shows your project. The site works for small projects and for large projects.
 
 ```sh
-npx oxcruise --visualize
+npx oxcruise --visualize --open
 ```
 
 Oxcruise writes the site to `oxcruise-report` in the working directory. To choose another folder, write `--visualize=DIR`.
-Open `index.html` in a browser. The site needs no server and no network.
+Add `--open` to open `index.html` in the default browser. The site needs no server and no network.
 
 To see an output before you run the mode, open the [example site](https://cal-diy-visualizer.oxcruise.dev/). It shows the architecture of [Cal.com](https://github.com/calcom/cal.com).
 
-The mode accepts the same input flags as a check: paths, `-c`, `--cwd`, `--rule`, `--ignore-pattern`, `--max-depth`, `--production`, `--symbols` and `--threads`.
-It refuses the flags that change the report or the exit code: `-f`, `--fix`, `--quiet`, `--max-warnings`, `--baseline` and `--fail-on-stale-baseline`.
+The mode accepts the same input flags as a check: paths, `-c`, `--cwd`, `--disable-nested-config`, `--rule`, `--report-unused-disable-directives`, `--ignore-pattern`, `--max-depth`, `--affected`, `--affected-files`, `--baseline`, `--production`, `--symbols`, `--threads` and `--open`.
+It refuses the flags that change the report or the exit code: `-f`, `--fix`, `--quiet`, `--max-warnings` and `--fail-on-stale-baseline`.
 The mode shows the graph, so it exits with `0` when the project has violations.
 
 :::note
@@ -28,8 +28,9 @@ Oxcruise replaces only its own four files: `index.html`, `app.js`, `app.css` and
 
 | View | What it shows |
 |---|---|
-| Graph | A map of one folder, or the neighborhood of one module, with a folder tree. You go deeper one level at a time. |
-| Violations | All violations, grouped by rule. |
+| Graph | A map of one folder, the neighborhood of one module, or a dependency chain, with a folder tree. |
+| Insights | Health cards, coupling hotspots, cycles, PR impact (`--affected`), workspace package matrix and layer matrix. |
+| Violations | All violations, with search, filters, grouping by rule, folder or file, and copy actions. |
 
 ### Graph
 
@@ -55,8 +56,12 @@ Boxes are in rows from top to bottom by dependency level. The foundations, which
   Select it to list what is inside. You can focus each item in the list.
 * When the map has more than 150 lines, the weakest are hidden, and a chip in the toolbar says how many. Lines with errors or cycles are always shown. Click the chip to show all lines.
 
+* Use the **Color** menu in the toolbar to color boxes by **Violations**, **Instability**, **Layer** (when the config defines `layers`) or **Affected** (when you pass `--affected`).
+* Click **Path** (or press `P`) to trace the shortest dependency path between any two modules as a horizontal chain.
+* Open **Settings** in the toolbar to adjust hops, direction, **Packages**, **Type-only**, **Affected only** and zoom (`-`, `Fit`, `+`).
+
 Hover a box to see only its lines and the boxes they touch. Click a line to see what is behind it, for example `src/ui → lib · 14 imports (3 type-only)`.
-The panel lists the module pairs and groups them by the importing module.
+The panel pins violations on that link at the top and lists the module pairs grouped by the importing module.
 
 Click a folder box to show the map of that folder, or click a module box to show its neighborhood. `Enter` does the same for the selection.
 Shift-click a box to select it and read its details without opening it.
@@ -73,7 +78,8 @@ The hop count (up to 3) and the direction are in the toolbar.
 * A column lists each package on its own row. With the **Packages** toggle off, a column folds them into one `N packages` row.
 * The graph draws only the lines between neighboring columns and the lines that touch the middle module.
 * A module that is both imported and importing, because of a cycle, has a red ring and sits on the imports side.
-* When you open a cycle from the Violations view, its modules form a chain in the middle. A red line joins the last to the first.
+* When you open a module cycle from the Violations view, its modules form a chain in the middle. The panel shows a suggested edge to break the cycle.
+* When you open a reachability violation or a shortest path, the modules form a horizontal chain from start to target with no closing loop.
 
 Double-click another module to put it in the middle. Double-click a folder header to show the map of that folder.
 
@@ -85,22 +91,29 @@ A chip in the toolbar counts them and shows them all again. The toggle **Type-on
 | `Enter`, `F` | Show the map of the selected folder, or the neighborhood of the selected module. |
 | `Esc`, `Backspace`, `←` | Go up one level. |
 | `H` | Hide the selection, or show it again. |
+| `P` | Toggle the shortest-path finder. |
+| `[`, `]` | Move to the previous or next violation while triaging. |
+| `I`, `V` | Open the Insights or Violations view. |
 | `Ctrl+K`, `⌘K`, `/` | Search for a file or a folder. |
 | `Tab` | Move the focus to the tree of folders. |
 | `↑` `↓` | In the tree: select the previous or next row. The panel shows it. |
 | `→` `←` | In the tree: open a folder, then go into it. Close a folder, then go to its parent. |
 | `Home`, `End`, `Enter` | In the tree: first row, last row, open the row in the graph. |
-| `?` | Show the keys and the legend. |
 
-The panel of a folder has two tabs: what the folder depends on, and what uses it, grouped by the folder or module at the other end.
-Each line shows the importing module and the imported one. The panel of a module has the tabs **Imports** and **Imported by**, grouped by folder.
-Badges mark type-only imports, dynamic imports and imports in a cycle. A long list has a filter, and a button opens or closes every group.
-The tab you chose stays when you select another module.
+The panel of a folder or a module shows incoming and outgoing counts, an instability rating (`Stable`, `Moderate` or `Unstable`), an expandable blast radius, and tabs for dependencies and violations.
+When `--symbols` is set, the module panel lists imported symbols on each edge and lets you click any export to see which modules import it.
+Quick actions let you copy the file path or copy an `oxcruise-ignore` comment.
+
+### Insights
+
+The Insights view gives a project overview: module and dependency counts, errors, warnings, circular groups, orphans, entry points and auto-fixable counts.
+When `--affected`, workspace packages or `layers` are present, it adds a PR impact card, a workspace package table and a layer matrix.
+Click any row in the Hotspots Explorer to focus that module or cycle in the Graph view.
 
 ### Violations
 
-Filter by level or by rule. Click a violation to open the module in the graph.
-For a cycle, the neighborhood shows the modules of the cycle as a chain.
+Search by rule, path or message, filter by severity, rule, kind, workspace package or fixable status, and group by rule, folder or file.
+Click any violation to open it in the Graph view with **Prev** and **Next** controls to step through the list.
 
 ## Search and links
 

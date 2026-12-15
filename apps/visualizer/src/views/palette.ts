@@ -1,4 +1,5 @@
 import type { Model } from "../data/model";
+import { MOD_AFFECTED, MOD_CHANGED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
 import { el, icon, nodeIcon } from "../ui/ui";
 
 const RESULT_LIMIT = 50;
@@ -222,9 +223,28 @@ export class Palette {
         const name = model.name(node);
         const path = model.path(node);
         const dir = path.slice(0, path.length - name.length).replace(/\/$/, "");
-        const errors = model.isDir(node)
-          ? model.dirErrors[node]
-          : model.modErrors[model.modOf(node)];
+        const isDir = model.isDir(node);
+        const errors = isDir ? model.dirErrors[node] : model.modErrors[model.modOf(node)];
+        const warnings = isDir ? model.dirWarnings[node] : model.modWarnings[model.modOf(node)];
+        const m = isDir ? -1 : model.modOf(node);
+        const mf = m >= 0 ? model.modFlags[m] : 0;
+        const layerIdx = m >= 0 ? model.modLayer(m) : model.dirDominantLayer(node);
+        const layerName = layerIdx >= 0 ? model.data.layers?.names[layerIdx] : undefined;
+        const wp = model.workspacePkgOfNode(node);
+        const pills: HTMLElement[] = [];
+        if (mf & MOD_ENTRY) pills.push(el("span", { class: "badge", text: "entry" }));
+        else if (mf & MOD_DEV_ENTRY) pills.push(el("span", { class: "badge", text: "dev" }));
+        if (mf & (MOD_CHANGED | MOD_AFFECTED))
+          pills.push(
+            el("span", {
+              class: "badge affected",
+              text: mf & MOD_CHANGED ? "changed" : "affected",
+            }),
+          );
+        if (layerName) pills.push(el("span", { class: "badge", text: layerName }));
+        if (wp && isDir && model.data.workspacePackages?.some((p) => p.dir === path)) {
+          pills.push(el("span", { class: "badge", text: wp }));
+        }
         const li = el(
           "li",
           {
@@ -240,8 +260,13 @@ export class Palette {
             nodeIcon(model, node),
             el("span", { class: "palette-name" }, highlighted(name, words)),
             el("span", { class: "palette-dir muted" }, highlighted(dir, words)),
-            ...(errors ? [el("span", { class: "dot sev-error", title: `${errors} errors` })] : []),
-            ...(model.isDir(node)
+            ...pills,
+            ...(errors
+              ? [el("span", { class: "dot sev-error", title: `${errors} errors` })]
+              : warnings
+                ? [el("span", { class: "dot sev-warn", title: `${warnings} warnings` })]
+                : []),
+            ...(isDir
               ? [
                   el("span", {
                     class: "palette-kind muted",
