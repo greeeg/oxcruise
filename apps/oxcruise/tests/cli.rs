@@ -749,36 +749,57 @@ fn unused_modules_warns_when_it_finds_no_entry_point() {
     assert!(!o.stderr.contains("no entry point"), "{}", o.stderr);
 }
 
+fn extract_viz_data(html: &str) -> serde_json::Value {
+    let prefix = "globalThis.OXCRUISE_DATA = JSON.parse('";
+    let start = html.find(prefix).expect("inline OXCRUISE_DATA") + prefix.len();
+    let end = html[start..]
+        .find("');</script>")
+        .expect("end of OXCRUISE_DATA");
+    let raw = &html[start..start + end];
+    let unescaped = raw
+        .replace("\\u2028", "\u{2028}")
+        .replace("\\u2029", "\u{2029}")
+        .replace("\\u003c", "<")
+        .replace("\\'", "'")
+        .replace("\\\\", "\\");
+    serde_json::from_str(&unescaped).expect("valid VizData JSON")
+}
+
 #[test]
 fn visualize_writes_the_site_and_does_not_gate() {
     let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("site");
+    let target = dir.path().join("report.html");
     let arg = format!("--visualize={}", target.display());
     let o = run(&["packages", &arg]);
     // the monorepo has errors, but the mode shows the graph and exits 0
     assert_eq!(o.result, CliRunResult::Success, "{}", o.stderr);
     assert!(o.stderr.contains("wrote "), "{}", o.stderr);
     assert!(o.stdout.is_empty(), "{}", o.stdout);
-    for f in ["index.html", "app.js", "app.css", "data.js"] {
-        assert!(target.join(f).is_file(), "{f}");
-    }
-    let data = std::fs::read_to_string(target.join("data.js")).unwrap();
-    let json = data
-        .strip_prefix("globalThis.OXCRUISE_DATA = JSON.parse('")
-        .and_then(|d| d.trim_end().strip_suffix("');"))
-        .expect("data.js shape");
-    let v: serde_json::Value = serde_json::from_str(&json.replace("\\\\", "\\")).unwrap();
-    assert_eq!(v["version"], 3);
+    assert!(target.is_file());
+    let html = std::fs::read_to_string(&target).unwrap();
+    assert!(html.contains("<style>"));
+    assert!(!html.contains("src=\"app.js\""));
+    let v = extract_viz_data(&html);
+    assert_eq!(v["version"], 4);
     assert!(v["modules"]["name"].as_array().unwrap().len() > 5);
     assert!(
         v["workspacePackages"]
             .as_array()
             .is_some_and(|w| !w.is_empty())
     );
+
+    // Passing an existing directory writes `<dir>/index.html` as a single self-contained file.
+    let existing_dir = dir.path().join("existing-dir");
+    std::fs::create_dir_all(&existing_dir).unwrap();
+    let dir_arg = format!("--visualize={}", existing_dir.display());
+    let o2 = run(&["packages", &dir_arg]);
+    assert_eq!(o2.result, CliRunResult::Success, "{}", o2.stderr);
+    assert!(existing_dir.join("index.html").is_file());
+    assert!(!existing_dir.join("data.js").exists());
 }
 
 #[test]
-fn visualize_supports_affected_files_symbols_and_production() {
+fn visualize_supports_symbols_and_production() {
     let d = project(&[
         ("package.json", r#"{ "name": "p", "main": "src/a.ts" }"#),
         (
@@ -790,36 +811,21 @@ fn visualize_supports_affected_files_symbols_and_production() {
             "export const x = 1;\nexport const unused = 2;\n",
         ),
     ]);
-    let out = d.path().join("site");
+    let out = d.path().join("report.html");
     let vis_arg = format!("--visualize={}", out.display());
-    let o = run_in(
-        d.path(),
-        &[
-            "src",
-            &vis_arg,
-            "--symbols",
-            "--production",
-            "--affected-files",
-            "src/b.ts",
-        ],
-    );
+    let o = run_in(d.path(), &["src", &vis_arg, "--symbols", "--production"]);
     assert_eq!(o.result, CliRunResult::Success, "{}", o.stderr);
-    let data = std::fs::read_to_string(out.join("data.js")).unwrap();
-    let json = data
-        .strip_prefix("globalThis.OXCRUISE_DATA = JSON.parse('")
-        .and_then(|s| s.trim_end().strip_suffix("');"))
-        .expect("data.js shape");
-    let v: serde_json::Value = serde_json::from_str(&json.replace("\\\\", "\\")).unwrap();
-    assert_eq!(v["version"], 3);
+    let html = std::fs::read_to_string(&out).unwrap();
+    let v = extract_viz_data(&html);
+    assert_eq!(v["version"], 4);
     assert_eq!(v["symbols"], true);
     assert_eq!(v["production"], true);
-    assert_eq!(v["affected"]["changed"], 1);
-    assert_eq!(v["affected"]["affected"], 2);
 }
 
 #[test]
 fn open_flag_requires_visualize() {
     assert_eq!(run(&["--open"]).result, CliRunResult::InvalidOptions);
+    assert_eq!(run(&["--diff"]).result, CliRunResult::InvalidOptions);
 }
 
 #[test]
@@ -827,7 +833,7 @@ fn visualize_defaults_to_oxcruise_report_in_the_cwd() {
     let d = project(&[("src/a.ts", "import './b'\n"), ("src/b.ts", "export {}\n")]);
     let o = run_in(d.path(), &["src", "--visualize"]);
     assert_eq!(o.result, CliRunResult::Success, "{}", o.stderr);
-    assert!(d.path().join("oxcruise-report/index.html").is_file());
+    assert!(d.path().join("oxcruise-report.html").is_file());
 }
 
 #[test]
@@ -837,6 +843,8 @@ fn visualize_refuses_check_only_flags() {
         &["--fix"],
         &["--quiet"],
         &["--max-warnings", "0"],
+        &["--affected"],
+        &["--affected-files", "src/a.ts"],
     ] {
         let mut args = vec!["--visualize"];
         args.extend_from_slice(flag);
@@ -848,6 +856,96 @@ fn visualize_refuses_check_only_flags() {
             CliRunResult::InvalidOptions,
             "{f}"
         );
+    }
+}
+
+#[test]
+fn visualize_diff_computes_structural_diff_blast_radius_and_is_deterministic() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "demo", "version": "1.0.0", "dependencies": { "foo": "^1.0.0" } }"#,
+        ),
+        ("src/app.ts", "import './mid';\n"),
+        ("src/mid.ts", "import './leaf';\n"),
+        ("src/leaf.ts", "export const x = 1;\n"),
+        ("src/removed.ts", "export const old = 1;\n"),
+        ("src/unchanged.ts", "export const u = 1;\n"),
+    ]);
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+
+    // Mutate working tree:
+    // - modify leaf.ts and mid.ts (add import to added.ts)
+    // - add added.ts
+    // - delete removed.ts
+    // - bump package.json version and foo dependency
+    std::fs::write(
+        d.path().join("package.json"),
+        r#"{ "name": "demo", "version": "1.1.0", "dependencies": { "foo": "^1.2.0" } }"#,
+    )
+    .unwrap();
+    std::fs::write(d.path().join("src/leaf.ts"), "export const x = 2;\n").unwrap();
+    std::fs::write(d.path().join("src/added.ts"), "export const a = 1;\n").unwrap();
+    std::fs::write(
+        d.path().join("src/mid.ts"),
+        "import './leaf';\nimport './added';\n",
+    )
+    .unwrap();
+    std::fs::remove_file(d.path().join("src/removed.ts")).unwrap();
+
+    // Invalid ref exits 2.
+    let bad = run_in(
+        d.path(),
+        &["src", "--visualize=bad.html", "--diff=nonexistent-ref"],
+    );
+    assert_eq!(bad.result, CliRunResult::InvalidOptions, "{}", bad.stderr);
+
+    // Run across 1, 2, and 8 threads and verify identical VizData.
+    let mut reference: Option<serde_json::Value> = None;
+    for threads in ["1", "2", "8"] {
+        let out = d.path().join(format!("diff-{threads}.html"));
+        let vis_arg = format!("--visualize={}", out.display());
+        let o = run_in(
+            d.path(),
+            &["src", &vis_arg, "--diff=HEAD", "--threads", threads],
+        );
+        assert_eq!(o.result, CliRunResult::Success, "{}", o.stderr);
+        let html = std::fs::read_to_string(&out).unwrap();
+        let mut v = extract_viz_data(&html);
+        v["generatedAt"] = serde_json::json!(0);
+        if let Some(ref expected) = reference {
+            assert_eq!(
+                &v, expected,
+                "diff output must match across threads={threads}"
+            );
+        } else {
+            let diff = &v["diff"];
+            assert_eq!(diff["baseRef"], "HEAD");
+            assert_eq!(diff["addedModules"], 1);
+            assert_eq!(diff["removedModules"], 1);
+            assert_eq!(diff["modifiedModules"], 2); // leaf.ts + mid.ts
+            assert_eq!(diff["impactedModules"], 1); // app.ts (depth 1)
+            assert_eq!(diff["addedEdges"], 1); // mid.ts -> added.ts
+            assert_eq!(diff["maxBlastDepth"], 1);
+            let pkg_changes = diff["packageChanges"].as_array().unwrap();
+            assert_eq!(pkg_changes.len(), 2);
+            reference = Some(v);
+        }
     }
 }
 

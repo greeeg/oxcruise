@@ -68,7 +68,8 @@ The JSON file accepts comments and has a `$schema` key for editors.
 ## Try other outputs
 
 ```sh
-npx oxcruise --visualize                          # an interactive site of the graph
+npx oxcruise --visualize                          # a self-contained HTML report of the graph
+npx oxcruise --visualize --diff=origin/main       # git diff and blast-radius HTML report
 npx oxcruise -f github                            # annotations in GitHub Actions
 npx oxcruise --rules                              # the built-in rules, by category
 npx oxcruise --print-config                       # the config after Oxcruise merges it

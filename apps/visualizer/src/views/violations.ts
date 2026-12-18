@@ -1,6 +1,7 @@
 import type { Model } from "../data/model";
+import { VIOL_DIFF_ADDED, VIOL_DIFF_RESOLVED } from "../data/types";
 import type { Nav } from "../state/nav";
-import type { GroupBy, ViewState } from "../state/state";
+import type { GroupBy, ViewState, ViolDiffFilter } from "../state/state";
 import { copyText, el, formatNumber, icon, ignoreDirective } from "../ui/ui";
 
 /** Return violation indices matching the active filters in `s`. */
@@ -10,6 +11,8 @@ export function filteredViolationIndices(model: Model, s: ViewState): number[] {
   const words = q ? q.split(/\s+/).filter(Boolean) : [];
   const out: number[] = [];
   data.violations.forEach((v, i) => {
+    if (s.vdiff === "added" && model.violDiff(i) !== VIOL_DIFF_ADDED) return;
+    if (s.vdiff === "resolved" && model.violDiff(i) !== VIOL_DIFF_RESOLVED) return;
     if (s.sev && v.level !== s.sev) return;
     if (s.rule && data.rules[v.rule] !== s.rule) return;
     if (s.kind && v.kind !== s.kind) return;
@@ -70,6 +73,7 @@ export class ViolationsView {
   private readonly rule: HTMLSelectElement;
   private readonly kindSel: HTMLSelectElement;
   private readonly pkgSel: HTMLSelectElement | null;
+  private readonly vdiffSel: HTMLSelectElement | null;
   private readonly groupSel: HTMLSelectElement;
   private readonly fixBtn: HTMLButtonElement | null;
   private readonly expandAll: HTMLButtonElement;
@@ -150,6 +154,22 @@ export class ViolationsView {
       nav.go({ fixable: nav.state().fixable ? undefined : true }, true),
     );
 
+    if (data.diff) {
+      this.vdiffSel = el("select", { class: "toolbar-select", title: "Diff status" }, [
+        el("option", { text: "All diff", attrs: { value: "all" } }),
+        el("option", {
+          text: `New (+${formatNumber(data.diff.addedViolations)})`,
+          attrs: { value: "added" },
+        }),
+        el("option", {
+          text: `Resolved (−${formatNumber(data.diff.resolvedViolations)})`,
+          attrs: { value: "resolved" },
+        }),
+      ]);
+    } else {
+      this.vdiffSel = null;
+    }
+
     const change = () =>
       nav.go(
         {
@@ -157,6 +177,10 @@ export class ViolationsView {
           rule: this.rule.value || undefined,
           kind: this.kindSel.value || undefined,
           pkg: this.pkgSel?.value || undefined,
+          vdiff:
+            this.vdiffSel && this.vdiffSel.value !== "all"
+              ? (this.vdiffSel.value as ViolDiffFilter)
+              : undefined,
           group:
             (this.groupSel.value as GroupBy) === "rule"
               ? undefined
@@ -169,6 +193,7 @@ export class ViolationsView {
     this.kindSel.addEventListener("change", change);
     this.groupSel.addEventListener("change", change);
     this.pkgSel?.addEventListener("change", change);
+    this.vdiffSel?.addEventListener("change", change);
 
     this.expandAll = el("button", { class: "btn", text: "Collapse all" });
     this.expandAll.addEventListener("click", () => {
@@ -181,6 +206,7 @@ export class ViolationsView {
     this.countEl = el("span", { class: "muted small v-count" });
 
     const toolbarChildren: HTMLElement[] = [this.search, this.sev, this.rule, this.kindSel];
+    if (this.vdiffSel) toolbarChildren.push(this.vdiffSel);
     if (this.pkgSel) toolbarChildren.push(this.pkgSel);
     toolbarChildren.push(this.groupSel);
     if (this.fixBtn) toolbarChildren.push(this.fixBtn);
@@ -202,6 +228,7 @@ export class ViolationsView {
     this.kindSel.value = s.kind ?? "";
     this.groupSel.value = groupBy;
     if (this.pkgSel) this.pkgSel.value = s.pkg ?? "";
+    if (this.vdiffSel) this.vdiffSel.value = s.vdiff ?? "all";
     this.fixBtn?.classList.toggle("on", Boolean(s.fixable));
 
     const matched = filteredViolationIndices(model, s);
@@ -330,20 +357,29 @@ export class ViolationsView {
 
     const actions = el("div", { class: "v-actions" }, [copyLocBtn, copyIgnoreBtn]);
 
-    const li = el("li", { class: "clickable v-item" }, [
-      el("span", { class: `dot sev-${v.level}`, title: v.level }),
-      el("div", { class: "v-body" }, [
-        el("div", { class: "v-msg" }, [
-          el("span", { text: v.message }),
-          ...(v.fixable ? [el("span", { class: "badge ok", text: "fixable" })] : []),
+    const vd = model.violDiff(i);
+    const li = el(
+      "li",
+      { class: `clickable v-item${vd === VIOL_DIFF_RESOLVED ? " v-resolved" : ""}` },
+      [
+        el("span", { class: `dot sev-${v.level}`, title: v.level }),
+        el("div", { class: "v-body" }, [
+          el("div", { class: "v-msg" }, [
+            el("span", { text: v.message }),
+            ...(vd === VIOL_DIFF_ADDED ? [el("span", { class: "badge bad", text: "+ New" })] : []),
+            ...(vd === VIOL_DIFF_RESOLVED
+              ? [el("span", { class: "badge ok", text: "− Resolved" })]
+              : []),
+            ...(v.fixable ? [el("span", { class: "badge ok", text: "fixable" })] : []),
+          ]),
+          el("div", {
+            class: "muted small",
+            text: `${ruleName} · ${from}${loc}${to}${chainNote}`,
+          }),
         ]),
-        el("div", {
-          class: "muted small",
-          text: `${ruleName} · ${from}${loc}${to}${chainNote}`,
-        }),
-      ]),
-      actions,
-    ]);
+        actions,
+      ],
+    );
     li.addEventListener("click", () => openViolationInGraph(model, nav, i));
     return li;
   }

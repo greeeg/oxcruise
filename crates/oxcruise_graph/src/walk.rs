@@ -8,7 +8,7 @@ use ignore::{WalkBuilder, WalkState};
 use crate::options::CruiseOptions;
 
 /// What the walk of the entries found.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Expanded {
     /// Absolute, sorted, deduplicated source files: where the graph starts.
     pub sources: Vec<PathBuf>,
@@ -114,6 +114,79 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
         list_above(&entry_dirs, &entry_files, opts, &mut out);
     }
     Ok(out)
+}
+
+/// Patch Head's [`Expanded`] walk result for a base-commit [`oxcruise_resolve::OverlayFs`],
+/// avoiding a second filesystem traversal.
+pub fn patch_expanded_for_overlay(
+    head: &Expanded,
+    opts: &CruiseOptions,
+    overlay: &oxcruise_resolve::OverlayFs,
+) -> Expanded {
+    let mut sources: Vec<PathBuf> = head
+        .sources
+        .iter()
+        .filter(|p| !overlay.absent.contains(p.as_path()))
+        .cloned()
+        .collect();
+
+    if !overlay.deleted.is_empty() {
+        let mut entry_dirs = Vec::new();
+        let mut entry_files = Vec::new();
+        let mut glob_patterns = Vec::new();
+        for e in &opts.entries {
+            if e.starts_with('!') || e.contains(['*', '?', '[', '{']) {
+                glob_patterns.push(e.clone());
+            } else {
+                let abs = opts.root.join(e);
+                if abs.is_dir() || overlay.dirs.contains(&abs) {
+                    entry_dirs.push(abs);
+                } else {
+                    entry_files.push(abs);
+                }
+            }
+        }
+        let glob_matcher = if glob_patterns.is_empty() {
+            None
+        } else {
+            crate::PathMatcher::new(&glob_patterns).ok()
+        };
+
+        for p in &overlay.deleted {
+            if !oxcruise_extract::is_source_path(p) {
+                continue;
+            }
+            if !p.starts_with(&opts.root) {
+                continue;
+            }
+            let rel = oxcruise_resolve::relative_to(&opts.root, p);
+            if !opts.ignore.is_empty() && opts.ignore.is_match(&rel) {
+                continue;
+            }
+            let matches_entry = entry_dirs.iter().any(|d| p.starts_with(d))
+                || entry_files.iter().any(|f| p == f)
+                || glob_matcher.as_ref().is_some_and(|m| m.is_match(&rel));
+            if matches_entry {
+                sources.push(p.clone());
+            }
+        }
+        sources.sort();
+        sources.dedup();
+    }
+
+    let has_tsconfig = head.has_tsconfig
+        || overlay.config_changed
+        || overlay
+            .files
+            .keys()
+            .any(|p| p.file_name().is_some_and(is_tsconfig_name));
+
+    Expanded {
+        sources,
+        files: vec![],
+        unlisted: vec![],
+        has_tsconfig,
+    }
 }
 
 /// The folders above the entries, one level deep: their files go to `out.files`, and their folders

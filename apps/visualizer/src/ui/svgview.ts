@@ -49,11 +49,21 @@ function arrows(): SVGDefsElement {
     marker("arrow-error", "arrow arrow-error"),
     marker("arrow-warn", "arrow arrow-warn"),
     marker("arrow-cut", "arrow arrow-cut"),
+    marker("arrow-added", "arrow arrow-added"),
+    marker("arrow-removed", "arrow arrow-removed"),
   ]);
 }
 
-export function arrowFor(error: boolean, warn: boolean, cut = false): string {
+export function arrowFor(
+  error: boolean,
+  warn: boolean,
+  cut = false,
+  diff?: "added" | "removed" | "blast",
+): string {
   if (cut) return "url(#arrow-cut)";
+  if (diff === "added") return "url(#arrow-added)";
+  if (diff === "removed") return "url(#arrow-removed)";
+  if (diff === "blast") return "url(#arrow-warn)";
   return `url(#${error ? "arrow-error" : warn ? "arrow-warn" : "arrow"})`;
 }
 

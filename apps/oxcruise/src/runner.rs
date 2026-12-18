@@ -1,16 +1,17 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use oxcruise_config::{Category, JsConfigLoader, NodeSubprocessLoader};
-use oxcruise_core::ViolationLevel;
+use oxcruise_core::{ModuleKind, ViolationLevel};
 use oxcruise_graph::analyses::{BitSet, ExportUsage, Scc};
-use oxcruise_graph::{CruiseTimings, cruise_in_pool};
+use oxcruise_graph::{
+    CruiseTimings, cruise_base_in_pool, cruise_in_pool, cruise_in_pool_with_cache,
+};
 use oxcruise_report::{
-    CruiseResult, ExternalReporters, GraphReport, OutputFormat, ReporterOptions, Totals,
-    render_graph,
+    ExternalReporters, GraphReport, OutputFormat, ReporterOptions, Totals, render_graph,
 };
 use oxcruise_rules::{
     Engine, EntrySet, ExternalRules, LayersInfo, PluginRef, RunTimings, builtin_rules,
@@ -20,6 +21,14 @@ use crate::args::{Cli, Mode};
 use crate::baseline::{self, Baseline};
 use crate::result::CliRunResult;
 use crate::{config_io, init, migrate, options, rules_list};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DiffTimings {
+    pub git_diff: Duration,
+    pub base_cruise: Duration,
+    pub base_rules: Duration,
+    pub compute_diff: Duration,
+}
 
 /// What a run found, before it is rendered.
 pub struct Analysis {
@@ -47,6 +56,8 @@ pub struct Analysis {
     pub affected_modules: Option<BitSet>,
     /// Git ref passed to `--affected`, if any.
     pub affected_ref: Option<String>,
+    /// Structural git diff & blast radius when `--visualize --diff` was used.
+    pub diff: Option<oxcruise_visualize::VizDiffInput>,
     /// Whether `--production` was passed.
     pub production: bool,
     pub errors: usize,
@@ -55,6 +66,7 @@ pub struct Analysis {
     pub report_warnings: Vec<String>,
     pub cruise_timings: CruiseTimings,
     pub run_timings: RunTimings,
+    pub diff_timings: DiffTimings,
 }
 
 pub struct CliRunner {
@@ -524,28 +536,34 @@ impl CliRunner {
         CliRunResult::Success
     }
 
-    /// Write the architecture site. It shows the graph, so it does not gate: violations do not fail it.
+    /// Write the self-contained HTML architecture report. It shows the graph, so it does not gate: violations do not fail it.
     fn visualize(&self, args: &Cli, err: &mut dyn Write) -> CliRunResult {
+        let t_total = Instant::now();
         let analysis = match self.analyze(args, true, err) {
             Ok(a) => a,
             Err(result) => return result,
         };
-        let mut result = result_of(
-            &analysis.cwd,
-            &analysis.graph,
-            &analysis.workspace,
-            &analysis.violations,
-            Totals {
-                error: analysis.errors,
-                warn: analysis.warnings,
-                suppressed: analysis.suppressed,
-                baselined: analysis.baselined,
-            },
-            analysis.scc_all.as_ref(),
-            analysis.usage.as_ref(),
-        )
-        .with_stale_baseline(analysis.stale_baseline);
-        result.warnings = analysis.report_warnings;
+        let totals = Totals {
+            error: analysis.errors,
+            warn: analysis.warnings,
+            suppressed: analysis.suppressed,
+            baselined: analysis.baselined,
+        };
+        let used = analysis
+            .usage
+            .as_ref()
+            .map(|u| move |m, name: &str| u.is_used(m, name));
+        let report = GraphReport {
+            graph: &analysis.graph,
+            workspace: &analysis.workspace,
+            root: &analysis.cwd,
+            violations: &analysis.violations,
+            totals,
+            warnings: &analysis.report_warnings,
+            stale_baseline: &analysis.stale_baseline,
+            scc_all: analysis.scc_all.as_ref(),
+            symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
+        };
 
         let workspace: Vec<(String, String)> = analysis
             .workspace
@@ -572,36 +590,65 @@ impl CliRunner {
             raw_violations: &analysis.violations,
             is_entry: analysis.entries.as_ref().map(|e| &e.declared),
             is_dev_entry: analysis.entries.as_ref().map(|e| &e.dev_declared),
-            is_changed: analysis.changed_modules.as_ref(),
-            is_affected: analysis.affected_modules.as_ref(),
-            affected_ref: analysis.affected_ref.as_deref(),
             layers,
+            diff: analysis.diff.as_ref(),
             production: analysis.production,
         };
 
-        let dir = match args.visualize.as_ref().and_then(|d| d.as_deref()) {
-            Some(d) if d.is_absolute() => d.to_path_buf(),
-            Some(d) => analysis.cwd.join(d),
-            None => analysis.cwd.join("oxcruise-report"),
+        let raw_target = match args.visualize.as_ref().and_then(|p| p.as_deref()) {
+            Some(p) if p.is_absolute() => p.to_path_buf(),
+            Some(p) => analysis.cwd.join(p),
+            None => analysis.cwd.join("oxcruise-report.html"),
         };
-        if let Err(e) = oxcruise_visualize::write_site_with(&dir, &result, &ctx) {
-            return fail(err, format!("cannot write {}: {e}", dir.display()));
+        let out_file = if raw_target.is_dir() {
+            raw_target.join("index.html")
+        } else {
+            raw_target
+        };
+
+        let t_html = Instant::now();
+        if let Err(e) = oxcruise_visualize::write_html_from_graph(&out_file, &report, &ctx) {
+            return fail(err, format!("cannot write {}: {e}", out_file.display()));
         }
-        let index_html = dir.join("index.html");
+        let html_elapsed = t_html.elapsed();
+
+        let total_modules = analysis
+            .graph
+            .module_ids()
+            .filter(|&m| analysis.graph.module(m).kind != ModuleKind::Unresolved)
+            .count();
         let _ = writeln!(
             err,
-            "wrote {} ({} modules, {} violations)",
-            index_html.display(),
-            result.modules.len(),
-            result.violations.len()
+            "wrote {} ({total_modules} modules, {} violations)",
+            out_file.display(),
+            analysis.violations.len()
         );
+        if std::env::var_os("OXCRUISE_TIMINGS").is_some() {
+            let ct = analysis.cruise_timings;
+            let rt = analysis.run_timings;
+            let dt = analysis.diff_timings;
+            let _ = writeln!(
+                err,
+                "timings: walk={:.1}ms discover={:.1}ms freeze={:.1}ms rules={:.1}ms git_diff={:.1}ms base_cruise={:.1}ms base_rules={:.1}ms diff={:.1}ms html={:.1}ms total={:.1}ms",
+                ct.walk.as_secs_f64() * 1e3,
+                ct.discover.as_secs_f64() * 1e3,
+                ct.freeze.as_secs_f64() * 1e3,
+                (rt.analyses + rt.rules + rt.plugins).as_secs_f64() * 1e3,
+                dt.git_diff.as_secs_f64() * 1e3,
+                dt.base_cruise.as_secs_f64() * 1e3,
+                dt.base_rules.as_secs_f64() * 1e3,
+                dt.compute_diff.as_secs_f64() * 1e3,
+                html_elapsed.as_secs_f64() * 1e3,
+                t_total.elapsed().as_secs_f64() * 1e3,
+            );
+        }
         if args.open
-            && let Err(e) = open_in_browser(&index_html)
+            && let Err(e) = open_in_browser(&out_file)
         {
             let _ = writeln!(
                 err,
                 "warning: could not open {} in browser: {e}",
-                index_html.display()
+                out_file.display()
             );
         }
         CliRunResult::Success
@@ -742,6 +789,24 @@ impl CliRunner {
             } else {
                 None
             };
+        // Resolve `--diff` up front so invalid git refs or non-git directories fail fast with exit 2.
+        let mut diff_timings = DiffTimings::default();
+        let git_diff_input = match (args.diff.as_deref(), opts.as_ref()) {
+            (Some(git_ref), Some(o)) => {
+                let t = Instant::now();
+                match crate::git_diff::resolve_git_diff(&cwd, git_ref, &o.ignore) {
+                    Ok(g) => {
+                        diff_timings.git_diff = t.elapsed();
+                        Some(g)
+                    }
+                    Err(e) => {
+                        pre_errors.push(e);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         if !pre_errors.is_empty() {
             for msg in pre_errors {
                 let _ = writeln!(err, "error: {msg}");
@@ -776,9 +841,16 @@ impl CliRunner {
             Ok(p) => p,
             Err(e) => return Err(fail(err, e)),
         };
-        let output = match cruise_in_pool(&opts, &pool) {
-            Ok(o) => o,
-            Err(e) => return Err(fail(err, e)),
+        let (output, reuse_cache) = if git_diff_input.is_some() {
+            match cruise_in_pool_with_cache(&opts, &pool) {
+                Ok((o, c)) => (o, Some(c)),
+                Err(e) => return Err(fail(err, e)),
+            }
+        } else {
+            match cruise_in_pool(&opts, &pool) {
+                Ok(o) => (o, None),
+                Err(e) => return Err(fail(err, e)),
+            }
         };
         let run = pool.install(|| {
             if is_visualize {
@@ -821,12 +893,87 @@ impl CliRunner {
             }
             None => (run.violations, None, None),
         };
+        let baseline_for_base = if git_diff_input.is_some() {
+            loaded_baseline.clone()
+        } else {
+            None
+        };
         let (violations, baselined, stale_baseline) = match loaded_baseline {
             Some(b) => {
                 let applied = b.apply(&output.graph, raw_violations);
                 (applied.remaining, applied.baselined, applied.stale)
             }
             None => (raw_violations, 0, vec![]),
+        };
+
+        // Run incremental Base cruise & structural diff when `--visualize --diff` is active.
+        let diff = if let (Some(git_in), Some(cache)) =
+            (git_diff_input.as_ref(), reuse_cache.as_ref())
+        {
+            let mut base_opts = opts.clone();
+            base_opts.extract.symbols = engine.wants_symbols() || plugins_need_symbols;
+            base_opts.manifests = engine.wants_manifests();
+            base_opts.manifest_peers = engine.wants_peers();
+            base_opts.manifest_tool_configs = engine.wants_tool_configs();
+            base_opts.manifest_tool_config_entries = engine.wants_tool_config_entries();
+            base_opts.file_tree = engine.wants_file_tree();
+
+            let t_base = Instant::now();
+            let base_out =
+                match cruise_base_in_pool(&base_opts, &pool, Arc::clone(&git_in.overlay), cache) {
+                    Ok(o) => o,
+                    Err(e) => return Err(fail(err, e)),
+                };
+            diff_timings.base_cruise = t_base.elapsed();
+
+            let t_rules = Instant::now();
+            let base_violations = if engine.has_active_rules() {
+                let base_run = pool.install(|| {
+                    engine.run_for_report(
+                        &base_out.graph,
+                        &cwd,
+                        &base_out.workspace,
+                        &base_out.manifests,
+                        base_out.file_tree.as_ref(),
+                        base_opts.extract.symbols,
+                        false,
+                    )
+                });
+                if !base_run.fatal.is_empty() {
+                    for f in &base_run.fatal {
+                        let _ = writeln!(err, "error: {f}");
+                    }
+                    return Err(CliRunResult::InvalidOptions);
+                }
+                match baseline_for_base {
+                    Some(b) => b.apply(&base_out.graph, base_run.violations).remaining,
+                    None => base_run.violations,
+                }
+            } else {
+                vec![]
+            };
+            diff_timings.base_rules = t_rules.elapsed();
+
+            let t_diff = Instant::now();
+            let pkg_changes = crate::git_diff::collect_package_changes(
+                &cwd,
+                &base_out.workspace,
+                &output.workspace,
+                &git_in.overlay,
+            );
+            let computed = crate::git_diff::compute_graph_diff(
+                &base_out.graph,
+                &base_out.workspace,
+                &output.graph,
+                &base_violations,
+                &violations,
+                git_in,
+                pkg_changes,
+            );
+            diff_timings.compute_diff = t_diff.elapsed();
+            Some(computed)
+        } else {
+            None
         };
         let (errors, warnings) = (
             violations
@@ -864,37 +1011,16 @@ impl CliRunner {
             changed_modules,
             affected_modules,
             affected_ref: args.affected.clone(),
+            diff,
             production: args.production,
             errors,
             warnings,
             report_warnings,
             cruise_timings: output.timings,
             run_timings: run.timings,
+            diff_timings,
         })
     }
-}
-
-/// The result of an analysis, as the reporters and the site read it.
-fn result_of(
-    cwd: &Path,
-    graph: &oxcruise_core::Graph,
-    workspace: &[oxcruise_resolve::WorkspacePackage],
-    violations: &[oxcruise_core::Violation],
-    totals: Totals,
-    scc_all: Option<&Scc>,
-    usage: Option<&ExportUsage>,
-) -> CruiseResult {
-    let used = usage.map(|u| move |m, name: &str| u.is_used(m, name));
-    CruiseResult::build_with_scc(
-        graph,
-        workspace,
-        cwd.to_path_buf(),
-        violations,
-        totals,
-        vec![],
-        scc_all,
-        used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
-    )
 }
 
 fn threads(n: Option<usize>) -> usize {

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { cruise, OxcruiseError, visualize } from "../src-js/cruise.ts";
@@ -759,7 +760,7 @@ describe("misc", () => {
     expect(deps[0]!.dependsOn("src/b.ts")).toBe(true);
   });
 
-  test("visualize() writes a static site with custom outDir, in-memory config, and symbols", async () => {
+  test("visualize() writes a single-file HTML report with custom outFile, in-memory config, and symbols", async () => {
     const dir = project({
       "package.json": '{ "name": "viz-test", "main": "src/index.ts" }',
       "src/index.ts": 'import { greet } from "./util";\nconsole.log(greet);\n',
@@ -768,26 +769,68 @@ describe("misc", () => {
     const res = await visualize({
       cwd: dir,
       entries: ["src"],
-      outDir: "custom-site",
+      outFile: "custom-report.html",
       symbols: true,
       config: {
         entries: ["src"],
         rules: { "unused-exports": "warn" },
       },
     });
-    expect(res.outDir).toBe(join(dir, "custom-site"));
-    expect(res.indexHtml).toBe(join(dir, "custom-site", "index.html"));
-    for (const f of ["index.html", "app.js", "app.css", "data.js"]) {
-      expect(existsSync(join(res.outDir, f))).toBe(true);
-    }
-    const raw = readFileSync(join(res.outDir, "data.js"), "utf8");
-    const json = raw
-      .replace(/^globalThis\.OXCRUISE_DATA = JSON\.parse\('/, "")
-      .replace(/'\);\n?$/, "")
+    expect(res.outFile).toBe(join(dir, "custom-report.html"));
+    expect(existsSync(res.outFile)).toBe(true);
+    const html = readFileSync(res.outFile, "utf8");
+    const match = html.match(/globalThis\.OXCRUISE_DATA = JSON\.parse\('([^']+)'\);<\/script>/);
+    expect(match).not.toBeNull();
+    const unescaped = match![1]!
+      .replace(/\\u003c/g, "<")
+      .replace(/\\'/g, "'")
       .replace(/\\\\/g, "\\");
-    const data = JSON.parse(json) as { version: number; symbols: boolean };
-    expect(data.version).toBe(3);
+    const data = JSON.parse(unescaped) as { version: number; symbols: boolean };
+    expect(data.version).toBe(4);
     expect(data.symbols).toBe(true);
+  });
+
+  test("visualize({ diff }) embeds git diff and blast-radius data", async () => {
+    const dir = project({
+      "package.json": '{ "name": "viz-diff", "version": "1.0.0" }',
+      "src/app.ts": 'import "./leaf";\n',
+      "src/leaf.ts": "export const x = 1;\n",
+    });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    execFileSync("git", ["init", "-q"], { cwd: dir, env: gitEnv });
+    execFileSync("git", ["add", "."], { cwd: dir, env: gitEnv });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir, env: gitEnv });
+
+    writeFileSync(join(dir, "src/leaf.ts"), "export const x = 2;\n");
+    writeFileSync(join(dir, "src/added.ts"), "export const y = 3;\n");
+
+    const res = await visualize({
+      cwd: dir,
+      entries: ["src"],
+      outFile: "pr-diff.html",
+      diff: "HEAD",
+    });
+    const html = readFileSync(res.outFile, "utf8");
+    const match = html.match(/globalThis\.OXCRUISE_DATA = JSON\.parse\('([^']+)'\);<\/script>/);
+    expect(match).not.toBeNull();
+    const unescaped = match![1]!
+      .replace(/\\u003c/g, "<")
+      .replace(/\\'/g, "'")
+      .replace(/\\\\/g, "\\");
+    const data = JSON.parse(unescaped) as {
+      version: number;
+      diff?: { addedModules: number; modifiedModules: number; impactedModules: number };
+    };
+    expect(data.version).toBe(4);
+    expect(data.diff?.addedModules).toBe(1);
+    expect(data.diff?.modifiedModules).toBe(1);
+    expect(data.diff?.impactedModules).toBe(1);
   });
 
   test("visualize() rejects invalid options with OxcruiseError", async () => {

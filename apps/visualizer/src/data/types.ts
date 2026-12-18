@@ -1,4 +1,4 @@
-/** The payload that `oxcruise --visualize` writes into `data.js`. Columns, not objects. */
+/** The payload that `oxcruise --visualize` embeds as `OXCRUISE_DATA`. Columns, not objects. */
 export interface VizData {
   version: number;
   root: string;
@@ -43,7 +43,7 @@ export interface VizData {
   symbolNames?: string[];
   workspacePackages?: VizWorkspacePackage[];
   layers?: VizLayers;
-  affected?: VizAffected;
+  diff?: VizDiff;
   production?: boolean;
   warnings?: string[];
   staleBaseline?: string[];
@@ -61,10 +61,46 @@ export interface VizLayers {
   moduleLayer: number[];
 }
 
-export interface VizAffected {
-  gitRef?: string;
-  changed: number;
-  affected: number;
+export interface VizPackageRequirement {
+  workspace: string;
+  section: string;
+  from?: string;
+  to?: string;
+}
+
+export interface VizPackageChange {
+  name: string;
+  kind: "workspace" | "external";
+  change: "added" | "removed" | "major" | "minor" | "patch" | "changed";
+  fromVersion?: string;
+  toVersion?: string;
+  requiredBy?: VizPackageRequirement[];
+}
+
+export interface VizDiff {
+  baseRef: string;
+  baseSha: string;
+  headLabel: string;
+  addedModules: number;
+  removedModules: number;
+  modifiedModules: number;
+  impactedModules: number;
+  unchangedModules: number;
+  addedEdges: number;
+  removedEdges: number;
+  addedViolations: number;
+  resolvedViolations: number;
+  maxBlastDepth: number;
+  removedModStart: number;
+  removedEdgeStart: number;
+  resolvedViolationStart: number;
+  addedModIds?: number[];
+  modifiedModIds?: number[];
+  impactedModIds?: number[];
+  impactedModDepths?: number[];
+  addedEdgeIds?: number[];
+  addedViolationIds?: number[];
+  packageChanges?: VizPackageChange[];
 }
 
 export interface VizViolation {
@@ -94,8 +130,23 @@ export const MOD_ORPHAN = 2;
 export const MOD_PARSE_ERROR = 4;
 export const MOD_ENTRY = 8;
 export const MOD_DEV_ENTRY = 16;
-export const MOD_CHANGED = 32;
-export const MOD_AFFECTED = 64;
+
+/** Decoded module / folder diff status */
+export const DIFF_UNCHANGED = 0;
+export const DIFF_ADDED = 1;
+export const DIFF_REMOVED = 2;
+export const DIFF_MODIFIED = 3;
+export const DIFF_IMPACTED = 4;
+
+/** Decoded edge diff status */
+export const EDGE_DIFF_UNCHANGED = 0;
+export const EDGE_DIFF_ADDED = 1;
+export const EDGE_DIFF_REMOVED = 2;
+
+/** Decoded violation diff status */
+export const VIOL_DIFF_PREEXISTING = 0;
+export const VIOL_DIFF_ADDED = 1;
+export const VIOL_DIFF_RESOLVED = 2;
 
 /** `edges.kinds` */
 export const KIND_TYPE_ONLY = 1;

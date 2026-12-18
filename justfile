@@ -63,9 +63,10 @@ visualizer-check:
     pnpm -C apps/visualizer run build
     git diff --exit-code crates/oxcruise_visualize/assets
 
-# Rebuild the viewer on change into apps/visualizer/dev-site, with a data.js of the monorepo fixture
+# Rebuild the viewer on change into apps/visualizer/dev-site, with a monorepo fixture report
 visualizer-dev:
-    cargo run -q -p oxcruise -- --cwd tests/fixtures/monorepo packages --visualize=../../../apps/visualizer/dev-site
+    mkdir -p apps/visualizer/dev-site
+    cargo run -q -p oxcruise -- --cwd tests/fixtures/monorepo packages --visualize=../../../apps/visualizer/dev-site/index.html
     pnpm -C apps/visualizer exec vite build --mode dev --watch
 
 # Pack the npm packages, install them into a fresh project and run npx oxcruise there

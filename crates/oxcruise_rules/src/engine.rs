@@ -712,6 +712,18 @@ impl Engine {
         }
     }
 
+    /// Whether any rule (or `report_unused_disable_directives`) is enabled at `warn` or `error`.
+    pub fn has_active_rules(&self) -> bool {
+        if self.report_unused_disable_directives != Level::Off {
+            return true;
+        }
+        let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
+        self.plans.iter().any(|plan| {
+            on(plan.base.as_ref().map(|b| b.level))
+                || plan.overrides.iter().any(|(_, o)| on(o.level))
+        })
+    }
+
     /// Whole-graph analyses the enabled rules need, with the options they are configured with.
     fn wanted(&self) -> Analyses {
         *self.wanted.get_or_init(|| self.compute_wanted())

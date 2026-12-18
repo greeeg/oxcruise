@@ -26,7 +26,7 @@ describe("mapScope: root", () => {
   });
 
   it("puts the packages in a lane, not in the links", () => {
-    expect(s.packages).toEqual([
+    expect(s.packages).toMatchObject([
       { name: "react", count: 1, module: 4, files: ["(external)/react/index.js"] },
     ]);
     expect(s.packageImports).toBe(1);
@@ -69,7 +69,7 @@ describe("mapScope: a folder", () => {
     expect(s.portsIn).toHaveLength(1);
     expect(s.portsIn[0]).toMatchObject({ node: 5, label: "lib", count: 1 });
     expect(s.portsIn[0].boxes).toEqual([{ box: 0, count: 1 }]);
-    expect(s.packages).toEqual([
+    expect(s.packages).toMatchObject([
       { name: "react", count: 1, module: 4, files: ["(external)/react/index.js"] },
     ]);
     expect(mapScope(model, 3, { types: false }).portsIn).toEqual([]);
@@ -206,6 +206,9 @@ describe("weakThreshold", () => {
     circular: false,
     error: false,
     warn: false,
+    added: 0,
+    removed: 0,
+    blast: false,
   });
   it("hides nothing in a small scope and the weakest links in a big one", () => {
     expect(weakThreshold([link(1), link(1)], 150)).toBe(1);

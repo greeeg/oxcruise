@@ -1,4 +1,12 @@
 import type { Model } from "../data/model";
+import {
+  DIFF_ADDED,
+  DIFF_IMPACTED,
+  DIFF_MODIFIED,
+  DIFF_REMOVED,
+  EDGE_DIFF_ADDED,
+  EDGE_DIFF_REMOVED,
+} from "../data/types";
 import type { Neighbourhood, NbEdge } from "../graph/neighbourhood";
 import { arrowFor, ENTER_CLASS, pinHover, setHover, svgEl, svgText, Viewport } from "../ui/svgview";
 import { formatNumber, instabilityMeta, layerColor } from "../ui/ui";
@@ -110,7 +118,23 @@ export class NeighbourhoodView {
     };
 
     this.itemEls = nb.items.map((it) => {
-      const cls = ["nb-item", `kind-${it.kind}`, it.focus ? "focus" : "", it.cyclic ? "cyclic" : ""]
+      const dCls =
+        it.diffStatus === DIFF_ADDED
+          ? "diff-added"
+          : it.diffStatus === DIFF_REMOVED
+            ? "diff-removed"
+            : it.diffStatus === DIFF_MODIFIED
+              ? "diff-modified"
+              : it.diffStatus === DIFF_IMPACTED
+                ? "diff-impacted"
+                : "";
+      const cls = [
+        "nb-item",
+        `kind-${it.kind}`,
+        it.focus ? "focus" : "",
+        it.cyclic ? "cyclic" : "",
+        dCls,
+      ]
         .filter(Boolean)
         .join(" ");
       const g = svgEl("g", { class: cls, transform: `translate(${it.x},${it.y})` });
@@ -154,15 +178,12 @@ export class NeighbourhoodView {
         g.append(svgEl("circle", { cx: it.w - 9, cy: it.h / 2, r: 3.5, class: "nb-dot-error" }));
       } else if (it.warnings && it.warnings > 0) {
         g.append(svgEl("circle", { cx: it.w - 9, cy: it.h / 2, r: 3.5, class: "nb-dot-warn" }));
-      } else if (it.changed || it.affected) {
-        g.append(
-          svgEl("circle", {
-            cx: it.w - 9,
-            cy: it.h / 2,
-            r: 3.5,
-            class: it.changed ? "nb-dot-error" : "nb-dot-warn",
-          }),
-        );
+      } else if (it.diffStatus === DIFF_ADDED) {
+        g.append(svgEl("circle", { cx: it.w - 9, cy: it.h / 2, r: 3.5, class: "nb-dot-ok" }));
+      } else if (it.diffStatus === DIFF_REMOVED) {
+        g.append(svgEl("circle", { cx: it.w - 9, cy: it.h / 2, r: 3.5, class: "nb-dot-error" }));
+      } else if (it.diffStatus === DIFF_MODIFIED || it.diffStatus === DIFF_IMPACTED) {
+        g.append(svgEl("circle", { cx: it.w - 9, cy: it.h / 2, r: 3.5, class: "nb-dot-warn" }));
       }
       g.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -222,9 +243,17 @@ export class NeighbourhoodView {
     this.edgeEls = nb.edges.map((e: NbEdge) => {
       const bad = e.circular || e.error || e.back;
       const cut = Boolean(e.recommendedCut);
+      const edgeDiff: "added" | "removed" | "blast" | undefined =
+        e.diffStatus === EDGE_DIFF_ADDED
+          ? "added"
+          : e.diffStatus === EDGE_DIFF_REMOVED
+            ? "removed"
+            : e.blast
+              ? "blast"
+              : undefined;
       const cls = [
         "link",
-        cut ? "cut" : bad ? "bad" : e.warn ? "warn" : "",
+        cut ? "cut" : edgeDiff ? `diff-${edgeDiff}` : bad ? "bad" : e.warn ? "warn" : "",
         e.typeOnly ? "type-only" : "",
       ]
         .filter(Boolean)
@@ -235,7 +264,12 @@ export class NeighbourhoodView {
           class: "line",
           d: e.d,
           "stroke-width": cut ? 2.4 : 1.5,
-          "marker-end": arrowFor(bad && !cut, e.warn && !bad && !cut, cut),
+          "marker-end": arrowFor(
+            bad && !cut && !edgeDiff,
+            e.warn && !bad && !cut && !edgeDiff,
+            cut,
+            cut ? undefined : edgeDiff,
+          ),
         }),
       ];
       if (e.label) {

@@ -1392,6 +1392,7 @@ name = "oxcruise_visualize"
 version = "0.8.0"
 dependencies = [
  "insta",
+ "memchr",
  "oxcruise_config",
  "oxcruise_core",
  "oxcruise_graph",

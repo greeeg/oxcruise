@@ -201,6 +201,9 @@ const ICONS = {
   bookmark: "M4 2.5h8v11.5L8 11l-4 3z",
   bolt: "M9 1.5L3.5 9h4.5L7 14.5 12.5 7H8z",
   layers: "M8 2L14 5.5 8 9 2 5.5zM2 8.5L8 12l6-3.5M2 11.5L8 15l6-3.5",
+  gitBranch:
+    "M5 2.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM11 4.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM5 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM5 5.5v5M11 7.5c0 2-1.5 3-6 3",
+  chevronDown: "M4.5 6.5L8 10l3.5-3.5",
 } as const;
 
 /** A small outline icon that follows the text colour. */

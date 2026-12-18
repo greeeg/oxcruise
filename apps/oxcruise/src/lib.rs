@@ -9,6 +9,7 @@ mod args;
 mod baseline;
 mod config_io;
 mod fix;
+mod git_diff;
 mod init;
 pub mod js_plugins;
 mod migrate;

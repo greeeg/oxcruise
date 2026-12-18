@@ -9,6 +9,7 @@ description = "The interactive architecture site that `oxcruise --visualize` wri
 workspace = true
 
 [dependencies]
+memchr = { workspace = true }
 oxcruise_core = { workspace = true }
 oxcruise_graph = { workspace = true }
 oxcruise_report = { workspace = true }

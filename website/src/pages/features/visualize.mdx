@@ -1,36 +1,42 @@
 ---
 title: "Visualize the graph"
-description: "Write an interactive site with a map of your architecture, project insights, the neighborhood of a module and a list of violations."
+description: "Write a self-contained HTML report with a map of your architecture, git diff and blast radius, project insights, and violations."
 ---
 
 # Visualize the graph
 
-The `--visualize` mode writes a static site that shows your project. The site works for small projects and for large projects.
+The `--visualize` mode writes a single self-contained HTML report that shows your project. The report works for small projects and for large projects, and renders directly in GitHub Pull Request Artifacts.
 
 ```sh
 npx oxcruise --visualize --open
 ```
 
-Oxcruise writes the site to `oxcruise-report` in the working directory. To choose another folder, write `--visualize=DIR`.
-Add `--open` to open `index.html` in the default browser. The site needs no server and no network.
+Oxcruise writes the report to `oxcruise-report.html` in the working directory. To choose another file, write `--visualize=FILE`. If you pass an existing directory, Oxcruise writes `<DIR>/index.html`.
+Add `--open` to open the HTML file in the default browser. The report needs no server and no network.
+
+Add `--diff` to compare the working tree against a git ref and highlight the blast radius. It defaults to `HEAD` and accepts any branch, tag, commit SHA, or `A...B` merge-base range:
+
+```sh
+npx oxcruise --visualize=pr-diff.html --diff=origin/main...HEAD
+```
 
 To see an output before you run the mode, open the [example site](https://cal-diy-visualizer.oxcruise.dev/). It shows the architecture of [Cal.com](https://github.com/calcom/cal.com).
 
-The mode accepts the same input flags as a check: paths, `-c`, `--cwd`, `--disable-nested-config`, `--rule`, `--report-unused-disable-directives`, `--ignore-pattern`, `--max-depth`, `--affected`, `--affected-files`, `--baseline`, `--production`, `--symbols`, `--threads` and `--open`.
-It refuses the flags that change the report or the exit code: `-f`, `--fix`, `--quiet`, `--max-warnings` and `--fail-on-stale-baseline`.
+The mode accepts these input flags: paths, `-c`, `--cwd`, `--disable-nested-config`, `--rule`, `--report-unused-disable-directives`, `--ignore-pattern`, `--max-depth`, `--diff`, `--baseline`, `--production`, `--symbols`, `--threads` and `--open`.
+It refuses the flags that change the report or the exit code: `-f`, `--fix`, `--quiet`, `--max-warnings`, `--fail-on-stale-baseline`, `--affected` and `--affected-files`.
 The mode shows the graph, so it exits with `0` when the project has violations.
 
 :::note
-Oxcruise replaces only its own four files: `index.html`, `app.js`, `app.css` and `data.js`. Other files in the folder stay.
+The generated HTML file embeds all CSS, data and viewer JavaScript inline with zero external requests, so it opens from `file://` and inside sandboxed iframes.
 :::
 
 ## Views
 
 | View | What it shows |
 |---|---|
-| Graph | A map of one folder, the neighborhood of one module, or a dependency chain, with a folder tree. |
-| Insights | Health cards, coupling hotspots, cycles, PR impact (`--affected`), workspace package matrix and layer matrix. |
-| Violations | All violations, with search, filters, grouping by rule, folder or file, and copy actions. |
+| Graph | A map of one folder, the neighborhood of one module, or a dependency chain, with a folder tree. With `--diff`, focuses on the blast radius by default. |
+| Insights | Health cards, coupling hotspots, cycles, Git diff and blast radius (`--diff`), package version changes, workspace package matrix and layer matrix. |
+| Violations | All violations, with search, filters (including New / Resolved in `--diff` mode), grouping by rule, folder or file, and copy actions. |
 
 ### Graph
 
@@ -56,7 +62,7 @@ Boxes are in rows from top to bottom by dependency level. The foundations, which
   Select it to list what is inside. You can focus each item in the list.
 * When the map has more than 150 lines, the weakest are hidden, and a chip in the toolbar says how many. Lines with errors or cycles are always shown. Click the chip to show all lines.
 * Click **Path** (or press `P`) to trace the shortest dependency path between any two modules as a horizontal chain.
-* Open **Settings** in the toolbar to toggle **Packages**, **Type-only** and **Affected only** (when `--affected` or `--affected-files` is set), and to adjust zoom (`-`, `Fit`, `+`).
+* Open **Settings** in the toolbar to toggle **Packages** and **Type-only**, and to adjust zoom (`-`, `Fit`, `+`). When `--diff` is set, use the **Blast radius / Full graph** toggle in the toolbar to focus on changed and impacted boxes or expand unchanged siblings.
 
 Hover a box to see only its lines and the boxes they touch. Click a line to see what is behind it, for example `src/ui → lib · 14 imports (3 type-only)`.
 The panel pins violations on that dependency at the top and lists the module pairs grouped by the importing module.
@@ -106,7 +112,7 @@ Quick actions let you copy the file path or copy an `oxcruise-ignore` comment.
 
 The Insights view gives a project overview: module and dependency counts, errors, warnings, circular groups, orphans, entry points, and suppressed or baselined counts.
 When auto-fixable violations, stale baseline entries or warnings exist, alert banners appear at the top.
-When `--affected`, `--affected-files`, workspace packages or an active `layers` rule are present, it adds a PR impact card, a workspace package table and a layer matrix.
+When `--diff`, workspace packages or an active `layers` rule are present, Insights adds more cards. They show the Git diff and blast radius, package version changes, workspace packages and layers.
 Click any row in the Hotspots Explorer to focus that module (or the first module of a circular group) in the Graph view.
 
 ### Violations
@@ -124,9 +130,9 @@ The address of the page keeps the view, the focus, the hidden items and the sele
 
 Links to the old Focus and Treemap views still work: they open the graph with the same focus. The site ignores the list of open folders in old links.
 
-## Size of the site
+## Size of the report
 
-The data is in columns, not in one object for each module. Even for a large project, `data.js` stays small and compresses well.
+The data is in columns, not in one object for each module, and `--diff` stores only sparse diff indices. Even for a large project, the HTML report stays small and compresses well.
 
 ## Build the viewer
 

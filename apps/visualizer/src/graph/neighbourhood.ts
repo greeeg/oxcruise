@@ -5,12 +5,11 @@ import { clip, textWidth } from "./layout";
 import type { Box } from "./layout";
 import type { Model } from "../data/model";
 import {
+  DIFF_UNCHANGED,
   EDGE_CIRCULAR,
   EDGE_ERROR,
   EDGE_TYPE_ONLY,
   EDGE_WARN,
-  MOD_AFFECTED,
-  MOD_CHANGED,
   MOD_DEV_ENTRY,
   MOD_ENTRY,
 } from "../data/types";
@@ -52,8 +51,8 @@ export interface NbItem extends Box {
   warnings?: number;
   isEntry?: boolean;
   isDevEntry?: boolean;
-  changed?: boolean;
-  affected?: boolean;
+  diffStatus?: number;
+  blastDepth?: number;
   layer?: number;
 }
 
@@ -68,6 +67,8 @@ export interface NbEdge {
   error: boolean;
   warn: boolean;
   typeOnly: boolean;
+  diffStatus: number;
+  blast: boolean;
   /** Recommended edge to break in a cycle chain. */
   recommendedCut?: boolean;
   /** Optional label drawn near the edge midpoint (used in horizontal chain view). */
@@ -321,8 +322,8 @@ export function layoutNeighbourhood(model: Model, focus: number, opts: NbOptions
         warnings: m !== undefined ? model.modWarnings[m] : 0,
         isEntry: (mf & MOD_ENTRY) !== 0,
         isDevEntry: (mf & MOD_DEV_ENTRY) !== 0,
-        changed: (mf & MOD_CHANGED) !== 0,
-        affected: (mf & MOD_AFFECTED) !== 0,
+        diffStatus: m !== undefined ? model.modDiff(m) : DIFF_UNCHANGED,
+        blastDepth: m !== undefined ? model.modDepth(m) : -1,
         layer: m !== undefined ? model.modLayer(m) : -1,
         x,
         y,
@@ -343,6 +344,8 @@ export function layoutNeighbourhood(model: Model, focus: number, opts: NbOptions
     const b = itemOf.get(model.edgeTo[e]);
     if (a === undefined || b === undefined) return;
     const f = model.edgeFlags[e];
+    const fm = model.edgeFrom[e];
+    const tm = model.edgeTo[e];
     edges.push({
       from: a,
       to: b,
@@ -352,6 +355,11 @@ export function layoutNeighbourhood(model: Model, focus: number, opts: NbOptions
       error: (f & EDGE_ERROR) !== 0,
       warn: (f & EDGE_WARN) !== 0 && (f & EDGE_ERROR) === 0,
       typeOnly: (f & EDGE_TYPE_ONLY) !== 0,
+      diffStatus: model.edgeDiff(e),
+      blast:
+        model.hasDiff &&
+        model.modDiff(fm) !== DIFF_UNCHANGED &&
+        model.modDiff(tm) !== DIFF_UNCHANGED,
       recommendedCut: e === recommendedCutEdge,
       d: edgePath(items[a], items[b], back),
     });
@@ -427,8 +435,8 @@ export function layoutChain(model: Model, pathModules: readonly number[]): Neigh
       warnings: model.modWarnings[m],
       isEntry: (mf & MOD_ENTRY) !== 0,
       isDevEntry: (mf & MOD_DEV_ENTRY) !== 0,
-      changed: (mf & MOD_CHANGED) !== 0,
-      affected: (mf & MOD_AFFECTED) !== 0,
+      diffStatus: model.modDiff(m),
+      blastDepth: model.modDepth(m),
       layer: model.modLayer(m),
       x,
       y: 8 + HEADER_OFFSET,
@@ -458,6 +466,11 @@ export function layoutChain(model: Model, pathModules: readonly number[]): Neigh
       error: (f & EDGE_ERROR) !== 0,
       warn: (f & EDGE_WARN) !== 0 && (f & EDGE_ERROR) === 0,
       typeOnly: (f & EDGE_TYPE_ONLY) !== 0,
+      diffStatus: model.edgeDiff(e),
+      blast:
+        model.hasDiff &&
+        model.modDiff(aMod) !== DIFF_UNCHANGED &&
+        model.modDiff(bMod) !== DIFF_UNCHANGED,
       label: parts.join(" "),
       d: edgePath(items[modItemIdx[i]], items[modItemIdx[i + 1]], false),
     });

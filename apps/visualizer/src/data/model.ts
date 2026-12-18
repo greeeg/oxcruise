@@ -1,5 +1,12 @@
-import type { VizData } from "./types";
+import type { VizData, VizPackageChange } from "./types";
 import {
+  DIFF_ADDED,
+  DIFF_IMPACTED,
+  DIFF_MODIFIED,
+  DIFF_REMOVED,
+  DIFF_UNCHANGED,
+  EDGE_DIFF_ADDED,
+  EDGE_DIFF_REMOVED,
   EDGE_TYPE_ONLY,
   KIND_ALIASED,
   KIND_CALL,
@@ -10,10 +17,10 @@ import {
   KIND_TYPE_ONLY,
   KIND_URL,
   KIND_WORKER,
-  MOD_AFFECTED,
-  MOD_CHANGED,
   MOD_DEV_ENTRY,
   MOD_ENTRY,
+  VIOL_DIFF_ADDED,
+  VIOL_DIFF_RESOLVED,
 } from "./types";
 
 export interface ExportImporter {
@@ -48,9 +55,18 @@ export class Model {
   readonly dirViolations: Int32Array;
   readonly dirErrors: Int32Array;
   readonly dirWarnings: Int32Array;
-  readonly dirAffected: Int32Array;
-  readonly dirChanged: Int32Array;
   readonly dirEntries: Int32Array;
+  /** Decoded diff arrays (`null` when `data.diff` is absent — zero allocation on non-diff runs). */
+  readonly modDiffStatus: Uint8Array | null;
+  readonly modBlastDepth: Int16Array | null;
+  readonly edgeDiffStatus: Uint8Array | null;
+  readonly violDiffStatus: Uint8Array | null;
+  readonly dirAdded: Int32Array | null;
+  readonly dirRemoved: Int32Array | null;
+  readonly dirModified: Int32Array | null;
+  readonly dirImpacted: Int32Array | null;
+  readonly dirMinBlastDepth: Int16Array | null;
+  private readonly pkgChangeByName: Map<string, VizPackageChange> | null;
   /** Index into `data.workspacePackages` if `dir` is inside one, or -1. */
   readonly dirWorkspacePkg: Int32Array;
   readonly modViolations: Int32Array;
@@ -104,6 +120,13 @@ export class Model {
       const d = modules.dir[m];
       this.modPaths[m] = d === 0 ? modules.name[m] : `${this.dirPaths[d]}/${modules.name[m]}`;
       this.childMods[d].push(m);
+    }
+    if (data.diff && data.diff.removedModules > 0) {
+      for (let d = 0; d < nDirs; d++) {
+        if (this.childMods[d].length > 1) {
+          this.childMods[d].sort((a, b) => modules.name[a].localeCompare(modules.name[b]));
+        }
+      }
     }
 
     // pre-order ranges: a folder holds exactly the folders whose index lies in [pre, post]
@@ -234,24 +257,96 @@ export class Model {
       }
     });
 
+    // Decode sparse diff payload into compact typed arrays (skipped when `data.diff` is absent)
+    const diff = data.diff;
+    if (diff) {
+      const modStatus = new Uint8Array(nMods);
+      const modDepth = new Int16Array(nMods).fill(-1);
+      for (let m = diff.removedModStart; m < nMods; m++) modStatus[m] = DIFF_REMOVED;
+      for (const id of diff.addedModIds ?? []) {
+        modStatus[id] = DIFF_ADDED;
+        modDepth[id] = 0;
+      }
+      for (const id of diff.modifiedModIds ?? []) {
+        modStatus[id] = DIFF_MODIFIED;
+        modDepth[id] = 0;
+      }
+      const impIds = diff.impactedModIds ?? [];
+      const impDepths = diff.impactedModDepths ?? [];
+      for (let i = 0; i < impIds.length; i++) {
+        const id = impIds[i];
+        modStatus[id] = DIFF_IMPACTED;
+        modDepth[id] = impDepths[i] ?? 1;
+      }
+      this.modDiffStatus = modStatus;
+      this.modBlastDepth = modDepth;
+
+      const edgeStatus = new Uint8Array(nEdges);
+      for (let e = diff.removedEdgeStart; e < nEdges; e++) edgeStatus[e] = EDGE_DIFF_REMOVED;
+      for (const id of diff.addedEdgeIds ?? []) edgeStatus[id] = EDGE_DIFF_ADDED;
+      this.edgeDiffStatus = edgeStatus;
+
+      const violStatus = new Uint8Array(data.violations.length);
+      for (let v = diff.resolvedViolationStart; v < data.violations.length; v++) {
+        violStatus[v] = VIOL_DIFF_RESOLVED;
+      }
+      for (const id of diff.addedViolationIds ?? []) violStatus[id] = VIOL_DIFF_ADDED;
+      this.violDiffStatus = violStatus;
+
+      this.dirAdded = new Int32Array(nDirs);
+      this.dirRemoved = new Int32Array(nDirs);
+      this.dirModified = new Int32Array(nDirs);
+      this.dirImpacted = new Int32Array(nDirs);
+      this.dirMinBlastDepth = new Int16Array(nDirs).fill(-1);
+
+      this.pkgChangeByName = new Map();
+      for (const pc of diff.packageChanges ?? []) {
+        this.pkgChangeByName.set(pc.name, pc);
+      }
+    } else {
+      this.modDiffStatus = null;
+      this.modBlastDepth = null;
+      this.edgeDiffStatus = null;
+      this.violDiffStatus = null;
+      this.dirAdded = null;
+      this.dirRemoved = null;
+      this.dirModified = null;
+      this.dirImpacted = null;
+      this.dirMinBlastDepth = null;
+      this.pkgChangeByName = null;
+    }
+
     // Rolled-up folder counts (bottom-up: a folder always has a smaller index than its children)
     this.dirModules = new Int32Array(nDirs);
     this.dirViolations = new Int32Array(nDirs);
     this.dirErrors = new Int32Array(nDirs);
     this.dirWarnings = new Int32Array(nDirs);
-    this.dirAffected = new Int32Array(nDirs);
-    this.dirChanged = new Int32Array(nDirs);
     this.dirEntries = new Int32Array(nDirs);
     for (let m = 0; m < nMods; m++) {
       const d = modules.dir[m];
       const f = this.modFlags[m];
-      this.dirModules[d]++;
+      const st = this.modDiffStatus ? this.modDiffStatus[m] : DIFF_UNCHANGED;
+      if (st !== DIFF_REMOVED) this.dirModules[d]++;
       this.dirViolations[d] += this.modViolations[m];
       this.dirErrors[d] += this.modErrors[m];
       this.dirWarnings[d] += this.modWarnings[m];
-      if (f & MOD_AFFECTED) this.dirAffected[d]++;
-      if (f & MOD_CHANGED) this.dirChanged[d]++;
       if (f & (MOD_ENTRY | MOD_DEV_ENTRY)) this.dirEntries[d]++;
+      if (
+        this.dirAdded &&
+        this.dirRemoved &&
+        this.dirModified &&
+        this.dirImpacted &&
+        this.dirMinBlastDepth
+      ) {
+        if (st === DIFF_ADDED) this.dirAdded[d]++;
+        else if (st === DIFF_REMOVED) this.dirRemoved[d]++;
+        else if (st === DIFF_MODIFIED) this.dirModified[d]++;
+        else if (st === DIFF_IMPACTED) this.dirImpacted[d]++;
+        const depth = this.modBlastDepth![m];
+        if (depth >= 0 && (this.dirMinBlastDepth[d] < 0 || depth < this.dirMinBlastDepth[d])) {
+          this.dirMinBlastDepth[d] = depth;
+        }
+      }
     }
     for (const [d, list] of this.dirFileViolations) {
       this.dirViolations[d] += list.length;
@@ -266,9 +361,23 @@ export class Model {
       this.dirViolations[p] += this.dirViolations[d];
       this.dirErrors[p] += this.dirErrors[d];
       this.dirWarnings[p] += this.dirWarnings[d];
-      this.dirAffected[p] += this.dirAffected[d];
-      this.dirChanged[p] += this.dirChanged[d];
       this.dirEntries[p] += this.dirEntries[d];
+      if (
+        this.dirAdded &&
+        this.dirRemoved &&
+        this.dirModified &&
+        this.dirImpacted &&
+        this.dirMinBlastDepth
+      ) {
+        this.dirAdded[p] += this.dirAdded[d];
+        this.dirRemoved[p] += this.dirRemoved[d];
+        this.dirModified[p] += this.dirModified[d];
+        this.dirImpacted[p] += this.dirImpacted[d];
+        const cd = this.dirMinBlastDepth[d];
+        if (cd >= 0 && (this.dirMinBlastDepth[p] < 0 || cd < this.dirMinBlastDepth[p])) {
+          this.dirMinBlastDepth[p] = cd;
+        }
+      }
     }
 
     // Workspace packages per directory
@@ -318,6 +427,39 @@ export class Model {
     }
   }
 
+  get hasDiff(): boolean {
+    return this.data.diff !== undefined;
+  }
+  modDiff(m: number): number {
+    return this.modDiffStatus ? this.modDiffStatus[m] : DIFF_UNCHANGED;
+  }
+  modDepth(m: number): number {
+    return this.modBlastDepth ? this.modBlastDepth[m] : -1;
+  }
+  edgeDiff(e: number): number {
+    return this.edgeDiffStatus ? this.edgeDiffStatus[e] : 0;
+  }
+  violDiff(vi: number): number {
+    return this.violDiffStatus ? this.violDiffStatus[vi] : 0;
+  }
+  dirDiffStatus(d: number): number {
+    if (!this.dirAdded || !this.dirRemoved || !this.dirModified || !this.dirImpacted) {
+      return DIFF_UNCHANGED;
+    }
+    const added = this.dirAdded[d];
+    const removed = this.dirRemoved[d];
+    const modified = this.dirModified[d];
+    const impacted = this.dirImpacted[d];
+    const live = this.dirModules[d];
+    if (live === 0 && removed > 0) return DIFF_REMOVED;
+    if (live > 0 && added === live && removed === 0 && modified === 0) return DIFF_ADDED;
+    if (added > 0 || removed > 0 || modified > 0) return DIFF_MODIFIED;
+    if (impacted > 0) return DIFF_IMPACTED;
+    return DIFF_UNCHANGED;
+  }
+  packageChangeOf(name: string | undefined): VizPackageChange | undefined {
+    return name && this.pkgChangeByName ? this.pkgChangeByName.get(name) : undefined;
+  }
   get nodeCount(): number {
     return this.nDirs + this.nMods;
   }

@@ -24,13 +24,15 @@ const CHECK_ONLY: &[&str] = &[
     "threads",
 ];
 
-/// Flags that a check has but `--visualize` refuses: it writes a site, it does not report or gate.
+/// Flags that a check has but `--visualize` refuses: it writes a report, it does not gate.
 const NOT_FOR_VISUALIZE: &[&str] = &[
     "format",
     "fix",
     "quiet",
     "max_warnings",
     "fail_on_stale_baseline",
+    "affected",
+    "affected_files",
 ];
 
 /// Flags that a check has but `--write-baseline` / `--prune-baseline` refuses: it writes a baseline file, it does not report or gate.
@@ -97,17 +99,27 @@ pub struct Cli {
         conflicts_with_all = CHECK_ONLY
     )]
     pub migrate: Option<Option<PathBuf>>,
-    /// Write an interactive architecture site (graph, insights and violations) to DIR. The default is `oxcruise-report`
+    /// Write a self-contained HTML architecture report (graph, insights and violations) to FILE. The default is `oxcruise-report.html`
     #[arg(
         long,
-        value_name = "DIR",
+        value_name = "FILE",
         num_args = 0..=1,
         require_equals = true,
         help_heading = "Mode Options",
         conflicts_with_all = NOT_FOR_VISUALIZE
     )]
     pub visualize: Option<Option<PathBuf>>,
-    /// Open the generated site in the default browser. Requires `--visualize`
+    /// Compare the current git state against GIT_REF (default: `HEAD`) and highlight the blast radius. Requires `--visualize`
+    #[arg(
+        long,
+        value_name = "GIT_REF",
+        num_args = 0..=1,
+        default_missing_value = "HEAD",
+        requires = "visualize",
+        help_heading = "Mode Options"
+    )]
+    pub diff: Option<String>,
+    /// Open the generated report in the default browser. Requires `--visualize`
     #[arg(long, help_heading = "Mode Options", requires = "visualize")]
     pub open: bool,
     /// List the built-in rules by category. Use `-f json` to print them as JSON

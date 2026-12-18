@@ -1,5 +1,11 @@
 import type { Model } from "../data/model";
-import { MOD_AFFECTED, MOD_CHANGED } from "../data/types";
+import {
+  DIFF_ADDED,
+  DIFF_IMPACTED,
+  DIFF_MODIFIED,
+  DIFF_REMOVED,
+  DIFF_UNCHANGED,
+} from "../data/types";
 import { el, formatNumber } from "../ui/ui";
 
 export interface TreeActions {
@@ -188,9 +194,17 @@ export class FolderTree {
       const open = isDir && (filterActive || this.isOpen(node));
       const errors = isDir ? model.dirErrors[node] : model.modErrors[model.modOf(node)];
       const warnings = isDir ? model.dirWarnings[node] : model.modWarnings[model.modOf(node)];
-      const affected = isDir
-        ? model.dirAffected[node] > 0 || model.dirChanged[node] > 0
-        : (model.modFlags[model.modOf(node)] & (MOD_AFFECTED | MOD_CHANGED)) !== 0;
+      const dStatus = isDir ? model.dirDiffStatus(node) : model.modDiff(model.modOf(node));
+      const diffMark =
+        dStatus === DIFF_ADDED
+          ? { text: "+", cls: "tree-diff-added", title: "Added" }
+          : dStatus === DIFF_REMOVED
+            ? { text: "−", cls: "tree-diff-removed", title: "Removed" }
+            : dStatus === DIFF_MODIFIED
+              ? { text: "~", cls: "tree-diff-modified", title: "Modified" }
+              : dStatus === DIFF_IMPACTED
+                ? { text: "⚡", cls: "tree-diff-impacted", title: "Blast radius impacted" }
+                : null;
       const wpIdx = isDir ? model.dirWorkspacePkg[node] : -1;
       const isWpRoot =
         isDir && wpIdx >= 0 && model.data.workspacePackages?.[wpIdx]?.dir === model.dirPaths[node];
@@ -205,7 +219,7 @@ export class FolderTree {
       const row = el(
         "div",
         {
-          class: `tree-row${node === state.selected ? " selected" : ""}${isHidden ? " is-hidden" : ""}${node === state.focus ? " is-focus" : ""}`,
+          class: `tree-row${node === state.selected ? " selected" : ""}${isHidden ? " is-hidden" : ""}${node === state.focus ? " is-focus" : ""}${dStatus === DIFF_REMOVED ? " is-removed" : ""}`,
           attrs,
         },
         [
@@ -223,22 +237,36 @@ export class FolderTree {
           ...(isDir
             ? [el("span", { class: "tree-count", text: formatNumber(model.dirModules[node]) })]
             : []),
-          ...(affected ? [el("span", { class: "dot sev-affected", title: "Affected" })] : []),
-          ...(errors
+          ...(model.hasDiff
             ? [
-                el("span", {
-                  class: "dot sev-error",
-                  title: `${formatNumber(errors)} error${errors === 1 ? "" : "s"}`,
-                }),
+                diffMark && dStatus !== DIFF_UNCHANGED
+                  ? el("span", {
+                      class: `tree-diff ${diffMark.cls}`,
+                      text: diffMark.text,
+                      title: diffMark.title,
+                    })
+                  : el("span", { class: "tree-diff", attrs: { "aria-hidden": "true" } }),
               ]
-            : warnings
+            : []),
+          el(
+            "span",
+            { class: "tree-dot-slot" },
+            errors
               ? [
                   el("span", {
-                    class: "dot sev-warn",
-                    title: `${formatNumber(warnings)} warning${warnings === 1 ? "" : "s"}`,
+                    class: "dot sev-error",
+                    title: `${formatNumber(errors)} error${errors === 1 ? "" : "s"}`,
                   }),
                 ]
-              : []),
+              : warnings
+                ? [
+                    el("span", {
+                      class: "dot sev-warn",
+                      title: `${formatNumber(warnings)} warning${warnings === 1 ? "" : "s"}`,
+                    }),
+                  ]
+                : [],
+          ),
           this.button("⊘", state.hidden.has(node) ? "Show" : "Hide", () =>
             this.actions.onHide(node),
           ),
