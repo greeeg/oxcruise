@@ -9,5 +9,5 @@
     "strict": true,
     "skipLibCheck": true
   },
-  "include": ["vocs.config.ts", "src"]
+  "include": ["vocs.config.ts", "src", "worker.ts"]
 }

@@ -6,6 +6,7 @@ dist
 *.log
 /tmp
 .oxcruise-cache
+.wrangler
 
 !/tests/fixtures/**/node_modules
 
