@@ -1,13 +1,12 @@
 import type { Model } from "../data/model";
 import {
   allCycles,
-  blastRadius,
   couplingHotspots,
   layerMatrix,
   workspacePackageMatrix,
 } from "../graph/analysis";
 import type { Nav } from "../state/nav";
-import { DIFF_ADDED, DIFF_MODIFIED, DIFF_REMOVED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
+import { DIFF_REMOVED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
 import { copyText, el, formatNumber, icon, instabilityMeta, layerColor } from "../ui/ui";
 
 type HotspotTab = "hubs" | "fanout" | "instability" | "cycles" | "entries" | "orphans";
@@ -43,7 +42,6 @@ export class InsightsView {
     let extCount = 0;
     let prodEntries = 0;
     let devEntries = 0;
-    const changedMods: number[] = [];
     for (let m = 0; m < model.nMods; m++) {
       const st = model.modDiff(m);
       if (st === DIFF_REMOVED) continue;
@@ -52,7 +50,6 @@ export class InsightsView {
         const f = model.modFlags[m];
         if (f & MOD_ENTRY) prodEntries++;
         if (f & MOD_DEV_ENTRY) devEntries++;
-        if (st === DIFF_ADDED || st === DIFF_MODIFIED) changedMods.push(m);
       } else {
         extCount++;
       }
@@ -199,7 +196,15 @@ export class InsightsView {
     // 3. Git Diff & Blast Radius section
     if (d.diff) {
       const df = d.diff;
-      const br = blastRadius(model, changedMods, { types: true });
+      const folderCounts = new Map<number, number>();
+      for (const m of df.impactedModIds ?? []) {
+        const dir = model.modDir[m];
+        folderCounts.set(dir, (folderCounts.get(dir) ?? 0) + 1);
+      }
+      const topFolders = [...folderCounts]
+        .map(([dir, count]) => ({ dir, count }))
+        .sort((a, b) => b.count - a.count || a.dir - b.dir)
+        .slice(0, 8);
       const inspectBtn = el("button", {
         class: "btn",
         text: "Inspect blast radius in Graph",
@@ -239,12 +244,12 @@ export class InsightsView {
           }),
         ]),
       ];
-      if (br.topFolders.length > 0) {
+      if (topFolders.length > 0) {
         diffCardChildren.push(
           el(
             "div",
             { class: "ins-chips-row" },
-            br.topFolders.map((tf) => {
+            topFolders.map((tf) => {
               const b = el("button", {
                 class: "btn small-btn",
                 text: `${model.dirPaths[tf.dir] || "(root)"} (${formatNumber(tf.count)})`,

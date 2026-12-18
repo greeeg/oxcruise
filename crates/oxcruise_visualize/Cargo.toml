@@ -3,7 +3,7 @@ name = "oxcruise_visualize"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The interactive architecture site that `oxcruise --visualize` writes"
+description = "The self-contained HTML architecture report that `oxcruise --visualize` writes"
 
 [lints]
 workspace = true
@@ -13,7 +13,6 @@ memchr = { workspace = true }
 oxcruise_core = { workspace = true }
 oxcruise_graph = { workspace = true }
 oxcruise_report = { workspace = true }
-rayon = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

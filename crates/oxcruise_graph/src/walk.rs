@@ -130,7 +130,26 @@ pub fn patch_expanded_for_overlay(
         .cloned()
         .collect();
 
-    if !overlay.deleted.is_empty() {
+    let mut files = if opts.file_tree {
+        head.files
+            .iter()
+            .filter(|p| !overlay.absent.contains(p.as_path()))
+            .cloned()
+            .collect()
+    } else {
+        vec![]
+    };
+    let unlisted = if opts.file_tree {
+        head.unlisted
+            .iter()
+            .filter(|p| !overlay.absent.contains(p.as_path()))
+            .cloned()
+            .collect()
+    } else {
+        vec![]
+    };
+
+    if !overlay.deleted.is_empty() || (opts.file_tree && !overlay.deleted_paths.is_empty()) {
         let mut entry_dirs = Vec::new();
         let mut entry_files = Vec::new();
         let mut glob_patterns = Vec::new();
@@ -172,10 +191,29 @@ pub fn patch_expanded_for_overlay(
         }
         sources.sort();
         sources.dedup();
+
+        if opts.file_tree {
+            let whole_root = glob_matcher.is_some() || entry_dirs.is_empty();
+            for p in overlay.deleted_paths.iter().chain(overlay.deleted.iter()) {
+                if !p.starts_with(&opts.root) {
+                    continue;
+                }
+                let rel = oxcruise_resolve::relative_to(&opts.root, p);
+                if !opts.ignore.is_empty() && opts.ignore.is_match(&rel) {
+                    continue;
+                }
+                let in_scope = whole_root
+                    || entry_dirs.iter().any(|d| p.starts_with(d))
+                    || entry_files.iter().any(|f| p == f);
+                if in_scope {
+                    files.push(p.clone());
+                }
+            }
+        }
     }
 
     let has_tsconfig = head.has_tsconfig
-        || overlay.config_changed
+        || overlay.resolve_config_changed
         || overlay
             .files
             .keys()
@@ -183,8 +221,8 @@ pub fn patch_expanded_for_overlay(
 
     Expanded {
         sources,
-        files: vec![],
-        unlisted: vec![],
+        files,
+        unlisted,
         has_tsconfig,
     }
 }

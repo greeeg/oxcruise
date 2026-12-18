@@ -69,7 +69,7 @@ pub struct CruiseReuseCache {
     manifest_dirs: Vec<PathBuf>,
     manifest_peers: bool,
     manifest_tool_configs: bool,
-    files: FxHashMap<PathBuf, CachedFile>,
+    files: FxHashMap<PathBuf, Arc<CachedFile>>,
 }
 
 struct CachedFile {
@@ -86,17 +86,19 @@ pub fn cruise_in_pool(
     opts: &CruiseOptions,
     pool: &rayon::ThreadPool,
 ) -> Result<CruiseOutput, String> {
-    let (output, _) = cruise_inner(opts, pool, false)?;
+    let (output, _) = cruise_inner(opts, pool, false, false)?;
     Ok(output)
 }
 
 /// Like [`cruise_in_pool`], also returning an immutable [`CruiseReuseCache`] for incremental base
-/// graph discovery (`--diff`).
+/// graph discovery (`--diff`). `cache_symbols` controls whether extracted exports/used-names are
+/// retained in the cache (pass `false` when Base does not need symbols).
 pub fn cruise_in_pool_with_cache(
     opts: &CruiseOptions,
     pool: &rayon::ThreadPool,
+    cache_symbols: bool,
 ) -> Result<(CruiseOutput, CruiseReuseCache), String> {
-    let (output, cache) = cruise_inner(opts, pool, true)?;
+    let (output, cache) = cruise_inner(opts, pool, true, cache_symbols)?;
     Ok((output, cache.expect("cache requested")))
 }
 
@@ -104,6 +106,7 @@ fn cruise_inner(
     opts: &CruiseOptions,
     pool: &rayon::ThreadPool,
     capture_cache: bool,
+    cache_symbols: bool,
 ) -> Result<(CruiseOutput, Option<CruiseReuseCache>), String> {
     let t_walk = Instant::now();
     let expanded = expand_entries(opts)?;
@@ -121,7 +124,7 @@ fn cruise_inner(
 
     let t_discover = Instant::now();
     // the tree is built beside the discovery: they need none of each other
-    let (discovered, file_tree) = std::thread::scope(|scope| {
+    let (mut discovered, file_tree) = std::thread::scope(|scope| {
         let tree = opts.file_tree.then(|| {
             scope.spawn(|| {
                 let rel = |paths: &[std::path::PathBuf]| -> Vec<String> {
@@ -141,22 +144,33 @@ fn cruise_inner(
     });
     let discover_elapsed = t_discover.elapsed();
 
+    // Move each discovered file's facts into an `Arc<CachedFile>` (zero cloning) so Head's
+    // `freeze` and Base's `discover` share immutable facts lock-free.
+    let retain_symbols = cache_symbols && opts.extract.symbols;
     let cached_files = capture_cache.then(|| {
         let mut files =
             FxHashMap::with_capacity_and_hasher(discovered.nodes.len(), Default::default());
-        for n in &discovered.nodes {
-            if let (NodeKey::Path(path), Some(p)) = (&n.key, &n.processed) {
-                files.insert(
-                    path.clone(),
-                    CachedFile {
-                        deps: p.deps.clone(),
-                        file_suppressions: p.file_suppressions.clone(),
-                        parse_error: p.parse_error.clone(),
-                        exports: p.exports.clone(),
-                        used: p.used.clone(),
-                        extracted_symbols: opts.extract.symbols,
-                    },
-                );
+        for n in &mut discovered.nodes {
+            if let (NodeKey::Path(path), Some(Processed::Owned(p))) = (&n.key, n.processed.take()) {
+                let (cached_exports, cached_used, own_exports, own_used) = if retain_symbols {
+                    (p.exports, p.used, vec![], FxHashMap::default())
+                } else {
+                    (vec![], FxHashMap::default(), p.exports, p.used)
+                };
+                let arc = Arc::new(CachedFile {
+                    deps: p.deps,
+                    file_suppressions: p.file_suppressions,
+                    parse_error: p.parse_error,
+                    exports: cached_exports,
+                    used: cached_used,
+                    extracted_symbols: retain_symbols,
+                });
+                files.insert(path.clone(), Arc::clone(&arc));
+                n.processed = Some(Processed::Reused {
+                    cached: arc,
+                    own_exports,
+                    own_used,
+                });
             }
         }
         files
@@ -215,7 +229,7 @@ pub fn cruise_base_in_pool(
     {
         resolve_cfg.tsconfig = oxcruise_resolve::TsconfigMode::None;
     }
-    let resolver = if !overlay.config_changed {
+    let resolver = if !overlay.resolve_config_changed {
         Resolver::new_with_workspace(resolve_cfg, cache.workspace.clone())
     } else {
         Resolver::new(resolve_cfg)
@@ -223,18 +237,37 @@ pub fn cruise_base_in_pool(
     let walk = t_walk.elapsed();
 
     let t_discover = Instant::now();
-    let discovered = discover(
-        opts,
-        &resolver,
-        pool,
-        expanded.sources,
-        Some(overlay.as_ref()),
-        Some(cache),
-    );
+    let entries = expanded.sources;
+    let (discovered, file_tree) = std::thread::scope(|scope| {
+        let tree = opts.file_tree.then(|| {
+            scope.spawn(|| {
+                let rel = |paths: &[std::path::PathBuf]| -> Vec<String> {
+                    paths
+                        .iter()
+                        .map(|p| oxcruise_resolve::relative_to(&opts.root, p))
+                        .collect()
+                };
+                FileTree::with_unlisted(rel(&expanded.files), rel(&expanded.unlisted))
+            })
+        });
+        let discovered = discover(
+            opts,
+            &resolver,
+            pool,
+            entries,
+            Some(overlay.as_ref()),
+            Some(cache),
+        );
+        (
+            discovered,
+            tree.map(|t| t.join().expect("the file tree thread panicked")),
+        )
+    });
     let discover_elapsed = t_discover.elapsed();
 
     let t_freeze = Instant::now();
-    let reusable_manifests = (!overlay.config_changed
+    let reusable_manifests = (!overlay.resolve_config_changed
+        && (!opts.manifest_tool_configs || !overlay.tool_config_changed)
         && opts.manifests
         && !cache.manifests.is_empty()
         && (!opts.manifest_peers || cache.manifest_peers)
@@ -242,6 +275,7 @@ pub fn cruise_base_in_pool(
         .then_some(cache);
     let mut output = freeze(opts, &resolver, pool, discovered, reusable_manifests);
     let freeze_elapsed = t_freeze.elapsed();
+    output.file_tree = file_tree;
     output.timings = CruiseTimings {
         walk,
         discover: discover_elapsed,
@@ -250,7 +284,7 @@ pub fn cruise_base_in_pool(
     Ok(output)
 }
 
-struct Processed {
+struct OwnedProcessed {
     deps: Vec<(RawDependency, Resolved)>,
     file_suppressions: Vec<String>,
     parse_error: Option<String>,
@@ -258,6 +292,25 @@ struct Processed {
     exports: Vec<ExportFact>,
     /// Names used per import specifier (only with `ExtractOptions::symbols`).
     used: FxHashMap<String, UsedNames>,
+}
+
+enum Processed {
+    Owned(OwnedProcessed),
+    Reused {
+        cached: Arc<CachedFile>,
+        /// Symbols kept only for Head's freeze when Base does not need symbols.
+        own_exports: Vec<ExportFact>,
+        own_used: FxHashMap<String, UsedNames>,
+    },
+}
+
+impl Processed {
+    fn deps(&self) -> &[(RawDependency, Resolved)] {
+        match self {
+            Self::Owned(p) => &p.deps,
+            Self::Reused { cached, .. } => &cached.deps,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash, Clone)]
@@ -307,21 +360,30 @@ fn process(
         && let Some(cached) = cache.files.get(path)
         && (!extract_opts.symbols || cached.extracted_symbols)
     {
+        let dep_reusable = |head_res: &Resolved| -> bool {
+            !ov.resolve_config_changed
+                && match &head_res.target {
+                    Target::Core(_) | Target::Skip | Target::Npm { .. } => true,
+                    Target::Local(p) => {
+                        !ov.absent.contains(p.as_path()) && !ov.may_collide_with_deleted(p)
+                    }
+                    Target::Unresolved(_) => false,
+                }
+        };
+        if cached.deps.iter().all(|(_, r)| dep_reusable(r)) {
+            return Processed::Reused {
+                cached: Arc::clone(cached),
+                own_exports: vec![],
+                own_used: FxHashMap::default(),
+            };
+        }
         let mut file_manifest: Option<Option<Arc<Manifest>>> = None;
         let from_dir = path.parent().unwrap_or(path);
         let deps = cached
             .deps
             .iter()
             .map(|(dep, head_res)| {
-                let can_reuse = !ov.config_changed
-                    && match &head_res.target {
-                        Target::Core(_) | Target::Skip | Target::Npm { .. } => true,
-                        Target::Local(p) => {
-                            !ov.absent.contains(p.as_path()) && !ov.may_collide_with_deleted(p)
-                        }
-                        Target::Unresolved(_) => false,
-                    };
-                let resolved = if can_reuse {
+                let resolved = if dep_reusable(head_res) {
                     head_res.clone()
                 } else {
                     let mode = if dep.module_system == ModuleSystem::Cjs {
@@ -348,23 +410,28 @@ fn process(
         } else {
             (vec![], FxHashMap::default())
         };
-        return Processed {
+        return Processed::Owned(OwnedProcessed {
             deps,
             file_suppressions: cached.file_suppressions.clone(),
             parse_error: cached.parse_error.clone(),
             exports,
             used,
-        };
+        });
     }
 
-    let facts = SOURCE_BUF.with(|buf_cell| {
-        let mut buf = buf_cell.borrow_mut();
-        buf.clear();
-        let read_res = match overlay {
-            Some(ov) => ov.read_to_string(path).map(|s| {
-                buf.push_str(&s);
-            }),
-            None => std::fs::File::open(path).and_then(|mut f| {
+    let facts = if let Some(ov_res) = overlay.and_then(|ov| ov.read_str(path)) {
+        ov_res.map(|text| {
+            ALLOC.with(|a| {
+                let mut a = a.borrow_mut();
+                a.reset();
+                extract(path, text, extract_opts, &a)
+            })
+        })
+    } else {
+        SOURCE_BUF.with(|buf_cell| {
+            let mut buf = buf_cell.borrow_mut();
+            buf.clear();
+            let read_res = std::fs::File::open(path).and_then(|mut f| {
                 if let Ok(meta) = f.metadata() {
                     let len = meta.len() as usize;
                     if buf.capacity() < len {
@@ -372,27 +439,27 @@ fn process(
                     }
                 }
                 f.read_to_string(&mut buf).map(|_| ())
-            }),
-        };
-        match read_res {
-            Ok(()) => Ok(ALLOC.with(|a| {
-                let mut a = a.borrow_mut();
-                a.reset();
-                extract(path, &buf, extract_opts, &a)
-            })),
-            Err(e) => Err(e),
-        }
-    });
+            });
+            match read_res {
+                Ok(()) => Ok(ALLOC.with(|a| {
+                    let mut a = a.borrow_mut();
+                    a.reset();
+                    extract(path, &buf, extract_opts, &a)
+                })),
+                Err(e) => Err(e),
+            }
+        })
+    };
     let facts = match facts {
         Ok(f) => f,
         Err(e) => {
-            return Processed {
+            return Processed::Owned(OwnedProcessed {
                 deps: vec![],
                 file_suppressions: vec![],
                 parse_error: Some(e.to_string()),
                 exports: vec![],
                 used: FxHashMap::default(),
-            };
+            });
         }
     };
     let mut file_manifest: Option<Option<Arc<Manifest>>> = None;
@@ -433,13 +500,13 @@ fn process(
     } else {
         (vec![], FxHashMap::default())
     };
-    Processed {
+    Processed::Owned(OwnedProcessed {
         deps,
         file_suppressions,
         parse_error: facts.parse_error,
         exports,
         used,
-    }
+    })
 }
 
 /// Names each import specifier of a file uses. Specifiers that are only imported for their
@@ -696,7 +763,7 @@ impl Discoverer<'_> {
                 .take()
                 .expect("expand needs a processed file");
             let out: Vec<u32> = processed
-                .deps
+                .deps()
                 .iter()
                 .map(|(_, r)| self.target_node(r).map_or(NO_TARGET, |t| t as u32))
                 .collect();
@@ -786,9 +853,18 @@ fn freeze(
         }
         m.not_followed = n.not_followed || (n.kind == ModuleKind::Local && n.processed.is_none());
         if let Some(p) = &mut n.processed {
-            edge_cap += p.deps.len();
-            m.parse_error = p.parse_error.take();
-            m.suppressed = std::mem::take(&mut p.file_suppressions);
+            match p {
+                Processed::Owned(p) => {
+                    edge_cap += p.deps.len();
+                    m.parse_error = p.parse_error.take();
+                    m.suppressed = std::mem::take(&mut p.file_suppressions);
+                }
+                Processed::Reused { cached, .. } => {
+                    edge_cap += cached.deps.len();
+                    m.parse_error = cached.parse_error.clone();
+                    m.suppressed = cached.file_suppressions.clone();
+                }
+            }
         }
         modules.push(m);
     }
@@ -807,73 +883,182 @@ fn freeze(
 
     let mut edges: Vec<Edge> = Vec::with_capacity(edge_cap);
     for (from, n) in d.nodes.iter_mut().enumerate() {
-        let (Some(mut p), Some(out)) = (n.processed.take(), n.out.take()) else {
+        let (Some(p), Some(out)) = (n.processed.take(), n.out.take()) else {
             continue;
         };
-        let has_exports = !p.exports.is_empty();
-        let has_reexports = p.exports.iter().any(|e| e.from.is_some());
-        // where each specifier of this file leads, only built when the module has re-exports
-        let mut leads_to: FxHashMap<String, u32> = FxHashMap::default();
-        // When every dependency has a distinct specifier, move `UsedNames` instead of cloning.
-        let single_use_spec = opts.extract.symbols && p.used.len() == p.deps.len();
-        for ((dep, res), target) in p.deps.into_iter().zip(out) {
-            let to = match (&res.target, target) {
-                (Target::Unresolved(_), _) => {
-                    // Unresolved specifiers become leaf modules named after the specifier.
-                    if opts.ignore.is_match(&dep.specifier) {
-                        continue;
+        match p {
+            Processed::Owned(mut p) => {
+                let has_exports = !p.exports.is_empty();
+                let has_reexports = p.exports.iter().any(|e| e.from.is_some());
+                // where each specifier of this file leads, only built when the module has re-exports
+                let mut leads_to: FxHashMap<String, u32> = FxHashMap::default();
+                // When every dependency has a distinct specifier, move `UsedNames` instead of cloning.
+                let single_use_spec = opts.extract.symbols && p.used.len() == p.deps.len();
+                for ((dep, res), target) in p.deps.into_iter().zip(out) {
+                    let to = match (&res.target, target) {
+                        (Target::Unresolved(_), _) => {
+                            if opts.ignore.is_match(&dep.specifier) {
+                                continue;
+                            }
+                            *spec_nodes.entry(dep.specifier.clone()).or_insert_with(|| {
+                                modules.push(Module::new(
+                                    dep.specifier.clone(),
+                                    ModuleKind::Unresolved,
+                                ));
+                                (modules.len() - 1) as u32
+                            })
+                        }
+                        (_, t) if t != NO_TARGET => t,
+                        (_, _) => continue,
+                    };
+                    let mut kinds = dep.kinds | res.kinds;
+                    if matches!(res.target, Target::Unresolved(_)) {
+                        kinds |= DepKinds::UNKNOWN;
                     }
-                    *spec_nodes.entry(dep.specifier.clone()).or_insert_with(|| {
-                        modules.push(Module::new(dep.specifier.clone(), ModuleKind::Unresolved));
-                        (modules.len() - 1) as u32
-                    })
+                    if has_reexports {
+                        note_target(&mut leads_to, &dep, to);
+                    }
+                    let used = if !opts.extract.symbols || !is_static_es(&dep) {
+                        UsedNames::All
+                    } else if single_use_spec {
+                        p.used
+                            .remove(&dep.specifier)
+                            .unwrap_or_else(UsedNames::none)
+                    } else {
+                        p.used
+                            .get(&dep.specifier)
+                            .cloned()
+                            .unwrap_or_else(UsedNames::none)
+                    };
+                    edges.push(Edge {
+                        from: ModuleId(from as u32),
+                        to: ModuleId(to),
+                        specifier: dep.specifier,
+                        kinds,
+                        module_system: dep.module_system,
+                        loc: Some(dep.loc),
+                        suppressed: dep.suppressed,
+                        used,
+                    });
                 }
-                (_, t) if t != NO_TARGET => t,
-                (_, _) => continue,
-            };
-            let mut kinds = dep.kinds | res.kinds;
-            if matches!(res.target, Target::Unresolved(_)) {
-                kinds |= DepKinds::UNKNOWN;
+                if has_exports {
+                    modules[from].exports = p
+                        .exports
+                        .into_iter()
+                        .map(|e| {
+                            let from = e
+                                .from
+                                .as_deref()
+                                .and_then(|s| leads_to.get(s))
+                                .map(|&t| ModuleId(t));
+                            export_of(e, from)
+                        })
+                        .collect();
+                }
             }
-            if has_reexports {
-                note_target(&mut leads_to, &dep, to);
+            Processed::Reused {
+                cached,
+                own_exports,
+                mut own_used,
+            } => {
+                let use_own_symbols = !cached.extracted_symbols;
+                let has_exports = if use_own_symbols {
+                    !own_exports.is_empty()
+                } else {
+                    !cached.exports.is_empty()
+                };
+                let has_reexports = if use_own_symbols {
+                    own_exports.iter().any(|e| e.from.is_some())
+                } else {
+                    cached.exports.iter().any(|e| e.from.is_some())
+                };
+                let mut leads_to: FxHashMap<String, u32> = FxHashMap::default();
+                let single_use_spec =
+                    use_own_symbols && opts.extract.symbols && own_used.len() == cached.deps.len();
+                for ((dep, res), target) in cached.deps.iter().zip(out) {
+                    let to = match (&res.target, target) {
+                        (Target::Unresolved(_), _) => {
+                            if opts.ignore.is_match(&dep.specifier) {
+                                continue;
+                            }
+                            *spec_nodes.entry(dep.specifier.clone()).or_insert_with(|| {
+                                modules.push(Module::new(
+                                    dep.specifier.clone(),
+                                    ModuleKind::Unresolved,
+                                ));
+                                (modules.len() - 1) as u32
+                            })
+                        }
+                        (_, t) if t != NO_TARGET => t,
+                        (_, _) => continue,
+                    };
+                    let mut kinds = dep.kinds | res.kinds;
+                    if matches!(res.target, Target::Unresolved(_)) {
+                        kinds |= DepKinds::UNKNOWN;
+                    }
+                    if has_reexports {
+                        note_target(&mut leads_to, dep, to);
+                    }
+                    let used = if !opts.extract.symbols || !is_static_es(dep) {
+                        UsedNames::All
+                    } else if use_own_symbols {
+                        if single_use_spec {
+                            own_used
+                                .remove(&dep.specifier)
+                                .unwrap_or_else(UsedNames::none)
+                        } else {
+                            own_used
+                                .get(&dep.specifier)
+                                .cloned()
+                                .unwrap_or_else(UsedNames::none)
+                        }
+                    } else {
+                        cached
+                            .used
+                            .get(&dep.specifier)
+                            .cloned()
+                            .unwrap_or_else(UsedNames::none)
+                    };
+                    edges.push(Edge {
+                        from: ModuleId(from as u32),
+                        to: ModuleId(to),
+                        specifier: dep.specifier.clone(),
+                        kinds,
+                        module_system: dep.module_system,
+                        loc: Some(dep.loc),
+                        suppressed: dep.suppressed.clone(),
+                        used,
+                    });
+                }
+                if has_exports {
+                    modules[from].exports = if use_own_symbols {
+                        own_exports
+                            .into_iter()
+                            .map(|e| {
+                                let from = e
+                                    .from
+                                    .as_deref()
+                                    .and_then(|s| leads_to.get(s))
+                                    .map(|&t| ModuleId(t));
+                                export_of(e, from)
+                            })
+                            .collect()
+                    } else {
+                        cached
+                            .exports
+                            .iter()
+                            .map(|e| {
+                                let from = e
+                                    .from
+                                    .as_deref()
+                                    .and_then(|s| leads_to.get(s))
+                                    .map(|&t| ModuleId(t));
+                                export_of(e.clone(), from)
+                            })
+                            .collect()
+                    };
+                }
             }
-            let used = if !opts.extract.symbols || !is_static_es(&dep) {
-                UsedNames::All
-            } else if single_use_spec {
-                p.used
-                    .remove(&dep.specifier)
-                    .unwrap_or_else(UsedNames::none)
-            } else {
-                p.used
-                    .get(&dep.specifier)
-                    .cloned()
-                    .unwrap_or_else(UsedNames::none)
-            };
-            edges.push(Edge {
-                from: ModuleId(from as u32),
-                to: ModuleId(to),
-                specifier: dep.specifier,
-                kinds,
-                module_system: dep.module_system,
-                loc: Some(dep.loc),
-                suppressed: dep.suppressed,
-                used,
-            });
-        }
-        if has_exports {
-            modules[from].exports = p
-                .exports
-                .into_iter()
-                .map(|e| {
-                    let from = e
-                        .from
-                        .as_deref()
-                        .and_then(|s| leads_to.get(s))
-                        .map(|&t| ModuleId(t));
-                    export_of(e, from)
-                })
-                .collect();
         }
     }
 
@@ -1010,7 +1195,7 @@ fn attach_manifests(
     })
 }
 
-/// Attempt to reuse Head's `DeclaredManifest`s when `!overlay.config_changed`, remapping each
+/// Attempt to reuse Head's `DeclaredManifest`s when `!overlay.resolve_config_changed`, remapping each
 /// local module's `manifest` index by directory lookup. Returns `None` if a base module belongs to
 /// a manifest directory that Head did not visit (falling back to `attach_manifests`).
 fn try_reuse_manifests(
@@ -1148,7 +1333,7 @@ mod overlay_cache_tests {
             .build()
             .unwrap();
 
-        let (_head, cache) = cruise_in_pool_with_cache(&opts, &pool).unwrap();
+        let (_head, cache) = cruise_in_pool_with_cache(&opts, &pool, false).unwrap();
         let cached_base = cruise_base_in_pool(&opts, &pool, Arc::clone(&overlay), &cache).unwrap();
 
         // Full uncached base cruise using the same overlay and an empty file cache.
@@ -1183,5 +1368,37 @@ mod overlay_cache_tests {
                 .iter()
                 .any(|(f, t, _)| f == "src/bar.ts" && t == "src/deleted_mod.ts")
         );
+    }
+
+    #[test]
+    fn base_cruise_populates_patched_file_tree_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/keep.ts"), "export const k = 1;\n").unwrap();
+        std::fs::write(root.join("src/added.ts"), "export const a = 1;\n").unwrap();
+
+        let mut overlay = OverlayFs::default();
+        overlay.absent.insert(root.join("src/added.ts"));
+        overlay.deleted_paths.insert(root.join("src/old.css"));
+        overlay.finalize_deleted(&root);
+        let overlay = Arc::new(overlay);
+
+        let mut opts = CruiseOptions::new(&root, vec!["src".to_string()]);
+        opts.file_tree = true;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let (_head, cache) = cruise_in_pool_with_cache(&opts, &pool, false).unwrap();
+        let base = cruise_base_in_pool(&opts, &pool, overlay, &cache).unwrap();
+        let tree = base
+            .file_tree
+            .expect("cruise_base_in_pool must build file_tree when opts.file_tree is true");
+        let files = tree.files();
+        assert!(files.iter().any(|p| p == "src/keep.ts"), "{files:?}");
+        assert!(files.iter().any(|p| p == "src/old.css"), "{files:?}");
+        assert!(!files.iter().any(|p| p == "src/added.ts"), "{files:?}");
     }
 }

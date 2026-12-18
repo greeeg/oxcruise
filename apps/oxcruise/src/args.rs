@@ -114,6 +114,7 @@ pub struct Cli {
         long,
         value_name = "GIT_REF",
         num_args = 0..=1,
+        require_equals = true,
         default_missing_value = "HEAD",
         requires = "visualize",
         help_heading = "Mode Options"

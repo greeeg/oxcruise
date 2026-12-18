@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { cruise, OxcruiseError, visualize } from "../src-js/cruise.ts";
@@ -788,6 +788,13 @@ describe("misc", () => {
     const data = JSON.parse(unescaped) as { version: number; symbols: boolean };
     expect(data.version).toBe(4);
     expect(data.symbols).toBe(true);
+
+    // Passing an existing directory writes <dir>/index.html and returns that file path.
+    const existingDir = join(dir, "existing-out");
+    mkdirSync(existingDir, { recursive: true });
+    const dirRes = await visualize({ cwd: dir, entries: ["src"], outFile: "existing-out" });
+    expect(dirRes.outFile).toBe(join(existingDir, "index.html"));
+    expect(existsSync(dirRes.outFile)).toBe(true);
   });
 
   test("visualize({ diff }) embeds git diff and blast-radius data", async () => {

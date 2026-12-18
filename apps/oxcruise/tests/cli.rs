@@ -947,6 +947,87 @@ fn visualize_diff_computes_structural_diff_blast_radius_and_is_deterministic() {
             reference = Some(v);
         }
     }
+
+    // `--visualize --diff src` treats `src` as a positional entry path (not `--diff`'s GIT_REF).
+    let pos_out = d.path().join("pos.html");
+    let pos_arg = format!("--visualize={}", pos_out.display());
+    let pos = run_in(d.path(), &[&pos_arg, "--diff", "src"]);
+    assert_eq!(pos.result, CliRunResult::Success, "{}", pos.stderr);
+
+    // Commit changes to verify clean-branch `headLabel` (no "(working tree)") and zero-diff fast path.
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "second"]);
+
+    let clean_prev = d.path().join("clean-prev.html");
+    let prev_arg = format!("--visualize={}", clean_prev.display());
+    let prev = run_in(d.path(), &["src", &prev_arg, "--diff=HEAD~1"]);
+    assert_eq!(prev.result, CliRunResult::Success, "{}", prev.stderr);
+    let prev_v = extract_viz_data(&std::fs::read_to_string(&clean_prev).unwrap());
+    assert!(
+        !prev_v["diff"]["headLabel"]
+            .as_str()
+            .unwrap()
+            .contains("(working tree)"),
+        "clean branch must not be labeled as working tree: {}",
+        prev_v["diff"]["headLabel"]
+    );
+
+    let clean_head = d.path().join("clean-head.html");
+    let head_arg = format!("--visualize={}", clean_head.display());
+    let head = run_in(d.path(), &["src", &head_arg, "--diff=HEAD"]);
+    assert_eq!(head.result, CliRunResult::Success, "{}", head.stderr);
+    let head_v = extract_viz_data(&std::fs::read_to_string(&clean_head).unwrap());
+    assert_eq!(head_v["diff"]["addedModules"], 0);
+    assert_eq!(head_v["diff"]["removedModules"], 0);
+    assert_eq!(head_v["diff"]["modifiedModules"], 0);
+}
+
+#[test]
+fn visualize_diff_with_folder_structure_does_not_panic_and_diffs_violations() {
+    let d = project(&[
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "folder-structure": {
+                  "level": "error",
+                  "folders": [{ "path": "src", "case": "kebab-case" }]
+                }
+              }
+            }"#,
+        ),
+        ("src/good-file.ts", "export const a = 1;\n"),
+        ("src/BadOld.ts", "export const b = 2;\n"),
+    ]);
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+
+    // Resolve old BadOld.ts violation and introduce BadNew.ts violation.
+    std::fs::remove_file(d.path().join("src/BadOld.ts")).unwrap();
+    std::fs::write(d.path().join("src/BadNew.ts"), "export const c = 3;\n").unwrap();
+
+    let out = d.path().join("fs-diff.html");
+    let vis_arg = format!("--visualize={}", out.display());
+    let o = run_in(d.path(), &["src", &vis_arg, "--diff=HEAD"]);
+    assert_eq!(o.result, CliRunResult::Success, "{}", o.stderr);
+    let v = extract_viz_data(&std::fs::read_to_string(&out).unwrap());
+    assert_eq!(v["diff"]["addedViolations"], 1);
+    assert_eq!(v["diff"]["resolvedViolations"], 1);
 }
 
 fn folder_structure_fixture() -> PathBuf {

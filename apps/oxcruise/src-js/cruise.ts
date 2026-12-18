@@ -9,7 +9,7 @@
 //   expect(g.module("packages/core/src/index.ts")!.unusedExports()).toEqual([]);
 //   expect(g.whoImports("src/db/client.ts", "query").every((m) => m.path.startsWith("src/repo/"))).toBe(true);
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -508,8 +508,12 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
 /** Generate a self-contained single-file HTML architecture report. */
 export async function visualize(options: VisualizeOptions = {}): Promise<VisualizeResult> {
   const baseCwd = options.cwd ? resolve(options.cwd) : process.cwd();
-  const outFile = resolve(baseCwd, options.outFile ?? "oxcruise-report.html");
-  const extraFlags = [`--visualize=${outFile}`];
+  const rawTarget = resolve(baseCwd, options.outFile ?? "oxcruise-report.html");
+  const outFile =
+    existsSync(rawTarget) && statSync(rawTarget).isDirectory()
+      ? join(rawTarget, "index.html")
+      : rawTarget;
+  const extraFlags = [`--visualize=${rawTarget}`];
   if (options.diff === true) extraFlags.push("--diff");
   else if (typeof options.diff === "string") extraFlags.push(`--diff=${options.diff}`);
   if (options.open) extraFlags.push("--open");

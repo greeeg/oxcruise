@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use oxcruise_core::{DepKinds, Graph, ModuleId, ModuleKind, Violation, ViolationLevel};
+use oxcruise_core::{DepKinds, Graph, ModuleId, ModuleKind, Subject, Violation, ViolationLevel};
 use oxcruise_graph::PathMatcher;
 use oxcruise_report::{ViolationKind, violation_outs};
 use oxcruise_resolve::{OverlayFs, WorkspacePackage};
@@ -23,6 +23,39 @@ pub struct GitDiffInput {
     pub overlay: Arc<OverlayFs>,
     /// `cwd`-relative `/`-separated paths of files modified (`M`/`T`) between base and current.
     pub git_modified_rel: FxHashSet<String>,
+}
+
+impl GitDiffInput {
+    /// True when base and head are identical for all graph, manifest, and file-tree inputs,
+    /// allowing the caller to skip capturing `CruiseReuseCache`, Base discovery, and Base rules.
+    pub fn is_empty(&self) -> bool {
+        self.overlay.files.is_empty()
+            && self.overlay.absent.is_empty()
+            && self.overlay.deleted.is_empty()
+            && self.overlay.deleted_paths.is_empty()
+            && self.git_modified_rel.is_empty()
+            && !self.overlay.resolve_config_changed
+            && !self.overlay.tool_config_changed
+    }
+
+    /// Build an empty [`VizDiffInput`] when [`Self::is_empty`] holds.
+    pub fn empty_viz_diff(&self, head_graph: &Graph) -> VizDiffInput {
+        VizDiffInput {
+            base_ref: self.base_ref.clone(),
+            base_sha: self.base_sha.clone(),
+            head_label: self.head_label.clone(),
+            head_graph_module_count: head_graph.module_count() as u32,
+            added_head_graph_ids: vec![],
+            modified_head_graph_ids: vec![],
+            impacted_head_graph_ids: vec![],
+            added_head_edge_ids: vec![],
+            added_violation_indices: vec![],
+            removed_modules: vec![],
+            removed_edges: vec![],
+            resolved_violations: vec![],
+            package_changes: vec![],
+        }
+    }
 }
 
 /// Resolve `git_ref` (branch, tag, SHA, `HEAD`, or `A...B` merge-base range) and build an
@@ -45,7 +78,7 @@ pub fn resolve_git_diff(
         git_ref.to_string()
     };
 
-    // Single git rev-parse call for repo root, base commit SHA, and current branch label.
+    // Single git rev-parse call for repo root, base commit SHA, HEAD SHA, and current branch label.
     let commit_spec = format!("{target_ref}^{{commit}}");
     let rev_out = run_git(
         cwd,
@@ -53,6 +86,7 @@ pub fn resolve_git_diff(
             "rev-parse",
             "--show-toplevel",
             &commit_spec,
+            "HEAD",
             "--abbrev-ref",
             "HEAD",
         ],
@@ -66,15 +100,18 @@ pub fn resolve_git_diff(
         .ok_or_else(|| format!("invalid git ref `{git_ref}`"))?
         .trim()
         .to_string();
+    let head_sha_full = lines.next().unwrap_or("").trim().to_string();
     let head_branch = lines.next().unwrap_or("HEAD").trim();
 
     let repo_root = std::fs::canonicalize(repo_root_raw)
         .map(|p| oxcruise_resolve::simplify_path(&p))
         .unwrap_or_else(|_| PathBuf::from(repo_root_raw));
     let plain_cwd = oxcruise_resolve::simplify_path(cwd);
+    let comparing_head = base_sha_full == head_sha_full;
 
-    // Run `git diff --name-status -z --no-renames` and `git ls-files --others` in parallel.
-    let (diff_bytes, untracked_bytes) = std::thread::scope(|s| {
+    // Run `git diff`, `git ls-files --others`, and (when base != HEAD) `git diff --quiet HEAD`
+    // in parallel so `head_label` accurately reflects whether the working tree is dirty.
+    let (diff_bytes, untracked_bytes, tracked_dirty_vs_head) = std::thread::scope(|s| {
         let diff_h = s.spawn(|| {
             run_git_bytes(
                 &repo_root,
@@ -93,9 +130,20 @@ pub fn resolve_git_diff(
                 &["ls-files", "--others", "--exclude-standard", "-z"],
             )
         });
+        let dirty_h = (!comparing_head).then(|| {
+            s.spawn(|| {
+                Command::new("git")
+                    .args(["diff", "--quiet", "HEAD"])
+                    .current_dir(&repo_root)
+                    .status()
+                    .map(|st| !st.success())
+                    .unwrap_or(false)
+            })
+        });
         (
             diff_h.join().expect("git diff thread panicked"),
             ls_h.join().expect("git ls-files thread panicked"),
+            dirty_h.map(|h| h.join().expect("git diff --quiet HEAD thread panicked")),
         )
     });
     let diff_bytes = diff_bytes?;
@@ -104,29 +152,32 @@ pub fn resolve_git_diff(
     let mut overlay = OverlayFs::default();
     let mut git_modified_rel = FxHashSet::default();
     let mut blobs_to_read: Vec<(String, PathBuf)> = Vec::new();
-    let mut dirty_working_tree = false;
+    let mut has_untracked = false;
 
     for raw in untracked_bytes.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
         }
-        dirty_working_tree = true;
+        has_untracked = true;
         let Ok(git_rel) = std::str::from_utf8(raw) else {
             continue;
         };
         let abs = repo_root.join(git_rel);
-        if is_config_or_manifest_path(&abs) {
-            overlay.config_changed = true;
+        if is_resolve_config_path(&abs) {
+            overlay.resolve_config_changed = true;
+        } else if is_tool_config_path(&abs) {
+            overlay.tool_config_changed = true;
         }
         overlay.absent.insert(abs);
     }
 
+    let mut has_base_diff = false;
     let mut parts = diff_bytes.split(|&b| b == 0);
     while let Some(status_bytes) = parts.next() {
         if status_bytes.is_empty() {
             continue;
         }
-        dirty_working_tree = true;
+        has_base_diff = true;
         let Some(path_bytes) = parts.next() else {
             break;
         };
@@ -137,10 +188,14 @@ pub fn resolve_git_diff(
             continue;
         };
         let abs = repo_root.join(git_rel);
-        let is_cfg = is_config_or_manifest_path(&abs);
-        if is_cfg {
-            overlay.config_changed = true;
+        let is_res_cfg = is_resolve_config_path(&abs);
+        let is_tool_cfg = !is_res_cfg && is_tool_config_path(&abs);
+        if is_res_cfg {
+            overlay.resolve_config_changed = true;
+        } else if is_tool_cfg {
+            overlay.tool_config_changed = true;
         }
+        let is_cfg = is_res_cfg || is_tool_cfg;
 
         let code = status.as_bytes().first().copied().unwrap_or(0);
         match code {
@@ -148,6 +203,9 @@ pub fn resolve_git_diff(
                 overlay.absent.insert(abs);
             }
             b'D' => {
+                if is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore) {
+                    overlay.deleted_paths.insert(abs.clone());
+                }
                 if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
                     overlay.deleted.insert(abs.clone());
                     blobs_to_read.push((git_rel.to_string(), abs));
@@ -170,6 +228,11 @@ pub fn resolve_git_diff(
     }
     overlay.finalize_deleted(&repo_root);
 
+    let dirty_working_tree = if comparing_head {
+        has_untracked || has_base_diff
+    } else {
+        has_untracked || tracked_dirty_vs_head.unwrap_or(false)
+    };
     let base_sha = base_sha_full[..7.min(base_sha_full.len())].to_string();
     let head_label = if dirty_working_tree {
         if head_branch == "HEAD" || head_branch.is_empty() {
@@ -192,13 +255,7 @@ pub fn resolve_git_diff(
     })
 }
 
-fn should_load_blob(abs: &Path, cwd: &Path, ignore: &PathMatcher, is_cfg: bool) -> bool {
-    if is_cfg {
-        return true;
-    }
-    if !oxcruise_graph::is_parseable_path(abs) {
-        return false;
-    }
+fn is_in_cwd_and_not_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
     if !abs.starts_with(cwd) {
         return false;
     }
@@ -211,16 +268,34 @@ fn should_load_blob(abs: &Path, cwd: &Path, ignore: &PathMatcher, is_cfg: bool) 
     true
 }
 
-fn is_config_or_manifest_path(path: &Path) -> bool {
+fn should_load_blob(abs: &Path, cwd: &Path, ignore: &PathMatcher, is_cfg: bool) -> bool {
+    if is_cfg {
+        return true;
+    }
+    if !oxcruise_graph::is_parseable_path(abs) {
+        return false;
+    }
+    is_in_cwd_and_not_ignored(abs, cwd, ignore)
+}
+
+/// Files that affect module resolution, workspace discovery, or declared `package.json` manifests.
+fn is_resolve_config_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
     name == "package.json"
         || name == "pnpm-workspace.yaml"
         || name == ".gitignore"
-        || name == "index.html"
         || (name.ends_with(".json")
             && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
+}
+
+/// Static tool configs that can affect entry-point discovery without affecting module resolution.
+fn is_tool_config_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name == "index.html"
         || name.starts_with("oxcruise.config.")
         || name == ".oxcruiserc.json"
         || name.starts_with("vite.config.")
@@ -357,7 +432,7 @@ pub fn collect_package_changes(
     head_ws: &[WorkspacePackage],
     overlay: &OverlayFs,
 ) -> Vec<VizPackageChange> {
-    if !overlay.config_changed {
+    if !overlay.resolve_config_changed {
         return vec![];
     }
 
@@ -783,10 +858,8 @@ pub fn compute_graph_diff(
         .filter_map(|(i, &d)| (d > 0).then_some((i as u32, d as u16)))
         .collect();
 
-    // 4. Violation diff using borrowed keys (zero extra String clones).
-    let base_v_outs = violation_outs(base_graph, base_violations);
-    let head_v_outs = violation_outs(head_graph, head_violations);
-
+    // 4. Violation diff using borrowed keys directly from `(Graph, Violation)` — avoids
+    // materialising `ViolationOut` for Head or non-resolved Base violations.
     type ViolKey<'a> = (
         &'a str,
         ViolationLevel,
@@ -795,26 +868,32 @@ pub fn compute_graph_diff(
         Option<&'a str>,
         &'a str,
     );
-    fn key_of(v: &oxcruise_report::ViolationOut) -> ViolKey<'_> {
-        (
-            v.rule.as_str(),
-            v.level,
-            v.kind,
-            v.from.as_str(),
-            v.to.as_deref(),
-            v.message.as_str(),
-        )
+    fn key_of<'a>(graph: &'a Graph, v: &'a Violation) -> ViolKey<'a> {
+        let kind = match (&v.subject, v.edge, v.path.len()) {
+            (Subject::Export(_), ..) => ViolationKind::Export,
+            (Subject::File(_) | Subject::Path(_), ..) => ViolationKind::File,
+            (_, Some(_), n) if n > 0 => ViolationKind::Cycle,
+            (_, Some(_), _) => ViolationKind::Dependency,
+            (_, None, n) if n > 0 => ViolationKind::Reachability,
+            (_, None, _) => ViolationKind::Module,
+        };
+        let from = match &v.subject {
+            Subject::File(f) | Subject::Path(f) => f.as_str(),
+            _ => graph.module(v.from).path.as_str(),
+        };
+        let to = v.to.map(|m| graph.module(m).path.as_str());
+        (v.rule.as_str(), v.level, kind, from, to, v.message.as_str())
     }
 
     let mut base_counts: FxHashMap<ViolKey<'_>, usize> =
-        FxHashMap::with_capacity_and_hasher(base_v_outs.len(), Default::default());
-    for v in &base_v_outs {
-        *base_counts.entry(key_of(v)).or_default() += 1;
+        FxHashMap::with_capacity_and_hasher(base_violations.len(), Default::default());
+    for v in base_violations {
+        *base_counts.entry(key_of(base_graph, v)).or_default() += 1;
     }
 
     let mut added_violation_indices = Vec::new();
-    for (i, v) in head_v_outs.iter().enumerate() {
-        let k = key_of(v);
+    for (i, v) in head_violations.iter().enumerate() {
+        let k = key_of(head_graph, v);
         if let Some(c) = base_counts.get_mut(&k)
             && *c > 0
         {
@@ -825,40 +904,39 @@ pub fn compute_graph_diff(
     }
 
     let mut head_counts: FxHashMap<ViolKey<'_>, usize> =
-        FxHashMap::with_capacity_and_hasher(head_v_outs.len(), Default::default());
-    for v in &head_v_outs {
-        *head_counts.entry(key_of(v)).or_default() += 1;
+        FxHashMap::with_capacity_and_hasher(head_violations.len(), Default::default());
+    for v in head_violations {
+        *head_counts.entry(key_of(head_graph, v)).or_default() += 1;
     }
 
-    let mut resolved_flags = vec![false; base_v_outs.len()];
-    for (i, v) in base_v_outs.iter().enumerate() {
-        let k = key_of(v);
+    let mut resolved_raw: Vec<Violation> = Vec::new();
+    for v in base_violations {
+        let k = key_of(base_graph, v);
         if let Some(c) = head_counts.get_mut(&k)
             && *c > 0
         {
             *c -= 1;
             continue;
         }
-        resolved_flags[i] = true;
+        resolved_raw.push(v.clone());
     }
     drop(head_counts);
     drop(base_counts);
 
-    let mut resolved_violations = Vec::new();
-    for (i, v) in base_v_outs.into_iter().enumerate() {
-        if !resolved_flags[i] {
-            continue;
-        }
-        let raw = base_violations.get(i);
-        resolved_violations.push(VizResolvedViolation {
-            fixable: raw.is_some_and(|r| r.fix.is_some()),
+    let resolved_outs = violation_outs(base_graph, &resolved_raw);
+    let resolved_violations: Vec<VizResolvedViolation> = resolved_raw
+        .iter()
+        .zip(resolved_outs)
+        .map(|(raw, out)| VizResolvedViolation {
+            fixable: raw.fix.is_some(),
             folder_chain: raw
-                .and_then(|r| r.detail.as_deref())
+                .detail
+                .as_deref()
                 .filter(|d| d.starts_with("folders:"))
                 .map(str::to_string),
-            out: v,
-        });
-    }
+            out,
+        })
+        .collect();
 
     VizDiffInput {
         base_ref: git_input.base_ref.clone(),

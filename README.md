@@ -49,7 +49,8 @@ npx oxcruise --init    # scaffold oxcruise.config.ts
 Common workflows:
 
 ```sh
-npx oxcruise --visualize                                  # interactive graph site in ./oxcruise-report
+npx oxcruise --visualize                                  # self-contained HTML report in ./oxcruise-report.html
+npx oxcruise --visualize --diff=origin/main               # git diff and blast-radius HTML report
 npx oxcruise --write-baseline .oxcruise-baseline.json     # snapshot existing violations
 npx oxcruise --baseline .oxcruise-baseline.json           # fail only on new violations
 npx oxcruise --fix                                        # apply automatic fixes

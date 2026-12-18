@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use oxcruise_config::{Category, JsConfigLoader, NodeSubprocessLoader};
 use oxcruise_core::{ModuleKind, ViolationLevel};
-use oxcruise_graph::analyses::{BitSet, ExportUsage, Scc};
+use oxcruise_graph::analyses::{ExportUsage, Scc};
 use oxcruise_graph::{
     CruiseTimings, cruise_base_in_pool, cruise_in_pool, cruise_in_pool_with_cache,
 };
@@ -50,12 +50,6 @@ pub struct Analysis {
     pub entries: Option<EntrySet>,
     /// Active `layers` rule summary (only populated for `--visualize`).
     pub layers: Option<LayersInfo>,
-    /// Directly changed modules when `--affected` or `--affected-files` was used.
-    pub changed_modules: Option<BitSet>,
-    /// Changed modules plus transitive dependents when `--affected` or `--affected-files` was used.
-    pub affected_modules: Option<BitSet>,
-    /// Git ref passed to `--affected`, if any.
-    pub affected_ref: Option<String>,
     /// Structural git diff & blast radius when `--visualize --diff` was used.
     pub diff: Option<oxcruise_visualize::VizDiffInput>,
     /// Whether `--production` was passed.
@@ -841,8 +835,10 @@ impl CliRunner {
             Ok(p) => p,
             Err(e) => return Err(fail(err, e)),
         };
-        let (output, reuse_cache) = if git_diff_input.is_some() {
-            match cruise_in_pool_with_cache(&opts, &pool) {
+        let base_needs_symbols = engine.wants_symbols() || plugins_need_symbols;
+        let need_base_cruise = git_diff_input.as_ref().is_some_and(|g| !g.is_empty());
+        let (output, reuse_cache) = if need_base_cruise {
+            match cruise_in_pool_with_cache(&opts, &pool, base_needs_symbols) {
                 Ok((o, c)) => (o, Some(c)),
                 Err(e) => return Err(fail(err, e)),
             }
@@ -880,20 +876,15 @@ impl CliRunner {
             }
             return Err(CliRunResult::InvalidOptions);
         }
-        let (raw_violations, changed_modules, affected_modules) = match affected_changed {
+        let raw_violations = match affected_changed {
             Some(changed) => {
-                let (changed_set, affected_set) =
+                let (_changed_set, affected_set) =
                     crate::affected::changed_and_affected_modules(&output.graph, &changed);
-                let filtered = crate::affected::filter_violations(
-                    &output.graph,
-                    &affected_set,
-                    run.violations,
-                );
-                (filtered, Some(changed_set), Some(affected_set))
+                crate::affected::filter_violations(&output.graph, &affected_set, run.violations)
             }
-            None => (run.violations, None, None),
+            None => run.violations,
         };
-        let baseline_for_base = if git_diff_input.is_some() {
+        let baseline_for_base = if need_base_cruise {
             loaded_baseline.clone()
         } else {
             None
@@ -907,73 +898,77 @@ impl CliRunner {
         };
 
         // Run incremental Base cruise & structural diff when `--visualize --diff` is active.
-        let diff = if let (Some(git_in), Some(cache)) =
-            (git_diff_input.as_ref(), reuse_cache.as_ref())
-        {
-            let mut base_opts = opts.clone();
-            base_opts.extract.symbols = engine.wants_symbols() || plugins_need_symbols;
-            base_opts.manifests = engine.wants_manifests();
-            base_opts.manifest_peers = engine.wants_peers();
-            base_opts.manifest_tool_configs = engine.wants_tool_configs();
-            base_opts.manifest_tool_config_entries = engine.wants_tool_config_entries();
-            base_opts.file_tree = engine.wants_file_tree();
+        let diff = match (git_diff_input.as_ref(), reuse_cache.as_ref()) {
+            (Some(git_in), None) => Some(git_in.empty_viz_diff(&output.graph)),
+            (Some(git_in), Some(cache)) => {
+                let mut base_opts = opts.clone();
+                base_opts.extract.symbols = base_needs_symbols;
+                base_opts.manifests = engine.wants_manifests();
+                base_opts.manifest_peers = engine.wants_peers();
+                base_opts.manifest_tool_configs = engine.wants_tool_configs();
+                base_opts.manifest_tool_config_entries = engine.wants_tool_config_entries();
+                base_opts.file_tree = engine.wants_file_tree();
 
-            let t_base = Instant::now();
-            let base_out =
-                match cruise_base_in_pool(&base_opts, &pool, Arc::clone(&git_in.overlay), cache) {
+                let t_base = Instant::now();
+                let base_out = match cruise_base_in_pool(
+                    &base_opts,
+                    &pool,
+                    Arc::clone(&git_in.overlay),
+                    cache,
+                ) {
                     Ok(o) => o,
                     Err(e) => return Err(fail(err, e)),
                 };
-            diff_timings.base_cruise = t_base.elapsed();
+                diff_timings.base_cruise = t_base.elapsed();
 
-            let t_rules = Instant::now();
-            let base_violations = if engine.has_active_rules() {
-                let base_run = pool.install(|| {
-                    engine.run_for_report(
-                        &base_out.graph,
-                        &cwd,
-                        &base_out.workspace,
-                        &base_out.manifests,
-                        base_out.file_tree.as_ref(),
-                        base_opts.extract.symbols,
-                        false,
-                    )
-                });
-                if !base_run.fatal.is_empty() {
-                    for f in &base_run.fatal {
-                        let _ = writeln!(err, "error: {f}");
+                let t_rules = Instant::now();
+                let base_violations = if engine.has_active_rules() {
+                    let base_run = pool.install(|| {
+                        engine.run_for_report(
+                            &base_out.graph,
+                            &cwd,
+                            &base_out.workspace,
+                            &base_out.manifests,
+                            base_out.file_tree.as_ref(),
+                            base_opts.extract.symbols,
+                            plugins_need_symbols,
+                        )
+                    });
+                    if !base_run.fatal.is_empty() {
+                        for f in &base_run.fatal {
+                            let _ = writeln!(err, "error: {f}");
+                        }
+                        return Err(CliRunResult::InvalidOptions);
                     }
-                    return Err(CliRunResult::InvalidOptions);
-                }
-                match baseline_for_base {
-                    Some(b) => b.apply(&base_out.graph, base_run.violations).remaining,
-                    None => base_run.violations,
-                }
-            } else {
-                vec![]
-            };
-            diff_timings.base_rules = t_rules.elapsed();
+                    match baseline_for_base {
+                        Some(b) => b.apply(&base_out.graph, base_run.violations).remaining,
+                        None => base_run.violations,
+                    }
+                } else {
+                    vec![]
+                };
+                diff_timings.base_rules = t_rules.elapsed();
 
-            let t_diff = Instant::now();
-            let pkg_changes = crate::git_diff::collect_package_changes(
-                &cwd,
-                &base_out.workspace,
-                &output.workspace,
-                &git_in.overlay,
-            );
-            let computed = crate::git_diff::compute_graph_diff(
-                &base_out.graph,
-                &base_out.workspace,
-                &output.graph,
-                &base_violations,
-                &violations,
-                git_in,
-                pkg_changes,
-            );
-            diff_timings.compute_diff = t_diff.elapsed();
-            Some(computed)
-        } else {
-            None
+                let t_diff = Instant::now();
+                let pkg_changes = crate::git_diff::collect_package_changes(
+                    &cwd,
+                    &base_out.workspace,
+                    &output.workspace,
+                    &git_in.overlay,
+                );
+                let computed = crate::git_diff::compute_graph_diff(
+                    &base_out.graph,
+                    &base_out.workspace,
+                    &output.graph,
+                    &base_violations,
+                    &violations,
+                    git_in,
+                    pkg_changes,
+                );
+                diff_timings.compute_diff = t_diff.elapsed();
+                Some(computed)
+            }
+            (None, _) => None,
         };
         let (errors, warnings) = (
             violations
@@ -1008,9 +1003,6 @@ impl CliRunner {
             scc_all: run.scc_all,
             entries: run.entries,
             layers: run.layers,
-            changed_modules,
-            affected_modules,
-            affected_ref: args.affected.clone(),
             diff,
             production: args.production,
             errors,

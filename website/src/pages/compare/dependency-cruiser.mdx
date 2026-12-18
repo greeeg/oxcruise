@@ -17,7 +17,7 @@ This page compares Oxcruise with [dependency-cruiser](https://github.com/sverwei
 | Rule configuration | Built-in rules in four categories (`correctness`, `suspicious`, `style`, `restriction`), plus `forbid` | Custom rule objects (`forbidden`, `allowed`, `required`) |
 | Dead-code rules | Built-in `unused-exports`, `unused-modules`, and `unused-packages` with `--fix` and `--production` | Orphan modules and reachability only |
 | Ratcheting baseline | Built-in `--write-baseline`, `--baseline`, and `--fail-on-stale-baseline` | Known-violations baseline (`--ignore-known`) |
-| Visualization | Interactive static HTML site (`--visualize`) | Graphviz DOT, Mermaid, D2, and HTML reporters |
+| Visualization | Self-contained HTML report (`--visualize`, `--diff`) | Graphviz DOT, Mermaid, D2, and HTML reporters |
 | Plugins | TypeScript and JS plugins (`definePlugin`) over the finished graph | Custom reporters and JS config helpers |
 | Module resolution | Separate ESM (`import`) and CJS (`require`) resolution like Node.js | Merged condition resolution |
 
@@ -42,7 +42,7 @@ See [Performance](/features/performance) for architecture details and micro-benc
 * **One report for each cycle.** Oxcruise reports a cycle once and, by default, only when it exists at runtime. A compiler erases `import type`.
 * **Ignore comments exist.** See [Ignore violations](/features/ignore#ignore-violations).
 * **Exit codes.** Errors give `1`. `--max-warnings N` when exceeded also gives `1` (use `--max-warnings 0` to fail on any warning). A bad config gives `2`. There is no `--compat`.
-* **Output formats.** Formats include `default`, `long`, `json`, `github`, `text`, and plugin reporters. The `--visualize` mode replaces `dot`, `mermaid`, and `archi` with an interactive static site (see [Visualize the graph](/features/visualize)). The `json` output of Oxcruise has a different shape from dependency-cruiser (see [Output formats](/features/output-formats)).
+* **Output formats.** Formats include `default`, `long`, `json`, `github`, `text`, and plugin reporters. The `--visualize` mode replaces `dot`, `mermaid`, and `archi` with a self-contained HTML report (see [Visualize the graph](/features/visualize)). The `json` output of Oxcruise has a different shape from dependency-cruiser (see [Output formats](/features/output-formats)).
 * **Dual packages.** Oxcruise resolves them by import syntax, as Node.js does. See [Conformance with dependency-cruiser](#conformance-with-dependency-cruiser).
 * **Merged syntax kinds.** A module that both imports and re-exports one module has both kinds on that dependency.
 * **No TypeScript install.** Oxcruise parses TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro, and MDX directly.

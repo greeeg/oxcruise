@@ -55,7 +55,7 @@ impl Resolver {
         Self::with_parts(config, manifests, workspace)
     }
 
-    /// Build a resolver reusing an already-discovered [`Workspace`] (used when `!overlay.config_changed`).
+    /// Build a resolver reusing an already-discovered [`Workspace`] (used when `!overlay.resolve_config_changed`).
     pub fn new_with_workspace(config: ResolveConfig, workspace: Workspace) -> Self {
         let manifests = manifest::ManifestCache::new(config.overlay.clone());
         Self::with_parts(config, manifests, workspace)

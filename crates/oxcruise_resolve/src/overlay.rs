@@ -16,25 +16,44 @@ pub struct OverlayFs {
     pub files: FxHashMap<PathBuf, Arc<[u8]>>,
     /// Plain absolute paths that existed in base and were deleted in current (subset of `files`).
     pub deleted: FxHashSet<PathBuf>,
+    /// All non-ignored plain absolute paths deleted between base and current (including non-source
+    /// files whose bytes were not loaded into `files`), used to patch `FileTree` on Base.
+    pub deleted_paths: FxHashSet<PathBuf>,
     /// Ancestor directories of deleted files that may no longer exist on disk.
     pub dirs: FxHashSet<PathBuf>,
-    /// Precomputed stems (and parent dir name for `index.*`) of `deleted` files for O(1)
-    /// resolution-reuse checks.
-    pub deleted_stems: FxHashSet<String>,
-    /// True if any `package.json`, `tsconfig*.json`, `jsconfig*.json`, `pnpm-workspace.yaml`,
-    /// `.gitignore`, or tool config changed between base and current.
-    pub config_changed: bool,
+    /// Precomputed directory-scoped stems (and `(grandparent, dir_name)` for `index.*`) of
+    /// `deleted` files for O(1), zero-allocation resolution-reuse checks.
+    pub deleted_stems: FxHashMap<PathBuf, FxHashSet<String>>,
+    /// True if any file affecting module resolution, workspaces, or `package.json` manifests
+    /// changed (`package.json`, `pnpm-workspace.yaml`, `tsconfig*.json`, `jsconfig*.json`,
+    /// `.gitignore`).
+    pub resolve_config_changed: bool,
+    /// True if any static tool config affecting entry discovery changed (`vite.config.*`,
+    /// `eslint.config.*`, `index.html`, etc.) without affecting module resolution.
+    pub tool_config_changed: bool,
 }
 
 impl OverlayFs {
-    /// Populate `dirs` and `deleted_stems` from `deleted` up to `root`.
+    /// Populate `dirs` and directory-scoped `deleted_stems` from `deleted` up to `root`.
     pub fn finalize_deleted(&mut self, root: &Path) {
         let root = crate::plain(root);
         self.dirs.clear();
         self.deleted_stems.clear();
         for path in &self.deleted {
-            for stem in path_stems(path) {
-                self.deleted_stems.insert(stem);
+            if let (Some(parent), Some(stem)) = (path.parent(), bare_stem(path)) {
+                self.deleted_stems
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .insert(stem.to_string());
+                if stem == "index"
+                    && let (Some(grandparent), Some(dir_name)) =
+                        (parent.parent(), parent.file_name().and_then(|s| s.to_str()))
+                {
+                    self.deleted_stems
+                        .entry(grandparent.to_path_buf())
+                        .or_default()
+                        .insert(dir_name.to_string());
+                }
             }
             let mut cur = path.parent();
             while let Some(dir) = cur {
@@ -49,26 +68,53 @@ impl OverlayFs {
         }
     }
 
-    /// Whether `path` could be shadowed by a deleted file during extension or `index.*` resolution.
+    /// Whether `path` could be shadowed by a deleted file in the same directory during extension or
+    /// `index.*` resolution.
     pub fn may_collide_with_deleted(&self, path: &Path) -> bool {
         if self.deleted_stems.is_empty() {
             return false;
         }
-        if let Some(stem) = bare_stem(path) {
-            if self.deleted_stems.contains(stem) {
-                return true;
-            }
-            if stem == "index"
-                && let Some(dir_name) = path
-                    .parent()
-                    .and_then(|d| d.file_name())
-                    .and_then(|s| s.to_str())
-                && self.deleted_stems.contains(dir_name)
-            {
-                return true;
-            }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Some(stem) = bare_stem(path) else {
+            return false;
+        };
+        if self
+            .deleted_stems
+            .get(parent)
+            .is_some_and(|stems| stems.contains(stem))
+        {
+            return true;
+        }
+        if stem == "index"
+            && let (Some(grandparent), Some(dir_name)) =
+                (parent.parent(), parent.file_name().and_then(|s| s.to_str()))
+            && self
+                .deleted_stems
+                .get(grandparent)
+                .is_some_and(|stems| stems.contains(dir_name))
+        {
+            return true;
         }
         false
+    }
+
+    /// Borrow UTF-8 text directly from the in-memory overlay without allocating.
+    ///
+    /// Returns `Some(Err(NotFound))` if the path is absent in base, `Some(Ok(&str))` if the base
+    /// bytes live in `self.files`, or `None` when the caller should read from disk.
+    pub fn read_str(&self, path: &Path) -> Option<io::Result<&str>> {
+        let p = crate::plain(path);
+        if self.absent.contains(p.as_ref()) {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "absent in overlay",
+            )));
+        }
+        self.files.get(p.as_ref()).map(|bytes| {
+            std::str::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        })
     }
 
     pub fn read_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -117,22 +163,6 @@ fn bare_stem(path: &Path) -> Option<&str> {
         }
     }
     path.file_stem()?.to_str()
-}
-
-fn path_stems(path: &Path) -> Vec<String> {
-    let mut out = Vec::with_capacity(2);
-    if let Some(stem) = bare_stem(path) {
-        out.push(stem.to_string());
-        if stem == "index"
-            && let Some(dir_name) = path
-                .parent()
-                .and_then(|d| d.file_name())
-                .and_then(|s| s.to_str())
-        {
-            out.push(dir_name.to_string());
-        }
-    }
-    out
 }
 
 /// [`oxc_resolver::FileSystem`] backed by an [`OverlayFs`] falling back to [`FileSystemOs`].
@@ -232,7 +262,9 @@ impl FileSystem for OverlayFsHandle {
             return Err(io::Error::new(io::ErrorKind::NotFound, "absent in overlay"));
         }
         if self.overlay.files.contains_key(p.as_ref()) || self.overlay.dirs.contains(p.as_ref()) {
-            if let Ok(canon) = self.os.canonicalize(path) {
+            if !self.overlay.deleted.contains(p.as_ref())
+                && let Ok(canon) = self.os.canonicalize(path)
+            {
                 return Ok(canon);
             }
             // Virtual deleted file/dir: canonicalize the nearest existing ancestor on disk.
@@ -292,5 +324,24 @@ mod tests {
         // Deleted file exists in base -> Local
         let r_del = resolver.resolve(&root.join("src/a.ts"), "./deleted/b", ResolveMode::Esm);
         assert_eq!(r_del.target, Target::Local(root.join("src/deleted/b.ts")));
+    }
+
+    #[test]
+    fn deleted_stem_collisions_are_directory_scoped() {
+        let root = PathBuf::from("/repo");
+        let mut overlay = OverlayFs::default();
+        overlay.deleted.insert(root.join("src/a/utils.ts"));
+        overlay.deleted.insert(root.join("src/a/foo/index.ts"));
+        overlay.finalize_deleted(&root);
+
+        // Same directory stem or index shadowing collides
+        assert!(overlay.may_collide_with_deleted(&root.join("src/a/utils.js")));
+        assert!(overlay.may_collide_with_deleted(&root.join("src/a/utils/index.ts")));
+        assert!(overlay.may_collide_with_deleted(&root.join("src/a/foo.ts")));
+
+        // Different directory with the same stem does NOT collide
+        assert!(!overlay.may_collide_with_deleted(&root.join("src/b/utils.ts")));
+        assert!(!overlay.may_collide_with_deleted(&root.join("src/b/index.ts")));
+        assert!(!overlay.may_collide_with_deleted(&root.join("src/b/foo.ts")));
     }
 }

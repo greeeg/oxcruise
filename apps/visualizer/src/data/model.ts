@@ -122,7 +122,11 @@ export class Model {
       this.childMods[d].push(m);
     }
     if (data.diff && data.diff.removedModules > 0) {
-      for (let d = 0; d < nDirs; d++) {
+      const dirtyDirs = new Set<number>();
+      for (let m = data.diff.removedModStart; m < nMods; m++) {
+        dirtyDirs.add(modules.dir[m]);
+      }
+      for (const d of dirtyDirs) {
         if (this.childMods[d].length > 1) {
           this.childMods[d].sort((a, b) => modules.name[a].localeCompare(modules.name[b]));
         }
@@ -179,85 +183,8 @@ export class Model {
       this.inEdge[inAt[this.edgeTo[e]]++] = e;
     }
 
-    // Coupling metrics (Ca, Ce, Instability) matching crates/oxcruise_graph/src/analyses/metrics.rs
-    this.modCa = new Int32Array(nMods);
-    this.modCe = new Int32Array(nMods);
-    this.modInstability = new Float32Array(nMods);
-    const seen = new Int32Array(nMods).fill(-1);
-    for (let m = 0; m < nMods; m++) {
-      let ce = 0;
-      const markOut = m * 2;
-      for (let i = this.outStart[m]; i < this.outStart[m + 1]; i++) {
-        const to = this.edgeTo[this.outEdge[i]];
-        if (to !== m && seen[to] !== markOut) {
-          seen[to] = markOut;
-          ce++;
-        }
-      }
-      let ca = 0;
-      const markIn = m * 2 + 1;
-      for (let i = this.inStart[m]; i < this.inStart[m + 1]; i++) {
-        const from = this.edgeFrom[this.inEdge[i]];
-        if (from !== m && seen[from] !== markIn) {
-          seen[from] = markIn;
-          ca++;
-        }
-      }
-      this.modCa[m] = ca;
-      this.modCe[m] = ce;
-      this.modInstability[m] = ca + ce === 0 ? 0 : ce / (ca + ce);
-    }
-
-    // Violations indexing (modules, edges, file-anchored folders)
-    this.modViolations = new Int32Array(nMods);
-    this.modErrors = new Int32Array(nMods);
-    this.modWarnings = new Int32Array(nMods);
-    this.violationsOf = new Map();
-    this.edgeViolations = new Map();
-    this.dirFileViolations = new Map();
-    const addEdgeViol = (e: number, vi: number) => {
-      const list = this.edgeViolations.get(e);
-      if (list) {
-        if (!list.includes(vi)) list.push(vi);
-      } else {
-        this.edgeViolations.set(e, [vi]);
-      }
-    };
-
-    data.violations.forEach((v, i) => {
-      if (v.from !== undefined) {
-        this.modViolations[v.from]++;
-        if (v.level === "error") this.modErrors[v.from]++;
-        else this.modWarnings[v.from]++;
-        const list = this.violationsOf.get(v.from);
-        if (list) list.push(i);
-        else this.violationsOf.set(v.from, [i]);
-
-        if (v.to !== undefined) {
-          for (const e of this.findEdges(v.from, v.to)) {
-            if (v.line && this.edgeLine[e] && this.edgeLine[e] !== v.line) continue;
-            addEdgeViol(e, i);
-          }
-        }
-      } else if (v.file) {
-        const d = this.nearestDirOfPath(v.file);
-        const list = this.dirFileViolations.get(d);
-        if (list) list.push(i);
-        else this.dirFileViolations.set(d, [i]);
-      }
-
-      if (v.path && v.path.length > 1) {
-        const isCycle = v.kind === "cycle";
-        const hops = isCycle ? v.path.length : v.path.length - 1;
-        for (let k = 0; k < hops; k++) {
-          const a = v.path[k];
-          const b = v.path[(k + 1) % v.path.length];
-          for (const e of this.findEdges(a, b)) addEdgeViol(e, i);
-        }
-      }
-    });
-
-    // Decode sparse diff payload into compact typed arrays (skipped when `data.diff` is absent)
+    // Decode sparse diff payload into compact typed arrays before metrics and violation rollups
+    // so ghost modules, removed edges, and resolved violations do not corrupt live Head counts.
     const diff = data.diff;
     if (diff) {
       const modStatus = new Uint8Array(nMods);
@@ -316,6 +243,93 @@ export class Model {
       this.pkgChangeByName = null;
     }
 
+    // Coupling metrics (Ca, Ce, Instability) matching crates/oxcruise_graph/src/analyses/metrics.rs
+    // Excludes removed ghost edges so live Head metrics remain exact in `--diff` mode.
+    this.modCa = new Int32Array(nMods);
+    this.modCe = new Int32Array(nMods);
+    this.modInstability = new Float32Array(nMods);
+    const seen = new Int32Array(nMods).fill(-1);
+    for (let m = 0; m < nMods; m++) {
+      let ce = 0;
+      const markOut = m * 2;
+      for (let i = this.outStart[m]; i < this.outStart[m + 1]; i++) {
+        const e = this.outEdge[i];
+        if (this.edgeDiffStatus && this.edgeDiffStatus[e] === EDGE_DIFF_REMOVED) continue;
+        const to = this.edgeTo[e];
+        if (to !== m && seen[to] !== markOut) {
+          seen[to] = markOut;
+          ce++;
+        }
+      }
+      let ca = 0;
+      const markIn = m * 2 + 1;
+      for (let i = this.inStart[m]; i < this.inStart[m + 1]; i++) {
+        const e = this.inEdge[i];
+        if (this.edgeDiffStatus && this.edgeDiffStatus[e] === EDGE_DIFF_REMOVED) continue;
+        const from = this.edgeFrom[e];
+        if (from !== m && seen[from] !== markIn) {
+          seen[from] = markIn;
+          ca++;
+        }
+      }
+      this.modCa[m] = ca;
+      this.modCe[m] = ce;
+      this.modInstability[m] = ca + ce === 0 ? 0 : ce / (ca + ce);
+    }
+
+    // Violations indexing (modules, edges, file-anchored folders)
+    this.modViolations = new Int32Array(nMods);
+    this.modErrors = new Int32Array(nMods);
+    this.modWarnings = new Int32Array(nMods);
+    this.violationsOf = new Map();
+    this.edgeViolations = new Map();
+    this.dirFileViolations = new Map();
+    const addEdgeViol = (e: number, vi: number) => {
+      const list = this.edgeViolations.get(e);
+      if (list) {
+        if (!list.includes(vi)) list.push(vi);
+      } else {
+        this.edgeViolations.set(e, [vi]);
+      }
+    };
+
+    data.violations.forEach((v, i) => {
+      const isResolved =
+        this.violDiffStatus !== null && this.violDiffStatus[i] === VIOL_DIFF_RESOLVED;
+      if (v.from !== undefined) {
+        if (!isResolved) {
+          this.modViolations[v.from]++;
+          if (v.level === "error") this.modErrors[v.from]++;
+          else this.modWarnings[v.from]++;
+        }
+        const list = this.violationsOf.get(v.from);
+        if (list) list.push(i);
+        else this.violationsOf.set(v.from, [i]);
+
+        if (v.to !== undefined) {
+          for (const e of this.findEdges(v.from, v.to)) {
+            if (v.line && this.edgeLine[e] && this.edgeLine[e] !== v.line) continue;
+            addEdgeViol(e, i);
+          }
+        }
+      } else if (v.file) {
+        const d = this.nearestDirOfPath(v.file);
+        const list = this.dirFileViolations.get(d);
+        if (list) list.push(i);
+        else this.dirFileViolations.set(d, [i]);
+      }
+
+      if (v.path && v.path.length > 1) {
+        const isCycle = v.kind === "cycle";
+        const hops = isCycle ? v.path.length : v.path.length - 1;
+        for (let k = 0; k < hops; k++) {
+          const a = v.path[k];
+          const b = v.path[(k + 1) % v.path.length];
+          for (const e of this.findEdges(a, b)) addEdgeViol(e, i);
+        }
+      }
+    });
+
     // Rolled-up folder counts (bottom-up: a folder always has a smaller index than its children)
     this.dirModules = new Int32Array(nDirs);
     this.dirViolations = new Int32Array(nDirs);
@@ -326,11 +340,13 @@ export class Model {
       const d = modules.dir[m];
       const f = this.modFlags[m];
       const st = this.modDiffStatus ? this.modDiffStatus[m] : DIFF_UNCHANGED;
-      if (st !== DIFF_REMOVED) this.dirModules[d]++;
+      if (st !== DIFF_REMOVED) {
+        this.dirModules[d]++;
+        if (f & (MOD_ENTRY | MOD_DEV_ENTRY)) this.dirEntries[d]++;
+      }
       this.dirViolations[d] += this.modViolations[m];
       this.dirErrors[d] += this.modErrors[m];
       this.dirWarnings[d] += this.modWarnings[m];
-      if (f & (MOD_ENTRY | MOD_DEV_ENTRY)) this.dirEntries[d]++;
       if (
         this.dirAdded &&
         this.dirRemoved &&
@@ -349,8 +365,10 @@ export class Model {
       }
     }
     for (const [d, list] of this.dirFileViolations) {
-      this.dirViolations[d] += list.length;
       for (const vi of list) {
+        if (this.violDiffStatus !== null && this.violDiffStatus[vi] === VIOL_DIFF_RESOLVED)
+          continue;
+        this.dirViolations[d]++;
         if (data.violations[vi].level === "error") this.dirErrors[d]++;
         else this.dirWarnings[d]++;
       }
@@ -571,6 +589,7 @@ export class Model {
     const outSet = new Set<number>();
     for (let i = this.outStart[m]; i < this.outStart[m + 1]; i++) {
       const e = this.outEdge[i];
+      if (this.edgeDiffStatus && this.edgeDiffStatus[e] === EDGE_DIFF_REMOVED) continue;
       if (this.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
       const to = this.edgeTo[e];
       if (to !== m) outSet.add(to);
@@ -578,6 +597,7 @@ export class Model {
     const inSet = new Set<number>();
     for (let i = this.inStart[m]; i < this.inStart[m + 1]; i++) {
       const e = this.inEdge[i];
+      if (this.edgeDiffStatus && this.edgeDiffStatus[e] === EDGE_DIFF_REMOVED) continue;
       if (this.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
       const from = this.edgeFrom[e];
       if (from !== m) inSet.add(from);
@@ -628,6 +648,7 @@ export class Model {
     const out: ExportImporter[] = [];
     for (let i = this.inStart[m]; i < this.inStart[m + 1]; i++) {
       const e = this.inEdge[i];
+      if (this.edgeDiffStatus && this.edgeDiffStatus[e] === EDGE_DIFF_REMOVED) continue;
       const decoded = this.edgeSymbolNames(e);
       if (decoded === null) continue;
       if (decoded === "*") {

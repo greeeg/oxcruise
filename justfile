@@ -66,7 +66,7 @@ visualizer-check:
 # Rebuild the viewer on change into apps/visualizer/dev-site, with a monorepo fixture report
 visualizer-dev:
     mkdir -p apps/visualizer/dev-site
-    cargo run -q -p oxcruise -- --cwd tests/fixtures/monorepo packages --visualize=../../../apps/visualizer/dev-site/index.html
+    cargo run -q -p oxcruise -- --cwd tests/fixtures/monorepo packages --visualize=../../../apps/visualizer/dev-site/report.html
     pnpm -C apps/visualizer exec vite build --mode dev --watch
 
 # Pack the npm packages, install them into a fresh project and run npx oxcruise there

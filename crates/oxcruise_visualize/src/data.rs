@@ -368,9 +368,9 @@ impl VizData {
             parent: vec![0],
             name: vec![String::new()],
         };
-        let mut dir_index: FxHashMap<(u32, String), u32> = FxHashMap::default();
+        let mut dir_index: FxHashMap<(u32, &str), u32> = FxHashMap::default();
         let mut packages: Vec<String> = vec![];
-        let mut package_index: FxHashMap<String, i32> = FxHashMap::default();
+        let mut package_index: FxHashMap<&str, i32> = FxHashMap::default();
 
         let extra_mods = ctx.diff.map_or(0, |d| d.removed_modules.len());
         let mut modules = Modules {
@@ -383,7 +383,7 @@ impl VizData {
 
         let mut graph_to_viz = vec![u32::MAX; n_graph];
         let mut viz_to_graph: Vec<usize> = Vec::with_capacity(n_graph);
-        let mut index_of: FxHashMap<String, u32> =
+        let mut index_of: FxHashMap<&str, u32> =
             FxHashMap::with_capacity_and_hasher(n_graph + extra_mods, Default::default());
 
         for m in graph.module_ids() {
@@ -665,7 +665,7 @@ impl VizData {
         let dir_by_path = build_dir_by_path(&dirs, need_dir_paths);
 
         let mut rules: Vec<String> = vec![];
-        let mut rule_index: FxHashMap<String, u32> = FxHashMap::default();
+        let mut rule_index: FxHashMap<&str, u32> = FxHashMap::default();
         let mut violations: Vec<Violation> =
             Vec::with_capacity(v_outs.len() + ctx.diff.map_or(0, |d| d.resolved_violations.len()));
         for (vi, v) in v_outs.iter().enumerate() {
@@ -750,20 +750,21 @@ impl VizData {
             parent: vec![0],
             name: vec![String::new()],
         };
-        let mut dir_index: FxHashMap<(u32, String), u32> = FxHashMap::default();
+        let mut dir_index: FxHashMap<(u32, &str), u32> = FxHashMap::default();
 
         let n_mod = result.modules.len();
+        let extra_mods = ctx.diff.map_or(0, |d| d.removed_modules.len());
         let mut modules = Modules {
-            dir: Vec::with_capacity(n_mod),
-            name: Vec::with_capacity(n_mod),
-            kind: Vec::with_capacity(n_mod),
-            flags: Vec::with_capacity(n_mod),
-            package: Vec::with_capacity(n_mod),
+            dir: Vec::with_capacity(n_mod + extra_mods),
+            name: Vec::with_capacity(n_mod + extra_mods),
+            kind: Vec::with_capacity(n_mod + extra_mods),
+            flags: Vec::with_capacity(n_mod + extra_mods),
+            package: Vec::with_capacity(n_mod + extra_mods),
         };
         let mut packages: Vec<String> = vec![];
-        let mut package_index: FxHashMap<String, i32> = FxHashMap::default();
-        let mut index_of: FxHashMap<String, u32> =
-            FxHashMap::with_capacity_and_hasher(n_mod, Default::default());
+        let mut package_index: FxHashMap<&str, i32> = FxHashMap::default();
+        let mut index_of: FxHashMap<&str, u32> =
+            FxHashMap::with_capacity_and_hasher(n_mod + extra_mods, Default::default());
 
         let mut graph_idx_of: Vec<usize> = Vec::with_capacity(n_mod);
         let mut graph_cursor = 0usize;
@@ -850,7 +851,13 @@ impl VizData {
         }
         let symbol_names: Vec<String> = sym_refs.into_iter().map(ToOwned::to_owned).collect();
 
-        let n_edges_est: usize = result.modules.iter().map(|m| m.dependencies.len()).sum();
+        let extra_edges = ctx.diff.map_or(0, |d| d.removed_edges.len());
+        let n_edges_est: usize = result
+            .modules
+            .iter()
+            .map(|m| m.dependencies.len())
+            .sum::<usize>()
+            + extra_edges;
         let mut edges = Edges {
             from: Vec::with_capacity(n_edges_est),
             to: Vec::with_capacity(n_edges_est),
@@ -863,8 +870,17 @@ impl VizData {
                 vec![]
             },
         };
+        let mut edge_to_viz = if ctx.diff.is_some() {
+            vec![u32::MAX; ctx.graph.map_or(n_edges_est, Graph::edge_count)]
+        } else {
+            vec![]
+        };
         for (from, m) in result.modules.iter().enumerate() {
+            let mut g_edges = ctx
+                .graph
+                .map(|g| g.out_edge_ids(oxcruise_core::ModuleId(graph_idx_of[from] as u32)));
             for d in &m.dependencies {
+                let g_eid = g_edges.as_mut().and_then(Iterator::next);
                 let Some(&to) = index_of.get(d.to.as_str()) else {
                     continue; // unresolved
                 };
@@ -881,6 +897,14 @@ impl VizData {
                     flags |= EDGE_ERROR;
                 } else if !d.rules.is_empty() {
                     flags |= EDGE_WARN;
+                }
+                let viz_eid = edges.from.len() as u32;
+                if !edge_to_viz.is_empty() {
+                    if let Some(eid) = g_eid {
+                        edge_to_viz[eid.idx()] = viz_eid;
+                    } else if (viz_eid as usize) < edge_to_viz.len() {
+                        edge_to_viz[viz_eid as usize] = viz_eid;
+                    }
                 }
                 edges.from.push(from as u32);
                 edges.to.push(to);
@@ -901,43 +925,14 @@ impl VizData {
             }
         }
 
-        let need_dir_paths = ctx.raw_violations.iter().any(|rv| {
-            rv.detail
-                .as_deref()
-                .is_some_and(|d| d.starts_with("folders:"))
-        });
-        let dir_by_path = build_dir_by_path(&dirs, need_dir_paths);
-
-        let mut rules: Vec<String> = vec![];
-        let mut rule_index: FxHashMap<String, u32> = FxHashMap::default();
-        let violations = result
-            .violations
-            .iter()
-            .enumerate()
-            .map(|(vi, v)| {
-                let rule = intern_rule(&v.rule, &mut rules, &mut rule_index);
-                let raw = ctx.raw_violations.get(vi);
-                violation(
-                    v,
-                    raw.and_then(|r| r.detail.as_deref()),
-                    raw.is_some_and(|r| r.fix.is_some()),
-                    rule,
-                    &index_of,
-                    &dir_by_path,
-                )
-            })
-            .collect();
-
-        let exports = if has_symbols {
-            result
-                .modules
-                .iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    let raw_exports = ctx
-                        .graph
-                        .and_then(|g| g.modules().get(graph_idx_of[i]))
-                        .map(|gm| gm.exports.as_slice());
+        let mut exports = if has_symbols {
+            let mut out = Vec::with_capacity(n_mod + extra_mods);
+            for (i, m) in result.modules.iter().enumerate() {
+                let raw_exports = ctx
+                    .graph
+                    .and_then(|g| g.modules().get(graph_idx_of[i]))
+                    .map(|gm| gm.exports.as_slice());
+                out.push(
                     m.exports
                         .iter()
                         .enumerate()
@@ -947,12 +942,171 @@ impl VizData {
                                 .map_or(ExportFlags::empty(), |re| re.flags);
                             export(x, extra_flags)
                         })
-                        .collect()
-                })
-                .collect()
+                        .collect(),
+                );
+            }
+            out
         } else {
             vec![]
         };
+
+        let mut layers = ctx.layers.as_ref().map(|l| {
+            let mut module_layer = Vec::with_capacity(n_mod + extra_mods);
+            for &gi in &graph_idx_of {
+                module_layer.push(l.module_layer.get(gi).copied().unwrap_or(-1));
+            }
+            VizLayers {
+                names: l.names.clone(),
+                allow: l.allow.clone(),
+                default_allow: l.default_allow,
+                module_layer,
+            }
+        });
+
+        let graph_to_viz = if let Some(diff_in) = ctx.diff {
+            let len = ctx
+                .graph
+                .map_or(
+                    diff_in.head_graph_module_count as usize,
+                    Graph::module_count,
+                )
+                .max(n_mod);
+            let mut map = vec![u32::MAX; len];
+            for (viz_idx, &gi) in graph_idx_of.iter().enumerate() {
+                if gi < map.len() {
+                    map[gi] = viz_idx as u32;
+                }
+            }
+            map
+        } else {
+            vec![]
+        };
+
+        // Append ghost modules & ghost edges from Base BEFORE building violations so resolved
+        // violations can reference removed modules by index.
+        let removed_mod_start = modules.dir.len() as u32;
+        let mut removed_to_viz: Vec<u32> = Vec::new();
+        if let Some(diff_in) = ctx.diff {
+            removed_to_viz.reserve(diff_in.removed_modules.len());
+            for rm in &diff_in.removed_modules {
+                let viz_idx = modules.dir.len() as u32;
+                removed_to_viz.push(viz_idx);
+                let mut flags = 0u8;
+                if rm.not_followed {
+                    flags |= MODULE_NOT_FOLLOWED;
+                }
+                push_module(
+                    &rm.path,
+                    rm.kind,
+                    rm.package.as_deref(),
+                    flags,
+                    &mut dirs,
+                    &mut dir_index,
+                    &mut packages,
+                    &mut package_index,
+                    &mut modules,
+                    &mut index_of,
+                );
+                if has_symbols {
+                    exports.push(vec![]);
+                }
+                if let Some(l) = &mut layers {
+                    l.module_layer.push(-1);
+                }
+            }
+        }
+
+        let removed_edge_start = edges.from.len() as u32;
+        if let Some(diff_in) = ctx.diff {
+            let map_unified = |u: u32| -> Option<u32> {
+                if u < diff_in.head_graph_module_count {
+                    let v = *graph_to_viz.get(u as usize)?;
+                    (v != u32::MAX).then_some(v)
+                } else {
+                    removed_to_viz
+                        .get((u - diff_in.head_graph_module_count) as usize)
+                        .copied()
+                }
+            };
+            for re in &diff_in.removed_edges {
+                let (Some(from), Some(to)) = (map_unified(re.from), map_unified(re.to)) else {
+                    continue;
+                };
+                let mut flags = 0u8;
+                if re
+                    .kinds
+                    .intersects(DepKinds::TYPE_ONLY | DepKinds::TYPE_IMPORT)
+                {
+                    flags |= EDGE_TYPE_ONLY;
+                }
+                edges.from.push(from);
+                edges.to.push(to);
+                edges.kinds.push(edge_kinds(re.kinds));
+                edges.flags.push(flags);
+                edges.line.push(re.line);
+                if has_symbols {
+                    edges.names.push(vec![]);
+                }
+            }
+        }
+
+        let need_dir_paths = ctx.raw_violations.iter().any(|rv| {
+            rv.detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("folders:"))
+        }) || ctx.diff.is_some_and(|d| {
+            d.resolved_violations
+                .iter()
+                .any(|rv| rv.folder_chain.is_some())
+        });
+        let dir_by_path = build_dir_by_path(&dirs, need_dir_paths);
+
+        let mut rules: Vec<String> = vec![];
+        let mut rule_index: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut violations: Vec<Violation> = Vec::with_capacity(
+            result.violations.len() + ctx.diff.map_or(0, |d| d.resolved_violations.len()),
+        );
+        for (vi, v) in result.violations.iter().enumerate() {
+            let rule = intern_rule(&v.rule, &mut rules, &mut rule_index);
+            let raw = ctx.raw_violations.get(vi);
+            violations.push(violation(
+                v,
+                raw.and_then(|r| r.detail.as_deref()),
+                raw.is_some_and(|r| r.fix.is_some()),
+                rule,
+                &index_of,
+                &dir_by_path,
+            ));
+        }
+
+        let resolved_violation_start = violations.len() as u32;
+        if let Some(diff_in) = ctx.diff {
+            for rv in &diff_in.resolved_violations {
+                let rule = intern_rule(&rv.out.rule, &mut rules, &mut rule_index);
+                violations.push(violation(
+                    &rv.out,
+                    rv.folder_chain.as_deref(),
+                    rv.fixable,
+                    rule,
+                    &index_of,
+                    &dir_by_path,
+                ));
+            }
+        }
+
+        let diff = ctx.diff.map(|diff_in| {
+            build_viz_diff(
+                diff_in,
+                removed_mod_start,
+                removed_edge_start,
+                resolved_violation_start,
+                (modules.dir.len() as u32).saturating_sub(removed_mod_start),
+                (edges.from.len() as u32).saturating_sub(removed_edge_start),
+                (violations.len() as u32).saturating_sub(resolved_violation_start),
+                &graph_to_viz,
+                &edge_to_viz,
+            )
+        });
 
         let mut workspace_packages: Vec<VizWorkspacePackage> = ctx
             .workspace
@@ -963,19 +1117,6 @@ impl VizData {
             })
             .collect();
         workspace_packages.sort_by(|a, b| a.dir.cmp(&b.dir).then_with(|| a.name.cmp(&b.name)));
-
-        let layers = ctx.layers.as_ref().map(|l| {
-            let module_layer = graph_idx_of
-                .iter()
-                .map(|&gi| l.module_layer.get(gi).copied().unwrap_or(-1))
-                .collect();
-            VizLayers {
-                names: l.names.clone(),
-                allow: l.allow.clone(),
-                default_allow: l.default_allow,
-                module_layer,
-            }
-        });
 
         VizData {
             version: VIZ_VERSION,
@@ -993,7 +1134,7 @@ impl VizData {
             symbol_names,
             workspace_packages,
             layers,
-            diff: None,
+            diff,
             production: ctx.production,
             warnings: result.warnings.clone(),
             stale_baseline: result.stale_baseline.clone(),
@@ -1008,17 +1149,17 @@ fn now_ms() -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_module(
-    path: &str,
+fn push_module<'a>(
+    path: &'a str,
     kind: ModuleKind,
-    ws_package: Option<&str>,
+    ws_package: Option<&'a str>,
     flags: u8,
     dirs: &mut Dirs,
-    dir_index: &mut FxHashMap<(u32, String), u32>,
+    dir_index: &mut FxHashMap<(u32, &'a str), u32>,
     packages: &mut Vec<String>,
-    package_index: &mut FxHashMap<String, i32>,
+    package_index: &mut FxHashMap<&'a str, i32>,
     modules: &mut Modules,
-    index_of: &mut FxHashMap<String, u32>,
+    index_of: &mut FxHashMap<&'a str, u32>,
 ) {
     let external = kind != ModuleKind::Local;
     let mut parent = 0u32;
@@ -1026,40 +1167,32 @@ fn push_module(
         Some(pos) if external => &path[pos + "node_modules/".len()..],
         _ => path,
     };
-    let mut parts: Vec<&str> = shown.split('/').filter(|p| !p.is_empty()).collect();
+    let mut parts: Vec<&'a str> = shown.split('/').filter(|p| !p.is_empty()).collect();
     let name = parts.pop().unwrap_or(path).to_string();
     let folders = external
         .then_some(EXTERNAL_DIR)
         .into_iter()
         .chain(parts.iter().copied());
     for part in folders {
-        parent = if let Some(&id) = dir_index.get(&(parent, part.to_string())) {
-            id
-        } else {
+        parent = *dir_index.entry((parent, part)).or_insert_with(|| {
             let id = dirs.parent.len() as u32;
             dirs.parent.push(parent);
             dirs.name.push(part.to_string());
-            dir_index.insert((parent, part.to_string()), id);
             id
-        };
+        });
     }
     let installed = (kind == ModuleKind::Package)
         .then(|| npm_package_name(shown))
         .flatten();
     let package = match ws_package.or(installed) {
-        Some(p) => {
-            if let Some(&idx) = package_index.get(p) {
-                idx
-            } else {
-                let idx = packages.len() as i32;
-                packages.push(p.to_string());
-                package_index.insert(p.to_string(), idx);
-                idx
-            }
-        }
+        Some(p) => *package_index.entry(p).or_insert_with(|| {
+            let idx = packages.len() as i32;
+            packages.push(p.to_string());
+            idx
+        }),
         None => -1,
     };
-    index_of.insert(path.to_string(), modules.dir.len() as u32);
+    index_of.insert(path, modules.dir.len() as u32);
     modules.dir.push(parent);
     modules.name.push(name);
     modules.kind.push(match kind {
@@ -1164,18 +1297,16 @@ fn build_viz_diff(
     }
 }
 
-fn intern_rule(
-    rule: &str,
+fn intern_rule<'a>(
+    rule: &'a str,
     rules: &mut Vec<String>,
-    rule_index: &mut FxHashMap<String, u32>,
+    rule_index: &mut FxHashMap<&'a str, u32>,
 ) -> u32 {
-    if let Some(&id) = rule_index.get(rule) {
-        return id;
-    }
-    let id = rules.len() as u32;
-    rules.push(rule.to_string());
-    rule_index.insert(rule.to_string(), id);
-    id
+    *rule_index.entry(rule).or_insert_with(|| {
+        let id = rules.len() as u32;
+        rules.push(rule.to_string());
+        id
+    })
 }
 
 fn build_dir_by_path(dirs: &Dirs, needed: bool) -> FxHashMap<String, u32> {
@@ -1298,7 +1429,7 @@ fn violation(
     detail: Option<&str>,
     fixable: bool,
     rule: u32,
-    index_of: &FxHashMap<String, u32>,
+    index_of: &FxHashMap<&str, u32>,
     dir_by_path: &FxHashMap<String, u32>,
 ) -> Violation {
     let module = |p: &String| index_of.get(p.as_str()).copied();
@@ -1423,6 +1554,41 @@ mod tests {
         assert_eq!(
             VizData::build_from_graph(&report, &ctx, 0),
             VizData::build(&result, &ctx, 0)
+        );
+
+        let diff_in = super::VizDiffInput {
+            base_ref: "HEAD~1".into(),
+            base_sha: "abc1234".into(),
+            head_label: "main".into(),
+            head_graph_module_count: graph.module_count() as u32,
+            added_head_graph_ids: vec![0],
+            modified_head_graph_ids: vec![1],
+            impacted_head_graph_ids: vec![],
+            added_head_edge_ids: vec![0],
+            added_violation_indices: vec![],
+            removed_modules: vec![super::VizRemovedModule {
+                path: "src/old.ts".into(),
+                kind: ModuleKind::Local,
+                package: None,
+                not_followed: false,
+            }],
+            removed_edges: vec![super::VizRemovedEdge {
+                from: graph.module_count() as u32,
+                to: 1,
+                kinds: oxcruise_core::DepKinds::IMPORT | oxcruise_core::DepKinds::LOCAL,
+                line: 1,
+            }],
+            resolved_violations: vec![],
+            package_changes: vec![],
+        };
+        let diff_ctx = VizContext {
+            graph: Some(&graph),
+            diff: Some(&diff_in),
+            ..VizContext::default()
+        };
+        assert_eq!(
+            VizData::build_from_graph(&report, &diff_ctx, 0),
+            VizData::build(&result, &diff_ctx, 0)
         );
     }
 }
