@@ -2,8 +2,15 @@ import { arcPath, clip, curvePath, layoutLayers, textWidth } from "../graph/layo
 import type { Point } from "../graph/layout";
 import type { Link } from "../graph/logic";
 import { weakThreshold } from "../graph/map";
-import type { MapBox, MapPort, MapScope } from "../graph/map";
+import type { MapBox, MapPort, MapScope, PackageChip } from "../graph/map";
 import type { Model } from "../data/model";
+import {
+  DIFF_ADDED,
+  DIFF_IMPACTED,
+  DIFF_MODIFIED,
+  DIFF_REMOVED,
+  DIFF_UNCHANGED,
+} from "../data/types";
 import { arrowFor, ENTER_CLASS, pinHover, setHover, svgEl, svgText, Viewport } from "../ui/svgview";
 import { formatNumber } from "../ui/ui";
 import type { Tooltip } from "../ui/ui";
@@ -17,6 +24,8 @@ export interface MapCallbacks {
   onDrill(node: number): void;
   /** A click on a port: show that folder. */
   onFocus(node: number): void;
+  /** A click on an `N unchanged` pill: expand to Full graph. */
+  onExpandUnchanged?: () => void;
 }
 
 export interface MapPaint {
@@ -38,15 +47,79 @@ export interface MapShow extends MapPaint {
 }
 
 const BOX_H = 44;
+const DIFF_BOX_H = 60;
+const FOOTER_H = 18;
 const FRAME_PAD = 28;
 const PILL_H = 24;
 const CHIP_H = 22;
 
-const boxWidth = (b: MapBox) => Math.min(240, Math.max(110, textWidth(b.label) + 44));
+const boxWidth = (b: MapBox, diffMode: boolean) => {
+  const base = textWidth(b.label) + 44;
+  if (b.kind === "unchanged") return Math.min(240, Math.max(150, textWidth(`${b.label} · ⤢`) + 28));
+  if (diffMode && b.pkgChange && (b.pkgChange.fromVersion || b.pkgChange.toVersion)) {
+    const ver = `${b.pkgChange.fromVersion ?? ""} → ${b.pkgChange.toVersion ?? ""}`;
+    return Math.min(260, Math.max(130, base, textWidth(ver) + 28));
+  }
+  return Math.min(250, Math.max(120, base));
+};
 
 /** The id a selection uses for a pseudo-box. */
 const pseudoId = (b: MapBox): string | undefined =>
-  b.kind === "files" || b.kind === "folders" ? b.kind : undefined;
+  b.kind === "files" || b.kind === "folders" || b.kind === "unchanged" ? b.kind : undefined;
+
+function diffClass(status: number): string {
+  switch (status) {
+    case DIFF_ADDED:
+      return "diff-added";
+    case DIFF_REMOVED:
+      return "diff-removed";
+    case DIFF_MODIFIED:
+      return "diff-modified";
+    case DIFF_IMPACTED:
+      return "diff-impacted";
+    default:
+      return "";
+  }
+}
+
+function footerPath(w: number, h: number, fh: number, r = 7): string {
+  const y0 = h - fh;
+  return `M0,${y0} H${w} V${h - r} Q${w},${h} ${w - r},${h} H${r} Q0,${h} 0,${h - r} Z`;
+}
+
+function diffFooterText(b: MapBox): string {
+  if (b.pkgChange) {
+    const c = b.pkgChange.change;
+    if (c === "major") return "↑ Major upgrade";
+    if (c === "minor") return "↑ Minor upgrade";
+    if (c === "patch") return "↑ Patch upgrade";
+    if (c === "added") return "+ Package added";
+    if (c === "removed") return "− Package removed";
+  }
+  if (b.diffStatus === DIFF_ADDED) {
+    return b.kind === "dir" && b.added > 1 ? `+ Added · ${formatNumber(b.added)} files` : "+ Added";
+  }
+  if (b.diffStatus === DIFF_REMOVED) {
+    return b.kind === "dir" && b.removed > 1
+      ? `− Removed · ${formatNumber(b.removed)} files`
+      : "− Removed";
+  }
+  if (b.diffStatus === DIFF_MODIFIED) {
+    const parts: string[] = [];
+    if (b.added > 0) parts.push(`+${formatNumber(b.added)}`);
+    if (b.removed > 0) parts.push(`−${formatNumber(b.removed)}`);
+    if (b.modified > 0) parts.push(`~${formatNumber(b.modified)}`);
+    return parts.length > 0 && b.kind === "dir" ? `~ Modified · ${parts.join(" ")}` : "~ Modified";
+  }
+  if (b.diffStatus === DIFF_IMPACTED) {
+    if (b.kind === "dir") {
+      return `⚡ Blast radius · ${formatNumber(b.impacted)} impacted`;
+    }
+    const h = Math.max(1, b.minBlastDepth);
+    return `⚡ Transitive · ${formatNumber(h)} hop${h === 1 ? "" : "s"}`;
+  }
+  return "";
+}
 
 /** Boxes for the children of one folder, and the lines between them: the architecture map. */
 export class MapView {
@@ -71,7 +144,7 @@ export class MapView {
     private readonly cb: MapCallbacks,
     private readonly tip: Tooltip,
   ) {
-    this.root.className = "map-host";
+    this.root.className = model.hasDiff ? "map-host diff-mode" : "map-host";
     host.append(this.root);
     this.viewport = new Viewport(this.root);
     this.viewport.svg.addEventListener("click", (e) => {
@@ -101,6 +174,12 @@ export class MapView {
       return {
         title: `More packages (${formatNumber(s.morePackages.length)})`,
         nodes: s.morePackages.map((p) => this.model.nodeOfMod(p.module)),
+      };
+    }
+    if (id === "unchanged-packages" && s.unchangedPackages.length > 0) {
+      return {
+        title: `Unchanged packages (${formatNumber(s.unchangedPackages.length)})`,
+        nodes: s.unchangedPackages.map((p) => this.model.nodeOfMod(p.module)),
       };
     }
     const box = s.boxes.find((b) => pseudoId(b) === id);
@@ -139,12 +218,14 @@ export class MapView {
   }
 
   private build(scope: MapScope, o: MapShow): void {
+    const diffMode = this.model.hasDiff;
+    const rowH = diffMode ? DIFF_BOX_H : BOX_H;
     const links = this.visibleLinks(scope, o.showWeak);
     this.weakHidden = scope.links.length - this.visibleLinks(scope, false).length;
     const lay = layoutLayers(
-      scope.boxes.map((b) => ({ name: b.label, width: boxWidth(b) })),
+      scope.boxes.map((b) => ({ name: b.label, width: boxWidth(b, diffMode) })),
       links.map((l) => [l.s, l.t] as [number, number]),
-      { rowHeight: BOX_H, reverse: true },
+      { rowHeight: rowH, reverse: true },
     );
 
     // ports are pills on the top and bottom of the frame; the packages lane is below it
@@ -220,24 +301,45 @@ export class MapView {
     // boxes (made first so that links can name them, added last so that they sit on top)
     this.boxEls = scope.boxes.map((b, i) => {
       const r = lay.boxes[i];
+      const dCls = diffClass(b.diffStatus);
+      const isPill = b.kind === "unchanged";
+      const pillY = isPill ? (r.h - 32) / 2 : 0;
       const g = svgEl("g", {
-        class: `box kind-${b.kind}`,
-        transform: `translate(${r.x + ox},${r.y + oy})`,
+        class: ["box", `kind-${b.kind}`, dCls].filter(Boolean).join(" "),
+        transform: `translate(${r.x + ox},${r.y + oy + pillY})`,
         tabindex: 0,
         role: "button",
         "aria-label": b.label,
       });
+      if (isPill) {
+        const ph = 32;
+        g.append(
+          svgEl("rect", { class: "box-rect unchanged-pill", width: r.w, height: ph, rx: ph / 2 }),
+          svgText(clip(`${b.label} · ⤢`, r.w - 20), r.w / 2, 20, "box-sub unchanged-pill-text", {
+            "text-anchor": "middle",
+          }),
+        );
+        this.listenBox(g, b, i);
+        return g;
+      }
       g.append(svgEl("rect", { class: "box-rect", width: r.w, height: r.h, rx: 7 }));
       const badge = b.errors > 0 ? b.errors : b.violations;
       const badgeText = badge > 0 ? formatNumber(badge) : "";
       const badgeW = textWidth(badgeText);
-      const subParts: string[] = [
-        b.kind === "mod"
-          ? "module"
-          : `${formatNumber(b.modules)} module${b.modules === 1 ? "" : "s"}`,
-      ];
-      if (b.workspacePkg) subParts.push(b.workspacePkg);
-      else if (b.isEntry) subParts.push("entry");
+      const subParts: string[] = [];
+      if (b.pkgChange && (b.pkgChange.fromVersion || b.pkgChange.toVersion)) {
+        subParts.push(
+          `${b.pkgChange.fromVersion ?? "new"} → ${b.pkgChange.toVersion ?? "removed"}`,
+        );
+      } else {
+        subParts.push(
+          b.kind === "mod"
+            ? "module"
+            : `${formatNumber(b.modules)} module${b.modules === 1 ? "" : "s"}`,
+        );
+        if (b.workspacePkg) subParts.push(b.workspacePkg);
+        else if (b.isEntry) subParts.push("entry");
+      }
       g.append(
         svgText(clip(b.label, r.w - 20 - badgeW - 4), 10, 18, "box-name"),
         svgText(clip(subParts.join(" · "), r.w - 20), 10, 33, "box-sub"),
@@ -248,6 +350,18 @@ export class MapView {
             "text-anchor": "end",
           }),
         );
+      }
+      if (diffMode && b.diffStatus !== DIFF_UNCHANGED) {
+        const footerTxt = diffFooterText(b);
+        if (footerTxt) {
+          g.append(
+            svgEl("path", {
+              class: `diff-footer ${dCls}`,
+              d: footerPath(r.w, r.h, FOOTER_H, 7),
+            }),
+            svgText(clip(footerTxt, r.w - 18), 10, r.h - 5, `diff-footer-text ${dCls}`),
+          );
+        }
       }
       this.listenBox(g, b, i);
       return g;
@@ -266,9 +380,19 @@ export class MapView {
       const pts = route.points.map(shift);
       const d = route.inCycle && pts.length >= 2 ? arcPath(pts[0], pts[1]) : curvePath(pts);
       const bad = l.circular || l.error;
+      const linkDiff: "added" | "removed" | "blast" | undefined = diffMode
+        ? l.removed === l.count && l.removed > 0
+          ? "removed"
+          : l.added > 0
+            ? "added"
+            : l.blast
+              ? "blast"
+              : undefined
+        : undefined;
       const cls = [
         "link",
-        bad ? "bad" : l.warn ? "warn" : "",
+        linkDiff ? `diff-${linkDiff}` : diffMode ? "diff-quiet" : "",
+        !linkDiff && bad ? "bad" : !linkDiff && l.warn ? "warn" : "",
         l.typeOnly === l.count ? "type-only" : "",
       ]
         .filter(Boolean)
@@ -280,7 +404,7 @@ export class MapView {
           class: "line",
           d,
           "stroke-width": width,
-          "marker-end": arrowFor(bad, l.warn && !bad),
+          "marker-end": arrowFor(bad && !linkDiff, l.warn && !bad && !linkDiff, false, linkDiff),
         }),
       ]);
       touching(l.s, g, this.boxEls[l.t]);
@@ -382,9 +506,9 @@ export class MapView {
 
     // packages
     let bottom = frameBottom + (scope.portsIn.length > 0 ? PILL_H / 2 : 0);
-    if (scope.packages.length > 0) {
+    if (scope.packages.length > 0 || scope.unchangedPackages.length > 0) {
       const y0 = bottom + 22;
-      const extra = scope.packageTotal - scope.packages.length;
+      const extra = scope.morePackages.length;
       scene.append(
         svgText(
           `Packages · ${formatNumber(scope.packageTotal)} used, ${formatNumber(scope.packageImports)} imports`,
@@ -401,16 +525,29 @@ export class MapView {
         module: number,
         files: string[] = [],
         boxId?: string,
+        chip?: PackageChip,
       ) => {
-        const text = count !== null ? `${label} · ${formatNumber(count)}` : label;
-        const w = Math.min(220, textWidth(text) + 20);
+        const verSuffix =
+          chip?.pkgChange && (chip.pkgChange.fromVersion || chip.pkgChange.toVersion)
+            ? ` ${chip.pkgChange.fromVersion ?? ""}→${chip.pkgChange.toVersion ?? ""}`
+            : "";
+        const text = count !== null ? `${label}${verSuffix} · ${formatNumber(count)}` : label;
+        const w = Math.min(260, textWidth(text) + 20);
         if (x > 0 && x + w > width) {
           x = 0;
           y += CHIP_H + 6;
         }
+        const dCls = chip ? diffClass(chip.diffStatus) : "";
         const g = svgEl(
           "g",
-          { class: "pkg-chip", transform: `translate(${x},${y})`, tabindex: 0, role: "button" },
+          {
+            class: ["pkg-chip", dCls, boxId === "unchanged-packages" ? "pkg-unchanged" : ""]
+              .filter(Boolean)
+              .join(" "),
+            transform: `translate(${x},${y})`,
+            tabindex: 0,
+            role: "button",
+          },
           [
             svgEl("rect", { class: "pkg-rect", width: w, height: CHIP_H, rx: 6 }),
             svgText(clip(text, w - 14), 8, 15, "pkg-text"),
@@ -418,8 +555,13 @@ export class MapView {
         );
         g.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (module >= 0) this.cb.onSelect(this.model.nodeOfMod(module));
-          else if (boxId) this.cb.onSelect(null, boxId);
+          if (boxId === "unchanged-packages" && !e.shiftKey && this.cb.onExpandUnchanged) {
+            this.cb.onExpandUnchanged();
+          } else if (module >= 0) {
+            this.cb.onSelect(this.model.nodeOfMod(module));
+          } else if (boxId) {
+            this.cb.onSelect(null, boxId);
+          }
         });
         g.addEventListener("pointerenter", (e) =>
           this.tip.show(
@@ -427,12 +569,14 @@ export class MapView {
             e.clientY,
             count !== null
               ? [
-                  label,
+                  `${label}${verSuffix}`,
                   `${formatNumber(count)} import${count === 1 ? "" : "s"}`,
                   ...files.slice(0, 5),
                   ...(files.length > 5 ? [`+${formatNumber(files.length - 5)} more files`] : []),
                 ]
-              : [label, "Click to list remaining packages in the side panel"],
+              : boxId === "unchanged-packages"
+                ? [label, "Click to expand full graph · Shift-click to list in inspector"]
+                : [label, "Click to list remaining packages in the side panel"],
           ),
         );
         g.addEventListener("pointermove", (e) => this.tip.move(e.clientX, e.clientY));
@@ -440,8 +584,17 @@ export class MapView {
         scene.append(g);
         x += w + 6;
       };
-      for (const p of scope.packages) place(p.name, p.count, p.module, p.files);
+      for (const p of scope.packages) place(p.name, p.count, p.module, p.files, undefined, p);
       if (extra > 0) place(`+${formatNumber(extra)} more`, null, -1, [], "more-packages");
+      if (scope.unchangedPackages.length > 0) {
+        place(
+          `${formatNumber(scope.unchangedPackages.length)} unchanged packages ⤢`,
+          null,
+          -1,
+          [],
+          "unchanged-packages",
+        );
+      }
       bottom = y + CHIP_H;
     }
 
@@ -464,6 +617,10 @@ export class MapView {
       e.stopPropagation();
       // the second click of a double click would land on the new picture and open a box there
       if (e.detail > 1) return;
+      if (b.kind === "unchanged" && !e.shiftKey && this.cb.onExpandUnchanged) {
+        this.cb.onExpandUnchanged();
+        return;
+      }
       // a click opens a folder or a module; Shift-click only selects it, and a pseudo-box can only be selected
       if (b.node >= 0 && !e.shiftKey) this.cb.onDrill(b.node);
       else this.cb.onSelect(b.node >= 0 ? b.node : null, id);
@@ -516,7 +673,10 @@ export class MapView {
   private visibleLinks(scope: MapScope, showWeak: boolean): Link[] {
     if (showWeak) return scope.links;
     const th = weakThreshold(scope.links);
-    return scope.links.filter((l) => l.count >= th || l.circular || l.error || l.warn);
+    return scope.links.filter(
+      (l) =>
+        l.count >= th || l.circular || l.error || l.warn || l.added > 0 || l.removed > 0 || l.blast,
+    );
   }
 
   /** Selection and folder-cycle highlights: DOM attributes/classes only, no re-layout. */

@@ -1,13 +1,12 @@
 import type { Model } from "../data/model";
 import {
   allCycles,
-  blastRadius,
   couplingHotspots,
   layerMatrix,
   workspacePackageMatrix,
 } from "../graph/analysis";
 import type { Nav } from "../state/nav";
-import { MOD_CHANGED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
+import { DIFF_REMOVED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
 import { copyText, el, formatNumber, icon, instabilityMeta, layerColor } from "../ui/ui";
 
 type HotspotTab = "hubs" | "fanout" | "instability" | "cycles" | "entries" | "orphans";
@@ -43,14 +42,14 @@ export class InsightsView {
     let extCount = 0;
     let prodEntries = 0;
     let devEntries = 0;
-    const changedMods: number[] = [];
     for (let m = 0; m < model.nMods; m++) {
+      const st = model.modDiff(m);
+      if (st === DIFF_REMOVED) continue;
       if (model.modKind[m] === 0) {
         localCount++;
         const f = model.modFlags[m];
         if (f & MOD_ENTRY) prodEntries++;
         if (f & MOD_DEV_ENTRY) devEntries++;
-        if (f & MOD_CHANGED) changedMods.push(m);
       } else {
         extCount++;
       }
@@ -194,59 +193,121 @@ export class InsightsView {
       sections.push(el("section", { class: "ins-section alerts-stack" }, alerts));
     }
 
-    // 3. Affected / PR Impact section
-    if (d.affected) {
-      const br = blastRadius(model, changedMods, { types: true });
+    // 3. Git Diff & Blast Radius section
+    if (d.diff) {
+      const df = d.diff;
+      const folderCounts = new Map<number, number>();
+      for (const m of df.impactedModIds ?? []) {
+        const dir = model.modDir[m];
+        folderCounts.set(dir, (folderCounts.get(dir) ?? 0) + 1);
+      }
+      const topFolders = [...folderCounts]
+        .map(([dir, count]) => ({ dir, count }))
+        .sort((a, b) => b.count - a.count || a.dir - b.dir)
+        .slice(0, 8);
       const inspectBtn = el("button", {
         class: "btn",
-        text: "Inspect affected in Graph",
+        text: "Inspect blast radius in Graph",
       });
-      inspectBtn.addEventListener("click", () => nav.go({ view: "graph", onlyAffected: true }));
-      const body = el("div", { class: "ins-card" }, [
+      inspectBtn.addEventListener("click", () => nav.go({ view: "graph", diffFocus: undefined }));
+      const diffCardChildren: HTMLElement[] = [
         el("div", { class: "ins-card-head" }, [
           el("h3", {
-            text: `PR / Affected Impact${d.affected.gitRef ? ` (since ${d.affected.gitRef})` : ""}`,
+            text: `Git Diff & Blast Radius (${df.baseRef} ${df.baseSha} → ${df.headLabel})`,
           }),
           inspectBtn,
         ]),
         el("div", { class: "ins-meta-row" }, [
           el("span", {
-            class: "chip",
-            text: `${formatNumber(d.affected.changed)} directly changed`,
+            class: "chip chip-diff-added",
+            text: `+${formatNumber(df.addedModules)} added`,
+          }),
+          el("span", {
+            class: "chip chip-diff-removed",
+            text: `−${formatNumber(df.removedModules)} removed`,
+          }),
+          el("span", {
+            class: "chip chip-diff-modified",
+            text: `~${formatNumber(df.modifiedModules)} modified`,
+          }),
+          el("span", {
+            class: "chip chip-affected",
+            text: `⚡ ${formatNumber(df.impactedModules)} impacted (depth ${formatNumber(df.maxBlastDepth)})`,
           }),
           el("span", {
             class: "chip",
-            text: `${formatNumber(d.affected.affected)} total affected`,
+            text: `edges +${formatNumber(df.addedEdges)} / −${formatNumber(df.removedEdges)}`,
           }),
-          el("span", { class: "chip", text: `${formatNumber(br.direct)} direct dependents` }),
-          el("span", { class: "chip", text: `max depth ${formatNumber(br.maxDepth)}` }),
-          ...(br.affectedPackages.length
-            ? [
-                el("span", {
-                  class: "chip",
-                  text: `packages: ${br.affectedPackages.join(", ")}`,
-                }),
-              ]
-            : []),
+          el("span", {
+            class: "chip",
+            text: `violations +${formatNumber(df.addedViolations)} / −${formatNumber(df.resolvedViolations)}`,
+          }),
         ]),
-        ...(br.topFolders.length
-          ? [
-              el(
-                "div",
-                { class: "ins-chips-row" },
-                br.topFolders.map((tf) => {
-                  const b = el("button", {
-                    class: "btn small-btn",
-                    text: `${model.dirPaths[tf.dir] || "(root)"} (${formatNumber(tf.count)})`,
-                  });
-                  b.addEventListener("click", () => nav.focus(tf.dir));
-                  return b;
-                }),
-              ),
-            ]
-          : []),
-      ]);
-      sections.push(el("section", { class: "ins-section" }, [body]));
+      ];
+      if (topFolders.length > 0) {
+        diffCardChildren.push(
+          el(
+            "div",
+            { class: "ins-chips-row" },
+            topFolders.map((tf) => {
+              const b = el("button", {
+                class: "btn small-btn",
+                text: `${model.dirPaths[tf.dir] || "(root)"} (${formatNumber(tf.count)})`,
+              });
+              b.addEventListener("click", () => nav.focus(tf.dir));
+              return b;
+            }),
+          ),
+        );
+      }
+      if (df.packageChanges?.length) {
+        const rows = df.packageChanges.map((pc) =>
+          el("tr", {}, [
+            el("td", { text: pc.name }),
+            el("td", { class: "muted small", text: pc.kind }),
+            el("td", {}, [
+              el("span", {
+                class: `badge ${pc.change === "added" ? "ok" : pc.change === "removed" ? "bad" : "warn"}`,
+                text: pc.change,
+              }),
+            ]),
+            el("td", {
+              class: "mono small",
+              text: `${pc.fromVersion ?? "—"} → ${pc.toVersion ?? "—"}`,
+            }),
+            el("td", {
+              class: "muted small",
+              text:
+                pc.requiredBy
+                  ?.map((r) => `${r.workspace} (${r.section})`)
+                  .slice(0, 3)
+                  .join(", ") ?? "",
+            }),
+          ]),
+        );
+        diffCardChildren.push(
+          el("div", { class: "pkg-changes-wrap" }, [
+            el("h4", { class: "small muted", text: "Package & Version Changes" }),
+            el("table", { class: "pkg-changes-table" }, [
+              el("thead", {}, [
+                el("tr", {}, [
+                  el("th", { text: "Package" }),
+                  el("th", { text: "Kind" }),
+                  el("th", { text: "Change" }),
+                  el("th", { text: "Version" }),
+                  el("th", { text: "Required by" }),
+                ]),
+              ]),
+              el("tbody", {}, rows),
+            ]),
+          ]),
+        );
+      }
+      sections.push(
+        el("section", { class: "ins-section" }, [
+          el("div", { class: "ins-card" }, diffCardChildren),
+        ]),
+      );
     }
 
     // 4. Workspace Packages Matrix

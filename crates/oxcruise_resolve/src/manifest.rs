@@ -72,7 +72,15 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn read(dir: &Path) -> Option<Manifest> {
-        let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+        Self::read_with_overlay(dir, None)
+    }
+
+    pub fn read_with_overlay(dir: &Path, overlay: Option<&crate::OverlayFs>) -> Option<Manifest> {
+        let path = dir.join("package.json");
+        let text = match overlay {
+            Some(ov) => ov.read_to_string(&path).ok()?,
+            None => std::fs::read_to_string(&path).ok()?,
+        };
         let mut m: Manifest = serde_json::from_str(&text).ok()?;
         m.dir = dir.to_path_buf();
         Some(m)
@@ -107,7 +115,10 @@ impl Manifest {
         preloaded: Option<&PreloadedInstalled>,
     ) -> (DeclaredManifest, Option<serde_json::Value>) {
         let path = self.dir.join("package.json");
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match cache.and_then(|c| c.overlay()) {
+            Some(ov) => ov.read_to_string(&path).unwrap_or_default(),
+            None => std::fs::read_to_string(&path).unwrap_or_default(),
+        };
         self.declared_from_text(&text, root, peers, need_doc, workspace, cache, preloaded)
     }
 
@@ -353,6 +364,7 @@ type TsconfigDirs = (Option<PathBuf>, Option<PathBuf>);
 /// contention across rayon workers.
 pub(crate) struct ManifestCache {
     id: u64,
+    overlay: Option<Arc<crate::OverlayFs>>,
     by_dir: RwLock<FxHashMap<PathBuf, Option<Arc<Manifest>>>>,
     /// `nearest` answers, so a repeated lookup is one read lock instead of one per ancestor.
     nearest: RwLock<FxHashMap<PathBuf, Option<Arc<Manifest>>>>,
@@ -393,8 +405,15 @@ thread_local! {
 
 impl Default for ManifestCache {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl ManifestCache {
+    pub fn new(overlay: Option<Arc<crate::OverlayFs>>) -> Self {
         Self {
             id: NEXT_MANIFEST_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            overlay,
             by_dir: RwLock::default(),
             nearest: RwLock::default(),
             installed: RwLock::default(),
@@ -402,9 +421,10 @@ impl Default for ManifestCache {
             deprecated: RwLock::default(),
         }
     }
-}
 
-impl ManifestCache {
+    pub fn overlay(&self) -> Option<&crate::OverlayFs> {
+        self.overlay.as_deref()
+    }
     /// Whether `dir/package.json` carries a truthy `"deprecated"` field, pre-filtered via byte scan.
     pub fn is_deprecated(&self, dir: &Path) -> bool {
         let hit = LOCAL_MANIFESTS.with(|cell| {
@@ -472,7 +492,7 @@ impl ManifestCache {
         let loaded = if let Some(hit) = self.by_dir.read().expect("poisoned").get(dir) {
             hit.clone()
         } else {
-            let loaded = Manifest::read(dir).map(Arc::new);
+            let loaded = Manifest::read_with_overlay(dir, self.overlay.as_deref()).map(Arc::new);
             self.by_dir
                 .write()
                 .expect("poisoned")
@@ -791,7 +811,12 @@ fn tsconfig_options(
     {
         return hit.clone();
     }
-    let Ok(text) = std::fs::read_to_string(&key) else {
+    let overlay = cache.and_then(|c| c.overlay());
+    let text_res = match overlay {
+        Some(ov) => ov.read_to_string(&key),
+        None => std::fs::read_to_string(&key),
+    };
+    let Ok(text) = text_res else {
         if let Some(cache) = cache {
             cache
                 .tsconfigs
@@ -821,7 +846,7 @@ fn tsconfig_options(
             _ => vec![],
         };
         for spec in extends {
-            let Some(path) = extended_config(base, spec) else {
+            let Some(path) = extended_config(base, spec, overlay) else {
                 continue;
             };
             let (o, r) = tsconfig_options(&path, depth + 1, cache);
@@ -845,7 +870,7 @@ fn tsconfig_options(
 }
 
 /// The file a relative `extends` of a config in `base` names; `None` for a package name.
-fn extended_config(base: &Path, spec: &str) -> Option<PathBuf> {
+fn extended_config(base: &Path, spec: &str, overlay: Option<&crate::OverlayFs>) -> Option<PathBuf> {
     if !(spec.starts_with('.') || Path::new(spec).is_absolute()) {
         return None;
     }
@@ -855,7 +880,10 @@ fn extended_config(base: &Path, spec: &str) -> Option<PathBuf> {
         candidates.push(PathBuf::from(format!("{}.json", path.display())));
         candidates.push(path.join("tsconfig.json"));
     }
-    candidates.into_iter().find(|c| c.is_file())
+    candidates.into_iter().find(|c| match overlay {
+        Some(ov) => ov.is_file(c),
+        None => c.is_file(),
+    })
 }
 
 /// `path` without `.` and `..` components, without looking at the file system.

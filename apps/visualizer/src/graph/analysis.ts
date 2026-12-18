@@ -1,5 +1,7 @@
 import type { Model } from "../data/model";
 import {
+  DIFF_REMOVED,
+  EDGE_DIFF_REMOVED,
   EDGE_ERROR,
   EDGE_TYPE_ONLY,
   EDGE_WARN,
@@ -44,8 +46,10 @@ export function shortestPath(
     const cur = queue[head++];
     for (let i = model.outStart[cur]; i < model.outStart[cur + 1]; i++) {
       const e = model.outEdge[i];
+      if (model.edgeDiff(e) === EDGE_DIFF_REMOVED) continue;
       if (!types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
       const next = model.edgeTo[e];
+      if (model.modDiff(next) === DIFF_REMOVED) continue;
       if (localOnly && model.modKind[next] !== 0) continue;
       if (parentMod[next] !== -1) continue;
       parentMod[next] = cur;
@@ -115,8 +119,10 @@ export function blastRadius(
     const nextDist = dist[cur] + 1;
     for (let i = model.inStart[cur]; i < model.inStart[cur + 1]; i++) {
       const e = model.inEdge[i];
+      if (model.edgeDiff(e) === EDGE_DIFF_REMOVED) continue;
       if (!types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
       const from = model.edgeFrom[e];
+      if (model.modDiff(from) === DIFF_REMOVED) continue;
       if (model.modKind[from] !== 0) continue;
       if (dist[from] !== -1) continue;
       dist[from] = nextDist;
@@ -172,7 +178,8 @@ export function allCycles(model: Model, opts: { types?: boolean } = {}): CycleSc
   const callEdge = new Int32Array(n);
 
   for (let start = 0; start < n; start++) {
-    if (model.modKind[start] !== 0 || index[start] !== -1) continue;
+    if (model.modKind[start] !== 0 || model.modDiff(start) === DIFF_REMOVED || index[start] !== -1)
+      continue;
     let sp = 0;
     callNode[0] = start;
     callEdge[0] = model.outStart[start];
@@ -187,9 +194,10 @@ export function allCycles(model: Model, opts: { types?: boolean } = {}): CycleSc
       let descended = false;
       while (ei < end) {
         const e = model.outEdge[ei++];
+        if (model.edgeDiff(e) === EDGE_DIFF_REMOVED) continue;
         if (!types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
         const w = model.edgeTo[e];
-        if (model.modKind[w] !== 0) continue;
+        if (model.modKind[w] !== 0 || model.modDiff(w) === DIFF_REMOVED) continue;
         if (index[w] === -1) {
           callEdge[sp] = ei;
           sp++;
@@ -222,6 +230,7 @@ export function allCycles(model: Model, opts: { types?: boolean } = {}): CycleSc
           const m = comp[0];
           for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++) {
             const e = model.outEdge[i];
+            if (model.edgeDiff(e) === EDGE_DIFF_REMOVED) continue;
             if (!types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
             if (model.edgeTo[e] === m) {
               rawSccs.push(comp);
@@ -246,6 +255,7 @@ export function allCycles(model: Model, opts: { types?: boolean } = {}): CycleSc
       dirs.add(model.modDir[m]);
       for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++) {
         const e = model.outEdge[i];
+        if (model.edgeDiff(e) === EDGE_DIFF_REMOVED) continue;
         if (!types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
         if (set.has(model.edgeTo[e])) internalEdges++;
       }
@@ -363,7 +373,7 @@ export function couplingHotspots(
   const inst = new Float32Array(model.nMods);
 
   for (let m = 0; m < model.nMods; m++) {
-    if (model.modKind[m] !== 0) continue;
+    if (model.modKind[m] !== 0 || model.modDiff(m) === DIFF_REMOVED) continue;
     locals.push(m);
     const f = model.modFlags[m];
     if (f & (MOD_ENTRY | MOD_DEV_ENTRY)) entries.push(m);
@@ -436,6 +446,7 @@ export function layerMatrix(
   const n = layers.names.length;
   const moduleCounts = new Array<number>(n).fill(0);
   for (let m = 0; m < model.nMods; m++) {
+    if (model.modDiff(m) === DIFF_REMOVED) continue;
     const l = layers.moduleLayer[m] ?? -1;
     if (l >= 0 && l < n) moduleCounts[l]++;
   }
@@ -449,6 +460,7 @@ export function layerMatrix(
   );
 
   for (let e = 0; e < model.edgeFrom.length; e++) {
+    if (model.edgeDiff(e) === EDGE_DIFF_REMOVED) continue;
     const f = model.edgeFlags[e];
     if (!types && f & EDGE_TYPE_ONLY) continue;
     const fromL = layers.moduleLayer[model.edgeFrom[e]] ?? -1;
@@ -500,7 +512,7 @@ export function workspacePackageMatrix(
   const warnCounts = new Array<number>(n).fill(0);
 
   for (let m = 0; m < model.nMods; m++) {
-    if (model.modKind[m] !== 0) continue;
+    if (model.modKind[m] !== 0 || model.modDiff(m) === DIFF_REMOVED) continue;
     const pkg = model.dirWorkspacePkg[model.modDir[m]];
     if (pkg < 0 || pkg >= n) continue;
     modCounts[pkg]++;
@@ -509,6 +521,7 @@ export function workspacePackageMatrix(
   }
 
   for (let e = 0; e < model.edgeFrom.length; e++) {
+    if (model.edgeDiff(e) === EDGE_DIFF_REMOVED) continue;
     if (!types && model.edgeFlags[e] & EDGE_TYPE_ONLY) continue;
     const a = model.dirWorkspacePkg[model.modDir[model.edgeFrom[e]]];
     const b = model.dirWorkspacePkg[model.modDir[model.edgeTo[e]]];

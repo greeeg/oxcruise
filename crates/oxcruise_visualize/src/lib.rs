@@ -1,9 +1,13 @@
-//! The site that `oxcruise --visualize` writes: a compact data file plus a prebuilt viewer.
+//! The self-contained HTML report that `oxcruise --visualize` writes.
 
 mod data;
 mod site;
 
 pub use data::{
-    VIZ_VERSION, VizAffected, VizContext, VizData, VizLayers, VizLayersInput, VizWorkspacePackage,
+    VIZ_VERSION, VizContext, VizData, VizDiff, VizDiffInput, VizLayers, VizLayersInput,
+    VizPackageChange, VizPackageRequirement, VizRemovedEdge, VizRemovedModule,
+    VizResolvedViolation, VizWorkspacePackage,
 };
-pub use site::{data_script, write_site, write_site_with};
+pub use site::{
+    data_script, render_html, write_html, write_html_from_graph, write_html_from_result,
+};

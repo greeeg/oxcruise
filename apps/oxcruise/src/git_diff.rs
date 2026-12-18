@@ -1,0 +1,978 @@
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use oxcruise_core::{DepKinds, Graph, ModuleId, ModuleKind, Subject, Violation, ViolationLevel};
+use oxcruise_graph::PathMatcher;
+use oxcruise_report::{ViolationKind, violation_outs};
+use oxcruise_resolve::{OverlayFs, WorkspacePackage};
+use oxcruise_visualize::{
+    VizDiffInput, VizPackageChange, VizPackageRequirement, VizRemovedEdge, VizRemovedModule,
+    VizResolvedViolation,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Deserialize;
+
+/// Everything resolved from git before running Head and Base cruises.
+pub struct GitDiffInput {
+    pub base_ref: String,
+    pub base_sha: String,
+    pub head_label: String,
+    pub overlay: Arc<OverlayFs>,
+    /// `cwd`-relative `/`-separated paths of files modified (`M`/`T`) between base and current.
+    pub git_modified_rel: FxHashSet<String>,
+}
+
+impl GitDiffInput {
+    /// True when base and head are identical for all graph, manifest, and file-tree inputs,
+    /// allowing the caller to skip capturing `CruiseReuseCache`, Base discovery, and Base rules.
+    pub fn is_empty(&self) -> bool {
+        self.overlay.files.is_empty()
+            && self.overlay.absent.is_empty()
+            && self.overlay.deleted.is_empty()
+            && self.overlay.deleted_paths.is_empty()
+            && self.git_modified_rel.is_empty()
+            && !self.overlay.resolve_config_changed
+            && !self.overlay.tool_config_changed
+    }
+
+    /// Build an empty [`VizDiffInput`] when [`Self::is_empty`] holds.
+    pub fn empty_viz_diff(&self, head_graph: &Graph) -> VizDiffInput {
+        VizDiffInput {
+            base_ref: self.base_ref.clone(),
+            base_sha: self.base_sha.clone(),
+            head_label: self.head_label.clone(),
+            head_graph_module_count: head_graph.module_count() as u32,
+            added_head_graph_ids: vec![],
+            modified_head_graph_ids: vec![],
+            impacted_head_graph_ids: vec![],
+            added_head_edge_ids: vec![],
+            added_violation_indices: vec![],
+            removed_modules: vec![],
+            removed_edges: vec![],
+            resolved_violations: vec![],
+            package_changes: vec![],
+        }
+    }
+}
+
+/// Resolve `git_ref` (branch, tag, SHA, `HEAD`, or `A...B` merge-base range) and build an
+/// in-memory [`OverlayFs`] containing only the base blobs needed for module-graph discovery.
+pub fn resolve_git_diff(
+    cwd: &Path,
+    git_ref: &str,
+    ignore: &PathMatcher,
+) -> Result<GitDiffInput, String> {
+    let target_ref = if let Some((left, right)) = git_ref.split_once("...") {
+        let left = if left.is_empty() { "HEAD" } else { left };
+        let right = if right.is_empty() { "HEAD" } else { right };
+        let out = run_git(cwd, &["merge-base", left, right])?;
+        let sha = out.trim().to_string();
+        if sha.is_empty() {
+            return Err(format!("could not resolve merge-base for `{git_ref}`"));
+        }
+        sha
+    } else {
+        git_ref.to_string()
+    };
+
+    // Single git rev-parse call for repo root, base commit SHA, HEAD SHA, and current branch label.
+    let commit_spec = format!("{target_ref}^{{commit}}");
+    let rev_out = run_git(
+        cwd,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            &commit_spec,
+            "HEAD",
+            "--abbrev-ref",
+            "HEAD",
+        ],
+    )?;
+    let mut lines = rev_out.lines();
+    let repo_root_raw = lines
+        .next()
+        .ok_or_else(|| "git rev-parse returned no repository root".to_string())?;
+    let base_sha_full = lines
+        .next()
+        .ok_or_else(|| format!("invalid git ref `{git_ref}`"))?
+        .trim()
+        .to_string();
+    let head_sha_full = lines.next().unwrap_or("").trim().to_string();
+    let head_branch = lines.next().unwrap_or("HEAD").trim();
+
+    let repo_root = std::fs::canonicalize(repo_root_raw)
+        .map(|p| oxcruise_resolve::simplify_path(&p))
+        .unwrap_or_else(|_| PathBuf::from(repo_root_raw));
+    let plain_cwd = oxcruise_resolve::simplify_path(cwd);
+    let comparing_head = base_sha_full == head_sha_full;
+
+    // Run `git diff`, `git ls-files --others`, and (when base != HEAD) `git diff --quiet HEAD`
+    // in parallel so `head_label` accurately reflects whether the working tree is dirty.
+    let (diff_bytes, untracked_bytes, tracked_dirty_vs_head) = std::thread::scope(|s| {
+        let diff_h = s.spawn(|| {
+            run_git_bytes(
+                &repo_root,
+                &[
+                    "diff",
+                    "--name-status",
+                    "-z",
+                    "--no-renames",
+                    &base_sha_full,
+                ],
+            )
+        });
+        let ls_h = s.spawn(|| {
+            run_git_bytes(
+                &repo_root,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+            )
+        });
+        let dirty_h = (!comparing_head).then(|| {
+            s.spawn(|| {
+                Command::new("git")
+                    .args(["diff", "--quiet", "HEAD"])
+                    .current_dir(&repo_root)
+                    .status()
+                    .map(|st| !st.success())
+                    .unwrap_or(false)
+            })
+        });
+        (
+            diff_h.join().expect("git diff thread panicked"),
+            ls_h.join().expect("git ls-files thread panicked"),
+            dirty_h.map(|h| h.join().expect("git diff --quiet HEAD thread panicked")),
+        )
+    });
+    let diff_bytes = diff_bytes?;
+    let untracked_bytes = untracked_bytes?;
+
+    let mut overlay = OverlayFs::default();
+    let mut git_modified_rel = FxHashSet::default();
+    let mut blobs_to_read: Vec<(String, PathBuf)> = Vec::new();
+    let mut has_untracked = false;
+
+    for raw in untracked_bytes.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        has_untracked = true;
+        let Ok(git_rel) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        let abs = repo_root.join(git_rel);
+        if is_resolve_config_path(&abs) {
+            overlay.resolve_config_changed = true;
+        } else if is_tool_config_path(&abs) {
+            overlay.tool_config_changed = true;
+        }
+        overlay.absent.insert(abs);
+    }
+
+    let mut has_base_diff = false;
+    let mut parts = diff_bytes.split(|&b| b == 0);
+    while let Some(status_bytes) = parts.next() {
+        if status_bytes.is_empty() {
+            continue;
+        }
+        has_base_diff = true;
+        let Some(path_bytes) = parts.next() else {
+            break;
+        };
+        let Ok(status) = std::str::from_utf8(status_bytes) else {
+            continue;
+        };
+        let Ok(git_rel) = std::str::from_utf8(path_bytes) else {
+            continue;
+        };
+        let abs = repo_root.join(git_rel);
+        let is_res_cfg = is_resolve_config_path(&abs);
+        let is_tool_cfg = !is_res_cfg && is_tool_config_path(&abs);
+        if is_res_cfg {
+            overlay.resolve_config_changed = true;
+        } else if is_tool_cfg {
+            overlay.tool_config_changed = true;
+        }
+        let is_cfg = is_res_cfg || is_tool_cfg;
+
+        let code = status.as_bytes().first().copied().unwrap_or(0);
+        match code {
+            b'A' => {
+                overlay.absent.insert(abs);
+            }
+            b'D' => {
+                if is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore) {
+                    overlay.deleted_paths.insert(abs.clone());
+                }
+                if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
+                    overlay.deleted.insert(abs.clone());
+                    blobs_to_read.push((git_rel.to_string(), abs));
+                }
+            }
+            b'M' | b'T' | b'U' | b'C' => {
+                if let Ok(rel) = abs.strip_prefix(&plain_cwd) {
+                    git_modified_rel.insert(rel.to_string_lossy().replace('\\', "/"));
+                }
+                if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
+                    blobs_to_read.push((git_rel.to_string(), abs));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !blobs_to_read.is_empty() {
+        load_blobs_batch(&repo_root, &base_sha_full, &blobs_to_read, &mut overlay)?;
+    }
+    overlay.finalize_deleted(&repo_root);
+
+    let dirty_working_tree = if comparing_head {
+        has_untracked || has_base_diff
+    } else {
+        has_untracked || tracked_dirty_vs_head.unwrap_or(false)
+    };
+    let base_sha = base_sha_full[..7.min(base_sha_full.len())].to_string();
+    let head_label = if dirty_working_tree {
+        if head_branch == "HEAD" || head_branch.is_empty() {
+            "working tree".to_string()
+        } else {
+            format!("{head_branch} (working tree)")
+        }
+    } else if head_branch == "HEAD" || head_branch.is_empty() {
+        "HEAD".to_string()
+    } else {
+        head_branch.to_string()
+    };
+
+    Ok(GitDiffInput {
+        base_ref: git_ref.to_string(),
+        base_sha,
+        head_label,
+        overlay: Arc::new(overlay),
+        git_modified_rel,
+    })
+}
+
+fn is_in_cwd_and_not_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
+    if !abs.starts_with(cwd) {
+        return false;
+    }
+    if !ignore.is_empty() {
+        let rel = oxcruise_resolve::relative_to(cwd, abs);
+        if ignore.is_match(&rel) {
+            return false;
+        }
+    }
+    true
+}
+
+fn should_load_blob(abs: &Path, cwd: &Path, ignore: &PathMatcher, is_cfg: bool) -> bool {
+    if is_cfg {
+        return true;
+    }
+    if !oxcruise_graph::is_parseable_path(abs) {
+        return false;
+    }
+    is_in_cwd_and_not_ignored(abs, cwd, ignore)
+}
+
+/// Files that affect module resolution, workspace discovery, or declared `package.json` manifests.
+fn is_resolve_config_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name == "package.json"
+        || name == "pnpm-workspace.yaml"
+        || name == ".gitignore"
+        || (name.ends_with(".json")
+            && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
+}
+
+/// Static tool configs that can affect entry-point discovery without affecting module resolution.
+fn is_tool_config_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name == "index.html"
+        || name.starts_with("oxcruise.config.")
+        || name == ".oxcruiserc.json"
+        || name.starts_with("vite.config.")
+        || name.starts_with("vitest.config.")
+        || name.starts_with("webpack.config.")
+        || name.starts_with("next.config.")
+        || name.starts_with("nuxt.config.")
+        || name.starts_with("astro.config.")
+        || name.starts_with("svelte.config.")
+        || name.starts_with("jest.config.")
+        || name.starts_with("eslint.config.")
+        || name.starts_with("playwright.config.")
+        || name.starts_with("storybook")
+}
+
+fn load_blobs_batch(
+    repo_root: &Path,
+    base_sha: &str,
+    blobs: &[(String, PathBuf)],
+    overlay: &mut OverlayFs,
+) -> Result<(), String> {
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(repo_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run `git cat-file --batch`: {e}"))?;
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+
+    overlay.files.reserve(blobs.len());
+
+    let read_res = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> Result<(), String> {
+            let mut w = std::io::BufWriter::with_capacity(64 * 1024, &mut stdin);
+            for (git_rel, _) in blobs {
+                writeln!(w, "{base_sha}:{git_rel}")
+                    .map_err(|e| format!("failed writing to git cat-file stdin: {e}"))?;
+            }
+            w.flush()
+                .map_err(|e| format!("failed flushing git cat-file stdin: {e}"))
+        });
+
+        let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+        let mut header = String::new();
+        for (_, abs) in blobs {
+            header.clear();
+            let n = reader
+                .read_line(&mut header)
+                .map_err(|e| format!("failed reading git cat-file header: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = header.trim_end_matches(['\r', '\n']);
+            if trimmed.ends_with(" missing") {
+                continue;
+            }
+            let mut toks = trimmed.split_whitespace();
+            let _oid = toks.next();
+            let obj_type = toks.next().unwrap_or("");
+            let size: usize = toks
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("unexpected git cat-file header: `{trimmed}`"))?;
+            let mut buf = vec![0u8; size];
+            reader
+                .read_exact(&mut buf)
+                .map_err(|e| format!("failed reading git cat-file blob: {e}"))?;
+            let mut nl = [0u8; 1];
+            let _ = reader.read_exact(&mut nl);
+            if obj_type == "blob" {
+                overlay.files.insert(abs.clone(), Arc::from(buf));
+            }
+        }
+
+        writer.join().expect("git cat-file writer panicked")
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for git cat-file: {e}"))?;
+    read_res?;
+    if !status.success() {
+        return Err(format!("`git cat-file --batch` exited with {status}"));
+    }
+    Ok(())
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let bytes = run_git_bytes(cwd, args)?;
+    String::from_utf8(bytes).map_err(|e| format!("git output was not valid UTF-8: {e}"))
+}
+
+fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("failed to run `git {}`: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("`git {}` failed with {}", args.join(" "), out.status)
+        } else {
+            format!("`git {}` failed: {stderr}", args.join(" "))
+        });
+    }
+    Ok(out.stdout)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PkgVersionDoc {
+    name: Option<String>,
+    version: Option<String>,
+    #[serde(default)]
+    dependencies: FxHashMap<String, String>,
+    #[serde(default)]
+    dev_dependencies: FxHashMap<String, String>,
+    #[serde(default)]
+    peer_dependencies: FxHashMap<String, String>,
+    #[serde(default)]
+    optional_dependencies: FxHashMap<String, String>,
+}
+
+/// Diff `package.json` versions and declared dependency specifiers, inspecting ONLY manifests
+/// present in `overlay.files` or `overlay.absent` (zero I/O for unchanged packages).
+pub fn collect_package_changes(
+    cwd: &Path,
+    base_ws: &[WorkspacePackage],
+    head_ws: &[WorkspacePackage],
+    overlay: &OverlayFs,
+) -> Vec<VizPackageChange> {
+    if !overlay.resolve_config_changed {
+        return vec![];
+    }
+
+    let mut pkg_paths: FxHashSet<PathBuf> = FxHashSet::default();
+    pkg_paths.insert(cwd.join("package.json"));
+    for ws in base_ws.iter().chain(head_ws.iter()) {
+        pkg_paths.insert(ws.dir.join("package.json"));
+    }
+
+    // Filter to only changed/added/deleted package.json files.
+    let mut changed_paths: Vec<PathBuf> = pkg_paths
+        .into_iter()
+        .filter(|p| overlay.files.contains_key(p) || overlay.absent.contains(p))
+        .collect();
+    changed_paths.sort();
+
+    if changed_paths.is_empty() {
+        return vec![];
+    }
+
+    let ws_names: FxHashSet<&str> = base_ws
+        .iter()
+        .chain(head_ws.iter())
+        .map(|p| p.name.as_str())
+        .collect();
+
+    let mut changes: Vec<VizPackageChange> = Vec::new();
+    let mut ext_reqs: FxHashMap<String, Vec<VizPackageRequirement>> = FxHashMap::default();
+
+    for pkg_path in &changed_paths {
+        let base_doc: Option<PkgVersionDoc> = overlay
+            .read_to_string(pkg_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let head_doc: Option<PkgVersionDoc> = std::fs::read_to_string(pkg_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+        let ws_label = head_doc
+            .as_ref()
+            .and_then(|d| d.name.clone())
+            .or_else(|| base_doc.as_ref().and_then(|d| d.name.clone()))
+            .unwrap_or_else(|| {
+                let rel = oxcruise_resolve::relative_to(cwd, pkg_path.parent().unwrap_or(cwd));
+                if rel.is_empty() {
+                    "(root)".to_string()
+                } else {
+                    rel
+                }
+            });
+
+        // Workspace own version change.
+        let base_ver = base_doc.as_ref().and_then(|d| d.version.as_deref());
+        let head_ver = head_doc.as_ref().and_then(|d| d.version.as_deref());
+        if base_ver != head_ver && (base_ver.is_some() || head_ver.is_some()) {
+            let change = classify_version_change(base_ver, head_ver);
+            changes.push(VizPackageChange {
+                name: ws_label.clone(),
+                kind: "workspace".to_string(),
+                change: change.to_string(),
+                from_version: base_ver.map(str::to_string),
+                to_version: head_ver.map(str::to_string),
+                required_by: vec![],
+            });
+        }
+
+        // Diff dependency sections.
+        type SectionGetter = (
+            &'static str,
+            fn(&PkgVersionDoc) -> &FxHashMap<String, String>,
+        );
+        let sections: [SectionGetter; 4] = [
+            ("dependencies", |d| &d.dependencies),
+            ("devDependencies", |d| &d.dev_dependencies),
+            ("peerDependencies", |d| &d.peer_dependencies),
+            ("optionalDependencies", |d| &d.optional_dependencies),
+        ];
+        for (sec_name, getter) in sections {
+            let empty = FxHashMap::default();
+            let b_map = base_doc.as_ref().map_or(&empty, getter);
+            let h_map = head_doc.as_ref().map_or(&empty, getter);
+            for (dep, h_spec) in h_map {
+                let b_spec = b_map.get(dep);
+                if b_spec != Some(h_spec) {
+                    ext_reqs
+                        .entry(dep.clone())
+                        .or_default()
+                        .push(VizPackageRequirement {
+                            workspace: ws_label.clone(),
+                            section: sec_name.to_string(),
+                            from: b_spec.cloned(),
+                            to: Some(h_spec.clone()),
+                        });
+                }
+            }
+            for (dep, b_spec) in b_map {
+                if !h_map.contains_key(dep) {
+                    ext_reqs
+                        .entry(dep.clone())
+                        .or_default()
+                        .push(VizPackageRequirement {
+                            workspace: ws_label.clone(),
+                            section: sec_name.to_string(),
+                            from: Some(b_spec.clone()),
+                            to: None,
+                        });
+                }
+            }
+        }
+    }
+
+    for (dep_name, mut reqs) in ext_reqs {
+        reqs.sort_by(|a, b| {
+            a.workspace
+                .cmp(&b.workspace)
+                .then_with(|| a.section.cmp(&b.section))
+        });
+        let from_v = reqs.iter().find_map(|r| r.from.as_deref());
+        let to_v = reqs.iter().find_map(|r| r.to.as_deref());
+        let change = classify_version_change(from_v, to_v);
+        let kind = if ws_names.contains(dep_name.as_str()) {
+            "workspace"
+        } else {
+            "external"
+        };
+        if let Some(existing) = changes
+            .iter_mut()
+            .find(|c| c.name == dep_name && c.kind == kind)
+        {
+            existing.required_by.extend(reqs);
+        } else {
+            changes.push(VizPackageChange {
+                name: dep_name,
+                kind: kind.to_string(),
+                change: change.to_string(),
+                from_version: from_v.map(str::to_string),
+                to_version: to_v.map(str::to_string),
+                required_by: reqs,
+            });
+        }
+    }
+
+    changes.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    changes
+}
+
+fn classify_version_change(from: Option<&str>, to: Option<&str>) -> &'static str {
+    match (from, to) {
+        (None, Some(_)) => "added",
+        (Some(_), None) => "removed",
+        (Some(a), Some(b)) => match (parse_semver_core(a), parse_semver_core(b)) {
+            (Some((ma, mia, pa)), Some((mb, mib, pb))) => {
+                if ma != mb {
+                    "major"
+                } else if mia != mib {
+                    "minor"
+                } else if pa != pb {
+                    "patch"
+                } else {
+                    "changed"
+                }
+            }
+            _ => "changed",
+        },
+        (None, None) => "changed",
+    }
+}
+
+fn parse_semver_core(spec: &str) -> Option<(u64, u64, u64)> {
+    let start = spec.find(|c: char| c.is_ascii_digit())?;
+    let rest = &spec[start..];
+    let core = rest
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?;
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Compute the complete structural diff & blast radius between `base_graph` and `head_graph` in
+/// O(V + E) time using sorted merges and integer IDs.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_graph_diff(
+    base_graph: &Graph,
+    base_ws: &[WorkspacePackage],
+    head_graph: &Graph,
+    base_violations: &[Violation],
+    head_violations: &[Violation],
+    git_input: &GitDiffInput,
+    pkg_changes: Vec<VizPackageChange>,
+) -> VizDiffInput {
+    let base_mods = base_graph.modules();
+    let head_mods = head_graph.modules();
+    let n_base = base_mods.len();
+    let n_head = head_mods.len();
+
+    // 1. O(V_base + V_head) sorted two-pointer merge on `modules()` (already sorted by `path`).
+    let mut base_to_unified = vec![u32::MAX; n_base];
+    let mut head_to_base: Vec<Option<ModuleId>> = vec![None; n_head];
+    let mut added_head_graph_ids: Vec<u32> = Vec::new();
+    let mut removed_base_ids: Vec<ModuleId> = Vec::new();
+    let mut removed_modules: Vec<VizRemovedModule> = Vec::new();
+
+    let (mut bi, mut hi) = (0usize, 0usize);
+    while bi < n_base && hi < n_head {
+        if base_mods[bi].kind == ModuleKind::Unresolved {
+            bi += 1;
+            continue;
+        }
+        if head_mods[hi].kind == ModuleKind::Unresolved {
+            hi += 1;
+            continue;
+        }
+        match base_mods[bi].path.cmp(&head_mods[hi].path) {
+            std::cmp::Ordering::Equal => {
+                base_to_unified[bi] = hi as u32;
+                head_to_base[hi] = Some(ModuleId(bi as u32));
+                bi += 1;
+                hi += 1;
+            }
+            std::cmp::Ordering::Less => {
+                let u_idx = (n_head + removed_modules.len()) as u32;
+                base_to_unified[bi] = u_idx;
+                removed_base_ids.push(ModuleId(bi as u32));
+                removed_modules.push(removed_module_of(&base_mods[bi], base_ws));
+                bi += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                added_head_graph_ids.push(hi as u32);
+                hi += 1;
+            }
+        }
+    }
+    while bi < n_base {
+        if base_mods[bi].kind != ModuleKind::Unresolved {
+            let u_idx = (n_head + removed_modules.len()) as u32;
+            base_to_unified[bi] = u_idx;
+            removed_base_ids.push(ModuleId(bi as u32));
+            removed_modules.push(removed_module_of(&base_mods[bi], base_ws));
+        }
+        bi += 1;
+    }
+    while hi < n_head {
+        if head_mods[hi].kind != ModuleKind::Unresolved {
+            added_head_graph_ids.push(hi as u32);
+        }
+        hi += 1;
+    }
+
+    // Track changed external npm packages so their external modules are marked Modified and feed
+    // the reverse-BFS blast radius.
+    let changed_ext_pkgs: FxHashSet<&str> = pkg_changes
+        .iter()
+        .filter(|c| c.kind == "external")
+        .map(|c| c.name.as_str())
+        .collect();
+
+    // 2. O(E_base + E_head) integer edge diff using reusable scratch buffers.
+    let mut is_added = vec![false; n_head];
+    for &id in &added_head_graph_ids {
+        is_added[id as usize] = true;
+    }
+    let mut is_modified = vec![false; n_head];
+    let mut added_head_edge_ids: Vec<u32> = Vec::new();
+    let mut removed_edges: Vec<VizRemovedEdge> = Vec::new();
+
+    let mut base_scratch: Vec<(u32, bool, DepKinds, u32)> = Vec::new();
+    let mut head_scratch: Vec<(u32, bool, u32)> = Vec::new();
+
+    for hi in 0..n_head {
+        let m = &head_mods[hi];
+        if m.kind == ModuleKind::Unresolved {
+            continue;
+        }
+        let head_id = ModuleId(hi as u32);
+
+        if is_added[hi] {
+            for eid in head_graph.out_edge_ids(head_id) {
+                let e = head_graph.edge(eid);
+                if head_mods[e.to.idx()].kind != ModuleKind::Unresolved {
+                    added_head_edge_ids.push(eid.0);
+                }
+            }
+            continue;
+        }
+
+        if git_input.git_modified_rel.contains(&m.path) {
+            is_modified[hi] = true;
+        } else if m.kind == ModuleKind::Package
+            && !changed_ext_pkgs.is_empty()
+            && let Some(pkg) = npm_package_from_module_path(&m.path)
+            && changed_ext_pkgs.contains(pkg)
+        {
+            is_modified[hi] = true;
+        }
+
+        let Some(base_id) = head_to_base[hi] else {
+            continue;
+        };
+
+        base_scratch.clear();
+        for e in base_graph.out_edges(base_id) {
+            let u_to = base_to_unified[e.to.idx()];
+            if u_to == u32::MAX {
+                continue;
+            }
+            let type_only = e
+                .kinds
+                .intersects(DepKinds::TYPE_ONLY | DepKinds::TYPE_IMPORT);
+            base_scratch.push((u_to, type_only, e.kinds, e.loc.map_or(0, |l| l.line)));
+        }
+        base_scratch.sort_unstable_by_key(|&(u, ty, _, _)| (u, ty));
+
+        head_scratch.clear();
+        for eid in head_graph.out_edge_ids(head_id) {
+            let e = head_graph.edge(eid);
+            if head_mods[e.to.idx()].kind == ModuleKind::Unresolved {
+                continue;
+            }
+            let type_only = e
+                .kinds
+                .intersects(DepKinds::TYPE_ONLY | DepKinds::TYPE_IMPORT);
+            head_scratch.push((e.to.0, type_only, eid.0));
+        }
+        head_scratch.sort_unstable_by_key(|&(u, ty, _)| (u, ty));
+
+        let (mut bi, mut ei) = (0usize, 0usize);
+        while bi < base_scratch.len() && ei < head_scratch.len() {
+            let b_key = (base_scratch[bi].0, base_scratch[bi].1);
+            let h_key = (head_scratch[ei].0, head_scratch[ei].1);
+            match b_key.cmp(&h_key) {
+                std::cmp::Ordering::Equal => {
+                    bi += 1;
+                    ei += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    let (u_to, _, kinds, line) = base_scratch[bi];
+                    removed_edges.push(VizRemovedEdge {
+                        from: hi as u32,
+                        to: u_to,
+                        kinds,
+                        line,
+                    });
+                    is_modified[hi] = true;
+                    bi += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    added_head_edge_ids.push(head_scratch[ei].2);
+                    is_modified[hi] = true;
+                    ei += 1;
+                }
+            }
+        }
+        while bi < base_scratch.len() {
+            let (u_to, _, kinds, line) = base_scratch[bi];
+            removed_edges.push(VizRemovedEdge {
+                from: hi as u32,
+                to: u_to,
+                kinds,
+                line,
+            });
+            is_modified[hi] = true;
+            bi += 1;
+        }
+        while ei < head_scratch.len() {
+            added_head_edge_ids.push(head_scratch[ei].2);
+            is_modified[hi] = true;
+            ei += 1;
+        }
+    }
+
+    // All outgoing edges from removed Base modules are removed edges.
+    for &base_id in &removed_base_ids {
+        let u_from = base_to_unified[base_id.idx()];
+        for e in base_graph.out_edges(base_id) {
+            let u_to = base_to_unified[e.to.idx()];
+            if u_to == u32::MAX {
+                continue;
+            }
+            removed_edges.push(VizRemovedEdge {
+                from: u_from,
+                to: u_to,
+                kinds: e.kinds,
+                line: e.loc.map_or(0, |l| l.line),
+            });
+        }
+    }
+
+    let modified_head_graph_ids: Vec<u32> = (0..n_head)
+        .filter(|&i| is_modified[i] && !is_added[i])
+        .map(|i| i as u32)
+        .collect();
+
+    // 3. O(V + E) reverse BFS blast radius over `head_graph.in_sources`.
+    let mut depth = vec![-1i16; n_head];
+    let mut queue = VecDeque::new();
+    for &id in added_head_graph_ids
+        .iter()
+        .chain(modified_head_graph_ids.iter())
+    {
+        if depth[id as usize] == -1 {
+            depth[id as usize] = 0;
+            queue.push_back(ModuleId(id));
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let next_d = depth[cur.idx()] + 1;
+        for &importer in head_graph.in_sources(cur) {
+            if head_mods[importer.idx()].kind == ModuleKind::Unresolved {
+                continue;
+            }
+            if depth[importer.idx()] == -1 {
+                depth[importer.idx()] = next_d;
+                queue.push_back(importer);
+            }
+        }
+    }
+    let impacted_head_graph_ids: Vec<(u32, u16)> = depth
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (d > 0).then_some((i as u32, d as u16)))
+        .collect();
+
+    // 4. Violation diff using borrowed keys directly from `(Graph, Violation)` — avoids
+    // materialising `ViolationOut` for Head or non-resolved Base violations.
+    type ViolKey<'a> = (
+        &'a str,
+        ViolationLevel,
+        ViolationKind,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+    );
+    fn key_of<'a>(graph: &'a Graph, v: &'a Violation) -> ViolKey<'a> {
+        let kind = match (&v.subject, v.edge, v.path.len()) {
+            (Subject::Export(_), ..) => ViolationKind::Export,
+            (Subject::File(_) | Subject::Path(_), ..) => ViolationKind::File,
+            (_, Some(_), n) if n > 0 => ViolationKind::Cycle,
+            (_, Some(_), _) => ViolationKind::Dependency,
+            (_, None, n) if n > 0 => ViolationKind::Reachability,
+            (_, None, _) => ViolationKind::Module,
+        };
+        let from = match &v.subject {
+            Subject::File(f) | Subject::Path(f) => f.as_str(),
+            _ => graph.module(v.from).path.as_str(),
+        };
+        let to = v.to.map(|m| graph.module(m).path.as_str());
+        (v.rule.as_str(), v.level, kind, from, to, v.message.as_str())
+    }
+
+    let mut base_counts: FxHashMap<ViolKey<'_>, usize> =
+        FxHashMap::with_capacity_and_hasher(base_violations.len(), Default::default());
+    for v in base_violations {
+        *base_counts.entry(key_of(base_graph, v)).or_default() += 1;
+    }
+
+    let mut added_violation_indices = Vec::new();
+    for (i, v) in head_violations.iter().enumerate() {
+        let k = key_of(head_graph, v);
+        if let Some(c) = base_counts.get_mut(&k)
+            && *c > 0
+        {
+            *c -= 1;
+            continue;
+        }
+        added_violation_indices.push(i as u32);
+    }
+
+    let mut head_counts: FxHashMap<ViolKey<'_>, usize> =
+        FxHashMap::with_capacity_and_hasher(head_violations.len(), Default::default());
+    for v in head_violations {
+        *head_counts.entry(key_of(head_graph, v)).or_default() += 1;
+    }
+
+    let mut resolved_raw: Vec<Violation> = Vec::new();
+    for v in base_violations {
+        let k = key_of(base_graph, v);
+        if let Some(c) = head_counts.get_mut(&k)
+            && *c > 0
+        {
+            *c -= 1;
+            continue;
+        }
+        resolved_raw.push(v.clone());
+    }
+    drop(head_counts);
+    drop(base_counts);
+
+    let resolved_outs = violation_outs(base_graph, &resolved_raw);
+    let resolved_violations: Vec<VizResolvedViolation> = resolved_raw
+        .iter()
+        .zip(resolved_outs)
+        .map(|(raw, out)| VizResolvedViolation {
+            fixable: raw.fix.is_some(),
+            folder_chain: raw
+                .detail
+                .as_deref()
+                .filter(|d| d.starts_with("folders:"))
+                .map(str::to_string),
+            out,
+        })
+        .collect();
+
+    VizDiffInput {
+        base_ref: git_input.base_ref.clone(),
+        base_sha: git_input.base_sha.clone(),
+        head_label: git_input.head_label.clone(),
+        head_graph_module_count: n_head as u32,
+        added_head_graph_ids,
+        modified_head_graph_ids,
+        impacted_head_graph_ids,
+        added_head_edge_ids,
+        added_violation_indices,
+        removed_modules,
+        removed_edges,
+        resolved_violations,
+        package_changes: pkg_changes,
+    }
+}
+
+fn removed_module_of(m: &oxcruise_core::Module, base_ws: &[WorkspacePackage]) -> VizRemovedModule {
+    VizRemovedModule {
+        path: m.path.clone(),
+        kind: m.kind,
+        package: m
+            .package
+            .and_then(|i| base_ws.get(i as usize))
+            .map(|p| p.name.clone()),
+        not_followed: m.not_followed,
+    }
+}
+
+fn npm_package_from_module_path(path: &str) -> Option<&str> {
+    let pos = path.rfind("node_modules/")?;
+    let shown = &path[pos + "node_modules/".len()..];
+    let mut end = shown.find('/')?;
+    if shown.starts_with('@') {
+        end += 1 + shown[end + 1..].find('/')?;
+    }
+    Some(&shown[..end])
+}

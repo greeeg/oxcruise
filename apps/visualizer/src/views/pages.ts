@@ -40,7 +40,8 @@ export class GraphPage {
     el("option", { text: "Importers only", attrs: { value: "importers" } }),
   ]);
   private readonly nbSettingsGroup: HTMLElement;
-  private readonly affectedOnly: HTMLButtonElement | null;
+  private readonly diffToggle: HTMLButtonElement | null;
+  private readonly diffLegend: HTMLElement | null;
   private readonly packages = el("button", {
     class: "btn toggle",
     text: "Packages",
@@ -101,16 +102,24 @@ export class GraphPage {
     private readonly nav: Nav,
     tip: Tooltip,
   ) {
-    this.affectedOnly = model.data.affected
+    this.diffToggle = model.hasDiff
       ? el("button", {
-          class: "btn toggle",
-          text: "Affected only",
-          title: "Show only affected and changed folders/modules",
+          class: "btn toggle diff-focus-btn",
+          title: "Toggle between Blast Radius focus and Full graph",
         })
       : null;
-    this.affectedOnly?.addEventListener("click", () =>
-      nav.go({ onlyAffected: !nav.state().onlyAffected }, true),
-    );
+    this.diffToggle?.addEventListener("click", () => {
+      const cur = nav.state().diffFocus ?? true;
+      nav.go({ diffFocus: cur ? false : undefined }, true);
+    });
+    this.diffLegend = model.hasDiff
+      ? el("div", { class: "diff-legend" }, [
+          el("span", { class: "legend-item diff-added", text: "+ Added" }),
+          el("span", { class: "legend-item diff-removed", text: "− Removed" }),
+          el("span", { class: "legend-item diff-modified", text: "~ Modified" }),
+          el("span", { class: "legend-item diff-impacted", text: "⚡ Blast radius" }),
+        ])
+      : null;
 
     const change = () =>
       nav.go({ hops: Number(this.hops.value), dir: this.dir.value as Direction }, true);
@@ -141,11 +150,7 @@ export class GraphPage {
       this.nbSettingsGroup,
       el("div", { class: "settings-group" }, [
         el("div", { class: "settings-label", text: "Display" }),
-        el("div", { class: "settings-row" }, [
-          this.packages,
-          this.types,
-          ...(this.affectedOnly ? [this.affectedOnly] : []),
-        ]),
+        el("div", { class: "settings-row" }, [this.packages, this.types]),
       ]),
       el("div", { class: "settings-group" }, [
         el("div", { class: "settings-label", text: "Canvas" }),
@@ -288,6 +293,7 @@ export class GraphPage {
     const toolbarItems: HTMLElement[] = [
       this.crumbs,
       this.info,
+      ...(this.diffToggle ? [this.diffToggle] : []),
       this.pathBtn,
       this.weakChip,
       this.hiddenChip,
@@ -296,12 +302,17 @@ export class GraphPage {
 
     const graphMain = el("div", { class: "graph-main" }, [
       el("div", { class: "toolbar" }, toolbarItems),
+      ...(this.diffLegend ? [this.diffLegend] : []),
       this.pathBar,
       this.triageBar,
       canvasHost,
     ]);
 
     this.root.append(this.treePane, this.treeGrip, graphMain);
+    if (window.innerWidth <= 960) {
+      this.treePane.classList.add("collapsed");
+      this.treeGrip.hidden = true;
+    }
     host.append(this.root);
 
     this.map = new MapView(
@@ -312,6 +323,7 @@ export class GraphPage {
         onSelectLink: selectLink,
         onDrill: (n) => nav.focus(n),
         onFocus: (n) => nav.focus(n),
+        onExpandUnchanged: () => nav.go({ diffFocus: false }, true),
       },
       tip,
     );
@@ -328,9 +340,10 @@ export class GraphPage {
     );
   }
 
-  toggleTree(): void {
+  toggleTree(): boolean {
     const collapsed = this.treePane.classList.toggle("collapsed");
     this.treeGrip.hidden = collapsed;
+    return collapsed;
   }
 
   show(): void {
@@ -416,13 +429,14 @@ export class GraphPage {
       this.weakChip.hidden = true;
     } else {
       const requested = info.focus ?? 0;
-      const key = ["map", requested, s.types, s.pkgs, s.onlyAffected, hide].join("|");
+      const diffFocus = model.hasDiff && (s.diffFocus ?? true);
+      const key = ["map", requested, s.types, s.pkgs, diffFocus, hide].join("|");
       if (key !== this.lastKey || !this.lastMap) {
         this.lastMap = mapScope(model, requested, {
           hidden,
           types: s.types,
           pkgs: s.pkgs,
-          onlyAffected: s.onlyAffected,
+          diffFocus,
         });
       }
       this.lastKey = key;
@@ -450,9 +464,14 @@ export class GraphPage {
 
     // toolbar & settings popover visibility/values
     this.nbSettingsGroup.hidden = !moduleScope || chainMode;
-    if (this.affectedOnly) {
-      this.affectedOnly.hidden = moduleScope;
-      this.affectedOnly.classList.toggle("on", s.onlyAffected);
+    if (this.diffToggle) {
+      const diffFocus = s.diffFocus ?? true;
+      this.diffToggle.hidden = moduleScope;
+      this.diffToggle.classList.toggle("on", diffFocus);
+      this.diffToggle.textContent = diffFocus ? "⚡ Blast radius" : "Full graph";
+    }
+    if (this.diffLegend) {
+      this.diffLegend.hidden = moduleScope;
     }
     this.hops.value = String(s.hops);
     this.dir.value = s.dir;

@@ -68,7 +68,8 @@ The JSON file accepts comments and has a `$schema` key for editors.
 ## Try other outputs
 
 ```sh
-npx oxcruise --visualize                          # an interactive site of the graph
+npx oxcruise --visualize                          # a self-contained HTML report of the graph
+npx oxcruise --visualize --diff=origin/main       # git diff and blast-radius HTML report
 npx oxcruise -f github                            # annotations in GitHub Actions
 npx oxcruise --rules                              # the built-in rules, by category
 npx oxcruise --print-config                       # the config after Oxcruise merges it
@@ -137,12 +138,12 @@ pre-push:
       run: npx oxcruise --max-warnings 0
 ```
 
-### Save the graph as a site
+### Save the graph as a report
 
-The `--visualize` mode writes a static site with the graph. It does not fail when there are violations. Save the folder as a CI artifact, so reviewers can open it. See [Visualize the graph](/features/visualize).
+The `--visualize` mode writes a self-contained HTML report with the graph. It does not fail when there are violations. Upload the HTML file as a CI artifact, so reviewers can open it. See [Visualize the graph](/features/visualize).
 
 ```sh
-npx oxcruise --visualize=oxcruise-report
+npx oxcruise --visualize=oxcruise-report.html
 ```
 
 ### Machine-readable output

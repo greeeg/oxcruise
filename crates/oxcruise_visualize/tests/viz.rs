@@ -2,9 +2,12 @@ use std::path::PathBuf;
 
 use oxcruise_config::OxcruiseConfig;
 use oxcruise_graph::{CruiseOptions, cruise};
-use oxcruise_report::{CruiseResult, Totals};
+use oxcruise_report::{CruiseResult, GraphReport, Totals};
 use oxcruise_rules::Engine;
-use oxcruise_visualize::{VizContext, VizData, VizLayersInput, data_script};
+use oxcruise_visualize::{
+    VizContext, VizData, VizDiffInput, VizLayersInput, VizPackageChange, VizRemovedEdge,
+    VizRemovedModule, data_script, render_html, write_html, write_html_from_graph,
+};
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -76,7 +79,7 @@ fn externals_live_under_one_folder() {
 }
 
 #[test]
-fn v3_context_populates_entries_layers_affected_workspace_and_symbols() {
+fn v4_context_populates_entries_layers_diff_workspace_and_symbols() {
     let root = fixture();
     let mut opts = CruiseOptions::new(&root, vec!["packages".into()]);
     opts.extract.symbols = true;
@@ -95,30 +98,59 @@ fn v3_context_populates_entries_layers_affected_workspace_and_symbols() {
         .usage
         .as_ref()
         .map(|u| move |m, name: &str| u.is_used(m, name));
-    let mut res = CruiseResult::build_with_scc(
-        &out.graph,
-        &out.workspace,
-        root,
-        &run.violations,
-        Totals::of(&run.violations, run.suppressed),
-        vec!["sample warning".into()],
-        run.scc_all.as_ref(),
-        used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
-    )
-    .with_stale_baseline(vec!["stale-key".into()]);
-    res.warnings = vec!["sample warning".into()];
+    let totals = Totals::of(&run.violations, run.suppressed);
+    let warnings = vec!["sample warning".to_string()];
+    let stale_baseline = vec!["stale-key".to_string()];
+    let report = GraphReport {
+        graph: &out.graph,
+        workspace: &out.workspace,
+        root: &root,
+        violations: &run.violations,
+        totals,
+        warnings: &warnings,
+        stale_baseline: &stale_baseline,
+        scc_all: run.scc_all.as_ref(),
+        symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
+    };
 
     let n = out.graph.module_count();
-    let mut is_changed = oxcruise_graph::analyses::BitSet::new(n);
-    let mut is_affected = oxcruise_graph::analyses::BitSet::new(n);
-    if let Some(first_local) = out
+    let first_local = out
         .graph
         .module_ids()
         .find(|&id| out.graph.module(id).kind == oxcruise_core::ModuleKind::Local)
-    {
-        is_changed.insert(first_local.idx());
-        is_affected.insert(first_local.idx());
-    }
+        .unwrap();
+    let diff_in = VizDiffInput {
+        base_ref: "HEAD~1".into(),
+        base_sha: "abc1234".into(),
+        head_label: "working tree".into(),
+        head_graph_module_count: n as u32,
+        added_head_graph_ids: vec![first_local.0],
+        modified_head_graph_ids: vec![],
+        impacted_head_graph_ids: vec![],
+        added_head_edge_ids: vec![],
+        added_violation_indices: vec![],
+        removed_modules: vec![VizRemovedModule {
+            path: "packages/core/src/legacy.ts".into(),
+            kind: oxcruise_core::ModuleKind::Local,
+            package: Some("@fixture/core".into()),
+            not_followed: false,
+        }],
+        removed_edges: vec![VizRemovedEdge {
+            from: first_local.0,
+            to: n as u32,
+            kinds: oxcruise_core::DepKinds::IMPORT | oxcruise_core::DepKinds::LOCAL,
+            line: 1,
+        }],
+        resolved_violations: vec![],
+        package_changes: vec![VizPackageChange {
+            name: "react".into(),
+            kind: "external".into(),
+            change: "minor".into(),
+            from_version: Some("^18.2.0".into()),
+            to_version: Some("^18.3.0".into()),
+            required_by: vec![],
+        }],
+    };
     let ctx = VizContext {
         graph: Some(&out.graph),
         workspace: out
@@ -129,22 +161,20 @@ fn v3_context_populates_entries_layers_affected_workspace_and_symbols() {
         raw_violations: &run.violations,
         is_entry: run.entries.as_ref().map(|e| &e.declared),
         is_dev_entry: run.entries.as_ref().map(|e| &e.dev_declared),
-        is_changed: Some(&is_changed),
-        is_affected: Some(&is_affected),
-        affected_ref: Some("HEAD~1"),
         layers: Some(VizLayersInput {
             names: vec!["pkg".into()],
             allow: vec![Some(vec![])],
             default_allow: true,
             module_layer: vec![0; n],
         }),
+        diff: Some(&diff_in),
         production: true,
     };
 
-    let v1 = VizData::build(&res, &ctx, 0);
-    let v2 = VizData::build(&res, &ctx, 0);
-    assert_eq!(v1, v2, "VizData v3 must be deterministic");
-    assert_eq!(v1.version, 3);
+    let v1 = VizData::build_from_graph(&report, &ctx, 0);
+    let v2 = VizData::build_from_graph(&report, &ctx, 0);
+    assert_eq!(v1, v2, "VizData v4 must be deterministic");
+    assert_eq!(v1.version, 4);
     assert!(v1.symbols);
     assert!(v1.production);
     assert_eq!(v1.warnings, vec!["sample warning"]);
@@ -155,12 +185,27 @@ fn v3_context_populates_entries_layers_affected_workspace_and_symbols() {
         v1.layers.as_ref().unwrap().module_layer.len(),
         v1.modules.name.len()
     );
-    let aff = v1.affected.as_ref().unwrap();
-    assert_eq!(aff.git_ref.as_deref(), Some("HEAD~1"));
-    assert_eq!(aff.changed, 1);
-    assert_eq!(aff.affected, 1);
-    // Edge names aligned with edges when symbols=true
+    let diff = v1.diff.as_ref().unwrap();
+    assert_eq!(diff.base_ref, "HEAD~1");
+    assert_eq!(diff.base_sha, "abc1234");
+    assert_eq!(diff.added_modules, 1);
+    assert_eq!(diff.removed_modules, 1);
+    assert_eq!(diff.removed_edges, 1);
+    assert_eq!(diff.package_changes.len(), 1);
+    assert_eq!(diff.removed_mod_start as usize, v1.modules.name.len() - 1);
+    assert_eq!(diff.removed_edge_start as usize, v1.edges.from.len() - 1);
+    // Edge names aligned with edges when symbols=true (including ghost edges)
     assert_eq!(v1.edges.names.len(), v1.edges.from.len());
+    assert_eq!(v1.exports.len(), v1.modules.name.len());
+
+    let dir = tempfile::tempdir().unwrap();
+    let out_file = dir.path().join("nested/report.html");
+    write_html_from_graph(&out_file, &report, &ctx).unwrap();
+    let html = std::fs::read_to_string(&out_file).unwrap();
+    assert!(html.contains("<style>"));
+    assert!(html.contains("globalThis.OXCRUISE_DATA = JSON.parse('"));
+    assert!(!html.contains("src=\"app.js\""));
+    assert!(!html.contains("href=\"app.css\""));
 }
 
 #[test]
@@ -176,26 +221,23 @@ fn data_js_is_a_parseable_string() {
     let body = js[prefix.len()..].trim_end().strip_suffix("');").unwrap();
     let unescaped = body
         .replace("\\u2028", "\u{2028}")
-        .replace("<\\/script", "</script")
+        .replace("\\u003c", "<")
         .replace("\\'", "'")
         .replace("\\\\", "\\");
     let back: serde_json::Value = serde_json::from_str(&unescaped).unwrap();
     assert_eq!(back["root"], data.root.as_str());
-    assert_eq!(back["version"], 3);
+    assert_eq!(back["version"], 4);
 }
 
 #[test]
-fn write_site_keeps_other_files() {
+fn write_html_writes_single_self_contained_file() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("keep.txt"), "mine").unwrap();
-    oxcruise_visualize::write_site(&dir.path().join("out"), &result()).unwrap();
-    oxcruise_visualize::write_site(dir.path(), &result()).unwrap();
-    for f in ["index.html", "app.js", "app.css", "data.js"] {
-        assert!(dir.path().join(f).exists(), "{f}");
-        assert!(dir.path().join("out").join(f).exists(), "out/{f}");
-    }
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("keep.txt")).unwrap(),
-        "mine"
-    );
+    let out_file = dir.path().join("sub/oxcruise-report.html");
+    let d = data();
+    write_html(&out_file, &d).unwrap();
+    let written = std::fs::read_to_string(&out_file).unwrap();
+    assert_eq!(written, render_html(&d));
+    assert!(written.starts_with("<!doctype html>"));
+    assert!(written.contains("globalThis.OXCRUISE_DATA = JSON.parse('"));
+    assert!(!written.contains("src=\"data.js\""));
 }

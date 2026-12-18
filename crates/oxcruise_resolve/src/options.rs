@@ -1,8 +1,11 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use oxc_resolver::{
     AliasValue, ResolveOptions, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
+
+use crate::OverlayFs;
 
 #[derive(Debug, Clone, Default)]
 pub enum TsconfigMode {
@@ -26,6 +29,8 @@ pub struct ResolveConfig {
     pub tsconfig: TsconfigMode,
     /// Worker threads for workspace discovery; `None` uses all cores.
     pub threads: Option<usize>,
+    /// Optional in-memory filesystem overlay (used by `--diff` to resolve against a base commit).
+    pub overlay: Option<Arc<OverlayFs>>,
 }
 
 impl ResolveConfig {
@@ -36,6 +41,7 @@ impl ResolveConfig {
             conditions: vec![],
             tsconfig: TsconfigMode::Auto,
             threads: None,
+            overlay: None,
         }
     }
 }

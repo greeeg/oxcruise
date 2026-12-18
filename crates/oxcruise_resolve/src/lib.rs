@@ -6,24 +6,41 @@
 mod classify;
 mod manifest;
 mod options;
+mod overlay;
 mod scripts;
 mod workspace;
 
 pub use classify::{Resolved, Target};
 pub use manifest::{InstalledMeta, Manifest, PreloadedInstalled, scan_dependency_members};
 pub use options::{ResolveConfig, ResolveMode, TsconfigMode};
+pub use overlay::OverlayFs;
 pub use scripts::{ScriptUses, extract_script_uses};
 pub use workspace::{Workspace, WorkspacePackage};
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use oxc_resolver::{ResolveError, Resolver as OxcResolver};
+use oxc_resolver::{ResolveError, Resolver as OxcResolver, ResolverGeneric, ResolverImpl};
 use oxcruise_core::DepKinds;
 
+enum OxcBackend {
+    Os(OxcResolver),
+    Overlay(ResolverGeneric<overlay::OverlayFsHandle>),
+}
+
+impl OxcBackend {
+    #[inline]
+    fn as_impl(&self) -> &ResolverImpl {
+        match self {
+            Self::Os(r) => r,
+            Self::Overlay(r) => r,
+        }
+    }
+}
+
 pub struct Resolver {
-    esm: OxcResolver,
-    cjs: OxcResolver,
+    esm: OxcBackend,
+    cjs: OxcBackend,
     config: ResolveConfig,
     /// `config.root` without a Windows verbatim prefix, for `relative`.
     plain_root: PathBuf,
@@ -33,11 +50,40 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(config: ResolveConfig) -> Self {
-        let manifests = manifest::ManifestCache::default();
+        let manifests = manifest::ManifestCache::new(config.overlay.clone());
         let workspace = Workspace::discover_seeded(&config.root, &manifests, config.threads);
-        let esm = OxcResolver::new(options::to_oxc(&config, ResolveMode::Esm));
+        Self::with_parts(config, manifests, workspace)
+    }
+
+    /// Build a resolver reusing an already-discovered [`Workspace`] (used when `!overlay.resolve_config_changed`).
+    pub fn new_with_workspace(config: ResolveConfig, workspace: Workspace) -> Self {
+        let manifests = manifest::ManifestCache::new(config.overlay.clone());
+        Self::with_parts(config, manifests, workspace)
+    }
+
+    fn with_parts(
+        config: ResolveConfig,
+        manifests: manifest::ManifestCache,
+        workspace: Workspace,
+    ) -> Self {
+        let esm_opts = options::to_oxc(&config, ResolveMode::Esm);
+        let cjs_opts = options::to_oxc(&config, ResolveMode::Cjs);
         // Share the underlying filesystem, package.json, and tsconfig cache between ESM and CJS.
-        let cjs = esm.clone_with_options(options::to_oxc(&config, ResolveMode::Cjs));
+        let (esm, cjs) = match &config.overlay {
+            None => {
+                let esm = OxcResolver::new(esm_opts);
+                let cjs = esm.clone_with_options(cjs_opts);
+                (OxcBackend::Os(esm), OxcBackend::Os(cjs))
+            }
+            Some(ov) => {
+                let esm = ResolverGeneric::new_with_file_system(
+                    overlay::OverlayFsHandle::new(std::sync::Arc::clone(ov)),
+                    esm_opts,
+                );
+                let cjs = esm.clone_with_options(cjs_opts);
+                (OxcBackend::Overlay(esm), OxcBackend::Overlay(cjs))
+            }
+        };
         Self {
             esm,
             cjs,
@@ -94,10 +140,10 @@ impl Resolver {
         }
     }
 
-    pub(crate) fn oxc(&self, mode: ResolveMode) -> &OxcResolver {
+    pub(crate) fn oxc(&self, mode: ResolveMode) -> &ResolverImpl {
         match mode {
-            ResolveMode::Esm => &self.esm,
-            ResolveMode::Cjs => &self.cjs,
+            ResolveMode::Esm => self.esm.as_impl(),
+            ResolveMode::Cjs => self.cjs.as_impl(),
         }
     }
     pub(crate) fn config(&self) -> &ResolveConfig {

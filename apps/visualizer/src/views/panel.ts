@@ -4,7 +4,13 @@ import { boundaryDeps, linkEdgesForMembers, modulesUnder } from "../graph/logic"
 import type { Model } from "../data/model";
 import type { Nav } from "../state/nav";
 import {
+  DIFF_ADDED,
+  DIFF_IMPACTED,
+  DIFF_MODIFIED,
+  DIFF_REMOVED,
   EDGE_CIRCULAR,
+  EDGE_DIFF_ADDED,
+  EDGE_DIFF_REMOVED,
   EDGE_ERROR,
   EDGE_TYPE_ONLY,
   EDGE_WARN,
@@ -16,8 +22,6 @@ import {
   EXP_STAR,
   EXP_TYPE,
   EXP_USED,
-  MOD_AFFECTED,
-  MOD_CHANGED,
   MOD_DEV_ENTRY,
   MOD_ENTRY,
   MOD_NOT_FOLLOWED,
@@ -137,6 +141,9 @@ function badge(text: string, cls = ""): HTMLElement {
 function edgeBadges(model: Model, e: number): HTMLElement[] {
   const out: HTMLElement[] = [];
   if (e < 0) return out;
+  const ed = model.edgeDiff(e);
+  if (ed === EDGE_DIFF_ADDED) out.push(badge("+ Added", "ok"));
+  else if (ed === EDGE_DIFF_REMOVED) out.push(badge("− Removed", "bad"));
   for (const label of model.edgeKindLabels(model.edgeKinds[e])) {
     out.push(badge(label));
   }
@@ -192,6 +199,7 @@ function metricsCard(
   ce: number,
   instability: number,
   getSeedMods: () => number[],
+  autoOpenBlast = false,
 ): HTMLElement {
   const types = nav.state().types;
   const meta = instabilityMeta(instability);
@@ -268,6 +276,11 @@ function metricsCard(
       renderBr(computeAndCacheBlastRadius(model, cacheKey, getSeedMods(), types));
     }
   });
+  if (autoOpenBlast) {
+    loaded = true;
+    renderBr(computeAndCacheBlastRadius(model, cacheKey, getSeedMods(), types));
+    brDetails.open = true;
+  }
 
   return el("div", { class: "metrics-card" }, [
     el("div", { class: "metrics-row" }, [
@@ -465,12 +478,23 @@ function membersPanel(
   nav: Nav,
 ): void {
   const sorted = [...members.nodes].sort((a, b) => model.path(a).localeCompare(model.path(b)));
+  const isUnchangedBox =
+    nav.state().box === "unchanged" || nav.state().box === "unchanged-packages";
   host.append(
     el("h2", { text: members.title }),
     el("div", {
       class: "muted",
       text: `${formatNumber(sorted.length)} in all. Click one to focus it.`,
     }),
+    ...(isUnchangedBox && model.hasDiff
+      ? [
+          el("div", { class: "actions" }, [
+            button("Expand unchanged in graph", () =>
+              nav.go({ diffFocus: false, box: undefined }, true),
+            ),
+          ]),
+        ]
+      : []),
     section(
       "Members",
       sorted.length,
@@ -799,11 +823,22 @@ function modulePanel(host: HTMLElement, model: Model, m: number, nav: Nav): void
   const top = el("div", { class: "side-top" });
   host.append(top);
   const mf = model.modFlags[m];
+  const mDiff = model.modDiff(m);
+  const mDepth = model.modDepth(m);
   const metaPills: HTMLElement[] = [];
+  if (mDiff === DIFF_ADDED) metaPills.push(badge("+ Added", "ok"));
+  else if (mDiff === DIFF_REMOVED) metaPills.push(badge("− Removed", "bad"));
+  else if (mDiff === DIFF_MODIFIED) metaPills.push(badge("~ Modified", "warn"));
+  else if (mDiff === DIFF_IMPACTED) {
+    metaPills.push(
+      badge(
+        `⚡ Blast radius · ${formatNumber(Math.max(1, mDepth))} hop${mDepth === 1 ? "" : "s"}`,
+        "warn",
+      ),
+    );
+  }
   if (mf & MOD_ENTRY) metaPills.push(badge("entry", "ok"));
   if (mf & MOD_DEV_ENTRY) metaPills.push(badge("dev-entry"));
-  if (mf & MOD_CHANGED) metaPills.push(badge("changed", "bad"));
-  else if (mf & MOD_AFFECTED) metaPills.push(badge("affected", "warn"));
   if (mf & MOD_ORPHAN) metaPills.push(badge("orphan", "warn"));
   if (mf & MOD_PARSE_ERROR) metaPills.push(badge("parse error", "bad"));
   if (mf & MOD_NOT_FOLLOWED) metaPills.push(badge("not followed"));
@@ -814,7 +849,25 @@ function modulePanel(host: HTMLElement, model: Model, m: number, nav: Nav): void
     ...(metaPills.length ? [el("div", { class: "pill-row" }, metaPills)] : []),
     row("Kind", MODULE_KIND_NAMES[d.modules.kind[m]] ?? "local"),
   );
-  if (d.modules.package[m] >= 0) top.append(row("Package", d.packages[d.modules.package[m]]));
+  if (d.modules.package[m] >= 0) {
+    const pkgName = d.packages[d.modules.package[m]];
+    top.append(row("Package", pkgName));
+    const pc = model.packageChangeOf(pkgName);
+    if (pc && (pc.fromVersion || pc.toVersion)) {
+      top.append(
+        row(
+          "Version",
+          el("span", {}, [
+            `${pc.fromVersion ?? "new"} → ${pc.toVersion ?? "removed"} `,
+            badge(
+              pc.change,
+              pc.change === "removed" ? "bad" : pc.change === "added" ? "ok" : "warn",
+            ),
+          ]),
+        ),
+      );
+    }
+  }
   const layerIdx = model.modLayer(m);
   if (layerIdx >= 0 && d.layers) {
     top.append(
@@ -834,7 +887,10 @@ function modulePanel(host: HTMLElement, model: Model, m: number, nav: Nav): void
   top.append(scopeButtons(model, nav, model.nodeOfMod(m)));
 
   const met = model.moduleMetrics(m, s.types);
-  top.append(metricsCard(model, nav, `m:${m}`, met.ca, met.ce, met.instability, () => [m]));
+  const autoOpenBlast = mDiff === DIFF_ADDED || mDiff === DIFF_MODIFIED;
+  top.append(
+    metricsCard(model, nav, `m:${m}`, met.ca, met.ce, met.instability, () => [m], autoOpenBlast),
+  );
 
   const outEdges: number[] = [];
   for (let i = model.outStart[m]; i < model.outStart[m + 1]; i++) {

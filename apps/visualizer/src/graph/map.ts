@@ -1,7 +1,17 @@
 import { aggregate, boundaryDeps, modulesUnder } from "./logic";
 import type { Link } from "./logic";
 import type { Model } from "../data/model";
-import { EDGE_TYPE_ONLY, MOD_AFFECTED, MOD_CHANGED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
+import type { VizPackageChange } from "../data/types";
+import {
+  DIFF_ADDED,
+  DIFF_IMPACTED,
+  DIFF_MODIFIED,
+  DIFF_REMOVED,
+  DIFF_UNCHANGED,
+  EDGE_TYPE_ONLY,
+  MOD_DEV_ENTRY,
+  MOD_ENTRY,
+} from "../data/types";
 import { formatNumber } from "../ui/format";
 
 /** A map never draws more boxes than this: the rest is merged into a pseudo-box. */
@@ -18,11 +28,11 @@ export interface MapOptions {
   types?: boolean;
   /** Fill the packages lane. */
   pkgs?: boolean;
-  /** Keep only folders/modules with affected or changed descendants. */
-  onlyAffected?: boolean;
+  /** When `model.hasDiff`, focus on changed & blast-radius boxes and fold unchanged siblings. */
+  diffFocus?: boolean;
 }
 
-export type BoxKind = "dir" | "mod" | "files" | "folders";
+export type BoxKind = "dir" | "mod" | "files" | "folders" | "unchanged";
 
 export interface MapBox {
   kind: BoxKind;
@@ -39,8 +49,13 @@ export interface MapBox {
   layer: number;
   /** Workspace package name if this box is a workspace package root. */
   workspacePkg?: string;
-  changed: number;
-  affected: number;
+  diffStatus: number;
+  added: number;
+  removed: number;
+  modified: number;
+  impacted: number;
+  minBlastDepth: number;
+  pkgChange?: VizPackageChange;
   isEntry: boolean;
   isDevEntry: boolean;
   /** The nodes the box stands for: itself, or the many that a pseudo-box merges. */
@@ -66,6 +81,8 @@ export interface PackageChip {
   module: number;
   /** The files of the package that are imported, most imported first. */
   files: string[];
+  diffStatus: number;
+  pkgChange?: VizPackageChange;
 }
 
 export interface MapScope {
@@ -79,6 +96,8 @@ export interface MapScope {
   packages: PackageChip[];
   /** Overflow packages beyond `PACKAGE_LIMIT`. */
   morePackages: PackageChip[];
+  /** Unchanged packages collapsed in `diffFocus` mode. */
+  unchangedPackages: PackageChip[];
   /** Packages in total, and imports of them. */
   packageTotal: number;
   packageImports: number;
@@ -137,6 +156,17 @@ function nodeBox(model: Model, node: number, label: string): MapBox {
     const wpIdx = model.dirWorkspacePkg[node];
     const wp = wpIdx >= 0 ? model.data.workspacePackages?.[wpIdx] : undefined;
     const isWpRoot = wp && model.dirPaths[node] === wp.dir;
+    const workspacePkg = isWpRoot ? wp.name : undefined;
+    const pkgChange = workspacePkg ? model.packageChangeOf(workspacePkg) : undefined;
+    let diffStatus = model.dirDiffStatus(node);
+    if (diffStatus === DIFF_UNCHANGED && pkgChange) {
+      diffStatus =
+        pkgChange.change === "added"
+          ? DIFF_ADDED
+          : pkgChange.change === "removed"
+            ? DIFF_REMOVED
+            : DIFF_MODIFIED;
+    }
     return {
       kind: "dir",
       node,
@@ -147,9 +177,14 @@ function nodeBox(model: Model, node: number, label: string): MapBox {
       violations: model.dirViolations[node],
       instability: 0,
       layer: model.dirDominantLayer(node),
-      workspacePkg: isWpRoot ? wp.name : undefined,
-      changed: model.dirChanged[node],
-      affected: model.dirAffected[node],
+      workspacePkg,
+      diffStatus,
+      added: model.dirAdded ? model.dirAdded[node] : 0,
+      removed: model.dirRemoved ? model.dirRemoved[node] : 0,
+      modified: model.dirModified ? model.dirModified[node] : 0,
+      impacted: model.dirImpacted ? model.dirImpacted[node] : 0,
+      minBlastDepth: model.dirMinBlastDepth ? model.dirMinBlastDepth[node] : -1,
+      pkgChange,
       isEntry: model.dirEntries[node] > 0,
       isDevEntry: false,
       members: [node],
@@ -157,6 +192,7 @@ function nodeBox(model: Model, node: number, label: string): MapBox {
   }
   const m = model.modOf(node);
   const f = model.modFlags[m];
+  const st = model.modDiff(m);
   return {
     kind: "mod",
     node,
@@ -167,34 +203,77 @@ function nodeBox(model: Model, node: number, label: string): MapBox {
     violations: model.modViolations[m],
     instability: model.modInstability[m],
     layer: model.modLayer(m),
-    changed: f & MOD_CHANGED ? 1 : 0,
-    affected: f & MOD_AFFECTED ? 1 : 0,
+    diffStatus: st,
+    added: st === DIFF_ADDED ? 1 : 0,
+    removed: st === DIFF_REMOVED ? 1 : 0,
+    modified: st === DIFF_MODIFIED ? 1 : 0,
+    impacted: st === DIFF_IMPACTED ? 1 : 0,
+    minBlastDepth: model.modDepth(m),
     isEntry: (f & MOD_ENTRY) !== 0,
     isDevEntry: (f & MOD_DEV_ENTRY) !== 0,
     members: [node],
   };
 }
 
-function merged(kind: "files" | "folders", boxes: MapBox[]): MapBox {
+function merged(kind: "files" | "folders" | "unchanged", boxes: MapBox[]): MapBox {
   const sum = (f: (b: MapBox) => number) => boxes.reduce((s, b) => s + f(b), 0);
   const modules = sum((b) => b.modules);
   const avgInst =
     boxes.length === 0 ? 0 : boxes.reduce((s, b) => s + b.instability, 0) / boxes.length;
+  const added = sum((b) => b.added);
+  const removed = sum((b) => b.removed);
+  const modified = sum((b) => b.modified);
+  const impacted = sum((b) => b.impacted);
+  let minBlastDepth = -1;
+  for (const b of boxes) {
+    if (b.minBlastDepth >= 0 && (minBlastDepth < 0 || b.minBlastDepth < minBlastDepth)) {
+      minBlastDepth = b.minBlastDepth;
+    }
+  }
+  const diffStatus =
+    kind === "unchanged"
+      ? DIFF_UNCHANGED
+      : added > 0 || removed > 0 || modified > 0
+        ? DIFF_MODIFIED
+        : impacted > 0
+          ? DIFF_IMPACTED
+          : DIFF_UNCHANGED;
+  let label: string;
+  if (kind === "files") {
+    label = `files (${formatNumber(modules)})`;
+  } else if (kind === "folders") {
+    label = `+${formatNumber(boxes.length)} folders (${formatNumber(modules)} modules)`;
+  } else {
+    const dirCount = boxes.filter((b) => b.kind === "dir").length;
+    const modCount = boxes.length - dirCount;
+    const what =
+      dirCount > 0 && modCount === 0
+        ? dirCount === 1
+          ? "folder"
+          : "folders"
+        : modCount > 0 && dirCount === 0
+          ? modCount === 1
+            ? "module"
+            : "modules"
+          : "items";
+    label = `${formatNumber(boxes.length)} unchanged ${what}`;
+  }
   return {
     kind,
     node: -1,
-    label:
-      kind === "files"
-        ? `files (${formatNumber(modules)})`
-        : `+${formatNumber(boxes.length)} folders (${formatNumber(modules)} modules)`,
+    label,
     modules,
     errors: sum((b) => b.errors),
     warnings: sum((b) => b.warnings),
     violations: sum((b) => b.violations),
     instability: avgInst,
     layer: -1,
-    changed: sum((b) => b.changed),
-    affected: sum((b) => b.affected),
+    diffStatus,
+    added,
+    removed,
+    modified,
+    impacted,
+    minBlastDepth,
     isEntry: boxes.some((b) => b.isEntry),
     isDevEntry: boxes.some((b) => b.isDevEntry),
     members: boxes.flatMap((b) => b.members),
@@ -207,24 +286,47 @@ export function mapBoxes(
   folder: number,
   hidden?: ReadonlySet<number>,
   max = MAX_BOXES,
-  onlyAffected = false,
+  diffFocus = false,
 ): MapBox[] {
   const c = children(model, folder, hidden);
-  const dirs = c.dirs
+  const allDirs = c.dirs
     .map((d) => nodeBox(model, d, chainLabel(model, d, hidden)))
-    .filter((b) => !onlyAffected || b.affected > 0 || b.changed > 0)
     .sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
-  let mods = c.mods
+  const allMods = c.mods
     .map((m) => nodeBox(model, model.nodeOfMod(m), model.data.modules.name[m]))
-    .filter((b) => !onlyAffected || b.affected > 0 || b.changed > 0);
-  mods.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
-  let folders = dirs;
+    .sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+
+  let dirs = allDirs;
+  let mods = allMods;
   const extra: MapBox[] = [];
-  if (folders.length + mods.length > max && mods.length >= 2) {
+
+  if (diffFocus && model.hasDiff) {
+    const unchanged: MapBox[] = [];
+    const activeDirs: MapBox[] = [];
+    const activeMods: MapBox[] = [];
+    for (const b of allDirs) {
+      if (b.diffStatus === DIFF_UNCHANGED) unchanged.push(b);
+      else activeDirs.push(b);
+    }
+    for (const b of allMods) {
+      if (b.diffStatus === DIFF_UNCHANGED) unchanged.push(b);
+      else activeMods.push(b);
+    }
+    if (activeDirs.length > 0 || activeMods.length > 0) {
+      dirs = activeDirs;
+      mods = activeMods;
+      if (unchanged.length > 0) {
+        extra.push(merged("unchanged", unchanged));
+      }
+    }
+  }
+
+  let folders = dirs;
+  if (folders.length + mods.length + extra.length > max && mods.length >= 2) {
     extra.push(merged("files", mods));
     mods = [];
   }
-  const room = max - mods.length - extra.length - 1;
+  const room = Math.max(1, max - mods.length - extra.length - 1);
   if (folders.length + mods.length + extra.length > max) {
     const bySize = [...folders].sort(
       (a, b) => b.modules - a.modules || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0),
@@ -244,9 +346,9 @@ export function weakThreshold(links: readonly Link[], limit = 150): number {
 }
 
 export function mapScope(model: Model, requested: number, opts: MapOptions = {}): MapScope {
-  const { hidden, types = true, pkgs = true, onlyAffected = false } = opts;
+  const { hidden, types = true, pkgs = true, diffFocus = false } = opts;
   const folder = resolveFolder(model, requested, hidden);
-  const boxes = mapBoxes(model, folder, hidden, MAX_BOXES, onlyAffected);
+  const boxes = mapBoxes(model, folder, hidden, MAX_BOXES, diffFocus);
   const hiddenMod = hiddenModules(model, hidden);
 
   // module -> box in O(folders + modules): walk each box's subtree once
@@ -300,8 +402,33 @@ export function mapScope(model: Model, requested: number, opts: MapOptions = {})
       boxOut[sBox]++;
       const label = pkgOf[t] >= 0 ? model.data.packages[pkgOf[t]] : name[t];
       const chip = pkgByName.get(label);
-      if (chip) chip.count++;
-      else pkgByName.set(label, { name: label, count: 1, module: t, files: [] });
+      const tDiff = model.modDiff(t);
+      if (chip) {
+        chip.count++;
+        if (chip.diffStatus === DIFF_UNCHANGED && tDiff !== DIFF_UNCHANGED) {
+          chip.diffStatus = tDiff;
+        }
+      } else {
+        const pkgChange = model.packageChangeOf(label);
+        const diffStatus =
+          tDiff !== DIFF_UNCHANGED
+            ? tDiff
+            : pkgChange
+              ? pkgChange.change === "added"
+                ? DIFF_ADDED
+                : pkgChange.change === "removed"
+                  ? DIFF_REMOVED
+                  : DIFF_MODIFIED
+              : DIFF_UNCHANGED;
+        pkgByName.set(label, {
+          name: label,
+          count: 1,
+          module: t,
+          files: [],
+          diffStatus,
+          pkgChange,
+        });
+      }
       const file = model.path(model.nodeOfMod(t));
       const files = fileCounts.get(label) ?? new Map<string, number>();
       files.set(file, (files.get(file) ?? 0) + 1);
@@ -315,9 +442,22 @@ export function mapScope(model: Model, requested: number, opts: MapOptions = {})
       .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
       .map(([file]) => file);
   }
-  const packages = [...pkgByName.values()].sort(
-    (a, b) => b.count - a.count || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+  const allPackages = [...pkgByName.values()].sort(
+    (a, b) =>
+      (b.diffStatus !== DIFF_UNCHANGED ? 1 : 0) - (a.diffStatus !== DIFF_UNCHANGED ? 1 : 0) ||
+      b.count - a.count ||
+      (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
   );
+  let visiblePackages = allPackages;
+  let unchangedPackages: PackageChip[] = [];
+  if (diffFocus && model.hasDiff) {
+    const active = allPackages.filter((p) => p.diffStatus !== DIFF_UNCHANGED);
+    const quiet = allPackages.filter((p) => p.diffStatus === DIFF_UNCHANGED);
+    if (active.length > 0 && quiet.length > 0) {
+      visiblePackages = active;
+      unchangedPackages = quiet;
+    }
+  }
 
   const portsOut: MapPort[] = [];
   const portsIn: MapPort[] = [];
@@ -391,9 +531,10 @@ export function mapScope(model: Model, requested: number, opts: MapOptions = {})
     links,
     portsOut,
     portsIn,
-    packages: packages.slice(0, PACKAGE_LIMIT),
-    morePackages: packages.slice(PACKAGE_LIMIT),
-    packageTotal: packages.length,
+    packages: visiblePackages.slice(0, PACKAGE_LIMIT),
+    morePackages: visiblePackages.slice(PACKAGE_LIMIT),
+    unchangedPackages,
+    packageTotal: allPackages.length,
     packageImports,
   };
 }

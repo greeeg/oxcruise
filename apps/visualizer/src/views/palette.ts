@@ -1,5 +1,12 @@
 import type { Model } from "../data/model";
-import { MOD_AFFECTED, MOD_CHANGED, MOD_DEV_ENTRY, MOD_ENTRY } from "../data/types";
+import {
+  DIFF_ADDED,
+  DIFF_IMPACTED,
+  DIFF_MODIFIED,
+  DIFF_REMOVED,
+  MOD_DEV_ENTRY,
+  MOD_ENTRY,
+} from "../data/types";
 import { el, formatNumber, icon, nodeIcon } from "../ui/ui";
 
 const RESULT_LIMIT = 50;
@@ -235,13 +242,14 @@ export class Palette {
         const pills: HTMLElement[] = [];
         if (mf & MOD_ENTRY) pills.push(el("span", { class: "badge", text: "entry" }));
         else if (mf & MOD_DEV_ENTRY) pills.push(el("span", { class: "badge", text: "dev" }));
-        if (mf & (MOD_CHANGED | MOD_AFFECTED))
-          pills.push(
-            el("span", {
-              class: "badge affected",
-              text: mf & MOD_CHANGED ? "changed" : "affected",
-            }),
-          );
+        const dStatus = isDir ? model.dirDiffStatus(node) : model.modDiff(m);
+        if (dStatus === DIFF_ADDED) pills.push(el("span", { class: "badge ok", text: "+ added" }));
+        else if (dStatus === DIFF_REMOVED)
+          pills.push(el("span", { class: "badge bad", text: "− removed" }));
+        else if (dStatus === DIFF_MODIFIED)
+          pills.push(el("span", { class: "badge warn", text: "~ modified" }));
+        else if (dStatus === DIFF_IMPACTED)
+          pills.push(el("span", { class: "badge warn", text: "⚡ blast" }));
         if (layerName) pills.push(el("span", { class: "badge", text: layerName }));
         if (wpObj && wpObj.dir === path) {
           pills.push(el("span", { class: "badge", text: wpObj.name }));

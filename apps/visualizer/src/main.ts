@@ -24,17 +24,19 @@ function boot(): void {
   const app = document.getElementById("app")!;
   const data = (globalThis as { OXCRUISE_DATA?: VizData }).OXCRUISE_DATA;
   if (!data) {
-    app.textContent = "data.js is missing or could not be read. Run `oxcruise --visualize` again.";
+    app.textContent =
+      "OXCRUISE_DATA is missing or could not be read. Run `oxcruise --visualize` again.";
     return;
   }
-  if (data.version !== 3) {
-    app.textContent = `This site has data version ${data.version}, and the viewer reads version 3.`;
+  if (data.version !== 4) {
+    app.textContent = `This report has data version ${data.version}, and the viewer reads version 4.`;
     return;
   }
   const model = new Model(data);
   const tip = new Tooltip();
   const toast = new Toast();
   let state: ViewState = parseHash(location.hash);
+  let lastHash = location.hash;
   const format = (s: ViewState) => formatHash(s, (p) => model.moduleByPath(p) >= 0);
 
   const nav: Nav = {
@@ -42,9 +44,14 @@ function boot(): void {
     go(patch, replace = false) {
       const next = { ...state, ...patch };
       const hash = format(next);
-      if (hash === location.hash) return;
-      if (replace) history.replaceState(null, "", hash);
-      else history.pushState(null, "", hash);
+      if (hash === lastHash) return;
+      lastHash = hash;
+      try {
+        if (replace) history.replaceState(null, "", hash);
+        else history.pushState(null, "", hash);
+      } catch {
+        // Sandboxed iframes (e.g. GitHub PR Artifacts) forbid history.pushState on opaque origins.
+      }
       state = parseHash(hash);
       render();
     },
@@ -101,28 +108,28 @@ function boot(): void {
       "file",
       formatNumber(summary.totalModules),
       `${formatNumber(summary.totalModules)} modules — open Insights`,
-      "",
+      "metric-secondary",
       () => nav.go({ view: "insights" }),
     ),
     metricChip(
       "link",
       formatNumber(summary.totalDependencies),
       `${formatNumber(summary.totalDependencies)} dependencies — open Graph`,
-      "",
+      "metric-secondary",
       () => nav.go({ view: "graph" }),
     ),
     metricChip(
       "error",
       formatNumber(summary.error),
       `${formatNumber(summary.error)} error${summary.error === 1 ? "" : "s"} — filter Violations`,
-      summary.error ? "sev-error" : "",
+      summary.error ? "sev-error" : "metric-secondary",
       () => nav.go({ view: "violations", sev: "error" }),
     ),
     metricChip(
       "warning",
       formatNumber(summary.warn),
       `${formatNumber(summary.warn)} warning${summary.warn === 1 ? "" : "s"} — filter Violations`,
-      summary.warn ? "sev-warn" : "",
+      summary.warn ? "sev-warn" : "metric-secondary",
       () => nav.go({ view: "violations", sev: "warn" }),
     ),
   ];
@@ -132,7 +139,7 @@ function boot(): void {
         "eyeOff",
         formatNumber(summary.suppressed),
         `${formatNumber(summary.suppressed)} suppressed violation${summary.suppressed === 1 ? "" : "s"}`,
-        "muted",
+        "muted metric-secondary",
       ),
     );
   }
@@ -142,20 +149,150 @@ function boot(): void {
         "bookmark",
         formatNumber(summary.baselined),
         `${formatNumber(summary.baselined)} baselined violation${summary.baselined === 1 ? "" : "s"}`,
-        "muted",
+        "muted metric-secondary",
       ),
     );
   }
-  if (data.affected) {
-    summaryChips.push(
-      metricChip(
-        "bolt",
-        `${formatNumber(data.affected.changed)}/${formatNumber(data.affected.affected)}`,
-        `Affected: ${formatNumber(data.affected.changed)} changed, ${formatNumber(data.affected.affected)} impacted — click to filter Graph`,
-        "chip-affected",
-        () => nav.go({ view: "graph", onlyAffected: true }),
-      ),
+  if (data.diff) {
+    const df = data.diff;
+    const blastTotal = df.addedModules + df.modifiedModules + df.impactedModules;
+
+    const triggerParts: (Node | string)[] = [icon("gitBranch")];
+    if (df.addedModules > 0) {
+      triggerParts.push(
+        el("span", { class: "diff-delta-added", text: `+${formatNumber(df.addedModules)}` }),
+      );
+    }
+    if (df.removedModules > 0) {
+      triggerParts.push(
+        el("span", { class: "diff-delta-removed", text: `−${formatNumber(df.removedModules)}` }),
+      );
+    }
+    if (df.modifiedModules > 0) {
+      triggerParts.push(
+        el("span", { class: "diff-delta-modified", text: `~${formatNumber(df.modifiedModules)}` }),
+      );
+    }
+    triggerParts.push(
+      el("span", { class: "diff-delta-sep", text: "·" }),
+      el("span", { class: "diff-delta-blast", text: `⚡${formatNumber(blastTotal)}` }),
+      icon("chevronDown"),
     );
+
+    const diffTrigger = el(
+      "button",
+      {
+        class: "chip metric-chip chip-btn diff-trigger",
+        title: `Git diff: ${df.baseRef} (${df.baseSha}) → ${df.headLabel}`,
+        attrs: { "aria-haspopup": "true", "aria-expanded": "false" },
+      },
+      triggerParts,
+    );
+
+    const popRows: HTMLElement[] = [
+      el("div", { class: "diff-pop-refs" }, [
+        el("div", { class: "diff-pop-label", text: "Git diff" }),
+        el("div", { class: "diff-pop-refline mono" }, [
+          el("span", { class: "diff-ref-base", text: `${df.baseRef} (${df.baseSha})` }),
+          el("span", { class: "muted", text: " → " }),
+          el("span", { class: "diff-ref-head", text: df.headLabel }),
+        ]),
+      ]),
+      el("div", { class: "diff-pop-grid" }, [
+        el("div", { class: "diff-stat" }, [
+          el("span", { class: "diff-stat-lbl", text: "Added" }),
+          el("b", { class: "diff-delta-added", text: `+${formatNumber(df.addedModules)}` }),
+        ]),
+        el("div", { class: "diff-stat" }, [
+          el("span", { class: "diff-stat-lbl", text: "Removed" }),
+          el("b", { class: "diff-delta-removed", text: `−${formatNumber(df.removedModules)}` }),
+        ]),
+        el("div", { class: "diff-stat" }, [
+          el("span", { class: "diff-stat-lbl", text: "Modified" }),
+          el("b", { class: "diff-delta-modified", text: `~${formatNumber(df.modifiedModules)}` }),
+        ]),
+        el("div", { class: "diff-stat" }, [
+          el("span", { class: "diff-stat-lbl", text: "Blast radius" }),
+          el("b", {
+            class: "diff-delta-blast",
+            text: `⚡ ${formatNumber(blastTotal)}`,
+          }),
+        ]),
+      ]),
+      el("div", { class: "diff-pop-meta muted small" }, [
+        el("span", {
+          text: `Transitive: ${formatNumber(df.impactedModules)} (depth ${formatNumber(df.maxBlastDepth)})`,
+        }),
+        el("span", {
+          text: `Edges: +${formatNumber(df.addedEdges)} / −${formatNumber(df.removedEdges)}`,
+        }),
+        el("span", {
+          text: `Violations: +${formatNumber(df.addedViolations)} new / −${formatNumber(df.resolvedViolations)} resolved`,
+        }),
+        ...(df.packageChanges?.length
+          ? [
+              el("span", {
+                text: `Packages: ${formatNumber(df.packageChanges.length)} version change${df.packageChanges.length === 1 ? "" : "s"}`,
+              }),
+            ]
+          : []),
+      ]),
+    ];
+
+    const closePop = () => {
+      diffPop.hidden = true;
+      diffTrigger.classList.remove("on");
+      diffTrigger.setAttribute("aria-expanded", "false");
+    };
+
+    const focusBtn = el("button", { class: "btn small-btn", text: "⚡ Blast radius" });
+    focusBtn.addEventListener("click", () => {
+      closePop();
+      nav.go({ view: "graph", diffFocus: undefined });
+    });
+    const fullBtn = el("button", { class: "btn small-btn", text: "Full graph" });
+    fullBtn.addEventListener("click", () => {
+      closePop();
+      nav.go({ view: "graph", diffFocus: false });
+    });
+    const insBtn = el("button", { class: "btn small-btn", text: "Insights" });
+    insBtn.addEventListener("click", () => {
+      closePop();
+      nav.go({ view: "insights" });
+    });
+    const actionBtns: HTMLElement[] = [focusBtn, fullBtn, insBtn];
+    if (df.addedViolations > 0) {
+      const violBtn = el("button", {
+        class: "btn small-btn",
+        text: `+${formatNumber(df.addedViolations)} new viols`,
+      });
+      violBtn.addEventListener("click", () => {
+        closePop();
+        nav.go({ view: "violations", vdiff: "added" });
+      });
+      actionBtns.push(violBtn);
+    }
+    popRows.push(el("div", { class: "diff-pop-actions" }, actionBtns));
+
+    const diffPop = el("div", { class: "diff-pop" }, popRows);
+    diffPop.hidden = true;
+
+    diffTrigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const open = Boolean(diffPop.hidden);
+      diffPop.hidden = !open;
+      diffTrigger.classList.toggle("on", open);
+      diffTrigger.setAttribute("aria-expanded", String(open));
+    });
+    diffPop.addEventListener("click", (e) => e.stopPropagation());
+    document.addEventListener("click", () => {
+      if (!diffPop.hidden) closePop();
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !diffPop.hidden) closePop();
+    });
+
+    summaryChips.push(el("div", { class: "diff-menu-wrap" }, [diffTrigger, diffPop]));
   }
   if (data.production) {
     summaryChips.push(
@@ -198,19 +335,30 @@ function boot(): void {
   const stage = el("div", { class: "stage" });
   const sideGrip = el("div", { class: "side-grip", title: "Drag to resize inspector" });
   const side = el("aside", { class: "side" });
+  const narrow = window.innerWidth <= 960;
+  if (narrow) {
+    side.classList.add("collapsed");
+    sideGrip.hidden = true;
+  }
 
   treeToggle.addEventListener("click", () => {
-    graph?.toggleTree();
+    const collapsed = graph?.toggleTree() ?? false;
+    treeToggle.classList.toggle("on", !collapsed);
   });
   let lastPanelKey = "";
   let pendingPanel: { key: string; target: PanelTarget } | null = null;
-  sideToggle.addEventListener("click", () => {
-    const collapsed = side.classList.toggle("collapsed");
-    sideGrip.hidden = collapsed;
-    if (!collapsed && pendingPanel && pendingPanel.key !== lastPanelKey) {
+  const setSideOpen = (open: boolean) => {
+    side.classList.toggle("collapsed", !open);
+    sideGrip.hidden = !open;
+    sideToggle.classList.toggle("on", open);
+    if (open && pendingPanel && pendingPanel.key !== lastPanelKey) {
       lastPanelKey = pendingPanel.key;
       renderPanel(side, model, pendingPanel.target, nav);
     }
+  };
+  sideToggle.classList.toggle("on", !narrow);
+  sideToggle.addEventListener("click", () => {
+    setSideOpen(side.classList.contains("collapsed"));
   });
 
   sideGrip.addEventListener("pointerdown", (e) => {
@@ -287,7 +435,10 @@ function boot(): void {
       (state.hide ?? []).join(","),
     ].join("|");
     pendingPanel = { key: panelKey, target };
-    if (!side.classList.contains("collapsed") && panelKey !== lastPanelKey) {
+    const hasExplicitSelection = Boolean(state.sel || state.link || state.box);
+    if (hasExplicitSelection && side.classList.contains("collapsed") && window.innerWidth <= 960) {
+      setSideOpen(true);
+    } else if (!side.classList.contains("collapsed") && panelKey !== lastPanelKey) {
       lastPanelKey = panelKey;
       renderPanel(side, model, target, nav);
     }
@@ -295,10 +446,12 @@ function boot(): void {
   };
 
   window.addEventListener("popstate", () => {
+    lastHash = location.hash;
     state = parseHash(location.hash);
     render();
   });
   window.addEventListener("hashchange", () => {
+    lastHash = location.hash;
     const next = parseHash(location.hash);
     if (format(next) !== format(state)) {
       state = next;

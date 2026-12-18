@@ -63,7 +63,8 @@ impl Workspace {
         cache: Option<&crate::manifest::ManifestCache>,
         threads: Option<usize>,
     ) -> Workspace {
-        let (patterns, catalogs) = workspace_patterns_and_catalogs(root, cache);
+        let overlay = cache.and_then(|c| c.overlay());
+        let (patterns, catalogs) = workspace_patterns_and_catalogs(root, cache, overlay);
         if patterns.is_empty() {
             return Workspace {
                 catalogs,
@@ -106,7 +107,7 @@ impl Workspace {
                     if !include.is_match(&rel) || exclude.is_match(&rel) {
                         return ignore::WalkState::Continue;
                     }
-                    if let Some(m) = Manifest::read(entry.path()) {
+                    if let Some(m) = Manifest::read_with_overlay(entry.path(), overlay) {
                         let name = m.name.clone().unwrap_or_else(|| rel.clone());
                         if let Some(c) = cache {
                             c.seed(m);
@@ -121,6 +122,38 @@ impl Workspace {
                 })
             });
         let mut packages = packages.into_inner().expect("poisoned");
+        // Also check deleted `package.json` files in overlay whose directories no longer exist on disk.
+        if let Some(ov) = overlay {
+            let mut seen: rustc_hash::FxHashSet<PathBuf> =
+                packages.iter().map(|p| p.dir.clone()).collect();
+            for del_path in &ov.deleted {
+                if del_path.file_name().and_then(|s| s.to_str()) != Some("package.json") {
+                    continue;
+                }
+                let Some(dir) = del_path.parent() else {
+                    continue;
+                };
+                if dir == root || !dir.starts_with(root) || seen.contains(dir) {
+                    continue;
+                }
+                let rel = crate::relative_to(root, dir);
+                if !include.is_match(&rel) || exclude.is_match(&rel) {
+                    continue;
+                }
+                if let Some(m) = Manifest::read_with_overlay(dir, Some(ov)) {
+                    let name = m.name.clone().unwrap_or_else(|| rel.clone());
+                    if let Some(c) = cache {
+                        c.seed(m);
+                    }
+                    seen.insert(dir.to_path_buf());
+                    packages.push(WorkspacePackage {
+                        name,
+                        dir: dir.to_path_buf(),
+                        rel_dir: rel,
+                    });
+                }
+            }
+        }
         packages.sort_by(|a, b| a.rel_dir.cmp(&b.rel_dir));
         let mut by_name = FxHashMap::default();
         let mut by_dir = FxHashMap::default();
@@ -158,10 +191,11 @@ impl Workspace {
 fn workspace_patterns_and_catalogs(
     root: &Path,
     cache: Option<&crate::manifest::ManifestCache>,
+    overlay: Option<&crate::OverlayFs>,
 ) -> (Vec<String>, PnpmCatalogs) {
     let mut out = vec![];
     let mut catalogs = PnpmCatalogs::default();
-    if let Some(m) = Manifest::read(root) {
+    if let Some(m) = Manifest::read_with_overlay(root, overlay) {
         match &m.workspaces {
             Some(serde_json::Value::Array(a)) => {
                 out.extend(a.iter().filter_map(|v| v.as_str().map(str::to_string)));
@@ -177,7 +211,12 @@ fn workspace_patterns_and_catalogs(
             c.seed(m);
         }
     }
-    if let Ok(yaml) = std::fs::read_to_string(root.join("pnpm-workspace.yaml")) {
+    let pnpm_path = root.join("pnpm-workspace.yaml");
+    let yaml_res = match overlay {
+        Some(ov) => ov.read_to_string(&pnpm_path),
+        None => std::fs::read_to_string(&pnpm_path),
+    };
+    if let Ok(yaml) = yaml_res {
         out.extend(pnpm_packages(&yaml));
         catalogs = pnpm_catalogs(&yaml);
     }

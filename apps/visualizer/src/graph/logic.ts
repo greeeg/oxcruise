@@ -1,5 +1,13 @@
 import type { Model } from "../data/model";
-import { EDGE_CIRCULAR, EDGE_ERROR, EDGE_TYPE_ONLY, EDGE_WARN } from "../data/types";
+import {
+  DIFF_UNCHANGED,
+  EDGE_CIRCULAR,
+  EDGE_DIFF_ADDED,
+  EDGE_DIFF_REMOVED,
+  EDGE_ERROR,
+  EDGE_TYPE_ONLY,
+  EDGE_WARN,
+} from "../data/types";
 
 /** Edges between two visible nodes, merged. */
 export interface Link {
@@ -11,6 +19,9 @@ export interface Link {
   circular: boolean;
   error: boolean;
   warn: boolean;
+  added: number;
+  removed: number;
+  blast: boolean;
 }
 
 export type Direction = "imports" | "importers" | "both";
@@ -35,14 +46,29 @@ export function aggregate(
 ): Link[] {
   const n = model.nodeCount;
   const byKey = new Map<number, Link>();
+  const edgeDiff = model.edgeDiffStatus;
+  const modDiff = model.modDiffStatus;
   for (const e of edges) {
-    const s = map(model.edgeFrom[e]);
-    const t = map(model.edgeTo[e]);
+    const fm = model.edgeFrom[e];
+    const tm = model.edgeTo[e];
+    const s = map(fm);
+    const t = map(tm);
     if (s === t || s < 0 || t < 0) continue;
     const key = s * n + t;
     let link = byKey.get(key);
     if (!link) {
-      link = { s, t, count: 0, typeOnly: 0, circular: false, error: false, warn: false };
+      link = {
+        s,
+        t,
+        count: 0,
+        typeOnly: 0,
+        circular: false,
+        error: false,
+        warn: false,
+        added: 0,
+        removed: 0,
+        blast: false,
+      };
       byKey.set(key, link);
     }
     const f = model.edgeFlags[e];
@@ -51,6 +77,14 @@ export function aggregate(
     if (f & EDGE_CIRCULAR) link.circular = true;
     if (f & EDGE_ERROR) link.error = true;
     else if (f & EDGE_WARN) link.warn = true;
+    if (edgeDiff) {
+      const ed = edgeDiff[e];
+      if (ed === EDGE_DIFF_ADDED) link.added++;
+      else if (ed === EDGE_DIFF_REMOVED) link.removed++;
+    }
+    if (modDiff && modDiff[fm] !== DIFF_UNCHANGED && modDiff[tm] !== DIFF_UNCHANGED) {
+      link.blast = true;
+    }
   }
   return [...byKey.values()];
 }

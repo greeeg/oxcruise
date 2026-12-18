@@ -18,7 +18,7 @@ The `--write-baseline` flag is also a mode flag.
 
 Most mode flags refuse check flags such as `--fix`, `--quiet` and `--threads`.
 The `--rules` flag accepts `-f` and refuses `-c`/`--config` and `--cwd`.
-The `--visualize` flag accepts input flags, config flags, `--baseline`, `--open`, `--cwd` and `--threads`.
+The `--visualize` flag accepts input flags (except `--affected` and `--affected-files`), config flags, `--diff`, `--baseline`, `--open`, `--cwd` and `--threads`.
 The `--write-baseline` flag accepts input flags, `--rule`, `--fix` and `--threads`.
 
 The exit code is:
@@ -48,8 +48,9 @@ The exit code is:
 |---|---|
 | `--init` | Write a starter config file. The default is `oxcruise.config.ts`. Use `-c` to choose the file and its format |
 | `--migrate[=<FILE>]` | Convert a dependency-cruiser config (found automatically, or FILE) to the `-c` file. The default target is `oxcruise.config.ts` |
-| `--visualize[=<DIR>]` | Write an interactive architecture site (graph, insights and violations) to DIR. The default is `oxcruise-report` |
-| `--open` | Open the generated site in the default browser. Requires `--visualize` |
+| `--visualize[=<FILE>]` | Write a self-contained HTML architecture report (graph, insights and violations) to FILE. The default is `oxcruise-report.html` |
+| `--diff[=<GIT_REF>]` | Compare the current git state against GIT_REF (default: `HEAD`) and highlight the blast radius. Requires `--visualize` |
+| `--open` | Open the generated report in the default browser. Requires `--visualize` |
 | `--rules` | List the built-in rules by category. Use `-f json` to print them as JSON |
 | `--print-config` | Print the resolved config as JSON, with `extends` applied and the level of every category |
 

@@ -3,7 +3,7 @@ source: crates/oxcruise_visualize/tests/viz.rs
 expression: data
 ---
 {
-  "version": 3,
+  "version": 4,
   "root": "<root>",
   "generatedAt": 0,
   "summary": {

@@ -6,7 +6,7 @@ import type { VizData } from "../data/types";
  */
 export function smallData(): VizData {
   return {
-    version: 3,
+    version: 4,
     root: "/p",
     generatedAt: 0,
     summary: {
@@ -125,7 +125,7 @@ export function bigData(opts: {
     }
   }
   return {
-    version: 3,
+    version: 4,
     root: "/p",
     generatedAt: 0,
     summary: {

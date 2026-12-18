@@ -2,6 +2,7 @@ import type { Direction } from "../graph/logic";
 
 export type View = "graph" | "insights" | "violations";
 export type GroupBy = "rule" | "folder" | "file";
+export type ViolDiffFilter = "all" | "added" | "resolved";
 
 /** Everything the URL hash remembers, so a link restores the view. */
 export interface ViewState {
@@ -17,8 +18,8 @@ export interface ViewState {
   pkgs: boolean;
   /** Graph: show the type-only dependencies. */
   types: boolean;
-  /** Graph: filter to affected/changed modules only (when `--affected` ran). */
-  onlyAffected: boolean;
+  /** Graph: in diff mode, focus on blast radius & collapse unchanged siblings (defaults to true when `data.diff` is present; `#diff=0` expands full graph). */
+  diffFocus?: boolean;
   /** Graph: interactive shortest path `fromPath>toPath`. */
   path?: string;
   /** The node in the side panel. */
@@ -37,6 +38,7 @@ export interface ViewState {
   pkg?: string;
   group?: GroupBy;
   fixable?: boolean;
+  vdiff?: ViolDiffFilter;
 }
 
 export const DEFAULT_STATE: ViewState = {
@@ -45,12 +47,12 @@ export const DEFAULT_STATE: ViewState = {
   dir: "both",
   pkgs: true,
   types: true,
-  onlyAffected: false,
 };
 
 const VIEWS: View[] = ["graph", "insights", "violations"];
 const DIRECTIONS: Direction[] = ["imports", "importers", "both"];
 const GROUPS: GroupBy[] = ["rule", "folder", "file"];
+const VDIFFS: ViolDiffFilter[] = ["all", "added", "resolved"];
 
 /** `hasHops` tells whether a focus path is a module: only then do hops and direction matter. */
 export function formatHash(s: ViewState, hasHops: (focus: string) => boolean = () => true): string {
@@ -66,7 +68,7 @@ export function formatHash(s: ViewState, hasHops: (focus: string) => boolean = (
   }
   if (!s.pkgs) p.set("pkgs", "0");
   if (!s.types) p.set("types", "0");
-  if (s.onlyAffected) p.set("affected", "1");
+  if (s.diffFocus === false) p.set("diff", "0");
   if (s.path) p.set("path", s.path);
   if (s.sel) p.set("sel", s.sel);
   if (s.link) p.set("link", s.link);
@@ -79,6 +81,7 @@ export function formatHash(s: ViewState, hasHops: (focus: string) => boolean = (
   if (s.pkg) p.set("pkg", s.pkg);
   if (s.group && s.group !== "rule") p.set("group", s.group);
   if (s.fixable) p.set("fixable", "1");
+  if (s.vdiff && s.vdiff !== "all") p.set("vdiff", s.vdiff);
   return `#${p.toString()}`;
 }
 
@@ -106,7 +109,7 @@ export function parseHash(hash: string): ViewState {
     dir: DIRECTIONS.includes(dir) ? dir : DEFAULT_STATE.dir,
     pkgs: p.get("pkgs") !== "0",
     types: p.get("types") !== "0",
-    onlyAffected: p.get("affected") === "1",
+    diffFocus: p.get("diff") === "0" ? false : undefined,
     path: raw === "treemap" ? undefined : p.get("path") || undefined,
     sel: p.get("sel") || undefined,
     link: p.get("link") || undefined,
@@ -119,5 +122,8 @@ export function parseHash(hash: string): ViewState {
     pkg: p.get("pkg") || undefined,
     group: GROUPS.includes(group) ? group : undefined,
     fixable: p.get("fixable") === "1" ? true : undefined,
+    vdiff: VDIFFS.includes(p.get("vdiff") as ViolDiffFilter)
+      ? (p.get("vdiff") as ViolDiffFilter)
+      : undefined,
   };
 }

@@ -9,7 +9,7 @@
 //   expect(g.module("packages/core/src/index.ts")!.unusedExports()).toEqual([]);
 //   expect(g.whoImports("src/db/client.ts", "query").every((m) => m.path.startsWith("src/repo/"))).toBe(true);
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -394,18 +394,18 @@ export class CruiseResult {
   }
 }
 
-export interface VisualizeOptions extends CruiseOptions {
-  /** Output directory for the static site (default: `"oxcruise-report"` relative to `cwd`). */
-  outDir?: string;
-  /** Open the generated `index.html` in the default browser (default: `false`). */
+export interface VisualizeOptions extends Omit<CruiseOptions, "affected"> {
+  /** Output HTML file path (default: `"oxcruise-report.html"` relative to `cwd`). */
+  outFile?: string;
+  /** Compare the current git state against a git ref (`true` defaults to `"HEAD"`). */
+  diff?: string | true;
+  /** Open the generated HTML report in the default browser (default: `false`). */
   open?: boolean;
 }
 
 export interface VisualizeResult {
-  /** Absolute path to the output directory. */
-  outDir: string;
-  /** Absolute path to the generated `index.html`. */
-  indexHtml: string;
+  /** Absolute path to the generated self-contained HTML report. */
+  outFile: string;
   /** Non-fatal warnings printed during the run. */
   warnings: readonly string[];
 }
@@ -505,11 +505,17 @@ export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult>
   }
 }
 
-/** Generate the static architecture site (`index.html`, `app.js`, `app.css`, `data.js`). */
+/** Generate a self-contained single-file HTML architecture report. */
 export async function visualize(options: VisualizeOptions = {}): Promise<VisualizeResult> {
   const baseCwd = options.cwd ? resolve(options.cwd) : process.cwd();
-  const outDir = resolve(baseCwd, options.outDir ?? "oxcruise-report");
-  const extraFlags = [`--visualize=${outDir}`];
+  const rawTarget = resolve(baseCwd, options.outFile ?? "oxcruise-report.html");
+  const outFile =
+    existsSync(rawTarget) && statSync(rawTarget).isDirectory()
+      ? join(rawTarget, "index.html")
+      : rawTarget;
+  const extraFlags = [`--visualize=${rawTarget}`];
+  if (options.diff === true) extraFlags.push("--diff");
+  else if (typeof options.diff === "string") extraFlags.push(`--diff=${options.diff}`);
   if (options.open) extraFlags.push("--open");
   const { args, tempDir } = buildCliArgs(options, extraFlags);
 
@@ -534,8 +540,7 @@ export async function visualize(options: VisualizeOptions = {}): Promise<Visuali
       .filter((l) => l.startsWith("warning:"))
       .map((l) => l.replace(/^warning:\s*/, ""));
     return {
-      outDir,
-      indexHtml: join(outDir, "index.html"),
+      outFile,
       warnings,
     };
   } finally {
