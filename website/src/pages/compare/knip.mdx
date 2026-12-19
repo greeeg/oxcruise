@@ -25,17 +25,17 @@ This page compares Oxcruise with [Knip](https://knip.dev) in features, performan
 
 Both tools run aligned dead-code rules on deterministic synthetic TypeScript repositories on an 11-core Apple M3 Pro (macOS), with JSON output discarded.
 Oxcruise runs `unused-modules`, `unused-exports`, and `unused-packages` across all four dependency sections.
-Knip 6.55.0 runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
+Knip 6.56.2 runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
 Values show the best wall time of 3 runs and peak RSS memory.
 
-| Target | Oxcruise (time / peak RSS) | Knip 6.55.0 | Speedup |
+| Target | Oxcruise (time / peak RSS) | Knip 6.56.2 | Speedup |
 | --- | --- | --- | --- |
-| 1,000 modules (TS) | 0.04 s / 25 MB | 0.38 s / 134 MB | 11x |
-| 1,000 modules (TS, `--production`) | 0.04 s / 25 MB | 0.37 s / 137 MB | 10x |
-| 5,000 modules (TS) | 0.13 s / 59 MB | 0.84 s / 255 MB | 6x |
-| 5,000 modules (TS, `--production`) | 0.13 s / 62 MB | 0.82 s / 267 MB | 6x |
-| 20,000 modules (TS) | 0.58 s / 186 MB | 2.80 s / 726 MB | 5x |
-| 20,000 modules (TS, `--production`) | 0.57 s / 190 MB | 2.77 s / 732 MB | 5x |
+| 1,000 modules (TS) | 0.02 s / 28 MB | 0.26 s / 116 MB | 12x |
+| 1,000 modules (TS, `--production`) | 0.02 s / 29 MB | 0.26 s / 116 MB | 13x |
+| 5,000 modules (TS) | 0.06 s / 64 MB | 0.56 s / 225 MB | 10x |
+| 5,000 modules (TS, `--production`) | 0.06 s / 63 MB | 0.54 s / 223 MB | 9x |
+| 20,000 modules (TS) | 0.21 s / 160 MB | 1.71 s / 547 MB | 8x |
+| 20,000 modules (TS, `--production`) | 0.22 s / 167 MB | 1.66 s / 526 MB | 8x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
