@@ -84,6 +84,6 @@ const result = await cruise({ entries: ["src"], production: true });
 ## Working Guidelines
 
 - Prefer `-f json` when parsing violations programmatically.
-- Exit codes: `0` = clean, `1` = violations (or `--max-warnings` exceeded), `2` = invalid config/CLI input.
+- Exit codes: `0` = no errors (warning-level violations may still exist; inspect `-f json` violations to detect warnings), `1` = error-level violations, `--max-warnings` exceeded, or `--fail-on-stale-baseline` triggered, `2` = invalid config/CLI input.
 - Never silence a legitimate architecture violation with `// oxcruise-ignore-next-line` unless the user explicitly asks; fix the import or boundary instead.
 - Use `--diff=origin/main` in CI or during PR review to avoid being blocked by pre-existing issues.

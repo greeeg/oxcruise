@@ -975,6 +975,7 @@ type ViolKey<'a> = (
     &'a str,
     Option<&'a str>,
     &'a str,
+    &'a str,
 );
 
 fn violation_key<'a>(graph: &'a Graph, v: &'a Violation) -> ViolKey<'a> {
@@ -991,7 +992,29 @@ fn violation_key<'a>(graph: &'a Graph, v: &'a Violation) -> ViolKey<'a> {
         _ => graph.module(v.from).path.as_str(),
     };
     let to = v.to.map(|m| graph.module(m).path.as_str());
-    (v.rule.as_str(), v.level, kind, from, to, v.message.as_str())
+    let detail = match &v.subject {
+        Subject::Export(i) => v
+            .detail
+            .as_deref()
+            .or_else(|| {
+                graph
+                    .module(v.from)
+                    .exports
+                    .get(*i as usize)
+                    .map(|e| e.name.as_str())
+            })
+            .unwrap_or(""),
+        _ => v.detail.as_deref().unwrap_or(""),
+    };
+    (
+        v.rule.as_str(),
+        v.level,
+        kind,
+        from,
+        to,
+        v.message.as_str(),
+        detail,
+    )
 }
 
 /// Filter `head_violations` down to only those newly introduced relative to `base_violations`,
@@ -1050,4 +1073,72 @@ fn npm_package_from_module_path(path: &str) -> Option<&str> {
         end += 1 + shown[end + 1..].find('/')?;
     }
     Some(&shown[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use oxcruise_core::{
+        Export, ExportFlags, ExportKind, Graph, Loc, Module, ModuleId, ModuleKind, Subject,
+        Violation, ViolationLevel,
+    };
+
+    use super::filter_added_violations;
+
+    fn graph_with_export(export_name: &str) -> Graph {
+        let mut m = Module::new("src/api.ts", ModuleKind::Local);
+        m.exports.push(Export {
+            name: export_name.into(),
+            kind: ExportKind::Local,
+            is_type: false,
+            loc: Loc { line: 1, col: 1 },
+            from: None,
+            imported: None,
+            suppressed: vec![],
+            members: vec![],
+            used_in_file: false,
+            duplicate_of: None,
+            fix: None,
+            flags: ExportFlags::empty(),
+            tags: None,
+        });
+        Graph::build(vec![m], vec![])
+    }
+
+    #[test]
+    fn filter_added_violations_distinguishes_replaced_exports_with_same_message() {
+        let base_graph = graph_with_export("oldApi");
+        let head_graph = graph_with_export("newApi");
+        let mk = |detail: Option<&'static str>| {
+            let mut v = Violation::module(
+                "acme/no-bad-export",
+                ViolationLevel::Error,
+                ModuleId(0),
+                "Export is not allowed".to_string(),
+            );
+            v.subject = Subject::Export(0);
+            v.detail = detail.map(Cow::Borrowed);
+            v
+        };
+
+        // Without explicit detail, export name distinguishes `oldApi` from `newApi`.
+        let added = filter_added_violations(&base_graph, &head_graph, &[mk(None)], vec![mk(None)]);
+        assert_eq!(added.len(), 1);
+
+        // Same export name with matching message is treated as pre-existing.
+        let same_graph = graph_with_export("oldApi");
+        let added_same =
+            filter_added_violations(&base_graph, &same_graph, &[mk(None)], vec![mk(None)]);
+        assert!(added_same.is_empty());
+
+        // Explicit `detail` (e.g. enum member) distinguishes violations on the same export.
+        let added_detail = filter_added_violations(
+            &base_graph,
+            &same_graph,
+            &[mk(Some("Status.Old"))],
+            vec![mk(Some("Status.New"))],
+        );
+        assert_eq!(added_detail.len(), 1);
+    }
 }

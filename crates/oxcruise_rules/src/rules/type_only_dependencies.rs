@@ -203,7 +203,11 @@ impl Rule for TypeOnlyDependencies {
             if type_used[i].is_empty() {
                 continue;
             }
-            // Runtime-used packages bring along their peer dependencies as runtime usage.
+            let active_convs: Vec<_> = conventions::active(manifest, &filters)
+                .filter(|c| !c.uses.is_empty())
+                .collect();
+            // Runtime-used packages (including packages exempted by active conventions) bring
+            // along their peer dependencies as runtime usage.
             let mut dep_index: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
             for (idx, d) in manifest.deps.iter().enumerate() {
                 if !d.peers.is_empty() {
@@ -211,6 +215,13 @@ impl Rule for TypeOnlyDependencies {
                 }
             }
             let mut runtime_live: FxHashSet<&str> = std::mem::take(&mut runtime_used[i]);
+            if !active_convs.is_empty() {
+                for d in &manifest.deps {
+                    if active_convs.iter().any(|c| c.matches_use(&d.name)) {
+                        runtime_live.insert(d.name.as_str());
+                    }
+                }
+            }
             let mut queue: Vec<&str> = runtime_live.iter().copied().collect();
             while let Some(name) = queue.pop() {
                 if let Some(indices) = dep_index.get(name) {
@@ -224,19 +235,12 @@ impl Rule for TypeOnlyDependencies {
                 }
             }
 
-            let active_convs: Vec<_> = conventions::active(manifest, &filters)
-                .filter(|c| !c.uses.is_empty())
-                .collect();
-
             for d in &manifest.deps {
                 if d.section != DepSection::Dependencies {
                     continue;
                 }
                 if !type_used[i].contains(d.name.as_str()) || runtime_live.contains(d.name.as_str())
                 {
-                    continue;
-                }
-                if active_convs.iter().any(|c| c.matches_use(&d.name)) {
                     continue;
                 }
                 if self

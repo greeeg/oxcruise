@@ -735,22 +735,7 @@ impl Engine {
             if !matches!(plan.source, Source::Builtin) {
                 continue;
             }
-            // an override without a level is on when anything else switches the rule on
-            let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
-            let some_on = on(plan.base.as_ref().map(|b| b.level))
-                || plan.overrides.iter().any(|(_, o)| on(o.level));
-            let compiled = plan
-                .base
-                .iter()
-                .filter(|e| e.level != Level::Off)
-                .filter_map(|e| e.compiled.as_deref())
-                .chain(
-                    plan.overrides
-                        .iter()
-                        .filter(|(_, o)| o.level.map_or(some_on, |l| l != Level::Off))
-                        .filter_map(|(_, o)| o.compiled.as_deref()),
-                );
-            for rule in compiled {
+            for rule in active_compiled_builtins(plan) {
                 wanted |= rule.requirements();
             }
         }
@@ -769,21 +754,7 @@ impl Engine {
             if !matches!(plan.source, Source::Builtin) {
                 continue;
             }
-            let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
-            let some_on = on(plan.base.as_ref().map(|b| b.level))
-                || plan.overrides.iter().any(|(_, o)| on(o.level));
-            let compiled = plan
-                .base
-                .iter()
-                .filter(|e| e.level != Level::Off)
-                .filter_map(|e| e.compiled.as_deref())
-                .chain(
-                    plan.overrides
-                        .iter()
-                        .filter(|(_, o)| o.level.map_or(some_on, |l| l != Level::Off))
-                        .filter_map(|(_, o)| o.compiled.as_deref()),
-                );
-            for rule in compiled {
+            for rule in active_compiled_builtins(plan) {
                 for t in rule.custom_jsdoc_tags() {
                     if !tags.contains(t) {
                         tags.push(t.clone());
@@ -1419,6 +1390,37 @@ impl PathScope<'_> {
             .to_violation_level()
             .is_some_and(|level| self.slots.contains(&(slot, level)))
     }
+}
+
+/// Compiled built-in rule instances on `plan` that can supply options for at least one
+/// active effective setting, including an `off` base or override whose options can be
+/// retained when a later level-only override turns the rule on.
+fn active_compiled_builtins(plan: &Plan) -> impl Iterator<Item = &RuleEnum> {
+    let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
+    let some_on =
+        on(plan.base.as_ref().map(|b| b.level)) || plan.overrides.iter().any(|(_, o)| on(o.level));
+    let later_level_only_on = move |from: usize| {
+        plan.overrides[from..]
+            .iter()
+            .any(|(_, o)| !o.has_options && on(o.level))
+    };
+    let base_active = some_on
+        && plan
+            .base
+            .as_ref()
+            .is_some_and(|b| b.level != Level::Off || later_level_only_on(0));
+    let base = base_active
+        .then(|| plan.base.as_ref().and_then(|b| b.compiled.as_deref()))
+        .flatten();
+    let overrides = plan
+        .overrides
+        .iter()
+        .enumerate()
+        .filter(move |(k, (_, o))| {
+            some_on && (o.level.is_none_or(|l| l != Level::Off) || later_level_only_on(k + 1))
+        })
+        .filter_map(|(_, (_, o))| o.compiled.as_deref());
+    base.into_iter().chain(overrides)
 }
 
 fn unknown_rule_message(name: &str) -> String {

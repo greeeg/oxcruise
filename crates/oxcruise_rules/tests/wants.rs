@@ -211,3 +211,54 @@ fn cli_level_overrides_update_wanted_analyses() {
     assert!(!e.wants_symbols());
     assert!(!e.wants_file_tree());
 }
+
+#[test]
+fn custom_jsdoc_tags_include_off_slots_reactivated_by_level_only_override() {
+    let from_cfg = |val: Value| {
+        let config: OxcruiseConfig = serde_json::from_value(val).unwrap();
+        Engine::new(&config, None).unwrap()
+    };
+
+    // 1. An `off` override with options retained by a later level-only `"error"` override.
+    let e = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": "warn" },
+        "overrides": [
+            {
+                "files": ["src/**"],
+                "rules": { "unused-exports": { "level": "off", "ignoreTagged": ["@custom"] } }
+            },
+            {
+                "files": ["src/api/**"],
+                "rules": { "unused-exports": "error" }
+            }
+        ]
+    }));
+    assert_eq!(e.custom_jsdoc_tags(), vec!["custom"]);
+
+    // 2. An `off` base with options retained by a later level-only `"error"` override.
+    let e_base = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": { "level": "off", "ignoreTagged": ["@from-base"] } },
+        "overrides": [
+            {
+                "files": ["src/**"],
+                "rules": { "unused-exports": "error" }
+            }
+        ]
+    }));
+    assert_eq!(e_base.custom_jsdoc_tags(), vec!["from-base"]);
+
+    // 3. An `off` override with no later level-only override stays excluded.
+    let e_dead = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": "warn" },
+        "overrides": [
+            {
+                "files": ["src/**"],
+                "rules": { "unused-exports": { "level": "off", "ignoreTagged": ["@dead"] } }
+            }
+        ]
+    }));
+    assert!(e_dead.custom_jsdoc_tags().is_empty());
+}

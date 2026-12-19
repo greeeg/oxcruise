@@ -75,6 +75,16 @@ impl PathMatcher {
             && !self.negative.is_match(path)
     }
 
+    /// Match when any candidate matches a positive pattern (or there are only negations) and no
+    /// candidate matches a negated pattern.
+    pub fn is_match_any(&self, candidates: &[&str]) -> bool {
+        if self.empty || candidates.is_empty() {
+            return false;
+        }
+        let included = self.only_negations || candidates.iter().any(|c| self.positive.is_match(c));
+        included && !candidates.iter().any(|c| self.negative.is_match(c))
+    }
+
     /// Whether a directory at `dir` (without trailing `/`) can be pruned without descending.
     ///
     /// Returns `false` when negated patterns are present so a descendant can still be re-included.
@@ -218,5 +228,22 @@ mod tests {
         assert!(!m.prunes_dir("src"));
         let neg = PathMatcher::new(&["src/**", "!src/keep/**"]).unwrap();
         assert!(!neg.prunes_dir("src"));
+    }
+
+    #[test]
+    fn is_match_any_applies_exclusions_across_all_candidates() {
+        let only_neg = PathMatcher::new(&["!@acme/b"]).unwrap();
+        assert!(only_neg.is_match_any(&["@acme/a", "packages/a"]));
+        assert!(!only_neg.is_match_any(&["@acme/b", "packages/b"]));
+
+        let mixed = PathMatcher::new(&["packages/*", "!@acme/b"]).unwrap();
+        assert!(mixed.is_match_any(&["@acme/a", "packages/a"]));
+        assert!(!mixed.is_match_any(&["@acme/b", "packages/b"]));
+
+        let mixed_dir = PathMatcher::new(&["@acme/*", "!packages/b"]).unwrap();
+        assert!(mixed_dir.is_match_any(&["@acme/a", "packages/a"]));
+        assert!(!mixed_dir.is_match_any(&["@acme/b", "packages/b"]));
+
+        assert!(!PathMatcher::default().is_match_any(&["@acme/a", "packages/a"]));
     }
 }

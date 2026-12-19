@@ -198,6 +198,23 @@ impl Tester {
         self
     }
 
+    /// Attach `peerDependencies` metadata to `dep_name` in `rel_dir`'s manifest.
+    pub fn with_peers(mut self, rel_dir: &str, dep_name: &str, peers: &[&str]) -> Self {
+        let m = self
+            .manifests
+            .iter_mut()
+            .find(|m| m.rel_dir == rel_dir)
+            .expect("manifest added first");
+        let d = m
+            .deps
+            .iter_mut()
+            .find(|d| d.name == dep_name)
+            .expect("dep declared in manifest");
+        d.peers = peers.iter().map(|s| s.to_string()).collect();
+        d.installed = true;
+        self
+    }
+
     /// Attach `package.json` `"scripts"` to `rel_dir`'s manifest (parsed with `extract_script_uses`).
     pub fn with_scripts(mut self, rel_dir: &str, scripts: &[(&str, &str)]) -> Self {
         let m = self

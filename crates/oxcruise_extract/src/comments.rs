@@ -152,8 +152,12 @@ fn jsdoc_export_flags(body: &str) -> ExportFlags {
     let mut flags = ExportFlags::empty();
     let mut pos = 0;
     while let Some(rel) = memchr::memchr(b'@', &bytes[pos..]) {
-        let start = pos + rel + 1;
+        let at = pos + rel;
+        let start = at + 1;
         pos = start;
+        if at > 0 && !bytes[at - 1].is_ascii_whitespace() && bytes[at - 1] != b'*' {
+            continue;
+        }
         let rest = &body[start..];
         let is_word = |tag: &str| {
             rest.strip_prefix(tag).is_some_and(|after| {
@@ -183,8 +187,12 @@ fn jsdoc_export_tags(body: &str, custom_wanted: &[String]) -> (ExportFlags, Vec<
     let mut custom = vec![];
     let mut pos = 0;
     while let Some(rel) = memchr::memchr(b'@', &bytes[pos..]) {
-        let start = pos + rel + 1;
+        let at = pos + rel;
+        let start = at + 1;
         pos = start;
+        if at > 0 && !bytes[at - 1].is_ascii_whitespace() && bytes[at - 1] != b'*' {
+            continue;
+        }
         let rest = &body[start..];
         let tag_len = rest
             .bytes()

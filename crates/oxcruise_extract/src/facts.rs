@@ -423,36 +423,44 @@ impl<'s> FactsBuilder<'s> {
                     let hi_line = stmt_line.max(loc.line);
                     if !jsdoc_tag_lines.is_empty() {
                         let start = jsdoc_tag_lines.partition_point(|&l| l < lo_line);
-                        for (&(_, flags), &end_line) in self.jsdoc_tags[start..]
+                        for (&(end, flags), &end_line) in self.jsdoc_tags[start..]
                             .iter()
                             .zip(&jsdoc_tag_lines[start..])
                         {
                             if end_line > hi_line {
                                 break;
                             }
-                            if end_line == stmt_line
-                                || end_line + 1 == stmt_line
-                                || end_line == loc.line
-                                || end_line + 1 == loc.line
-                            {
+                            if jsdoc_attaches_to_export(
+                                self.source,
+                                end,
+                                end_line,
+                                at,
+                                loc.line,
+                                stmt,
+                                stmt_line,
+                            ) {
                                 e.flags |= flags;
                             }
                         }
                     }
                     if !jsdoc_custom_lines.is_empty() {
                         let start = jsdoc_custom_lines.partition_point(|&l| l < lo_line);
-                        for ((_, custom), &end_line) in self.jsdoc_custom_tags[start..]
+                        for ((end, custom), &end_line) in self.jsdoc_custom_tags[start..]
                             .iter()
                             .zip(&jsdoc_custom_lines[start..])
                         {
                             if end_line > hi_line {
                                 break;
                             }
-                            if end_line == stmt_line
-                                || end_line + 1 == stmt_line
-                                || end_line == loc.line
-                                || end_line + 1 == loc.line
-                            {
+                            if jsdoc_attaches_to_export(
+                                self.source,
+                                *end,
+                                end_line,
+                                at,
+                                loc.line,
+                                stmt,
+                                stmt_line,
+                            ) {
                                 let dst = e.tags.get_or_insert_with(|| Box::new(Vec::new()));
                                 for tag in custom.iter() {
                                     if !dst.contains(tag) {
@@ -627,6 +635,96 @@ impl<'a> LineCursor<'a> {
     }
 }
 
+fn jsdoc_attaches_to_export(
+    source: &str,
+    end: u32,
+    end_line: u32,
+    at: u32,
+    loc_line: u32,
+    stmt: u32,
+    stmt_line: u32,
+) -> bool {
+    if end <= stmt {
+        (end_line == stmt_line || end_line + 1 == stmt_line)
+            && source
+                .get(end as usize..stmt as usize)
+                .is_some_and(only_whitespace_or_comments)
+    } else if end <= at {
+        (end_line == loc_line || end_line + 1 == loc_line)
+            && source
+                .get(end as usize..at as usize)
+                .is_some_and(no_specifier_separator)
+    } else {
+        false
+    }
+}
+
+fn only_whitespace_or_comments(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn no_specifier_separator(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b',' | b';' => return false,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::intersect_suppressions;
@@ -645,5 +743,67 @@ mod tests {
         assert_eq!(intersect_suppressions(&[v(&["a"]), v(&[])]), v(&[]));
         assert_eq!(intersect_suppressions(&[v(&["*"]), v(&["a"])]), v(&["a"]));
         assert_eq!(intersect_suppressions(&[v(&["*"]), v(&["*"])]), v(&["*"]));
+    }
+
+    #[test]
+    fn jsdoc_tags_require_tag_boundary_and_attach_only_to_target_declaration() {
+        use std::path::Path;
+
+        use oxcruise_core::ExportFlags;
+
+        use crate::{ExtractOptions, extract};
+
+        let opts = ExtractOptions {
+            symbols: true,
+            custom_jsdoc_tags: vec!["keep".into()],
+            ..Default::default()
+        };
+        let src = r#"
+/** Contact support@beta.example or team@keep.org */
+export const emailDoc = 1;
+
+/** @beta */
+export const realBeta = 2;
+
+/** @public @keep */ export const inlineA = 3;
+export const nextLineB = 4;
+
+/** @keep */
+export const aboveA = 5;
+export const aboveB = 6;
+
+const x = 1, y = 2;
+export { /** @keep */ x, y };
+"#;
+        let allocator = oxc_allocator::Allocator::default();
+        let facts = extract(Path::new("a.ts"), src, &opts, &allocator);
+        let by_name = |name: &str| {
+            facts
+                .exports
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("missing export {name}"))
+        };
+
+        // Email addresses must not trigger `@beta` or custom `@keep`.
+        assert!(!by_name("emailDoc").flags.contains(ExportFlags::BETA));
+        assert!(by_name("emailDoc").tags.is_none());
+
+        // Real JSDoc `@beta` tag still works.
+        assert!(by_name("realBeta").flags.contains(ExportFlags::BETA));
+
+        // Inline JSDoc before `inlineA` must not bleed onto `nextLineB`.
+        assert!(by_name("inlineA").flags.contains(ExportFlags::PUBLIC));
+        assert_eq!(by_name("inlineA").tags.as_deref(), Some(&v(&["keep"])));
+        assert!(by_name("nextLineB").flags.is_empty());
+        assert!(by_name("nextLineB").tags.is_none());
+
+        // Comment directly above `aboveA` attaches only to `aboveA`.
+        assert_eq!(by_name("aboveA").tags.as_deref(), Some(&v(&["keep"])));
+        assert!(by_name("aboveB").tags.is_none());
+
+        // Specifier-level JSDoc attaches only to `x`, not `y`.
+        assert_eq!(by_name("x").tags.as_deref(), Some(&v(&["keep"])));
+        assert!(by_name("y").tags.is_none());
     }
 }

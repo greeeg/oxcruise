@@ -554,6 +554,14 @@ impl Rule for UnusedExports {
             let mut mask = 0u64;
             for (ci, c) in candidate_convs.iter().enumerate().take(64) {
                 if c.matches_entry(rel) || c.matches_dev_entry(rel) {
+                    // SvelteKit only consumes route exports (`load`, `actions`, ...) from
+                    // `+`-prefixed files under `src/routes/`, not colocated helper modules.
+                    if c.name == "sveltekit"
+                        && rel.starts_with("src/routes/")
+                        && !rel.rsplit('/').next().is_some_and(|f| f.starts_with('+'))
+                    {
+                        continue;
+                    }
                     mask |= 1u64 << ci;
                 }
             }

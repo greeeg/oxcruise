@@ -1318,7 +1318,7 @@ fn filter_violations_by_workspace(
 ) -> (Vec<oxcruise_core::Violation>, bool) {
     let selected: Vec<bool> = workspace
         .iter()
-        .map(|ws| matcher.is_match(&ws.name) || matcher.is_match(&ws.rel_dir))
+        .map(|ws| matcher.is_match_any(&[ws.name.as_str(), ws.rel_dir.as_str()]))
         .collect();
     let matched_any = selected.iter().any(|&s| s);
     if !matched_any {

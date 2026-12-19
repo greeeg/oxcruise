@@ -1388,7 +1388,7 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
     let mut entries: Vec<String> = Vec::new();
     let mut packages: Vec<String> = imports.to_vec();
 
-    fn collect_entry(v: &Value, out: &mut Vec<String>) {
+    fn collect_entry_item(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::String(s) => {
                 let norm = normalize_rel_path(s);
@@ -1398,19 +1398,26 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
             }
             Value::Array(arr) => {
                 for item in arr {
-                    collect_entry(item, out);
+                    collect_entry_item(item, out);
                 }
             }
             Value::Object(map) => {
                 if let Some(imp) = map.get("import") {
-                    collect_entry(imp, out);
-                } else {
-                    for item in map.values() {
-                        collect_entry(item, out);
-                    }
+                    collect_entry_item(imp, out);
                 }
             }
             _ => {}
+        }
+    }
+
+    fn collect_entry(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for item in map.values() {
+                    collect_entry_item(item, out);
+                }
+            }
+            _ => collect_entry_item(v, out),
         }
     }
 
@@ -2133,6 +2140,15 @@ mod tests {
         assert_eq!(
             wp_fact.packages,
             ["babel-loader", "css-loader", "style-loader"]
+        );
+
+        // Top-level entry literally named `import` must not be mistaken for a descriptor object.
+        let wp_named_import = serde_json::json!({
+            "entry": { "import": "./src/import.ts", "worker": "./src/worker.ts" }
+        });
+        assert_eq!(
+            extract_webpack_config("webpack", &wp_named_import, &[]).entries,
+            ["src/import.ts", "src/worker.ts"]
         );
 
         let eslint = serde_json::json!({

@@ -957,6 +957,39 @@ fn workspace_flag_scopes_violations_and_fixes_while_preserving_cross_package_res
             .all(|v| v["from"].as_str().unwrap().starts_with("packages/a/"))
     );
 
+    // Negated `--workspace` excludes matching packages across both name and directory identifiers.
+    let excl_b = run_in(d.path(), &["--workspace", "!@acme/b", "-f", "json"]);
+    assert_eq!(excl_b.result.code(), 1, "{}", excl_b.stderr);
+    let excl_b_json: serde_json::Value = serde_json::from_str(&excl_b.stdout).unwrap();
+    let excl_b_viols = excl_b_json["violations"].as_array().unwrap();
+    assert_eq!(excl_b_viols.len(), 2, "{excl_b_viols:#?}");
+    assert!(
+        excl_b_viols
+            .iter()
+            .all(|v| v["from"].as_str().unwrap().starts_with("packages/a/"))
+    );
+
+    let excl_mixed = run_in(
+        d.path(),
+        &[
+            "--workspace",
+            "packages/*",
+            "--workspace",
+            "!@acme/b",
+            "-f",
+            "json",
+        ],
+    );
+    assert_eq!(excl_mixed.result.code(), 1, "{}", excl_mixed.stderr);
+    let excl_mixed_json: serde_json::Value = serde_json::from_str(&excl_mixed.stdout).unwrap();
+    let excl_mixed_viols = excl_mixed_json["violations"].as_array().unwrap();
+    assert_eq!(excl_mixed_viols.len(), 2, "{excl_mixed_viols:#?}");
+    assert!(
+        excl_mixed_viols
+            .iter()
+            .all(|v| v["from"].as_str().unwrap().starts_with("packages/a/"))
+    );
+
     // `--workspace` with `--fix` only modifies @acme/b, leaving @acme/a untouched.
     let fix_b = run_in(d.path(), &["--workspace", "@acme/b", "--fix", "-f", "json"]);
     assert_eq!(fix_b.result, CliRunResult::Success, "{}", fix_b.stderr);
