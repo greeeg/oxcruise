@@ -142,57 +142,90 @@ impl Graph {
     /// index they have in the input; this function sorts both and remaps.
     pub fn build(mut modules: Vec<Module>, mut edges: Vec<Edge>) -> Graph {
         let n = modules.len();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_unstable_by(|&a, &b| modules[a as usize].path.cmp(&modules[b as usize].path));
-        let mut remap = vec![0u32; n];
-        for (new, &old) in order.iter().enumerate() {
-            remap[old as usize] = new as u32;
-        }
-        permute_in_place(&mut modules, &mut order);
+        let modules_sorted = modules.windows(2).all(|w| w[0].path <= w[1].path);
+        let remap = if modules_sorted {
+            None
+        } else {
+            let mut order: Vec<u32> = (0..n as u32).collect();
+            // Adaptive driftsort is O(N) on nearly-sorted module lists.
+            order.sort_by(|&a, &b| modules[a as usize].path.cmp(&modules[b as usize].path));
+            let mut remap = vec![0u32; n];
+            for (new, &old) in order.iter().enumerate() {
+                remap[old as usize] = new as u32;
+            }
+            permute_in_place(&mut modules, &mut order);
+            Some(remap)
+        };
 
         for m in &mut modules {
-            for x in &mut m.exports {
-                x.from = x.from.map(|f| ModuleId(remap[f.idx()]));
+            if let Some(ref remap) = remap {
+                for x in &mut m.exports {
+                    x.from = x.from.map(|f| ModuleId(remap[f.idx()]));
+                }
             }
             // stable, so exports of one name keep their source order
-            if m.exports.len() > 1 {
+            if m.exports.len() > 1 && !m.exports.windows(2).all(|w| w[0].name <= w[1].name) {
                 m.exports.sort_by(|a, b| a.name.cmp(&b.name));
             }
         }
 
         let mut out_off = vec![0u32; n + 1];
         let mut in_count = vec![0u32; n + 1];
-        for e in &mut edges {
-            e.from = ModuleId(remap[e.from.idx()]);
-            e.to = ModuleId(remap[e.to.idx()]);
-            out_off[e.from.idx() + 1] += 1;
-            in_count[e.to.idx() + 1] += 1;
+        let mut edges_grouped = true;
+        let mut prev_from = 0u32;
+        if let Some(ref remap) = remap {
+            for e in &mut edges {
+                e.from = ModuleId(remap[e.from.idx()]);
+                e.to = ModuleId(remap[e.to.idx()]);
+                if e.from.0 < prev_from {
+                    edges_grouped = false;
+                }
+                prev_from = e.from.0;
+                out_off[e.from.idx() + 1] += 1;
+                in_count[e.to.idx() + 1] += 1;
+            }
+        } else {
+            for e in &edges {
+                if e.from.0 < prev_from {
+                    edges_grouped = false;
+                }
+                prev_from = e.from.0;
+                out_off[e.from.idx() + 1] += 1;
+                in_count[e.to.idx() + 1] += 1;
+            }
         }
         for i in 0..n {
             out_off[i + 1] += out_off[i];
             in_count[i + 1] += in_count[i];
         }
 
-        // O(E) counting-sort scatter into CSR buckets by `from`, then sort each module's tiny slice
-        let mut out_cursor = out_off.clone();
-        let mut edge_perm = vec![0u32; edges.len()];
-        for (old_i, e) in edges.iter().enumerate() {
-            let slot = &mut out_cursor[e.from.idx()];
-            edge_perm[*slot as usize] = old_i as u32;
-            *slot += 1;
+        if !edges_grouped {
+            // O(E) counting-sort scatter into CSR buckets by `from`
+            let mut out_cursor = out_off.clone();
+            let mut edge_perm = vec![0u32; edges.len()];
+            for (old_i, e) in edges.iter().enumerate() {
+                let slot = &mut out_cursor[e.from.idx()];
+                edge_perm[*slot as usize] = old_i as u32;
+                *slot += 1;
+            }
+            permute_in_place(&mut edges, &mut edge_perm);
         }
-        permute_in_place(&mut edges, &mut edge_perm);
+
+        fn edge_key(a: &Edge) -> (ModuleId, &str, u8, bool) {
+            (
+                a.to,
+                a.specifier.as_str(),
+                a.module_system as u8,
+                a.is_type_only(),
+            )
+        }
         for m in 0..n {
             let (s, e) = (out_off[m] as usize, out_off[m + 1] as usize);
             if e - s > 1 {
-                edges[s..e].sort_unstable_by(|a, b| {
-                    (a.to, &a.specifier, a.module_system as u8, a.is_type_only()).cmp(&(
-                        b.to,
-                        &b.specifier,
-                        b.module_system as u8,
-                        b.is_type_only(),
-                    ))
-                });
+                let slice = &mut edges[s..e];
+                if !slice.windows(2).all(|w| edge_key(&w[0]) <= edge_key(&w[1])) {
+                    slice.sort_unstable_by(|a, b| edge_key(a).cmp(&edge_key(b)));
+                }
             }
         }
 
@@ -368,5 +401,94 @@ mod tests {
         let g2 = mk([2, 0, 1]);
         assert_eq!(g1.edges(), g2.edges());
         assert_eq!(g1.modules(), g2.modules());
+    }
+
+    #[test]
+    fn build_fast_paths_produce_identical_csr() {
+        let assert_csr_eq = |a: &Graph, b: &Graph| {
+            assert_eq!(a.modules(), b.modules());
+            assert_eq!(a.edges(), b.edges());
+            assert_eq!(a.out_offsets(), b.out_offsets());
+            assert_eq!(a.in_offsets(), b.in_offsets());
+            assert_eq!(a.in_edge_table(), b.in_edge_table());
+            for id in a.module_ids() {
+                assert_eq!(a.out_targets(id), b.out_targets(id));
+                assert_eq!(a.out_flags(id), b.out_flags(id));
+                assert_eq!(a.in_sources(id), b.in_sources(id));
+                assert_eq!(a.in_flags(id), b.in_flags(id));
+            }
+        };
+
+        // Case 1: already-sorted modules + already-grouped & sorted edges
+        let g_sorted_grouped = Graph::build(
+            vec![
+                Module::new("a.ts", ModuleKind::Local),
+                Module::new("b.ts", ModuleKind::Local),
+                Module::new("c.ts", ModuleKind::Local),
+                Module::new("d.ts", ModuleKind::Local),
+            ],
+            vec![
+                edge(0, 1, "./b"),
+                edge(0, 2, "./c"),
+                edge(1, 2, "./c"),
+                edge(1, 3, "./d"),
+                edge(3, 0, "./a"),
+            ],
+        );
+
+        // Case 2: already-sorted modules + ungrouped edges
+        let g_sorted_ungrouped = Graph::build(
+            vec![
+                Module::new("a.ts", ModuleKind::Local),
+                Module::new("b.ts", ModuleKind::Local),
+                Module::new("c.ts", ModuleKind::Local),
+                Module::new("d.ts", ModuleKind::Local),
+            ],
+            vec![
+                edge(3, 0, "./a"),
+                edge(0, 2, "./c"),
+                edge(1, 3, "./d"),
+                edge(0, 1, "./b"),
+                edge(1, 2, "./c"),
+            ],
+        );
+
+        // Case 3: unsorted modules + grouped edges (in remapped order)
+        let g_unsorted_grouped = Graph::build(
+            vec![
+                Module::new("d.ts", ModuleKind::Local), // 0 -> 3
+                Module::new("b.ts", ModuleKind::Local), // 1 -> 1
+                Module::new("a.ts", ModuleKind::Local), // 2 -> 0
+                Module::new("c.ts", ModuleKind::Local), // 3 -> 2
+            ],
+            vec![
+                edge(2, 1, "./b"),
+                edge(2, 3, "./c"),
+                edge(1, 3, "./c"),
+                edge(1, 0, "./d"),
+                edge(0, 2, "./a"),
+            ],
+        );
+
+        // Case 4: unsorted modules + ungrouped edges
+        let g_unsorted_ungrouped = Graph::build(
+            vec![
+                Module::new("c.ts", ModuleKind::Local), // 0 -> 2
+                Module::new("d.ts", ModuleKind::Local), // 1 -> 3
+                Module::new("b.ts", ModuleKind::Local), // 2 -> 1
+                Module::new("a.ts", ModuleKind::Local), // 3 -> 0
+            ],
+            vec![
+                edge(2, 1, "./d"),
+                edge(1, 3, "./a"),
+                edge(3, 0, "./c"),
+                edge(2, 0, "./c"),
+                edge(3, 2, "./b"),
+            ],
+        );
+
+        assert_csr_eq(&g_sorted_grouped, &g_sorted_ungrouped);
+        assert_csr_eq(&g_sorted_grouped, &g_unsorted_grouped);
+        assert_csr_eq(&g_sorted_grouped, &g_unsorted_ungrouped);
     }
 }

@@ -1,5 +1,6 @@
 mod err;
 mod github;
+mod json;
 mod sarif;
 mod text;
 
@@ -126,6 +127,30 @@ pub fn render_graph(
     external: Option<&dyn ExternalReporters>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    render_graph_with_pool(format, report, opts, external, None, out)
+}
+
+/// Like [`render_graph`], running parallel JSON serialization on `pool` so `--threads N` is
+/// honored without spawning a second rayon thread pool or requiring `out: Send`.
+pub fn render_graph_in_pool(
+    pool: &rayon::ThreadPool,
+    format: &OutputFormat,
+    report: &GraphReport<'_>,
+    opts: &ReporterOptions,
+    external: Option<&dyn ExternalReporters>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    render_graph_with_pool(format, report, opts, external, Some(pool), out)
+}
+
+fn render_graph_with_pool(
+    format: &OutputFormat,
+    report: &GraphReport<'_>,
+    opts: &ReporterOptions,
+    external: Option<&dyn ExternalReporters>,
+    pool: Option<&rayon::ThreadPool>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     match format {
         OutputFormat::Human | OutputFormat::Long => {
             let violations = violation_outs(report.graph, report.violations);
@@ -159,11 +184,7 @@ pub fn render_graph(
                     &own_scc
                 }
             };
-            let streamed = StreamedResult::new(report, scc);
-            let mut w = ChunkedWriter::new(out);
-            serde_json::to_writer_pretty(&mut w, &streamed).map_err(io::Error::other)?;
-            w.write_all(b"\n")?;
-            w.finish()
+            json::render_graph_pretty(report, scc, pool, out)
         }
         OutputFormat::External(name) => {
             let host = external.ok_or_else(|| {

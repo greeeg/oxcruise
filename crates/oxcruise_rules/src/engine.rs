@@ -998,10 +998,10 @@ impl Engine {
         };
 
         let t_rules = std::time::Instant::now();
-        for r in &resolved {
+        resolved.par_iter().for_each(|r| {
             let cx = RuleCtx::new(&shared, &r.name, r.level);
             r.rule.prepare(&cx);
-        }
+        });
         let mut violations: Vec<Violation> = resolved
             .par_iter()
             .flat_map_iter(|r| run_rule(r, &shared))

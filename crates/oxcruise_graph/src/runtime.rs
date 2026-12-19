@@ -5,14 +5,13 @@
 //! over a channel; the graph thread decides what to explore next.
 
 use std::cell::RefCell;
+use std::io::Read as _;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use oxc_allocator::Allocator;
-use std::io::Read as _;
-use std::sync::Arc;
 
 use oxcruise_core::{
     DeclaredManifest, DepKinds, Edge, Export, FileTree, Graph, Module, ModuleId, ModuleKind,
@@ -24,7 +23,7 @@ use oxcruise_resolve::{
     WorkspacePackage,
 };
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::options::CruiseOptions;
 use crate::walk::{Expanded, expand_entries, patch_expanded_for_overlay};
@@ -72,12 +71,90 @@ pub struct CruiseReuseCache {
     files: FxHashMap<PathBuf, Arc<CachedFile>>,
 }
 
+/// Fast path map key: on Unix, hashes and compares raw `OsStr` bytes instead of
+/// parsing path components on every lookup.
+#[derive(Clone, Debug)]
+struct PathKey(PathBuf);
+
+#[cfg(unix)]
+impl PartialEq for PathKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_os_str() == other.0.as_os_str()
+    }
+}
+
+#[cfg(not(unix))]
+impl PartialEq for PathKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for PathKey {}
+
+#[cfg(unix)]
+impl std::hash::Hash for PathKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_os_str().hash(state);
+    }
+}
+
+#[cfg(not(unix))]
+impl std::hash::Hash for PathKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+#[cfg(unix)]
+impl std::borrow::Borrow<std::ffi::OsStr> for PathKey {
+    #[inline]
+    fn borrow(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+#[cfg(not(unix))]
+impl std::borrow::Borrow<Path> for PathKey {
+    #[inline]
+    fn borrow(&self) -> &Path {
+        self.0.as_path()
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn path_lookup(p: &Path) -> &std::ffi::OsStr {
+    p.as_os_str()
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn path_lookup(p: &Path) -> &Path {
+    p
+}
+
+#[cfg(unix)]
+#[inline]
+fn str_path_lookup(s: &str) -> &std::ffi::OsStr {
+    std::ffi::OsStr::new(s)
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn str_path_lookup(s: &str) -> &Path {
+    Path::new(s)
+}
+
 struct CachedFile {
-    deps: Vec<(RawDependency, Resolved)>,
+    deps: Vec<(RawDependency, Resolved, UsedNames)>,
     file_suppressions: Vec<String>,
     parse_error: Option<String>,
     exports: Vec<ExportFact>,
-    used: FxHashMap<String, UsedNames>,
     extracted_symbols: bool,
 }
 
@@ -109,14 +186,29 @@ fn cruise_inner(
     cache_symbols: bool,
 ) -> Result<(CruiseOutput, Option<CruiseReuseCache>), String> {
     let t_walk = Instant::now();
-    let expanded = expand_entries(opts)?;
+    let expanded = pool.install(|| expand_entries(opts))?;
     let saved_expanded = capture_cache.then(|| expanded.clone());
-    let entries = expanded.sources;
+    let Expanded {
+        sources: entries,
+        files: expanded_files,
+        unlisted: expanded_unlisted,
+        has_tsconfig,
+        has_symlinks,
+        has_gitignore,
+        walked_dirs,
+        non_source_files,
+        pkg_json_dirs,
+    } = expanded;
+    let walk_meta = WalkMeta {
+        has_symlinks,
+        has_gitignore,
+        walked_dirs,
+        non_source_files,
+        pkg_json_dirs,
+    };
     let mut resolve_cfg = opts.resolve.clone();
     resolve_cfg.threads = opts.threads;
-    if !expanded.has_tsconfig
-        && matches!(resolve_cfg.tsconfig, oxcruise_resolve::TsconfigMode::Auto)
-    {
+    if !has_tsconfig && matches!(resolve_cfg.tsconfig, oxcruise_resolve::TsconfigMode::Auto) {
         resolve_cfg.tsconfig = oxcruise_resolve::TsconfigMode::None;
     }
     let resolver = Resolver::new(resolve_cfg);
@@ -133,10 +225,10 @@ fn cruise_inner(
                         .map(|p| oxcruise_resolve::relative_to(&opts.root, p))
                         .collect()
                 };
-                FileTree::with_unlisted(rel(&expanded.files), rel(&expanded.unlisted))
+                FileTree::with_unlisted(rel(&expanded_files), rel(&expanded_unlisted))
             })
         });
-        let discovered = discover(opts, &resolver, pool, entries, None, None);
+        let discovered = discover(opts, &resolver, pool, entries, Some(walk_meta), None, None);
         (
             discovered,
             tree.map(|t| t.join().expect("the file tree thread panicked")),
@@ -150,28 +242,80 @@ fn cruise_inner(
     let cached_files = capture_cache.then(|| {
         let mut files =
             FxHashMap::with_capacity_and_hasher(discovered.nodes.len(), Default::default());
-        for n in &mut discovered.nodes {
-            if let (NodeKey::Path(path), Some(Processed::Owned(p))) = (&n.key, n.processed.take()) {
-                let (cached_exports, cached_used, own_exports, own_used) = if retain_symbols {
-                    (p.exports, p.used, vec![], FxHashMap::default())
-                } else {
-                    (vec![], FxHashMap::default(), p.exports, p.used)
-                };
-                let arc = Arc::new(CachedFile {
-                    deps: p.deps,
-                    file_suppressions: p.file_suppressions,
-                    parse_error: p.parse_error,
-                    exports: cached_exports,
-                    used: cached_used,
-                    extracted_symbols: retain_symbols,
-                });
-                files.insert(path.clone(), Arc::clone(&arc));
-                n.processed = Some(Processed::Reused {
-                    cached: arc,
-                    own_exports,
-                    own_used,
-                });
+        for i in 0..discovered.nodes.len() {
+            if !matches!(discovered.nodes[i].key, NodeKey::Path(_)) {
+                continue;
             }
+            let Some(Processed::Owned(p)) = discovered.nodes[i].processed.take() else {
+                continue;
+            };
+            if matches!(discovered.nodes[i].out, OutTargets::InlineKnownLocal) {
+                let targets = p
+                    .deps
+                    .iter()
+                    .map(|(_, res, _)| match res {
+                        DepResolution::KnownLocal(t) => *t,
+                        DepResolution::Resolved(_) => {
+                            unreachable!("InlineKnownLocal only contains KnownLocal deps")
+                        }
+                    })
+                    .collect();
+                discovered.nodes[i].out = OutTargets::Explicit(targets);
+            }
+            let mut own_used = if !retain_symbols && opts.extract.symbols {
+                Vec::with_capacity(p.deps.len())
+            } else {
+                Vec::new()
+            };
+            let deps = p
+                .deps
+                .into_iter()
+                .map(|(dep, res, used)| {
+                    let resolved = match res {
+                        DepResolution::Resolved(r) => r,
+                        DepResolution::KnownLocal(t) => {
+                            let NodeKey::Path(ref target_path) = discovered.nodes[t as usize].key
+                            else {
+                                unreachable!("KnownLocal always points to a Path node");
+                            };
+                            Resolved {
+                                target: Target::Local(target_path.clone()),
+                                kinds: DepKinds::LOCAL,
+                            }
+                        }
+                    };
+                    let cached_used = if retain_symbols {
+                        used
+                    } else {
+                        if opts.extract.symbols {
+                            own_used.push(used);
+                        }
+                        UsedNames::All
+                    };
+                    (dep, resolved, cached_used)
+                })
+                .collect();
+            let (cached_exports, own_exports) = if retain_symbols {
+                (p.exports, vec![])
+            } else {
+                (vec![], p.exports)
+            };
+            let arc = Arc::new(CachedFile {
+                deps,
+                file_suppressions: p.file_suppressions,
+                parse_error: p.parse_error,
+                exports: cached_exports,
+                extracted_symbols: retain_symbols,
+            });
+            let NodeKey::Path(ref path) = discovered.nodes[i].key else {
+                unreachable!();
+            };
+            files.insert(path.clone(), Arc::clone(&arc));
+            discovered.nodes[i].processed = Some(Processed::Reused {
+                cached: arc,
+                own_exports,
+                own_used,
+            });
         }
         files
     });
@@ -255,6 +399,7 @@ pub fn cruise_base_in_pool(
             &resolver,
             pool,
             entries,
+            None,
             Some(overlay.as_ref()),
             Some(cache),
         );
@@ -284,14 +429,256 @@ pub fn cruise_base_in_pool(
     Ok(output)
 }
 
+struct WalkMeta {
+    has_symlinks: bool,
+    has_gitignore: bool,
+    walked_dirs: Vec<PathBuf>,
+    non_source_files: Vec<PathBuf>,
+    pkg_json_dirs: Vec<PathBuf>,
+}
+
+/// Read-only index of local project files built from the initial walk, enabling lock-free
+/// relative import resolution without hitting `oxc_resolver` or filesystem syscalls.
+struct LocalIndex<'a> {
+    root: &'a Path,
+    paths: &'a FxHashMap<PathKey, Option<usize>>,
+    complete_walk: bool,
+    walked_dirs: Vec<PathBuf>,
+    other_files: FxHashSet<PathKey>,
+    pkg_json_dirs: FxHashSet<PathKey>,
+}
+
+impl<'a> LocalIndex<'a> {
+    fn try_new(
+        opts: &'a CruiseOptions,
+        paths: &'a FxHashMap<PathKey, Option<usize>>,
+        walk_meta: WalkMeta,
+        overlay: Option<&OverlayFs>,
+    ) -> Option<Self> {
+        if overlay.is_some() || walk_meta.has_symlinks {
+            return None;
+        }
+        if opts.resolve.alias.iter().any(|(k, _)| k.starts_with('.')) {
+            return None;
+        }
+        if opts
+            .root
+            .components()
+            .any(|c| c.as_os_str() == "node_modules")
+        {
+            return None;
+        }
+        let canonical_root = std::fs::canonicalize(&opts.root)
+            .ok()
+            .map(|p| oxcruise_resolve::simplify_path(&p));
+        if canonical_root.as_deref() != Some(opts.root.as_path()) {
+            return None;
+        }
+        let complete_walk =
+            opts.ignore.is_empty() && !walk_meta.has_gitignore && !walk_meta.walked_dirs.is_empty();
+        let (other_files, pkg_json_dirs) = if complete_walk {
+            (
+                walk_meta
+                    .non_source_files
+                    .into_iter()
+                    .map(PathKey)
+                    .collect(),
+                walk_meta.pkg_json_dirs.into_iter().map(PathKey).collect(),
+            )
+        } else {
+            (FxHashSet::default(), FxHashSet::default())
+        };
+        Some(Self {
+            root: &opts.root,
+            paths,
+            complete_walk,
+            walked_dirs: walk_meta.walked_dirs,
+            other_files,
+            pkg_json_dirs,
+        })
+    }
+
+    #[inline]
+    fn is_dir_walked(&self, dir: &Path) -> bool {
+        self.complete_walk && self.walked_dirs.iter().any(|d| dir.starts_with(d))
+    }
+
+    /// Resolve a relative specifier (`./...` or `../...`) against the known local file index.
+    /// Returns `Some(node_idx)` on an unambiguous local hit, or `None` to fall back to `oxc_resolver`.
+    fn resolve_relative(&self, from_dir: &Path, spec: &str, buf: &mut String) -> Option<usize> {
+        if !(spec.starts_with("./") || spec.starts_with("../"))
+            || spec.ends_with('/')
+            || spec.contains(['?', '#', '\0', '\\'])
+        {
+            return None;
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let root_trimmed = self.root.to_str()?.trim_end_matches(sep);
+        let from_trimmed = from_dir.to_str()?.trim_end_matches(sep);
+        if from_trimmed.len() < root_trimmed.len()
+            || !from_trimmed.starts_with(root_trimmed)
+            || (from_trimmed.len() > root_trimmed.len()
+                && from_trimmed.as_bytes()[root_trimmed.len()] != sep as u8)
+        {
+            return None;
+        }
+
+        buf.clear();
+        buf.push_str(from_trimmed);
+        let mut seen_normal = false;
+        for seg in spec.split('/') {
+            match seg {
+                "" => return None,
+                "." => {}
+                ".." => {
+                    if seen_normal || buf.len() <= root_trimmed.len() {
+                        return None;
+                    }
+                    let pos = buf.rfind(sep)?;
+                    buf.truncate(pos);
+                    if buf.len() < root_trimmed.len() {
+                        return None;
+                    }
+                }
+                "node_modules" => return None,
+                _ => {
+                    seen_normal = true;
+                    buf.push(sep);
+                    buf.push_str(seg);
+                }
+            }
+        }
+        if buf.len() <= root_trimmed.len() {
+            return None;
+        }
+
+        // Case 1: Exact match in `paths` (always sound: exact file wins before extension probing
+        // and is tried first in `extension_alias`).
+        if let Some(&Some(idx)) = self.paths.get(str_path_lookup(buf.as_str())) {
+            return Some(idx);
+        }
+
+        if !self.complete_walk {
+            return None;
+        }
+
+        let parent_walked = Path::new(buf.as_str())
+            .parent()
+            .is_some_and(|p| self.is_dir_walked(p));
+
+        // Case 2: `extension_alias` (`.js` -> `.ts`/`.tsx`, `.jsx` -> `.tsx`, `.mjs` -> `.mts`, `.cjs` -> `.cts`).
+        if parent_walked && !self.other_files.contains(str_path_lookup(buf.as_str())) {
+            let alias_targets: Option<(usize, &[&str])> = if buf.ends_with(".js") {
+                Some((3, &[".ts", ".tsx"]))
+            } else if buf.ends_with(".jsx") {
+                Some((4, &[".tsx"]))
+            } else if buf.ends_with(".mjs") {
+                Some((4, &[".mts"]))
+            } else if buf.ends_with(".cjs") {
+                Some((4, &[".cts"]))
+            } else {
+                None
+            };
+            if let Some((ext_len, targets)) = alias_targets {
+                let stem_len = buf.len() - ext_len;
+                for &ext in targets {
+                    buf.truncate(stem_len);
+                    buf.push_str(ext);
+                    if let Some(&Some(idx)) = self.paths.get(str_path_lookup(buf.as_str())) {
+                        return Some(idx);
+                    }
+                }
+                // Fall back to `oxc_resolver` in case e.g. `foo.js.ts` or `foo.js/index.ts` exists.
+                return None;
+            }
+        }
+
+        // Case 3: Extensionless import (`./foo` -> `./foo.<ext>`) and directory index (`./foo/index.<ext>`).
+        if self.other_files.contains(str_path_lookup(buf.as_str())) {
+            return None;
+        }
+        if parent_walked && let Some(hit) = self.probe_extensions(buf) {
+            return hit;
+        }
+        // Directory index: only if `buf` is inside a walked dir and has no `package.json`.
+        if self.is_dir_walked(Path::new(buf.as_str()))
+            && !self.pkg_json_dirs.contains(str_path_lookup(buf.as_str()))
+        {
+            buf.push(sep);
+            buf.push_str("index");
+            if self.other_files.contains(str_path_lookup(buf.as_str())) {
+                return None;
+            }
+            if let Some(hit) = self.probe_extensions(buf) {
+                return hit;
+            }
+        }
+
+        None
+    }
+
+    /// Probe `DEFAULT_EXTENSIONS` in exact order by appending to `buf` and truncating back.
+    /// Returns `Some(Some(idx))` on a source hit, `Some(None)` if a higher-priority non-source
+    /// file (`.json`/`.node`) exists (caller must bail to `oxc_resolver`), or `None` if no
+    /// extension matched.
+    fn probe_extensions(&self, buf: &mut String) -> Option<Option<usize>> {
+        const BEFORE_NON_SOURCE: &[&str] =
+            &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+        const NON_SOURCE: &[&str] = &[".json", ".node"];
+        const AFTER_NON_SOURCE: &[&str] = &[
+            ".vue", ".svelte", ".astro", ".mdx", ".d.ts", ".d.mts", ".d.cts",
+        ];
+
+        let base_len = buf.len();
+        for &ext in BEFORE_NON_SOURCE {
+            buf.push_str(ext);
+            let hit = self
+                .paths
+                .get(str_path_lookup(buf.as_str()))
+                .copied()
+                .flatten();
+            buf.truncate(base_len);
+            if let Some(idx) = hit {
+                return Some(Some(idx));
+            }
+        }
+        for &ext in NON_SOURCE {
+            buf.push_str(ext);
+            let exists = self.other_files.contains(str_path_lookup(buf.as_str()));
+            buf.truncate(base_len);
+            if exists {
+                return Some(None);
+            }
+        }
+        for &ext in AFTER_NON_SOURCE {
+            buf.push_str(ext);
+            let hit = self
+                .paths
+                .get(str_path_lookup(buf.as_str()))
+                .copied()
+                .flatten();
+            buf.truncate(base_len);
+            if let Some(idx) = hit {
+                return Some(Some(idx));
+            }
+        }
+        None
+    }
+}
+
+enum DepResolution {
+    /// Fast-path hit on a known local node in `Discoverer::nodes` (always `DepKinds::LOCAL`).
+    KnownLocal(u32),
+    /// Full resolution from `oxc_resolver`.
+    Resolved(Resolved),
+}
+
 struct OwnedProcessed {
-    deps: Vec<(RawDependency, Resolved)>,
+    deps: Vec<(RawDependency, DepResolution, UsedNames)>,
     file_suppressions: Vec<String>,
     parse_error: Option<String>,
-    /// Only with `ExtractOptions::symbols`.
+    /// Only with `ExtractOptions::symbols`, pre-sorted by name (stable).
     exports: Vec<ExportFact>,
-    /// Names used per import specifier (only with `ExtractOptions::symbols`).
-    used: FxHashMap<String, UsedNames>,
 }
 
 enum Processed {
@@ -300,17 +687,17 @@ enum Processed {
         cached: Arc<CachedFile>,
         /// Symbols kept only for Head's freeze when Base does not need symbols.
         own_exports: Vec<ExportFact>,
-        own_used: FxHashMap<String, UsedNames>,
+        own_used: Vec<UsedNames>,
     },
 }
 
-impl Processed {
-    fn deps(&self) -> &[(RawDependency, Resolved)] {
-        match self {
-            Self::Owned(p) => &p.deps,
-            Self::Reused { cached, .. } => &cached.deps,
-        }
-    }
+enum OutTargets {
+    /// Node has not been expanded yet (e.g. not followed, cut off by `max_depth`, or never reached).
+    Unexpanded,
+    /// Expanded with every dependency in `OwnedProcessed::deps` being `DepResolution::KnownLocal`.
+    InlineKnownLocal,
+    /// Expanded with explicit target node indices (`NO_TARGET` means skipped/unresolved).
+    Explicit(Vec<u32>),
 }
 
 #[derive(PartialEq, Eq, Hash, Clone)]
@@ -327,8 +714,8 @@ struct Node {
     depth: u32,
     not_followed: bool,
     spawned: bool,
-    /// Resolved targets (`u32::MAX` means skipped/unresolved), filled when the file has been processed.
-    out: Option<Vec<u32>>,
+    /// Resolved targets, filled when the file has been expanded.
+    out: OutTargets,
     processed: Option<Processed>,
 }
 
@@ -343,14 +730,197 @@ struct Discovered {
     nodes: Vec<Node>,
 }
 
+const INITIAL_SOURCE_BUF_CAP: usize = 64 * 1024;
+const MACOS_IO_THREADS: usize = 4;
+const IO_BATCH_SIZE: usize = 32;
+const MAX_IN_FLIGHT_BATCHES: usize = 16;
+
 thread_local! {
     static ALLOC: RefCell<Allocator> = RefCell::new(Allocator::default());
-    static SOURCE_BUF: RefCell<String> = const { RefCell::new(String::new()) };
+    static SOURCE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static RESOLVE_PATH_BUF: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+struct BatchSemaphore {
+    permits: Mutex<usize>,
+    available: Condvar,
+}
+
+struct BatchPermit<'a> {
+    sem: &'a BatchSemaphore,
+}
+
+impl BatchSemaphore {
+    fn new(max_permits: usize) -> Self {
+        Self {
+            permits: Mutex::new(max_permits),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> BatchPermit<'_> {
+        let mut count = self.permits.lock().unwrap_or_else(|e| e.into_inner());
+        while *count == 0 {
+            count = self
+                .available
+                .wait(count)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *count -= 1;
+        BatchPermit { sem: self }
+    }
+}
+
+impl Drop for BatchPermit<'_> {
+    fn drop(&mut self) {
+        let mut count = self.sem.permits.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        self.sem.available.notify_one();
+    }
+}
+
+/// Read `path` as UTF-8 into a reusable byte buffer without `fstat` syscalls or `unsafe`.
+fn read_file_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> std::io::Result<&'a str> {
+    if buf.len() < INITIAL_SOURCE_BUF_CAP {
+        buf.resize(INITIAL_SOURCE_BUF_CAP, 0);
+    }
+    let mut f = std::fs::File::open(path)?;
+    let mut len = 0usize;
+    loop {
+        if len == buf.len() {
+            let new_len = buf.len().saturating_mul(2);
+            buf.resize(new_len, 0);
+        }
+        match f.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    std::str::from_utf8(&buf[..len])
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Append `path`'s raw bytes into `data[*used..]` without `fstat` syscalls or `unsafe`,
+/// advancing `*used` and returning the `(start, end)` byte range.
+fn read_file_into_batch(
+    path: &Path,
+    data: &mut Vec<u8>,
+    used: &mut usize,
+) -> std::io::Result<(usize, usize)> {
+    let start = *used;
+    let mut f = std::fs::File::open(path)?;
+    let mut len = start;
+    loop {
+        if len == data.len() {
+            let new_len = data.len().saturating_mul(2).max(INITIAL_SOURCE_BUF_CAP);
+            data.resize(new_len, 0);
+        }
+        match f.read(&mut data[len..]) {
+            Ok(0) => {
+                *used = len;
+                return Ok((start, len));
+            }
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn process_source(
+    resolver: &Resolver,
+    extract_opts: &oxcruise_extract::ExtractOptions,
+    local_index: Option<&LocalIndex<'_>>,
+    path: &Path,
+    source_res: std::io::Result<&str>,
+) -> Processed {
+    let text = match source_res {
+        Ok(text) => text,
+        Err(e) => {
+            return Processed::Owned(OwnedProcessed {
+                deps: vec![],
+                file_suppressions: vec![],
+                parse_error: Some(e.to_string()),
+                exports: vec![],
+            });
+        }
+    };
+    let facts = ALLOC.with(|a| {
+        let mut a = a.borrow_mut();
+        a.reset();
+        extract(path, text, extract_opts, &a)
+    });
+    let mut dep_used = if extract_opts.symbols {
+        used_names_for_deps(&facts.deps, &facts.imports).into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
+    let mut file_manifest: Option<Option<Arc<Manifest>>> = None;
+    let from_dir = path.parent().unwrap_or(path);
+    let deps = RESOLVE_PATH_BUF.with(|path_buf_cell| {
+        let mut path_buf = path_buf_cell.borrow_mut();
+        facts
+            .deps
+            .into_iter()
+            .map(|d| {
+                let used = dep_used.next().unwrap_or(UsedNames::All);
+                if let Some(idx_lookup) = local_index
+                    && let Some(node_idx) =
+                        idx_lookup.resolve_relative(from_dir, &d.specifier, &mut path_buf)
+                {
+                    return (d, DepResolution::KnownLocal(node_idx as u32), used);
+                }
+                // Node picks `require` vs `import` conditions by how the dependency is written.
+                let mode = if d.module_system == ModuleSystem::Cjs {
+                    ResolveMode::Cjs
+                } else {
+                    ResolveMode::Esm
+                };
+                let manifest = if !d.specifier.starts_with(['.', '/']) {
+                    Some(
+                        file_manifest
+                            .get_or_insert_with(|| resolver.nearest_manifest(from_dir))
+                            .as_deref(),
+                    )
+                } else {
+                    None
+                };
+                let r = resolver.resolve_with_manifest(path, &d.specifier, mode, manifest);
+                (d, DepResolution::Resolved(r), used)
+            })
+            .collect()
+    });
+    let mut file_suppressions = vec![];
+    for s in &facts.file_suppressions {
+        if s.rules.is_empty() {
+            file_suppressions.push("*".to_string());
+        } else {
+            file_suppressions.extend(s.rules.iter().cloned());
+        }
+    }
+    let mut exports = if extract_opts.symbols {
+        facts.exports
+    } else {
+        vec![]
+    };
+    // Pre-sort on worker thread (stable) so `Graph::build` can skip sorting single-threaded.
+    if exports.len() > 1 {
+        exports.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Processed::Owned(OwnedProcessed {
+        deps,
+        file_suppressions,
+        parse_error: facts.parse_error,
+        exports,
+    })
 }
 
 fn process(
     resolver: &Resolver,
     extract_opts: &oxcruise_extract::ExtractOptions,
+    local_index: Option<&LocalIndex<'_>>,
     overlay: Option<&OverlayFs>,
     reuse: Option<&CruiseReuseCache>,
     path: &Path,
@@ -370,11 +940,11 @@ fn process(
                     Target::Unresolved(_) => false,
                 }
         };
-        if cached.deps.iter().all(|(_, r)| dep_reusable(r)) {
+        if cached.deps.iter().all(|(_, r, _)| dep_reusable(r)) {
             return Processed::Reused {
                 cached: Arc::clone(cached),
                 own_exports: vec![],
-                own_used: FxHashMap::default(),
+                own_used: vec![],
             };
         }
         let mut file_manifest: Option<Option<Arc<Manifest>>> = None;
@@ -382,7 +952,7 @@ fn process(
         let deps = cached
             .deps
             .iter()
-            .map(|(dep, head_res)| {
+            .map(|(dep, head_res, head_used)| {
                 let resolved = if dep_reusable(head_res) {
                     head_res.clone()
                 } else {
@@ -402,120 +972,145 @@ fn process(
                     };
                     resolver.resolve_with_manifest(path, &dep.specifier, mode, manifest)
                 };
-                (dep.clone(), resolved)
+                let used = if extract_opts.symbols {
+                    head_used.clone()
+                } else {
+                    UsedNames::All
+                };
+                (dep.clone(), DepResolution::Resolved(resolved), used)
             })
             .collect();
-        let (exports, used) = if extract_opts.symbols {
-            (cached.exports.clone(), cached.used.clone())
+        let exports = if extract_opts.symbols {
+            cached.exports.clone()
         } else {
-            (vec![], FxHashMap::default())
+            vec![]
         };
         return Processed::Owned(OwnedProcessed {
             deps,
             file_suppressions: cached.file_suppressions.clone(),
             parse_error: cached.parse_error.clone(),
             exports,
-            used,
         });
     }
 
-    let facts = if let Some(ov_res) = overlay.and_then(|ov| ov.read_str(path)) {
-        ov_res.map(|text| {
-            ALLOC.with(|a| {
-                let mut a = a.borrow_mut();
-                a.reset();
-                extract(path, text, extract_opts, &a)
-            })
-        })
+    if let Some(ov_res) = overlay.and_then(|ov| ov.read_str(path)) {
+        process_source(resolver, extract_opts, local_index, path, ov_res)
     } else {
         SOURCE_BUF.with(|buf_cell| {
             let mut buf = buf_cell.borrow_mut();
-            buf.clear();
-            let read_res = std::fs::File::open(path).and_then(|mut f| {
-                if let Ok(meta) = f.metadata() {
-                    let len = meta.len() as usize;
-                    if buf.capacity() < len {
-                        buf.reserve(len);
-                    }
-                }
-                f.read_to_string(&mut buf).map(|_| ())
-            });
-            match read_res {
-                Ok(()) => Ok(ALLOC.with(|a| {
-                    let mut a = a.borrow_mut();
-                    a.reset();
-                    extract(path, &buf, extract_opts, &a)
-                })),
-                Err(e) => Err(e),
-            }
+            let source_res = read_file_into(path, &mut buf);
+            process_source(resolver, extract_opts, local_index, path, source_res)
         })
-    };
-    let facts = match facts {
-        Ok(f) => f,
-        Err(e) => {
-            return Processed::Owned(OwnedProcessed {
-                deps: vec![],
-                file_suppressions: vec![],
-                parse_error: Some(e.to_string()),
-                exports: vec![],
-                used: FxHashMap::default(),
-            });
-        }
-    };
-    let mut file_manifest: Option<Option<Arc<Manifest>>> = None;
-    let from_dir = path.parent().unwrap_or(path);
-    let deps = facts
-        .deps
-        .into_iter()
-        .map(|d| {
-            // Node picks `require` vs `import` conditions by how the dependency is written.
-            let mode = if d.module_system == ModuleSystem::Cjs {
-                ResolveMode::Cjs
-            } else {
-                ResolveMode::Esm
-            };
-            let manifest = if !d.specifier.starts_with(['.', '/']) {
-                Some(
-                    file_manifest
-                        .get_or_insert_with(|| resolver.nearest_manifest(from_dir))
-                        .as_deref(),
-                )
-            } else {
-                None
-            };
-            let r = resolver.resolve_with_manifest(path, &d.specifier, mode, manifest);
-            (d, r)
-        })
-        .collect();
-    let mut file_suppressions = vec![];
-    for s in &facts.file_suppressions {
-        if s.rules.is_empty() {
-            file_suppressions.push("*".to_string());
-        } else {
-            file_suppressions.extend(s.rules.iter().cloned());
-        }
     }
-    let (exports, used) = if extract_opts.symbols {
-        (facts.exports, used_names(&facts.imports))
-    } else {
-        (vec![], FxHashMap::default())
-    };
-    Processed::Owned(OwnedProcessed {
-        deps,
-        file_suppressions,
-        parse_error: facts.parse_error,
-        exports,
-        used,
-    })
 }
 
-/// Names each import specifier of a file uses. Specifiers that are only imported for their
-/// side effects, or re-exported, are absent: nothing is used through them directly.
-fn used_names(imports: &[ImportFact]) -> FxHashMap<String, UsedNames> {
-    let mut acc: FxHashMap<&str, Option<Vec<Box<str>>>> = FxHashMap::default();
-    for i in imports {
-        let slot = acc.entry(&i.specifier).or_insert_with(|| Some(Vec::new()));
-        let Some(list) = slot else { continue };
+/// Decouple bounded file I/O from parallel CPU parsing/extraction/resolution on macOS,
+/// avoiding XNU VFS kernel spinlock contention when the rayon pool has more than 4 threads.
+fn discover_initial_batched(
+    initial: &[usize],
+    nodes: &[Node],
+    resolver: &Resolver,
+    extract_opts: &oxcruise_extract::ExtractOptions,
+    local_index: Option<&LocalIndex<'_>>,
+    pool: &rayon::ThreadPool,
+) -> Vec<(usize, Processed)> {
+    let sem = BatchSemaphore::new(MAX_IN_FLIGHT_BATCHES);
+    let (done_tx, done_rx) = mpsc::channel::<std::thread::Result<Vec<(usize, Processed)>>>();
+    let mut results: Vec<(usize, Processed)> = Vec::with_capacity(initial.len());
+    let mut panic_payload: Option<Box<dyn std::any::Any + Send>> = None;
+
+    let chunk_len = initial.len().div_ceil(MACOS_IO_THREADS);
+
+    pool.scope(|pool_scope| {
+        std::thread::scope(|io_scope| {
+            for slice in initial.chunks(chunk_len) {
+                let done_tx = done_tx.clone();
+                let sem_ref = &sem;
+                io_scope.spawn(move || {
+                    for batch_indices in slice.chunks(IO_BATCH_SIZE) {
+                        let permit = sem_ref.acquire();
+                        let mut data = vec![0u8; INITIAL_SOURCE_BUF_CAP];
+                        let mut used = 0usize;
+                        let mut entries = Vec::with_capacity(batch_indices.len());
+                        for &idx in batch_indices {
+                            let NodeKey::Path(path) = &nodes[idx].key else {
+                                unreachable!("initial entries are paths");
+                            };
+                            let range_res = read_file_into_batch(path, &mut data, &mut used);
+                            entries.push((idx, range_res));
+                        }
+                        let tx = done_tx.clone();
+                        pool_scope.spawn(move |_| {
+                            let batch_res = catch_unwind(AssertUnwindSafe(|| {
+                                let mut out = Vec::with_capacity(entries.len());
+                                for (idx, range_res) in entries {
+                                    let NodeKey::Path(path) = &nodes[idx].key else {
+                                        unreachable!("initial entries are paths");
+                                    };
+                                    let source_res = range_res.and_then(|(start, end)| {
+                                        std::str::from_utf8(&data[start..end]).map_err(|e| {
+                                            std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+                                        })
+                                    });
+                                    out.push((
+                                        idx,
+                                        process_source(
+                                            resolver,
+                                            extract_opts,
+                                            local_index,
+                                            path,
+                                            source_res,
+                                        ),
+                                    ));
+                                }
+                                out
+                            }));
+                            drop(data);
+                            drop(permit);
+                            let _ = tx.send(batch_res);
+                        });
+                    }
+                });
+            }
+        });
+        drop(done_tx);
+        for batch_res in done_rx {
+            match batch_res {
+                Ok(batch) => results.extend(batch),
+                Err(payload) => {
+                    if panic_payload.is_none() {
+                        panic_payload = Some(payload);
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some(payload) = panic_payload {
+        resume_unwind(payload);
+    }
+    results
+}
+
+/// Attach [`UsedNames`] directly to each dependency in `deps` from `imports`, avoiding a
+/// per-file `FxHashMap` when `imports.len() <= 16` and moving without cloning when a specifier
+/// appears once in `deps`.
+fn used_names_for_deps(deps: &[RawDependency], imports: &[ImportFact]) -> Vec<UsedNames> {
+    if imports.is_empty() {
+        return deps
+            .iter()
+            .map(|d| {
+                if is_static_es(d) {
+                    UsedNames::none()
+                } else {
+                    UsedNames::All
+                }
+            })
+            .collect();
+    }
+
+    let accumulate = |slot: &mut Option<Vec<Box<str>>>, i: &ImportFact| {
+        let Some(list) = slot else { return };
         let members = match &i.refs {
             UsedRefs::Members(m) if !m.is_empty() => Some(m),
             _ => None,
@@ -531,22 +1126,103 @@ fn used_names(imports: &[ImportFact]) -> FxHashMap<String, UsedNames> {
                 list.extend(m.iter().map(|m| format!("{name}.{m}").into_boxed_str()))
             }
         }
-    }
-    acc.into_iter()
-        .map(|(spec, list)| {
-            let used = match list {
-                None => UsedNames::All,
-                Some(mut list) => {
-                    if list.len() > 1 {
-                        list.sort_unstable();
-                        list.dedup();
-                    }
-                    UsedNames::Names(list.into_boxed_slice())
+    };
+
+    let finish = |list: Option<Vec<Box<str>>>| -> UsedNames {
+        match list {
+            None => UsedNames::All,
+            Some(mut list) => {
+                if list.len() > 1 {
+                    list.sort_unstable();
+                    list.dedup();
                 }
+                UsedNames::Names(list.into_boxed_slice())
+            }
+        }
+    };
+
+    if imports.len() <= 16 {
+        let mut acc: Vec<(&str, Option<Vec<Box<str>>>)> = Vec::with_capacity(imports.len());
+        for i in imports {
+            let spec = i.specifier.as_str();
+            let slot = if let Some((_, s)) = acc.iter_mut().find(|(k, _)| *k == spec) {
+                s
+            } else {
+                acc.push((spec, Some(Vec::new())));
+                &mut acc.last_mut().unwrap().1
             };
-            (spec.to_string(), used)
-        })
-        .collect()
+            accumulate(slot, i);
+        }
+        let mut finalized: Vec<(&str, Option<UsedNames>, u32)> = acc
+            .into_iter()
+            .map(|(spec, list)| (spec, Some(finish(list)), 0))
+            .collect();
+        for d in deps {
+            if is_static_es(d)
+                && let Some((_, _, count)) = finalized
+                    .iter_mut()
+                    .find(|(k, _, _)| *k == d.specifier.as_str())
+            {
+                *count += 1;
+            }
+        }
+        deps.iter()
+            .map(|d| {
+                if !is_static_es(d) {
+                    return UsedNames::All;
+                }
+                if let Some((_, used, rem)) = finalized
+                    .iter_mut()
+                    .find(|(k, _, _)| *k == d.specifier.as_str())
+                {
+                    *rem -= 1;
+                    if *rem == 0 {
+                        used.take().unwrap_or_else(UsedNames::none)
+                    } else {
+                        used.as_ref().cloned().unwrap_or_else(UsedNames::none)
+                    }
+                } else {
+                    UsedNames::none()
+                }
+            })
+            .collect()
+    } else {
+        let mut acc: FxHashMap<&str, Option<Vec<Box<str>>>> = FxHashMap::default();
+        for i in imports {
+            let slot = acc
+                .entry(i.specifier.as_str())
+                .or_insert_with(|| Some(Vec::new()));
+            accumulate(slot, i);
+        }
+        let mut finalized: FxHashMap<&str, (Option<UsedNames>, u32)> = acc
+            .into_iter()
+            .map(|(spec, list)| (spec, (Some(finish(list)), 0)))
+            .collect();
+        for d in deps {
+            if is_static_es(d)
+                && let Some((_, count)) = finalized.get_mut(d.specifier.as_str())
+            {
+                *count += 1;
+            }
+        }
+        deps.iter()
+            .map(|d| {
+                if !is_static_es(d) {
+                    return UsedNames::All;
+                }
+                if let Some((used, rem)) = finalized.get_mut(d.specifier.as_str()) {
+                    *rem -= 1;
+                    if *rem == 0 {
+                        used.take().unwrap_or_else(UsedNames::none)
+                    } else {
+                        used.as_ref().cloned().unwrap_or_else(UsedNames::none)
+                    }
+                } else {
+                    UsedNames::none()
+                }
+            })
+            .collect()
+    }
 }
 
 /// Whether a dependency can only be a static ES `import`/`export` statement, the one form whose
@@ -569,6 +1245,7 @@ fn discover(
     resolver: &Resolver,
     pool: &rayon::ThreadPool,
     entries: Vec<PathBuf>,
+    walk_meta: Option<WalkMeta>,
     overlay: Option<&OverlayFs>,
     reuse: Option<&CruiseReuseCache>,
 ) -> Discovered {
@@ -593,14 +1270,14 @@ fn discover(
     let mut queue: Vec<Work> = Vec::with_capacity(entries.len());
     let mut initial: Vec<usize> = Vec::with_capacity(entries.len());
     for e in entries {
-        let idx = if let Some(&Some(existing)) = g.paths.get(e.as_path()) {
+        let idx = if let Some(&Some(existing)) = g.paths.get(path_lookup(e.as_path())) {
             existing
         } else {
             let rel = resolver.relative(&e);
             let not_followed =
                 !oxcruise_extract::is_source_path(&e) || opts.do_not_follow.is_match(&rel);
             let idx = g.push_path_node(e.clone(), ModuleKind::Local, rel);
-            g.paths.insert(e, Some(idx));
+            g.paths.insert(PathKey(e), Some(idx));
             // doNotFollow also holds for entries: they are kept, but not explored.
             g.nodes[idx].not_followed = not_followed;
             idx
@@ -616,20 +1293,51 @@ fn discover(
 
     // Process the entire initial entry batch with rayon work-stealing (no per-file channel traffic).
     if !initial.is_empty() {
+        let local_index =
+            walk_meta.and_then(|meta| LocalIndex::try_new(opts, &g.paths, meta, overlay));
+        let local_index_ref = local_index.as_ref();
         let nodes_ref = &g.nodes;
-        let results: Vec<(usize, Processed)> = pool.install(|| {
-            initial
-                .par_iter()
-                .map(|&idx| {
-                    let NodeKey::Path(path) = &nodes_ref[idx].key else {
-                        unreachable!("initial entries are paths");
-                    };
-                    (idx, process(resolver, extract_opts, overlay, reuse, path))
-                })
-                .collect()
-        });
+        let use_batched_io = cfg!(target_os = "macos")
+            && overlay.is_none()
+            && reuse.is_none()
+            && pool.current_num_threads() > 4
+            && initial.len() >= 256;
+        let results: Vec<(usize, Processed)> = if use_batched_io {
+            discover_initial_batched(
+                &initial,
+                nodes_ref,
+                resolver,
+                extract_opts,
+                local_index_ref,
+                pool,
+            )
+        } else {
+            pool.install(|| {
+                initial
+                    .par_iter()
+                    .map(|&idx| {
+                        let NodeKey::Path(path) = &nodes_ref[idx].key else {
+                            unreachable!("initial entries are paths");
+                        };
+                        (
+                            idx,
+                            process(
+                                resolver,
+                                extract_opts,
+                                local_index_ref,
+                                overlay,
+                                reuse,
+                                path,
+                            ),
+                        )
+                    })
+                    .collect()
+            })
+        };
         for (idx, processed) in results {
             g.nodes[idx].processed = Some(processed);
+        }
+        for &idx in &initial {
             queue.push(Work::Expand(idx));
         }
     }
@@ -649,7 +1357,7 @@ fn discover(
                         let tx = tx.clone();
                         scope.spawn(move |_| {
                             let done = catch_unwind(AssertUnwindSafe(|| {
-                                process(resolver, extract_opts, overlay, reuse, &path)
+                                process(resolver, extract_opts, None, overlay, reuse, &path)
                             }));
                             let _ = tx.send((idx, done));
                         });
@@ -689,7 +1397,7 @@ struct Discoverer<'a> {
     cores: FxHashMap<String, usize>,
     /// Files seen as dependency targets, so a repeated one costs a lookup and nothing else;
     /// `None` is a file the `ignore` patterns drop.
-    paths: FxHashMap<PathBuf, Option<usize>>,
+    paths: FxHashMap<PathKey, Option<usize>>,
     pending: usize,
 }
 
@@ -703,7 +1411,7 @@ impl Discoverer<'_> {
             depth: u32::MAX,
             not_followed: false,
             spawned: false,
-            out: None,
+            out: OutTargets::Unexpanded,
             processed: None,
         });
         i
@@ -722,7 +1430,7 @@ impl Discoverer<'_> {
             depth: u32::MAX,
             not_followed: false,
             spawned: false,
-            out: None,
+            out: OutTargets::Unexpanded,
             processed: None,
         });
         i
@@ -756,31 +1464,93 @@ impl Discoverer<'_> {
 
     /// Turn a processed file's resolved dependencies into nodes, and follow them.
     fn expand(&mut self, idx: usize, queue: &mut Vec<Work>) {
-        if self.nodes[idx].out.is_none() {
+        let depth = self.nodes[idx].depth;
+        if matches!(self.nodes[idx].out, OutTargets::Unexpanded) {
+            let all_known_local = matches!(
+                self.nodes[idx].processed,
+                Some(Processed::Owned(ref p))
+                    if p.deps
+                        .iter()
+                        .all(|(_, r, _)| matches!(r, DepResolution::KnownLocal(_)))
+            );
+            if all_known_local {
+                self.nodes[idx].out = OutTargets::InlineKnownLocal;
+                if !self.wants_exploring(idx, depth) {
+                    return;
+                }
+                self.reach_inline_known_local(idx, depth + 1, queue);
+                return;
+            }
             // taken out so `target_node` can borrow `self`
             let processed = self.nodes[idx]
                 .processed
                 .take()
                 .expect("expand needs a processed file");
-            let out: Vec<u32> = processed
-                .deps()
-                .iter()
-                .map(|(_, r)| self.target_node(r).map_or(NO_TARGET, |t| t as u32))
-                .collect();
+            let out: Vec<u32> = match &processed {
+                Processed::Owned(p) => p
+                    .deps
+                    .iter()
+                    .map(|(_, r, _)| match r {
+                        DepResolution::KnownLocal(t) => *t,
+                        DepResolution::Resolved(r) => {
+                            self.target_node(r).map_or(NO_TARGET, |t| t as u32)
+                        }
+                    })
+                    .collect(),
+                Processed::Reused { cached, .. } => cached
+                    .deps
+                    .iter()
+                    .map(|(_, r, _)| self.target_node(r).map_or(NO_TARGET, |t| t as u32))
+                    .collect(),
+            };
             self.nodes[idx].processed = Some(processed);
-            self.nodes[idx].out = Some(out);
+            self.nodes[idx].out = OutTargets::Explicit(out);
         }
-        let depth = self.nodes[idx].depth;
         if !self.wants_exploring(idx, depth) {
             return;
         }
-        let out_len = self.nodes[idx].out.as_ref().unwrap().len();
-        for k in 0..out_len {
-            let t = self.nodes[idx].out.as_ref().unwrap()[k];
-            if t != NO_TARGET {
-                self.reach(t as usize, depth + 1, queue);
+        match &self.nodes[idx].out {
+            OutTargets::Unexpanded => unreachable!("out was initialized above"),
+            OutTargets::InlineKnownLocal => {
+                self.reach_inline_known_local(idx, depth + 1, queue);
+            }
+            OutTargets::Explicit(out) => {
+                let out_len = out.len();
+                for k in 0..out_len {
+                    let OutTargets::Explicit(ref out) = self.nodes[idx].out else {
+                        unreachable!();
+                    };
+                    let t = out[k];
+                    if t != NO_TARGET {
+                        self.reach(t as usize, depth + 1, queue);
+                    }
+                }
             }
         }
+    }
+
+    fn reach_inline_known_local(&mut self, idx: usize, next_depth: u32, queue: &mut Vec<Work>) {
+        let needs_reach = match self.nodes[idx].processed {
+            Some(Processed::Owned(ref p)) => p.deps.iter().any(|(_, r, _)| {
+                matches!(*r, DepResolution::KnownLocal(t) if self.nodes[t as usize].depth > next_depth)
+            }),
+            _ => false,
+        };
+        if !needs_reach {
+            return;
+        }
+        let processed = self.nodes[idx]
+            .processed
+            .take()
+            .expect("InlineKnownLocal requires processed file");
+        if let Processed::Owned(ref p) = processed {
+            for (_, r, _) in &p.deps {
+                if let DepResolution::KnownLocal(t) = *r {
+                    self.reach(t as usize, next_depth, queue);
+                }
+            }
+        }
+        self.nodes[idx].processed = Some(processed);
     }
 
     /// Node for a resolved dependency, or `None` if the filters drop it.
@@ -793,12 +1563,12 @@ impl Discoverer<'_> {
             // Unresolved specifiers become leaf modules in `freeze`.
             Target::Unresolved(_) => None,
             Target::Local(p) => {
-                if let Some(&known) = self.paths.get(p.as_path()) {
+                if let Some(&known) = self.paths.get(path_lookup(p.as_path())) {
                     return known;
                 }
                 let rel = self.resolver.relative(p);
                 if !keep(&rel) {
-                    self.paths.insert(p.clone(), None);
+                    self.paths.insert(PathKey(p.clone()), None);
                     return None;
                 }
                 let not_followed =
@@ -807,21 +1577,21 @@ impl Discoverer<'_> {
                 if not_followed {
                     self.nodes[i].not_followed = true;
                 }
-                self.paths.insert(p.clone(), Some(i));
+                self.paths.insert(PathKey(p.clone()), Some(i));
                 Some(i)
             }
             Target::Npm { path, .. } => {
-                if let Some(&known) = self.paths.get(path.as_path()) {
+                if let Some(&known) = self.paths.get(path_lookup(path.as_path())) {
                     return known;
                 }
                 let rel = self.resolver.relative(path);
                 if !keep(&rel) {
-                    self.paths.insert(path.clone(), None);
+                    self.paths.insert(PathKey(path.clone()), None);
                     return None;
                 }
                 // node_modules are always leaves
                 let i = self.push_path_node(path.clone(), ModuleKind::Package, rel);
-                self.paths.insert(path.clone(), Some(i));
+                self.paths.insert(PathKey(path.clone()), Some(i));
                 Some(i)
             }
         }
@@ -883,53 +1653,26 @@ fn freeze(
 
     let mut edges: Vec<Edge> = Vec::with_capacity(edge_cap);
     for (from, n) in d.nodes.iter_mut().enumerate() {
-        let (Some(p), Some(out)) = (n.processed.take(), n.out.take()) else {
+        let out = std::mem::replace(&mut n.out, OutTargets::Unexpanded);
+        let Some(p) = n.processed.take() else {
             continue;
         };
-        match p {
-            Processed::Owned(mut p) => {
+        if matches!(out, OutTargets::Unexpanded) {
+            continue;
+        }
+        match (p, out) {
+            (Processed::Owned(p), OutTargets::InlineKnownLocal) => {
                 let has_exports = !p.exports.is_empty();
                 let has_reexports = p.exports.iter().any(|e| e.from.is_some());
-                // where each specifier of this file leads, only built when the module has re-exports
                 let mut leads_to: FxHashMap<String, u32> = FxHashMap::default();
-                // When every dependency has a distinct specifier, move `UsedNames` instead of cloning.
-                let single_use_spec = opts.extract.symbols && p.used.len() == p.deps.len();
-                for ((dep, res), target) in p.deps.into_iter().zip(out) {
-                    let to = match (&res.target, target) {
-                        (Target::Unresolved(_), _) => {
-                            if opts.ignore.is_match(&dep.specifier) {
-                                continue;
-                            }
-                            *spec_nodes.entry(dep.specifier.clone()).or_insert_with(|| {
-                                modules.push(Module::new(
-                                    dep.specifier.clone(),
-                                    ModuleKind::Unresolved,
-                                ));
-                                (modules.len() - 1) as u32
-                            })
-                        }
-                        (_, t) if t != NO_TARGET => t,
-                        (_, _) => continue,
+                for (dep, res, used) in p.deps {
+                    let DepResolution::KnownLocal(to) = res else {
+                        unreachable!("InlineKnownLocal only contains KnownLocal deps");
                     };
-                    let mut kinds = dep.kinds | res.kinds;
-                    if matches!(res.target, Target::Unresolved(_)) {
-                        kinds |= DepKinds::UNKNOWN;
-                    }
+                    let kinds = dep.kinds | DepKinds::LOCAL;
                     if has_reexports {
                         note_target(&mut leads_to, &dep, to);
                     }
-                    let used = if !opts.extract.symbols || !is_static_es(&dep) {
-                        UsedNames::All
-                    } else if single_use_spec {
-                        p.used
-                            .remove(&dep.specifier)
-                            .unwrap_or_else(UsedNames::none)
-                    } else {
-                        p.used
-                            .get(&dep.specifier)
-                            .cloned()
-                            .unwrap_or_else(UsedNames::none)
-                    };
                     edges.push(Edge {
                         from: ModuleId(from as u32),
                         to: ModuleId(to),
@@ -956,11 +1699,76 @@ fn freeze(
                         .collect();
                 }
             }
-            Processed::Reused {
-                cached,
-                own_exports,
-                mut own_used,
-            } => {
+            (Processed::Owned(p), OutTargets::Explicit(out)) => {
+                let has_exports = !p.exports.is_empty();
+                let has_reexports = p.exports.iter().any(|e| e.from.is_some());
+                // where each specifier of this file leads, only built when the module has re-exports
+                let mut leads_to: FxHashMap<String, u32> = FxHashMap::default();
+                for ((dep, res, used), target) in p.deps.into_iter().zip(out) {
+                    let (to, res_kinds, is_unresolved) = match (&res, target) {
+                        (DepResolution::KnownLocal(_), t) if t != NO_TARGET => {
+                            (t, DepKinds::LOCAL, false)
+                        }
+                        (DepResolution::Resolved(r), _)
+                            if matches!(r.target, Target::Unresolved(_)) =>
+                        {
+                            if opts.ignore.is_match(&dep.specifier) {
+                                continue;
+                            }
+                            let to =
+                                *spec_nodes.entry(dep.specifier.clone()).or_insert_with(|| {
+                                    modules.push(Module::new(
+                                        dep.specifier.clone(),
+                                        ModuleKind::Unresolved,
+                                    ));
+                                    (modules.len() - 1) as u32
+                                });
+                            (to, r.kinds, true)
+                        }
+                        (DepResolution::Resolved(r), t) if t != NO_TARGET => (t, r.kinds, false),
+                        _ => continue,
+                    };
+                    let mut kinds = dep.kinds | res_kinds;
+                    if is_unresolved {
+                        kinds |= DepKinds::UNKNOWN;
+                    }
+                    if has_reexports {
+                        note_target(&mut leads_to, &dep, to);
+                    }
+                    edges.push(Edge {
+                        from: ModuleId(from as u32),
+                        to: ModuleId(to),
+                        specifier: dep.specifier,
+                        kinds,
+                        module_system: dep.module_system,
+                        loc: Some(dep.loc),
+                        suppressed: dep.suppressed,
+                        used,
+                    });
+                }
+                if has_exports {
+                    modules[from].exports = p
+                        .exports
+                        .into_iter()
+                        .map(|e| {
+                            let from = e
+                                .from
+                                .as_deref()
+                                .and_then(|s| leads_to.get(s))
+                                .map(|&t| ModuleId(t));
+                            export_of(e, from)
+                        })
+                        .collect();
+                }
+            }
+            (
+                Processed::Reused {
+                    cached,
+                    own_exports,
+                    own_used,
+                },
+                OutTargets::Explicit(out),
+            ) => {
                 let use_own_symbols = !cached.extracted_symbols;
                 let has_exports = if use_own_symbols {
                     !own_exports.is_empty()
@@ -973,9 +1781,9 @@ fn freeze(
                     cached.exports.iter().any(|e| e.from.is_some())
                 };
                 let mut leads_to: FxHashMap<String, u32> = FxHashMap::default();
-                let single_use_spec =
-                    use_own_symbols && opts.extract.symbols && own_used.len() == cached.deps.len();
-                for ((dep, res), target) in cached.deps.iter().zip(out) {
+                let mut own_used_iter = own_used.into_iter();
+                for ((dep, res, cached_used), target) in cached.deps.iter().zip(out) {
+                    let own_u = own_used_iter.next();
                     let to = match (&res.target, target) {
                         (Target::Unresolved(_), _) => {
                             if opts.ignore.is_match(&dep.specifier) {
@@ -999,25 +1807,12 @@ fn freeze(
                     if has_reexports {
                         note_target(&mut leads_to, dep, to);
                     }
-                    let used = if !opts.extract.symbols || !is_static_es(dep) {
+                    let used = if !opts.extract.symbols {
                         UsedNames::All
                     } else if use_own_symbols {
-                        if single_use_spec {
-                            own_used
-                                .remove(&dep.specifier)
-                                .unwrap_or_else(UsedNames::none)
-                        } else {
-                            own_used
-                                .get(&dep.specifier)
-                                .cloned()
-                                .unwrap_or_else(UsedNames::none)
-                        }
+                        own_u.unwrap_or(UsedNames::All)
                     } else {
-                        cached
-                            .used
-                            .get(&dep.specifier)
-                            .cloned()
-                            .unwrap_or_else(UsedNames::none)
+                        cached_used.clone()
                     };
                     edges.push(Edge {
                         from: ModuleId(from as u32),
@@ -1059,6 +1854,10 @@ fn freeze(
                     };
                 }
             }
+            (Processed::Reused { .. }, OutTargets::InlineKnownLocal) => {
+                unreachable!("capture_cache materializes InlineKnownLocal before freeze");
+            }
+            (_, OutTargets::Unexpanded) => unreachable!(),
         }
     }
 
@@ -1400,5 +2199,494 @@ mod overlay_cache_tests {
         assert!(files.iter().any(|p| p == "src/keep.ts"), "{files:?}");
         assert!(files.iter().any(|p| p == "src/old.css"), "{files:?}");
         assert!(!files.iter().any(|p| p == "src/added.ts"), "{files:?}");
+    }
+}
+
+#[cfg(test)]
+mod local_index_tests {
+    use super::*;
+    use crate::CruiseOptions;
+
+    type EdgeSnap = (String, String, String, DepKinds);
+    type GraphSnap = (Vec<(String, ModuleKind)>, Vec<EdgeSnap>);
+
+    fn snapshot(g: &Graph) -> GraphSnap {
+        let mods = g
+            .modules()
+            .iter()
+            .map(|m| (m.path.clone(), m.kind))
+            .collect();
+        let mut edges: Vec<EdgeSnap> = g
+            .edges()
+            .iter()
+            .map(|e| {
+                (
+                    g.module(e.from).path.clone(),
+                    g.module(e.to).path.clone(),
+                    e.specifier.clone(),
+                    e.kinds,
+                )
+            })
+            .collect();
+        edges.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        (mods, edges)
+    }
+
+    /// Run `discover` with `walk_meta = None` (forcing `oxc_resolver` for every dependency)
+    /// so we can assert 100% identical graph output against the `LocalIndex` fast-path.
+    fn cruise_without_fast_path(opts: &CruiseOptions) -> Graph {
+        let expanded = expand_entries(opts).unwrap();
+        let mut resolve_cfg = opts.resolve.clone();
+        resolve_cfg.threads = opts.threads;
+        if !expanded.has_tsconfig
+            && matches!(resolve_cfg.tsconfig, oxcruise_resolve::TsconfigMode::Auto)
+        {
+            resolve_cfg.tsconfig = oxcruise_resolve::TsconfigMode::None;
+        }
+        let resolver = Resolver::new(resolve_cfg);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(opts.threads.unwrap_or(2))
+            .build()
+            .unwrap();
+        let discovered = discover(opts, &resolver, &pool, expanded.sources, None, None, None);
+        freeze(opts, &resolver, &pool, discovered, None).graph
+    }
+
+    #[test]
+    fn fast_path_matches_oxc_resolver_across_relative_resolution_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::create_dir_all(root.join("src/pkgdir")).unwrap();
+        std::fs::create_dir_all(root.join("src/idxdir")).unwrap();
+        std::fs::create_dir_all(root.join("src/data")).unwrap();
+
+        // Exact matches (.js, .ts, dotted stem)
+        std::fs::write(root.join("src/exact.js"), "export const e = 1;\n").unwrap();
+        std::fs::write(root.join("src/exact.ts"), "export const e = 2;\n").unwrap();
+        std::fs::write(root.join("src/user.service.ts"), "export const u = 1;\n").unwrap();
+
+        // Extensionless priority: .ts wins over .js
+        std::fs::write(root.join("src/both.ts"), "export const b = 'ts';\n").unwrap();
+        std::fs::write(root.join("src/both.js"), "export const b = 'js';\n").unwrap();
+
+        // .json takes priority over .vue and directory index
+        std::fs::write(root.join("src/data.json"), "{\"a\":1}\n").unwrap();
+        std::fs::write(
+            root.join("src/data.vue"),
+            "<script>export default {}</script>\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/data/index.ts"), "export const d = 1;\n").unwrap();
+
+        // Subdirectory with package.json `main` must NOT be shadowed by `index.ts`
+        std::fs::write(
+            root.join("src/pkgdir/package.json"),
+            "{\"main\":\"./custom.ts\"}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/pkgdir/custom.ts"), "export const c = 1;\n").unwrap();
+        std::fs::write(root.join("src/pkgdir/index.ts"), "export const i = 1;\n").unwrap();
+
+        // Subdirectory without package.json resolves to `index.ts`
+        std::fs::write(root.join("src/idxdir/index.ts"), "export const idx = 1;\n").unwrap();
+
+        // extension_alias: .js -> .ts, .jsx -> .tsx, .mjs -> .mts, .cjs -> .cts
+        std::fs::write(root.join("src/alias_ts.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.join("src/alias_tsx.tsx"), "export const a = 2;\n").unwrap();
+        std::fs::write(root.join("src/alias_mts.mts"), "export const a = 3;\n").unwrap();
+        std::fs::write(root.join("src/alias_cts.cts"), "export const a = 4;\n").unwrap();
+
+        // Non-source asset alongside `.d.ts` declaration must resolve to exact asset, not `.d.ts`
+        std::fs::write(root.join("src/logo.png"), "PNG").unwrap();
+        std::fs::write(
+            root.join("src/logo.png.d.ts"),
+            "declare const s: string; export default s;\n",
+        )
+        .unwrap();
+
+        // Parent traversal `../`
+        std::fs::write(
+            root.join("src/sub/child.ts"),
+            "import '../exact.ts';\nimport '../both';\nimport '../alias_ts.js';\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("src/index.ts"),
+            concat!(
+                "import './exact.js';\n",
+                "import './exact.ts';\n",
+                "import './user.service';\n",
+                "import './both';\n",
+                "import './data';\n",
+                "import './pkgdir';\n",
+                "import './idxdir';\n",
+                "import './alias_ts.js';\n",
+                "import './alias_tsx.jsx';\n",
+                "import './alias_mts.mjs';\n",
+                "import './alias_cts.cjs';\n",
+                "import './logo.png';\n",
+                "import './sub/child';\n",
+            ),
+        )
+        .unwrap();
+
+        let opts = CruiseOptions::new(&root, vec!["src".to_string()]);
+
+        // Confirm LocalIndex is actually active and complete_walk is true on this fixture.
+        let expanded = expand_entries(&opts).unwrap();
+        assert!(!expanded.has_symlinks);
+        assert!(!expanded.has_gitignore);
+        let paths: FxHashMap<PathKey, Option<usize>> = expanded
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (PathKey(p.clone()), Some(i)))
+            .collect();
+        let meta = WalkMeta {
+            has_symlinks: expanded.has_symlinks,
+            has_gitignore: expanded.has_gitignore,
+            walked_dirs: expanded.walked_dirs.clone(),
+            non_source_files: expanded.non_source_files.clone(),
+            pkg_json_dirs: expanded.pkg_json_dirs.clone(),
+        };
+        let idx = LocalIndex::try_new(&opts, &paths, meta, None)
+            .expect("LocalIndex should activate for clean canonical dir");
+        assert!(idx.complete_walk);
+        let mut buf = String::new();
+        // Exact & extensionless & extension_alias hit in LocalIndex:
+        assert!(
+            idx.resolve_relative(&root.join("src"), "./exact.js", &mut buf)
+                .is_some()
+        );
+        assert!(
+            idx.resolve_relative(&root.join("src"), "./both", &mut buf)
+                .is_some()
+        );
+        assert!(
+            idx.resolve_relative(&root.join("src"), "./alias_ts.js", &mut buf)
+                .is_some()
+        );
+        assert!(
+            idx.resolve_relative(&root.join("src"), "./idxdir", &mut buf)
+                .is_some()
+        );
+        // .json, package.json main dir, and exact non-source asset bail out to oxc_resolver:
+        assert!(
+            idx.resolve_relative(&root.join("src"), "./data", &mut buf)
+                .is_none()
+        );
+        assert!(
+            idx.resolve_relative(&root.join("src"), "./pkgdir", &mut buf)
+                .is_none()
+        );
+        assert!(
+            idx.resolve_relative(&root.join("src"), "./logo.png", &mut buf)
+                .is_none()
+        );
+
+        let fast = cruise(&opts).unwrap().graph;
+        let baseline = cruise_without_fast_path(&opts);
+        assert_eq!(snapshot(&fast), snapshot(&baseline));
+
+        // Verify key resolutions explicitly.
+        let (_, edges) = snapshot(&fast);
+        let target_of = |spec: &str| {
+            edges
+                .iter()
+                .find(|(f, _, s, _)| f == "src/index.ts" && s == spec)
+                .map(|(_, t, _, _)| t.as_str())
+        };
+        assert_eq!(target_of("./exact.js"), Some("src/exact.js"));
+        assert_eq!(target_of("./exact.ts"), Some("src/exact.ts"));
+        assert_eq!(target_of("./user.service"), Some("src/user.service.ts"));
+        assert_eq!(target_of("./both"), Some("src/both.ts"));
+        assert_eq!(target_of("./data"), Some("src/data.json"));
+        assert_eq!(target_of("./pkgdir"), Some("src/pkgdir/custom.ts"));
+        assert_eq!(target_of("./idxdir"), Some("src/idxdir/index.ts"));
+        assert_eq!(target_of("./alias_ts.js"), Some("src/alias_ts.ts"));
+        assert_eq!(target_of("./alias_tsx.jsx"), Some("src/alias_tsx.tsx"));
+        assert_eq!(target_of("./alias_mts.mjs"), Some("src/alias_mts.mts"));
+        assert_eq!(target_of("./alias_cts.cjs"), Some("src/alias_cts.cts"));
+        assert_eq!(target_of("./logo.png"), Some("src/logo.png"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_non_canonical_root_fall_back_cleanly() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let canonical =
+            oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        let real_root = canonical.join("real");
+        std::fs::create_dir_all(real_root.join("src")).unwrap();
+        std::fs::write(real_root.join("src/target.ts"), "export const t = 1;\n").unwrap();
+        symlink(
+            real_root.join("src/target.ts"),
+            real_root.join("src/link.ts"),
+        )
+        .unwrap();
+        std::fs::write(
+            real_root.join("src/index.ts"),
+            "import './link';\nimport './target';\n",
+        )
+        .unwrap();
+
+        // Symlinked file inside walked dir disables LocalIndex.
+        let opts_sym = CruiseOptions::new(&real_root, vec!["src".to_string()]);
+        let expanded = expand_entries(&opts_sym).unwrap();
+        assert!(expanded.has_symlinks);
+        let paths = FxHashMap::default();
+        let meta = WalkMeta {
+            has_symlinks: expanded.has_symlinks,
+            has_gitignore: expanded.has_gitignore,
+            walked_dirs: expanded.walked_dirs,
+            non_source_files: expanded.non_source_files,
+            pkg_json_dirs: expanded.pkg_json_dirs,
+        };
+        assert!(LocalIndex::try_new(&opts_sym, &paths, meta, None).is_none());
+        assert_eq!(
+            snapshot(&cruise(&opts_sym).unwrap().graph),
+            snapshot(&cruise_without_fast_path(&opts_sym))
+        );
+
+        // Non-canonical root (symlinked root directory) disables LocalIndex.
+        let clean_root = canonical.join("clean");
+        std::fs::create_dir_all(clean_root.join("src")).unwrap();
+        std::fs::write(clean_root.join("src/a.ts"), "import './b';\n").unwrap();
+        std::fs::write(clean_root.join("src/b.ts"), "export const b = 1;\n").unwrap();
+        let link_root = canonical.join("link_root");
+        symlink(&clean_root, &link_root).unwrap();
+
+        let opts_noncanon = CruiseOptions::new(&link_root, vec!["src".to_string()]);
+        let expanded_nc = expand_entries(&opts_noncanon).unwrap();
+        let meta_nc = WalkMeta {
+            has_symlinks: expanded_nc.has_symlinks,
+            has_gitignore: expanded_nc.has_gitignore,
+            walked_dirs: expanded_nc.walked_dirs,
+            non_source_files: expanded_nc.non_source_files,
+            pkg_json_dirs: expanded_nc.pkg_json_dirs,
+        };
+        assert!(LocalIndex::try_new(&opts_noncanon, &paths, meta_nc, None).is_none());
+        assert_eq!(
+            snapshot(&cruise(&opts_noncanon).unwrap().graph),
+            snapshot(&cruise_without_fast_path(&opts_noncanon))
+        );
+    }
+
+    #[test]
+    fn fast_path_is_deterministic_across_thread_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for i in 0..40 {
+            let next = (i + 1) % 40;
+            let content =
+                format!("import './m{next}';\nimport './m{next}.js';\nexport const v{i} = {i};\n");
+            std::fs::write(root.join(format!("src/m{i}.ts")), content).unwrap();
+        }
+
+        let run = |threads: usize| {
+            let mut opts = CruiseOptions::new(&root, vec!["src".to_string()]);
+            opts.threads = Some(threads);
+            snapshot(&cruise(&opts).unwrap().graph)
+        };
+        let t1 = run(1);
+        let t2 = run(2);
+        let t8 = run(8);
+        assert_eq!(t1, t2);
+        assert_eq!(t1, t8);
+        assert_eq!(
+            t1,
+            snapshot(&cruise_without_fast_path(&CruiseOptions::new(
+                &root,
+                vec!["src".to_string()]
+            )))
+        );
+    }
+
+    #[test]
+    fn read_file_into_handles_empty_large_and_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.ts");
+        let large = dir.path().join("large.ts");
+        let invalid = dir.path().join("invalid.ts");
+
+        std::fs::write(&empty, "").unwrap();
+        let big_text = "x".repeat(INITIAL_SOURCE_BUF_CAP + 4096);
+        std::fs::write(&large, &big_text).unwrap();
+        std::fs::write(&invalid, [0xff, 0xfe, 0xfd]).unwrap();
+
+        let mut buf = Vec::new();
+        assert_eq!(read_file_into(&empty, &mut buf).unwrap(), "");
+        assert_eq!(read_file_into(&large, &mut buf).unwrap(), big_text);
+        let err = read_file_into(&invalid, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_file_into_batch_handles_empty_large_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.ts");
+        let small = dir.path().join("small.ts");
+        let large = dir.path().join("large.ts");
+        let missing = dir.path().join("missing.ts");
+
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&small, "export const a = 1;\n").unwrap();
+        let big_text = "y".repeat(INITIAL_SOURCE_BUF_CAP + 4096);
+        std::fs::write(&large, &big_text).unwrap();
+
+        let mut data = vec![0u8; INITIAL_SOURCE_BUF_CAP];
+        let mut used = 0usize;
+
+        let (s0, e0) = read_file_into_batch(&empty, &mut data, &mut used).unwrap();
+        assert_eq!(&data[s0..e0], b"");
+
+        let (s1, e1) = read_file_into_batch(&small, &mut data, &mut used).unwrap();
+        assert_eq!(&data[s1..e1], b"export const a = 1;\n");
+
+        let used_before_err = used;
+        let err = read_file_into_batch(&missing, &mut data, &mut used).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(used, used_before_err);
+
+        let (s2, e2) = read_file_into_batch(&large, &mut data, &mut used).unwrap();
+        assert_eq!(&data[s2..e2], big_text.as_bytes());
+    }
+
+    #[test]
+    fn batched_io_matches_single_threaded_across_300_plus_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        let folders = 10usize;
+        let per_folder = 32usize;
+        for f in 0..folders {
+            let folder_path = root.join(format!("src/f{f:02}"));
+            std::fs::create_dir_all(&folder_path).unwrap();
+            for i in 0..per_folder {
+                let next_i = (i + 1) % per_folder;
+                let next_f = (f + 1) % folders;
+                let content = format!(
+                    "import './m{next_i:02}';\nimport '../f{next_f:02}/m{i:02}';\nexport const v = {i};\n"
+                );
+                std::fs::write(folder_path.join(format!("m{i:02}.ts")), content).unwrap();
+            }
+        }
+        // Include a large file (> 64KB) and an invalid UTF-8 file to exercise buffer growth and error handling.
+        let large_padding = "a".repeat(INITIAL_SOURCE_BUF_CAP + 1024);
+        std::fs::write(
+            root.join("src/f00/large.ts"),
+            format!("import './m00';\nexport const s = \"{large_padding}\";\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/f00/bad_utf8.ts"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        type FullSnap = (
+            Vec<(String, ModuleKind, Option<String>)>,
+            Vec<(String, String, String, DepKinds)>,
+        );
+        let full_snapshot = |g: &Graph| -> FullSnap {
+            let mods = g
+                .modules()
+                .iter()
+                .map(|m| (m.path.clone(), m.kind, m.parse_error.clone()))
+                .collect();
+            let mut edges: Vec<(String, String, String, DepKinds)> = g
+                .edges()
+                .iter()
+                .map(|e| {
+                    (
+                        g.module(e.from).path.clone(),
+                        g.module(e.to).path.clone(),
+                        e.specifier.clone(),
+                        e.kinds,
+                    )
+                })
+                .collect();
+            edges.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+            (mods, edges)
+        };
+
+        let run = |threads: Option<usize>| {
+            let mut opts = CruiseOptions::new(&root, vec!["src".to_string()]);
+            opts.threads = threads;
+            full_snapshot(&cruise(&opts).unwrap().graph)
+        };
+
+        let t1 = run(Some(1));
+        let t2 = run(Some(2));
+        let t8 = run(Some(8));
+        let t_default = run(None);
+
+        assert_eq!(t1, t2);
+        assert_eq!(t1, t8);
+        assert_eq!(t1, t_default);
+        // Verify the invalid UTF-8 file recorded a parse_error identically across all thread counts.
+        assert!(
+            t1.0.iter()
+                .any(|(p, _, err)| p == "src/f00/bad_utf8.ts" && err.is_some()),
+            "expected parse_error on bad_utf8.ts"
+        );
+    }
+
+    #[test]
+    fn inline_known_local_matches_explicit_with_max_depth_and_do_not_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        // Chain of purely local imports (eligible for InlineKnownLocal) plus a mixed file
+        // with an unresolved import (Explicit), plus doNotFollow and max_depth cutoffs.
+        std::fs::write(
+            root.join("src/a.ts"),
+            "import { b } from './b';\nexport const a = b;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/b.ts"),
+            "import { c } from './c';\nexport const b = c;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/c.ts"),
+            "import { d } from './d';\nexport const c = d;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/d.ts"), "export const d = 1;\n").unwrap();
+        std::fs::write(
+            root.join("src/mixed.ts"),
+            "import { a } from './a';\nimport 'missing-pkg';\nexport const m = a;\n",
+        )
+        .unwrap();
+
+        // 1. Default directory entry with symbols enabled: all pure-local nodes hit InlineKnownLocal.
+        let mut opts_dir = CruiseOptions::new(&root, vec!["src".to_string()]);
+        opts_dir.extract.symbols = true;
+        assert_eq!(
+            snapshot(&cruise(&opts_dir).unwrap().graph),
+            snapshot(&cruise_without_fast_path(&opts_dir))
+        );
+
+        // 2. With `doNotFollow` matching `src/b.ts`: `b.ts` must remain not_followed and unexpanded.
+        let mut opts_dnf = CruiseOptions::new(&root, vec!["src".to_string()]);
+        opts_dnf.do_not_follow = crate::PathMatcher::new(&["src/b.ts".to_string()]).unwrap();
+        let g_dnf_fast = cruise(&opts_dnf).unwrap().graph;
+        let g_dnf_base = cruise_without_fast_path(&opts_dnf);
+        assert_eq!(snapshot(&g_dnf_fast), snapshot(&g_dnf_base));
+        let b_id = g_dnf_fast.find("src/b.ts").unwrap();
+        assert!(g_dnf_fast.module(b_id).not_followed);
+        assert_eq!(g_dnf_fast.out_degree(b_id), 0);
+
+        // 3. With `max_depth = Some(1)` starting from `src/a.ts`: `a` -> `b`, `b` not expanded.
+        let mut opts_depth = CruiseOptions::new(&root, vec!["src/a.ts".to_string()]);
+        opts_depth.max_depth = Some(1);
+        let g_depth_fast = cruise(&opts_depth).unwrap().graph;
+        let g_depth_base = cruise_without_fast_path(&opts_depth);
+        assert_eq!(snapshot(&g_depth_fast), snapshot(&g_depth_base));
+        assert!(g_depth_fast.find("src/a.ts").is_some());
+        assert!(g_depth_fast.find("src/b.ts").is_some());
+        assert!(g_depth_fast.find("src/c.ts").is_none());
     }
 }

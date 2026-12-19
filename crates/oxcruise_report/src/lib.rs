@@ -11,4 +11,6 @@ pub use model::{
     NamesOut, RESULT_VERSION, RuleRef, Summary, Totals, ViolationKind, ViolationOut,
     violation_outs,
 };
-pub use reporters::{ExternalReporters, ReporterOptions, render, render_graph};
+pub use reporters::{
+    ExternalReporters, ReporterOptions, render, render_graph, render_graph_in_pool,
+};

@@ -11,7 +11,7 @@ use oxcruise_graph::{
     CruiseTimings, cruise_base_in_pool, cruise_in_pool, cruise_in_pool_with_cache,
 };
 use oxcruise_report::{
-    ExternalReporters, GraphReport, OutputFormat, ReporterOptions, Totals, render_graph,
+    ExternalReporters, GraphReport, OutputFormat, ReporterOptions, Totals, render_graph_in_pool,
 };
 use oxcruise_rules::{
     Engine, EntrySet, ExternalRules, LayersInfo, PluginRef, RunTimings, builtin_rules,
@@ -61,6 +61,7 @@ pub struct Analysis {
     pub cruise_timings: CruiseTimings,
     pub run_timings: RunTimings,
     pub diff_timings: DiffTimings,
+    pub(crate) pool: rayon::ThreadPool,
 }
 
 pub struct CliRunner {
@@ -297,6 +298,7 @@ impl CliRunner {
             report_warnings,
             cruise_timings,
             run_timings,
+            pool,
             ..
         } = analysis;
         let (violations, errors, warnings) = if args.fix {
@@ -373,7 +375,8 @@ impl CliRunner {
             },
         };
         let t_report = Instant::now();
-        if let Err(e) = render_graph(
+        if let Err(e) = render_graph_in_pool(
+            &pool,
             &format,
             &report,
             &reporter_opts,
@@ -1011,6 +1014,7 @@ impl CliRunner {
             cruise_timings: output.timings,
             run_timings: run.timings,
             diff_timings,
+            pool,
         })
     }
 }

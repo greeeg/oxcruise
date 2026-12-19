@@ -205,7 +205,7 @@ pub fn encode_with_cwd(
                 match usage.and_then(|u| u.used_state(id, &x.name)) {
                     None => (false, false, None),
                     Some(Use::Whole) => (true, true, None),
-                    Some(Use::Members(ids)) => (true, false, Some(ids.as_slice())),
+                    Some(Use::Members(ids)) => (true, false, Some(ids)),
                 };
             mem_off.push(members.len() as u32);
             if let (Some(u), Some(ids)) = (usage, member_ids) {

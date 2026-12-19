@@ -50,10 +50,12 @@ pub(crate) fn in_test_dir(path: &str) -> bool {
         .any(|s| matches!(s, "test" | "tests" | "__tests__" | "__mocks__"))
 }
 
+/// Default test module heuristic (`*.test.*`, `*.spec.*`, test directories).
+pub(crate) fn is_default_test_module(path: &str) -> bool {
+    file_has_marker(path, "test") || file_has_marker(path, "spec") || in_test_dir(path)
+}
+
 /// Tests: `*.test.*`, `*.spec.*`, test directories, and anything `extra` matches.
 pub(crate) fn is_test_module(path: &str, extra: &crate::pattern::PathPatterns) -> bool {
-    file_has_marker(path, "test")
-        || file_has_marker(path, "spec")
-        || in_test_dir(path)
-        || extra.is_match(path, &crate::pattern::Captures::default())
+    is_default_test_module(path) || extra.is_match(path, &crate::pattern::Captures::default())
 }
