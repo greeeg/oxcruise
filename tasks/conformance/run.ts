@@ -1,4 +1,4 @@
-// Diffs oxcruise against dependency-cruiser 18.7 on a set of targets.
+// Diffs oxcruise against dependency-cruiser 18.9 on a set of targets.
 //
 //   node --experimental-strip-types tasks/conformance/run.ts [--only name] [--bin path] [--verbose]
 //
@@ -27,7 +27,7 @@ const verbose = flag("--verbose");
 
 if (!existsSync(repo)) {
   console.error(
-    `missing ${repo}\nclone it first:\n  git clone --depth 1 --branch v18.7.0 https://github.com/sverweij/dependency-cruiser.git ${repo}`,
+    `missing ${repo}\nclone it first:\n  git clone --depth 1 --branch v18.9.1 https://github.com/sverweij/dependency-cruiser.git ${repo}`,
   );
   process.exit(2);
 }

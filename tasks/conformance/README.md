@@ -1,12 +1,12 @@
 # Conformance
 
-Diffs oxcruise against dependency-cruiser 18.7.0. See [the dependency-cruiser comparison](../../website/src/pages/compare/dependency-cruiser.mdx#conformance-with-dependency-cruiser) for what is
+Diffs oxcruise against dependency-cruiser 18.9.1. See [the dependency-cruiser comparison](../../website/src/pages/compare/dependency-cruiser.mdx#conformance-with-dependency-cruiser) for what is
 compared, the current result and the documented deviations.
 
 ```sh
 cd tasks/conformance
-npm install                                   # dependency-cruiser 18.7.0 and ajv
-git clone --depth 1 --branch v18.7.0 https://github.com/sverweij/dependency-cruiser.git .cache/dependency-cruiser
+npm install                                   # dependency-cruiser 18.9.1 and ajv
+git clone --depth 1 --branch v18.9.1 https://github.com/sverweij/dependency-cruiser.git .cache/dependency-cruiser
 cd ../..
 cargo build -p oxcruise
 node --experimental-strip-types tasks/conformance/run.ts [--only es6] [--verbose] [--bin target/release/oxcruise]

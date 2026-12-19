@@ -73,7 +73,7 @@ visualizer-dev:
 smoke: oxcruise-node-debug
     node tasks/smoke/smoke.mjs
 
-# Diff oxcruise against dependency-cruiser 18.7 (see tasks/conformance/README.md)
+# Diff oxcruise against dependency-cruiser 18.9 (see tasks/conformance/README.md)
 conformance:
     cargo build -q -p oxcruise
     node --experimental-strip-types tasks/conformance/run.ts
