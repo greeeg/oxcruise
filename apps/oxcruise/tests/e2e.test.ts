@@ -846,4 +846,58 @@ describe("misc", () => {
       visualize({ cwd: dir, entries: ["src"], rules: { "no-such-rule": "error" } as never }),
     ).rejects.toBeInstanceOf(OxcruiseError);
   });
+
+  test("cruise() supports diff, workspace, and Export.tags in graph buffer v7", async () => {
+    const dir = project({
+      "package.json": '{ "name": "root", "private": true, "workspaces": ["packages/*"] }',
+      "packages/a/package.json": '{ "name": "@acme/a", "main": "src/index.ts" }',
+      "packages/a/src/index.ts":
+        '/** @public @deprecated @keep-me */\nexport const api = 1;\nimport "./x";\n',
+      "packages/a/src/x.ts": 'import "./y";\n',
+      "packages/a/src/y.ts": 'import "./x";\n',
+      "packages/b/package.json": '{ "name": "@acme/b", "main": "src/index.ts" }',
+      "packages/b/src/index.ts": "export const clean = 1;\n",
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["packages"],
+        categories: { correctness: "error", suspicious: "off" },
+        rules: {
+          "unused-exports": { level: "warn", ignoreTagged: ["@public", "@keep-me"] },
+        },
+      }),
+    });
+
+    // `workspace` scopes violations while preserving symbols and Export.tags.
+    const scoped = await cruise({ cwd: dir, workspace: "@acme/b", symbols: true });
+    expect(scoped.violations).toEqual([]);
+    const apiExport = scoped
+      .module("packages/a/src/index.ts")!
+      .exports.find((e) => e.name === "api");
+    expect(apiExport?.tags).toEqual(["public", "deprecated", "keep-me"]);
+
+    // `diff` reports only newly introduced violations against git HEAD.
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    execFileSync("git", ["init", "-q"], { cwd: dir, env: gitEnv });
+    execFileSync("git", ["add", "."], { cwd: dir, env: gitEnv });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir, env: gitEnv });
+
+    const cleanDiff = await cruise({ cwd: dir, diff: true });
+    expect(cleanDiff.violations).toEqual([]);
+
+    writeFileSync(join(dir, "packages/b/src/c1.ts"), 'import "./c2";\n');
+    writeFileSync(join(dir, "packages/b/src/c2.ts"), 'import "./c1";\n');
+    writeFileSync(
+      join(dir, "packages/b/src/index.ts"),
+      'import "./c1";\nexport const clean = 1;\n',
+    );
+
+    const addedDiff = await cruise({ cwd: dir, diff: "HEAD" });
+    expect(addedDiff.violations.some((v) => v.rule === "circular-dependencies")).toBe(true);
+    expect(addedDiff.violations.every((v) => v.from.startsWith("packages/b/"))).toBe(true);
+  });
 });

@@ -37,9 +37,19 @@ pub(crate) fn collect_within(
         if c.is_jsdoc() {
             jsdoc(body, content.start + offset, c.span.start + offset, b);
             if b.opts.symbols {
-                let (flags, custom) = jsdoc_export_tags(body, &b.opts.custom_jsdoc_tags);
-                if !flags.is_empty() || !custom.is_empty() {
-                    b.jsdoc_tags.push((abs_end, flags, custom));
+                if b.opts.custom_jsdoc_tags.is_empty() {
+                    let flags = jsdoc_export_flags(body);
+                    if !flags.is_empty() {
+                        b.jsdoc_tags.push((abs_end, flags));
+                    }
+                } else {
+                    let (flags, custom) = jsdoc_export_tags(body, &b.opts.custom_jsdoc_tags);
+                    if !flags.is_empty() {
+                        b.jsdoc_tags.push((abs_end, flags));
+                    }
+                    if !custom.is_empty() {
+                        b.jsdoc_custom_tags.push((abs_end, custom));
+                    }
                 }
             }
         }
@@ -134,6 +144,36 @@ fn attr_value<'a>(attrs: &'a str, name: &str) -> Option<(&'a str, usize, usize)>
     None
 }
 
+fn jsdoc_export_flags(body: &str) -> ExportFlags {
+    let bytes = body.as_bytes();
+    if memchr::memchr(b'@', bytes).is_none() {
+        return ExportFlags::empty();
+    }
+    let mut flags = ExportFlags::empty();
+    let mut pos = 0;
+    while let Some(rel) = memchr::memchr(b'@', &bytes[pos..]) {
+        let start = pos + rel + 1;
+        pos = start;
+        let rest = &body[start..];
+        let is_word = |tag: &str| {
+            rest.strip_prefix(tag).is_some_and(|after| {
+                after.is_empty()
+                    || !matches!(after.as_bytes()[0], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_')
+            })
+        };
+        match rest.as_bytes().first().copied() {
+            Some(b'p') if is_word("public") => flags |= ExportFlags::PUBLIC,
+            Some(b'i') if is_word("internal") => flags |= ExportFlags::INTERNAL,
+            Some(b'i') if is_word("ignore") => flags |= ExportFlags::IGNORE,
+            Some(b'a') if is_word("alpha") => flags |= ExportFlags::ALPHA,
+            Some(b'b') if is_word("beta") => flags |= ExportFlags::BETA,
+            Some(b'd') if is_word("deprecated") => flags |= ExportFlags::DEPRECATED,
+            _ => {}
+        }
+    }
+    flags
+}
+
 fn jsdoc_export_tags(body: &str, custom_wanted: &[String]) -> (ExportFlags, Vec<String>) {
     let bytes = body.as_bytes();
     if memchr::memchr(b'@', bytes).is_none() {
@@ -162,8 +202,7 @@ fn jsdoc_export_tags(body: &str, custom_wanted: &[String]) -> (ExportFlags, Vec<
             "beta" => flags |= ExportFlags::BETA,
             "deprecated" => flags |= ExportFlags::DEPRECATED,
             other
-                if !custom_wanted.is_empty()
-                    && custom_wanted.iter().any(|w| w == other)
+                if custom_wanted.iter().any(|w| w == other)
                     && !custom.iter().any(|c| c == other) =>
             {
                 custom.push(other.to_string());

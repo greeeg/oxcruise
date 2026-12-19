@@ -79,8 +79,9 @@ pub struct ExportFact {
     #[serde(skip_serializing_if = "ExportFlags::is_empty")]
     pub flags: ExportFlags,
     /// Custom JSDoc tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
+    /// Boxed behind `Option` so projects without custom tags pay only 8 bytes per export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Box<Vec<String>>>,
 }
 
 impl ExportFact {
@@ -99,7 +100,7 @@ impl ExportFact {
             duplicate_of: None,
             fix: None,
             flags: ExportFlags::empty(),
-            tags: vec![],
+            tags: None,
         }
     }
 }
@@ -173,9 +174,10 @@ pub(crate) struct FactsBuilder<'s> {
     pub opts: &'s ExtractOptions,
     pub deps: Vec<PendingDep>,
     pub suppressions: Vec<PendingSuppression>,
-    /// JSDoc `@public` / `@internal` / `@ignore` tags: `(comment_end_offset, flags)`.
-    /// `(comment_end_offset, flags, custom_tags)` for JSDoc blocks carrying export tags.
-    pub jsdoc_tags: Vec<(u32, ExportFlags, Vec<String>)>,
+    /// Built-in JSDoc export tags: `(comment_end_offset, flags)` (8 bytes/entry).
+    pub jsdoc_tags: Vec<(u32, ExportFlags)>,
+    /// Custom JSDoc export tags: `(comment_end_offset, tags)`; empty when no custom tags are requested.
+    pub jsdoc_custom_tags: Vec<(u32, Vec<String>)>,
     pub exports: Vec<ExportFact>,
     /// `(name start, statement start)` of each export, in step with `exports`.
     pub export_pos: Vec<(u32, u32)>,
@@ -193,6 +195,7 @@ impl<'s> FactsBuilder<'s> {
             deps: vec![],
             suppressions: vec![],
             jsdoc_tags: vec![],
+            jsdoc_custom_tags: vec![],
             exports: vec![],
             export_pos: vec![],
             imports: vec![],
@@ -397,7 +400,12 @@ impl<'s> FactsBuilder<'s> {
             let jsdoc_tag_lines: Vec<u32> = self
                 .jsdoc_tags
                 .iter()
-                .map(|(end, _, _)| li.loc(*end).line)
+                .map(|&(end, _)| li.loc(end).line)
+                .collect();
+            let jsdoc_custom_lines: Vec<u32> = self
+                .jsdoc_custom_tags
+                .iter()
+                .map(|(end, _)| li.loc(*end).line)
                 .collect();
             for (e, &(at, stmt)) in exports.iter_mut().zip(&self.export_pos) {
                 let loc = li.loc(at);
@@ -409,20 +417,47 @@ impl<'s> FactsBuilder<'s> {
                             self.suppressions_at_line(m.loc.line, m.loc.line, &supp_end_lines);
                     }
                 }
-                if !jsdoc_tag_lines.is_empty() {
+                if !jsdoc_tag_lines.is_empty() || !jsdoc_custom_lines.is_empty() {
                     let stmt_line = li.loc(stmt).line;
-                    for ((_, flags, custom), &end_line) in
-                        self.jsdoc_tags.iter().zip(&jsdoc_tag_lines)
-                    {
-                        if end_line == stmt_line
-                            || end_line + 1 == stmt_line
-                            || end_line == loc.line
-                            || end_line + 1 == loc.line
+                    let lo_line = stmt_line.min(loc.line).saturating_sub(1);
+                    let hi_line = stmt_line.max(loc.line);
+                    if !jsdoc_tag_lines.is_empty() {
+                        let start = jsdoc_tag_lines.partition_point(|&l| l < lo_line);
+                        for (&(_, flags), &end_line) in self.jsdoc_tags[start..]
+                            .iter()
+                            .zip(&jsdoc_tag_lines[start..])
                         {
-                            e.flags |= *flags;
-                            for tag in custom {
-                                if !e.tags.contains(tag) {
-                                    e.tags.push(tag.clone());
+                            if end_line > hi_line {
+                                break;
+                            }
+                            if end_line == stmt_line
+                                || end_line + 1 == stmt_line
+                                || end_line == loc.line
+                                || end_line + 1 == loc.line
+                            {
+                                e.flags |= flags;
+                            }
+                        }
+                    }
+                    if !jsdoc_custom_lines.is_empty() {
+                        let start = jsdoc_custom_lines.partition_point(|&l| l < lo_line);
+                        for ((_, custom), &end_line) in self.jsdoc_custom_tags[start..]
+                            .iter()
+                            .zip(&jsdoc_custom_lines[start..])
+                        {
+                            if end_line > hi_line {
+                                break;
+                            }
+                            if end_line == stmt_line
+                                || end_line + 1 == stmt_line
+                                || end_line == loc.line
+                                || end_line + 1 == loc.line
+                            {
+                                let dst = e.tags.get_or_insert_with(|| Box::new(Vec::new()));
+                                for tag in custom.iter() {
+                                    if !dst.contains(tag) {
+                                        dst.push(tag.clone());
+                                    }
                                 }
                             }
                         }

@@ -243,6 +243,14 @@ impl Layers {
 impl Rule for Layers {
     const HOOKS: Hooks = Hooks::EDGE.union(Hooks::MODULE);
 
+    fn active_hooks(&self) -> Hooks {
+        if self.default == LayerDefault::Strict {
+            Hooks::EDGE.union(Hooks::MODULE)
+        } else {
+            Hooks::EDGE
+        }
+    }
+
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: LayersConfig = parse_options(Self::NAME, value)?;
         let mut errors = vec![];

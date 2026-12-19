@@ -113,15 +113,66 @@ The `github` format writes one workflow command for each violation:
 
 ## gitlab
 
-The `gitlab` format writes a GitLab Code Quality JSON array with `description`, `check_name`, deterministic `fingerprint`, `severity` (`major` for errors, `minor` for warnings), and `location`.
+The `gitlab` format writes a GitLab Code Quality JSON array with `description`, `check_name`, a line-independent `fingerprint`, `severity` (`major` for errors, `minor` for warnings), and `location`:
+
+```json
+[
+  {
+    "description": "circular dependency: packages/app/src/cycle-a.ts → packages/app/src/cycle-b.ts → packages/app/src/cycle-a.ts",
+    "check_name": "circular-dependencies",
+    "fingerprint": "20325817bd912ba4",
+    "severity": "major",
+    "location": {
+      "path": "packages/app/src/cycle-a.ts",
+      "lines": {
+        "begin": 1
+      }
+    }
+  }
+]
+```
 
 ## markdown
 
-The `markdown` format writes a concise summary heading and table designed for GitHub and GitLab PR comments, especially with `--diff=origin/main -f markdown`.
+The `markdown` format writes a concise summary heading and table for GitHub and GitLab PR comments, especially with `--diff=origin/main -f markdown`:
+
+```markdown
+### Oxcruise: 7 errors, 6 warnings
+
+| Level | Rule | Location | Message |
+| --- | --- | --- | --- |
+| error | `circular-dependencies` | `packages/app/src/cycle-a.ts:1:19` | circular dependency: packages/app/src/cycle-a.ts → packages/app/src/cycle-b.ts → packages/app/src/cycle-a.ts |
+| warn | `orphan-modules` | `packages/app/src/orphan.ts` | this module is not imported by any module and imports nothing |
+```
 
 ## sarif
 
-The `sarif` format writes a SARIF 2.1.0 JSON report for GitHub Code Scanning and compatible tools.
+The `sarif` format writes a SARIF 2.1.0 JSON report for GitHub Code Scanning and compatible tools:
+
+```json
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "oxcruise",
+          "version": "0.8.0",
+          "informationUri": "https://oxcruise.dev",
+          "rules": [
+            {
+              "id": "circular-dependencies",
+              "helpUri": "https://oxcruise.dev/reference/rules/circular-dependencies"
+            }
+          ]
+        }
+      },
+      "results": [ /* … */ ]
+    }
+  ]
+}
+```
 
 ## text
 

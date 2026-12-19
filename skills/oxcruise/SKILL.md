@@ -78,7 +78,7 @@ For custom scripts or tooling, import `cruise` from `oxcruise`:
 ```ts
 import { cruise } from "oxcruise";
 
-const result = await cruise({ paths: ["src"], production: true });
+const result = await cruise({ entries: ["src"], production: true });
 ```
 
 ## Working Guidelines

@@ -87,6 +87,12 @@ declare_rule! {
     ///   "ignore": ["src/generated/**"]
     /// }
     /// ```
+    ///
+    /// ### Fix
+    ///
+    /// This rule has a destructive automatic fix that deletes each unreachable module from disk.
+    /// Plain `oxcruise --fix` skips it. Run `oxcruise --fix-dry-run --fix-dangerously` to preview
+    /// deletions and `oxcruise --fix-dangerously` to apply them.
     UnusedModules, category = suspicious, version = "0.1.0", config = UnusedModulesConfig
 }
 

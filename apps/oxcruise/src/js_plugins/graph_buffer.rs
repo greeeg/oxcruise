@@ -5,9 +5,9 @@
 //! `Uint32Array` views without copying:
 //!
 //! ```text
-//! header   26 x u32   magic, version, counts, section offsets (bytes)
+//! header   31 x u32   magic, version, counts, section offsets (bytes)
 //! strings  (n_strings + 1) x u32 offsets, then UTF-8 bytes padded to 4
-//! modules  n_modules x 5 x u32   path, flags, package, distinct dependents, parse error
+//! modules  n_modules x 6 x u32   path, flags, package, distinct dependents, parse error, ce
 //! edges    n_edges   x 8 x u32   from, to, specifier, kinds lo, kinds hi, line, col, flags
 //! out_off  (n_modules + 1) x u32   edges are sorted by `from`, so this indexes `edges`
 //! in_off   (n_modules + 1) x u32
@@ -20,16 +20,22 @@
 //! names    n_names x u32           string index of each used name (`ns.a` is a member of `ns`)
 //! mem_off  (n_exports + 1) x u32   used members of each export, indexing `members`
 //! members  n_members x u32         string index of each member read (sorted by name)
+//! scc_rt   n_modules x u32         runtime-only SCC id of each module
+//! pkg_dirs n_packages x u32        string index of each workspace package rel_dir
+//! tag_off  (n_exports + 1) x u32   custom JSDoc tags of each export, indexing `tags`
+//! tags     n_tags x u32            string index of each custom JSDoc tag (sorted by name)
 //! ```
 //!
 //! Header: words 0-1 magic and version, 2-5 module, edge, string and package counts, 6-14 the byte
 //! offsets of strings, string bytes, modules, edges, out_off, in_off, in_edges, scc and packages,
 //! 15 the total size, 16-17 export and name counts, 18-21 the offsets of exp_off, exports,
 //! name_off and names. Word 22 is 1 when symbols were extracted, 23-24 are the offsets of mem_off and
-//! members, word 25 is reserved.
+//! members, word 25 is cwd string index, 26-27 are offsets of scc_rt and pkg_dirs, 28 is feature
+//! flags, 29-30 are offsets of tag_off and tags.
 //!
 //! Export flags: bits 0-1 kind (0 local, 1 re-export, 2 star, 3 namespace), bit 2 type, bit 3 used,
-//! bit 4 every member is used (`E.A` for any `A`; the export's member list is then empty).
+//! bit 4 every member is used (`E.A` for any `A`; the export's member list is then empty),
+//! bits 5-10 built-in JSDoc `ExportFlags` (`public`, `internal`, `ignore`, `alpha`, `beta`, `deprecated`).
 //! `from` is `NO_MODULE` and `imported` `NO_STRING` when they do not apply.
 //!
 //! Module flags: bits 0-3 kind (0 local, 1 package, 2 builtin, 3 unresolved), bit 4 not followed,
@@ -48,11 +54,11 @@ use oxcruise_rules::AnalysisCache;
 use string_table::StringTable;
 
 pub const MAGIC: u32 = 0x5247_584F; // "OXGR" little-endian
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 pub const NO_PACKAGE: u32 = u32::MAX;
 pub const NO_MODULE: u32 = u32::MAX;
 pub const NO_STRING: u32 = u32::MAX;
-const HEADER_WORDS: usize = 29;
+const HEADER_WORDS: usize = 31;
 
 mod string_table {
     use rustc_hash::FxHashMap;
@@ -192,6 +198,8 @@ pub fn encode_with_cwd(
     let mut exports: Vec<u32> = vec![];
     let mut mem_off: Vec<u32> = vec![];
     let mut members: Vec<u32> = vec![];
+    let mut tag_off: Vec<u32> = vec![];
+    let mut tags: Vec<u32> = vec![];
     for id in graph.module_ids() {
         exp_off.push((exports.len() / 6) as u32);
         for x in &graph.module(id).exports {
@@ -213,11 +221,19 @@ pub fn encode_with_cwd(
                 sorted.sort_unstable();
                 members.extend(sorted.into_iter().map(|m| strings.intern(m)));
             }
+            tag_off.push(tags.len() as u32);
+            if let Some(custom_tags) = x.tags.as_deref() {
+                let mut sorted: Vec<&str> = custom_tags.iter().map(String::as_str).collect();
+                sorted.sort_unstable();
+                sorted.dedup();
+                tags.extend(sorted.into_iter().map(|t| strings.intern(t)));
+            }
             exports.extend([
                 strings.intern(&x.name),
                 kind | u32::from(x.is_type) << 2
                     | u32::from(used) << 3
-                    | u32::from(all_members) << 4,
+                    | u32::from(all_members) << 4
+                    | u32::from(x.flags.bits()) << 5,
                 x.loc.line,
                 x.loc.col,
                 x.from.map_or(NO_MODULE, |ModuleId(m)| m),
@@ -229,6 +245,7 @@ pub fn encode_with_cwd(
     }
     exp_off.push((exports.len() / 6) as u32);
     mem_off.push(members.len() as u32);
+    tag_off.push(tags.len() as u32);
     let mut name_off: Vec<u32> = Vec::with_capacity(n_edge + 1);
     let mut names: Vec<u32> = vec![];
     for e in graph.edges() {
@@ -285,6 +302,8 @@ pub fn encode_with_cwd(
     let off_members = place(members.len() * 4);
     let off_scc_rt = place(scc_rt_ids.len() * 4);
     let off_pkg_dirs = place(pkg_dirs.len() * 4);
+    let off_tag_off = place(tag_off.len() * 4);
+    let off_tags = place(tags.len() * 4);
     let total = offset;
 
     let feature_flags = u32::from(usage.is_some()) | (u32::from(default_entries.is_some()) << 1);
@@ -319,6 +338,8 @@ pub fn encode_with_cwd(
         off_scc_rt,
         off_pkg_dirs,
         feature_flags,
+        off_tag_off,
+        off_tags,
     ];
 
     let mut out = Vec::with_capacity(total);
@@ -344,6 +365,8 @@ pub fn encode_with_cwd(
     words(&mut out, &members);
     words(&mut out, &scc_rt_ids);
     words(&mut out, &pkg_dirs);
+    words(&mut out, &tag_off);
+    words(&mut out, &tags);
     debug_assert_eq!(out.len(), total);
     out
 }
@@ -436,6 +459,13 @@ pub(crate) mod decode {
             let off = |i: usize| self.word(self.header(23) as usize + i * 4) as usize;
             (off(i)..off(i + 1))
                 .map(|j| self.string(self.word(self.header(24) as usize + j * 4) as usize))
+                .collect()
+        }
+        /// The custom JSDoc tags of the `i`-th export in the whole buffer.
+        pub fn export_tags(&self, i: usize) -> Vec<&'a str> {
+            let off = |i: usize| self.word(self.header(29) as usize + i * 4) as usize;
+            (off(i)..off(i + 1))
+                .map(|j| self.string(self.word(self.header(30) as usize + j * 4) as usize))
                 .collect()
         }
         /// The used names of edge `e`.
@@ -613,6 +643,41 @@ mod tests {
         // unresolved flag, packages
         assert!((0..g.edge_count()).any(|i| d.edge(i).6 & 4 != 0));
         assert_eq!((d.package(0), d.package(1)), ("pkg-zero", "pkg-ünï"));
+    }
+
+    #[test]
+    fn encodes_export_flags_and_custom_jsdoc_tags() {
+        let mut m = Module::new("src/api.ts", ModuleKind::Local);
+        m.exports.push(oxcruise_core::Export {
+            name: "alphaFn".into(),
+            kind: ExportKind::Local,
+            is_type: false,
+            from: None,
+            imported: None,
+            loc: Loc { line: 2, col: 1 },
+            suppressed: vec![],
+            members: vec![],
+            used_in_file: false,
+            duplicate_of: None,
+            fix: None,
+            flags: oxcruise_core::ExportFlags::PUBLIC | oxcruise_core::ExportFlags::DEPRECATED,
+            tags: Some(Box::new(vec!["zeta".into(), "acme-keep".into()])),
+        });
+        let g = Graph::build(vec![m], vec![]);
+        let bytes = encode(&g, &[], None);
+        let d = Decoded(&bytes);
+        assert_eq!(d.header(1), VERSION);
+        let exports = d.exports(0);
+        assert_eq!(exports.len(), 1);
+        let tag_bits = (exports[0].1 >> 5) & 0x3f;
+        assert_eq!(
+            tag_bits,
+            u32::from(
+                (oxcruise_core::ExportFlags::PUBLIC | oxcruise_core::ExportFlags::DEPRECATED)
+                    .bits()
+            )
+        );
+        assert_eq!(d.export_tags(0), vec!["acme-keep", "zeta"]);
     }
 
     #[test]

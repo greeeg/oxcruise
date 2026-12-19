@@ -24,7 +24,7 @@ style (default: off)
 restriction (default: off)
   coupling                             Enforces Robert Martin's module coupling thresholds: maximum fan-out (`ce`), maximum fan-in (`ca`), and the Stable Dependencies Principle (`from.instability >= to.instability`).
   layers                               Enforces a layered architecture: a layer can import only the layers that `allow` lists for it.
-  no-barrel-files                      Reports pure barrel files: modules that define no local exports of their own and only re-export symbols from other modules (`export { ...
+  no-barrel-files                      Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules.
   optional-dependencies                Reports use of optional dependencies.
   package-exports                      Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`).
   peer-dependencies                    Reports use of peer dependencies.

@@ -541,6 +541,11 @@ pub trait Rule: RuleMeta + Sized + Default + std::fmt::Debug + Send + Sync {
     /// it in step with the `check_*` methods; the default runs all of them.
     const HOOKS: Hooks = Hooks::all();
 
+    /// Effective hooks for this configured rule instance (defaults to [`Self::HOOKS`]).
+    fn active_hooks(&self) -> Hooks {
+        Self::HOOKS
+    }
+
     /// Optional pre-pass invoked in parallel across rules before `check_module`/`check_edge`
     /// evaluation, so per-run caches (`OnceLock`) initialize without futex contention inside `par_iter`.
     fn prepare(&self, _cx: &RuleCtx<'_>) {}

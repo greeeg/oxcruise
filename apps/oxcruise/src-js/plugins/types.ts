@@ -108,6 +108,8 @@ export interface Export {
   readonly from: Module | undefined;
   /** Name read from `from`: `a` in `export { a as b } from "x"`. */
   readonly imported: string | undefined;
+  /** JSDoc tags attached to this export (without leading `@`), such as `"public"`, `"deprecated"`, or configured custom tags. */
+  readonly tags: readonly string[];
 }
 
 /** One import, export, require... of `from` pointing at `to`. */
@@ -182,11 +184,19 @@ export interface TextEdit {
   readonly text: string;
 }
 
+/** Whether an automatic fix is safe for `--fix` or requires `--fix-dangerously`. */
+export type FixKind = "safe" | "dangerous";
+
 /** Automatic fix attached to a plugin violation. */
 export interface PluginFix {
   /** File path relative to `cwd` (defaults to the reported module/file). */
   readonly file?: string;
-  readonly edits: readonly TextEdit[];
+  /** Byte-range text edits to apply; optional when `deleteFile` is `true`. */
+  readonly edits?: readonly TextEdit[];
+  /** Delete `file` from disk instead of editing it (requires `--fix-dangerously`). */
+  readonly deleteFile?: boolean;
+  /** Whether `--fix` (`"safe"`, default) or `--fix-dangerously` (`"dangerous"`) applies this fix. */
+  readonly kind?: FixKind;
 }
 
 export type ReportPathHop = Module | { readonly module: Module; readonly dependency?: Dependency };

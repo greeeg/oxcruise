@@ -59,7 +59,7 @@ macro_rules! register_rules {
             /// The hooks this rule implements.
             pub fn hooks(&self) -> Hooks {
                 match self {
-                    $(RuleEnum::$ty(_) => <$ty as Rule>::HOOKS,)*
+                    $(RuleEnum::$ty(r) => r.active_hooks(),)*
                     RuleEnum::Declarative(r) => r.hooks(),
                 }
             }

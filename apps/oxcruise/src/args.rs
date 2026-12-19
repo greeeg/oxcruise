@@ -42,7 +42,7 @@ const NOT_FOR_VISUALIZE: &[&str] = &[
     "workspace",
 ];
 
-/// Flags that a check has but `--write-baseline` / `--prune-baseline` refuses: it writes a baseline file, it does not report or gate.
+/// Flags that a check has but `--write-baseline` refuses: it writes a baseline file, it does not report or gate.
 const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "format",
     "fix_dry_run",
@@ -51,6 +51,20 @@ const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "baseline",
     "fail_on_stale_baseline",
     "diff",
+];
+
+/// Flags that `--prune-baseline` refuses: pruning operates on the full graph and does not fix or scope by workspace.
+const NOT_FOR_PRUNE_BASELINE: &[&str] = &[
+    "format",
+    "fix",
+    "fix_dry_run",
+    "fix_dangerously",
+    "quiet",
+    "max_warnings",
+    "baseline",
+    "fail_on_stale_baseline",
+    "diff",
+    "workspace",
 ];
 
 /// [`CHECK_ONLY`] without `--format` (`--rules` accepts `-c` and `--cwd` to show effective levels and plugin/forbid rules).
@@ -240,7 +254,7 @@ pub struct Cli {
         long,
         value_name = "FILE",
         help_heading = "Baseline Options",
-        conflicts_with_all = NOT_FOR_WRITE_BASELINE
+        conflicts_with_all = NOT_FOR_PRUNE_BASELINE
     )]
     pub prune_baseline: Option<PathBuf>,
     /// Exit with an error when the baseline contains entries that no longer match a violation. Requires `--baseline`

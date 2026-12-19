@@ -34,6 +34,18 @@ export default defineConfig({
 The [`cross-package-relative-dependencies`](/reference/rules/cross-package-relative-dependencies) rule is on by default.
 It reports a relative import that reaches into another package.
 
+## Scope checks and fixes to specific workspaces
+
+Use `--workspace <GLOB>` to report violations and apply fixes only in matching workspace packages while resolving the full cross-package graph:
+
+```sh
+npx oxcruise --workspace "@acme/web"
+npx oxcruise --workspace "packages/ui*" --fix
+```
+
+Repeat `--workspace` to include more than one package name or directory glob.
+Oxcruise still resolves imports from other packages, so exports used by consumers in another workspace stay alive.
+
 ## Change rules for some modules
 
 Use `overrides` to change a built-in rule or a `forbid` rule for some modules.
@@ -76,10 +88,12 @@ Oxcruise applies the `extends` files first and then your file. The merge works a
 
 ## Nested configs
 
-Oxcruise does not look for config files in sub-folders. To check one package with its own config, run Oxcruise in that package:
+Oxcruise automatically discovers nested `oxcruise.config.ts` and `.oxcruiserc.json` files inside sub-folders and merges them as per-folder overrides.
+Pass `--disable-nested-config` to ignore nested config files.
+To run Oxcruise for one package on its own, pass `--cwd`:
 
 ```sh
 npx oxcruise --cwd packages/app
 ```
 
-The package config can extend the root config with `extends`.
+A package config can extend the root config with `extends`.

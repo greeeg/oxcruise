@@ -265,9 +265,15 @@ struct RawEdit {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawFix {
     file: Option<String>,
+    #[serde(default)]
     edits: Vec<RawEdit>,
+    #[serde(default)]
+    delete_file: bool,
+    #[serde(default)]
+    kind: Option<oxcruise_core::FixKind>,
 }
 
 #[derive(Deserialize)]
@@ -333,13 +339,20 @@ fn parse_violations(
         };
         let fix = v.fix.and_then(|rf| {
             let file = rf.file.or(default_file)?;
-            Some(Fix::safe(
-                file,
-                rf.edits
-                    .into_iter()
-                    .map(|e| (e.start, e.end, e.text))
-                    .collect(),
-            ))
+            if rf.delete_file {
+                Some(Fix::delete_file(file))
+            } else {
+                Some(Fix {
+                    file,
+                    edits: rf
+                        .edits
+                        .into_iter()
+                        .map(|e| (e.start, e.end, e.text))
+                        .collect(),
+                    delete_file: false,
+                    kind: rf.kind.unwrap_or(oxcruise_core::FixKind::Safe),
+                })
+            }
         });
         let path = v
             .hops

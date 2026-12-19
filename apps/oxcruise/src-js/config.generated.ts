@@ -595,7 +595,7 @@ export interface Rules {
         level?: Level;
       };
   /**
-   * Reports pure barrel files: modules that define no local exports of their own and only re-export symbols from other modules (`export { ...
+   * Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules.
    */
   "no-barrel-files"?:
     | Level
@@ -617,7 +617,7 @@ export interface Rules {
         level?: Level;
         /**
          * Minimum number of distinct re-exported source modules before a pure re-export module is
-         * flagged as a barrel file (default: `1`).
+         * flagged as a barrel file (default: `1`, minimum: `1`).
          */
         minReexports?: number;
       };

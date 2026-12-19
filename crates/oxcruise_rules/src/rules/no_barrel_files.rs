@@ -19,8 +19,9 @@ fn default_true() -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct NoBarrelFilesConfig {
     /// Minimum number of distinct re-exported source modules before a pure re-export module is
-    /// flagged as a barrel file (default: `1`).
+    /// flagged as a barrel file (default: `1`, minimum: `1`).
     #[serde(default = "default_min_reexports")]
+    #[schemars(range(min = 1))]
     pub min_reexports: usize,
     /// Flag any pure re-export module containing `export * from "..."` even if it re-exports from
     /// a single source (default: `true`).
@@ -50,8 +51,8 @@ impl Default for NoBarrelFilesConfig {
 declare_rule! {
     /// ### What it does
     ///
-    /// Reports pure barrel files: modules that define no local exports of their own and only
-    /// re-export symbols from other modules (`export { ... } from "..."` or `export * from "..."`).
+    /// Reports pure barrel files: modules that define no local exports and only re-export symbols
+    /// from other modules.
     ///
     /// ### Why is this bad?
     ///
@@ -62,11 +63,11 @@ declare_rule! {
     /// ### Options
     ///
     /// * `minReexports`: minimum number of distinct source modules re-exported before flagging a
-    ///   pure re-export module (default: `1`).
+    ///   pure re-export module (default: `1`, must be at least `1`).
     /// * `forbidStar`: flag pure re-export modules containing `export *` regardless of
     ///   `minReexports` (default: `true`).
-    /// * `ignoreEntries`: skip entry points declared in `package.json` (`main`, `module`,
-    ///   `exports`, `bin`) so published package entry points stay allowed (default: `true`).
+    /// * `ignoreEntries`: skip package entry points declared in `package.json` (`main`, `module`,
+    ///   `types`, `exports`, `bin`) so published package entry points stay allowed (default: `true`).
     /// * `ignore`: globs of modules to skip.
     ///
     /// ### Example
@@ -94,11 +95,22 @@ impl Rule for NoBarrelFiles {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: NoBarrelFilesConfig = parse_options(Self::NAME, value)?;
+        if c.min_reexports == 0 {
+            return Err(format!(
+                "invalid options for `{}`: `minReexports` must be at least 1",
+                Self::NAME
+            ));
+        }
+        let ignore = if c.ignore.is_empty() {
+            None
+        } else {
+            Some(PathPatterns::new(&c.ignore, Role::Referencing)?)
+        };
         Ok(Self {
-            min_reexports: c.min_reexports.max(1),
+            min_reexports: c.min_reexports,
             forbid_star: c.forbid_star,
             ignore_entries: c.ignore_entries,
-            ignore: Some(PathPatterns::new(&c.ignore, Role::Referencing)?),
+            ignore,
         })
     }
 
@@ -115,7 +127,11 @@ impl Rule for NoBarrelFiles {
         if module.kind != ModuleKind::Local || module.not_followed || module.exports.is_empty() {
             return;
         }
-        if self.ignore_entries && cx.entries().declared.contains(m.idx()) {
+        // Fast zero-alloc check: modules with any local export are not pure barrels.
+        if module.exports.iter().any(|e| e.kind == ExportKind::Local) {
+            return;
+        }
+        if self.ignore_entries && cx.entries().package_entries.contains(m.idx()) {
             return;
         }
         if let Some(ignore) = &self.ignore
@@ -124,32 +140,33 @@ impl Rule for NoBarrelFiles {
             return;
         }
 
-        let mut has_star = false;
-        let mut sources: FxHashSet<Option<ModuleId>> = FxHashSet::default();
-        for exp in &module.exports {
-            match exp.kind {
-                ExportKind::Local => return,
-                ExportKind::Star => {
-                    has_star = true;
-                    sources.insert(exp.from);
-                }
-                ExportKind::Reexport | ExportKind::Namespace => {
-                    sources.insert(exp.from);
-                }
-            }
-        }
-
-        if has_star && self.forbid_star {
+        if self.forbid_star && module.exports.iter().any(|e| e.kind == ExportKind::Star) {
             cx.report_module(
                 m,
                 "barrel file uses `export *` re-exports; import directly from source modules",
             );
-        } else if sources.len() >= self.min_reexports {
+            return;
+        }
+
+        // Count distinct re-exported sources without allocating in the common single-source case.
+        let first_src = module.exports[0].from;
+        let all_same = module.exports[1..].iter().all(|e| e.from == first_src);
+        let distinct_sources = if all_same {
+            1
+        } else {
+            let mut sources: FxHashSet<Option<ModuleId>> =
+                FxHashSet::with_capacity_and_hasher(module.exports.len(), Default::default());
+            for exp in &module.exports {
+                sources.insert(exp.from);
+            }
+            sources.len()
+        };
+
+        if distinct_sources >= self.min_reexports {
             cx.report_module(
                 m,
                 format!(
-                    "barrel file only re-exports from {} module(s); import directly from source modules",
-                    sources.len()
+                    "barrel file only re-exports from {distinct_sources} module(s); import directly from source modules"
                 ),
             );
         }

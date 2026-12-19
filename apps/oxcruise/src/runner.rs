@@ -279,17 +279,9 @@ impl CliRunner {
         };
         let started = Instant::now();
         let need_report_usage = matches!(format, OutputFormat::Json | OutputFormat::External(_));
-        let analysis = match self.analyze(args, need_report_usage, err) {
+        let analysis = match self.analyze_for_check(args, need_report_usage, err) {
             Ok(a) => a,
             Err(result) => return result,
-        };
-        let analysis = if args.fix_enabled() {
-            match self.apply_fixes(args, need_report_usage, analysis, err) {
-                Ok(a) => a,
-                Err(result) => return result,
-            }
-        } else {
-            analysis
         };
         let Analysis {
             cwd,
@@ -306,6 +298,7 @@ impl CliRunner {
             report_warnings,
             cruise_timings,
             run_timings,
+            diff_timings,
             pool,
             ..
         } = analysis;
@@ -371,18 +364,37 @@ impl CliRunner {
         }
         let report_elapsed = t_report.elapsed();
         if std::env::var_os("OXCRUISE_TIMINGS").is_some_and(|v| !v.is_empty() && v != "0") {
-            let _ = writeln!(
-                err,
-                "timings: walk={:.1}ms extract+resolve={:.1}ms freeze={:.1}ms analyses={:.1}ms rules={:.1}ms plugins={:.1}ms report={:.1}ms total={:.1}ms",
-                cruise_timings.walk.as_secs_f64() * 1000.0,
-                cruise_timings.discover.as_secs_f64() * 1000.0,
-                cruise_timings.freeze.as_secs_f64() * 1000.0,
-                run_timings.analyses.as_secs_f64() * 1000.0,
-                run_timings.rules.as_secs_f64() * 1000.0,
-                run_timings.plugins.as_secs_f64() * 1000.0,
-                report_elapsed.as_secs_f64() * 1000.0,
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
+            if args.diff.is_some() {
+                let _ = writeln!(
+                    err,
+                    "timings: walk={:.1}ms extract+resolve={:.1}ms freeze={:.1}ms analyses={:.1}ms rules={:.1}ms plugins={:.1}ms git_diff={:.1}ms base_cruise={:.1}ms base_rules={:.1}ms diff={:.1}ms report={:.1}ms total={:.1}ms",
+                    cruise_timings.walk.as_secs_f64() * 1000.0,
+                    cruise_timings.discover.as_secs_f64() * 1000.0,
+                    cruise_timings.freeze.as_secs_f64() * 1000.0,
+                    run_timings.analyses.as_secs_f64() * 1000.0,
+                    run_timings.rules.as_secs_f64() * 1000.0,
+                    run_timings.plugins.as_secs_f64() * 1000.0,
+                    diff_timings.git_diff.as_secs_f64() * 1000.0,
+                    diff_timings.base_cruise.as_secs_f64() * 1000.0,
+                    diff_timings.base_rules.as_secs_f64() * 1000.0,
+                    diff_timings.compute_diff.as_secs_f64() * 1000.0,
+                    report_elapsed.as_secs_f64() * 1000.0,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                );
+            } else {
+                let _ = writeln!(
+                    err,
+                    "timings: walk={:.1}ms extract+resolve={:.1}ms freeze={:.1}ms analyses={:.1}ms rules={:.1}ms plugins={:.1}ms report={:.1}ms total={:.1}ms",
+                    cruise_timings.walk.as_secs_f64() * 1000.0,
+                    cruise_timings.discover.as_secs_f64() * 1000.0,
+                    cruise_timings.freeze.as_secs_f64() * 1000.0,
+                    run_timings.analyses.as_secs_f64() * 1000.0,
+                    run_timings.rules.as_secs_f64() * 1000.0,
+                    run_timings.plugins.as_secs_f64() * 1000.0,
+                    report_elapsed.as_secs_f64() * 1000.0,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
         }
         if format == OutputFormat::Human || format == OutputFormat::Long {
             if !stale_baseline.is_empty() && !args.fail_on_stale_baseline {
@@ -449,21 +461,28 @@ impl CliRunner {
         CliRunResult::Success
     }
 
-    /// Apply `--fix`, `--fix-dry-run`, or `--fix-dangerously`. In write mode, repeats up to
-    /// [`crate::fix::MAX_FIX_PASSES`] passes until no further fixes apply.
-    fn apply_fixes(
+    /// Run analysis and (when requested) apply `--fix`, `--fix-dry-run`, or `--fix-dangerously`.
+    /// Config, plugins, compiled rules, and the worker pool are initialized once and reused across
+    /// convergence passes so multi-pass fixes avoid repeated setup and duplicate warnings.
+    fn analyze_for_check(
         &self,
         args: &Cli,
         need_report_usage: bool,
-        mut analysis: Analysis,
         err: &mut dyn Write,
     ) -> Result<Analysis, CliRunResult> {
+        let mut prep = self.prepare_run(args, need_report_usage, err)?;
+        if !args.fix_enabled() {
+            let pass = self.run_prepared(&mut prep, args, true, err)?;
+            return Ok(prep.into_analysis(pass));
+        }
+
         let fix_opts = crate::fix::FixOptions {
             dry_run: args.fix_dry_run,
             dangerous: args.fix_dangerously,
         };
         if fix_opts.dry_run {
-            let applied = crate::fix::apply(&analysis.cwd, analysis.violations, fix_opts)
+            let mut pass = self.run_prepared(&mut prep, args, true, err)?;
+            let applied = crate::fix::apply(&prep.cwd, pass.violations, fix_opts)
                 .map_err(|e| fail(err, e))?;
             let count = |s| applied.fixed.iter().filter(|v| v.level == s).count();
             let (fixed_errors, fixed_warnings) =
@@ -471,36 +490,52 @@ impl CliRunner {
             if !applied.fixed.is_empty() {
                 let _ = writeln!(
                     err,
-                    "would fix {} problem(s) (dry run)",
+                    "would fix {} problem(s) (dry run):",
                     applied.fixed.len()
                 );
+                for v in &applied.fixed {
+                    if let Some(fix) = &v.fix {
+                        if fix.delete_file {
+                            let _ = writeln!(err, "  delete {} ({})", fix.file, v.rule);
+                        } else {
+                            let _ =
+                                writeln!(err, "  edit {} ({}: {})", fix.file, v.rule, v.message);
+                        }
+                    }
+                }
             }
-            analysis.violations = applied.remaining;
-            analysis.errors -= fixed_errors;
-            analysis.warnings -= fixed_warnings;
-            return Ok(analysis);
+            pass.violations = applied.remaining;
+            pass.errors -= fixed_errors;
+            pass.warnings -= fixed_warnings;
+            return Ok(prep.into_analysis(pass));
         }
 
+        let mut pass = self.run_prepared(&mut prep, args, false, err)?;
         let mut total_fixed = 0usize;
         let mut converged = false;
-        for pass in 0..crate::fix::MAX_FIX_PASSES {
-            let applied = crate::fix::apply(&analysis.cwd, analysis.violations, fix_opts)
+        for step in 0..crate::fix::MAX_FIX_PASSES {
+            let applied = crate::fix::apply(&prep.cwd, pass.violations, fix_opts)
                 .map_err(|e| fail(err, e))?;
             if applied.fixed.is_empty() {
-                analysis.violations = applied.remaining;
+                pass.violations = applied.remaining;
                 converged = true;
                 break;
             }
             total_fixed += applied.fixed.len();
-            if pass + 1 < crate::fix::MAX_FIX_PASSES {
-                analysis = self.analyze(args, need_report_usage, err)?;
+            if step + 1 < crate::fix::MAX_FIX_PASSES {
+                pass = self.run_prepared(&mut prep, args, false, err)?;
             } else {
                 let count = |s| applied.fixed.iter().filter(|v| v.level == s).count();
                 let (fixed_errors, fixed_warnings) =
                     (count(ViolationLevel::Error), count(ViolationLevel::Warn));
-                analysis.violations = applied.remaining;
-                analysis.errors -= fixed_errors;
-                analysis.warnings -= fixed_warnings;
+                pass.violations = applied.remaining;
+                pass.errors -= fixed_errors;
+                pass.warnings -= fixed_warnings;
+            }
+        }
+        if !args.quiet {
+            for w in &pass.pass_warnings {
+                let _ = writeln!(err, "warning: {w}");
             }
         }
         if total_fixed > 0 {
@@ -513,22 +548,14 @@ impl CliRunner {
                 );
             }
         }
-        Ok(analysis)
+        Ok(prep.into_analysis(pass))
     }
 
     /// Write all current violations to a baseline file.
     fn write_baseline(&self, args: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> CliRunResult {
-        let analysis = match self.analyze(args, false, err) {
+        let analysis = match self.analyze_for_check(args, false, err) {
             Ok(a) => a,
             Err(result) => return result,
-        };
-        let analysis = if args.fix_enabled() {
-            match self.apply_fixes(args, false, analysis, err) {
-                Ok(a) => a,
-                Err(result) => return result,
-            }
-        } else {
-            analysis
         };
         let Analysis {
             cwd,
@@ -700,6 +727,18 @@ impl CliRunner {
         need_report_usage: bool,
         err: &mut dyn Write,
     ) -> Result<Analysis, CliRunResult> {
+        let mut prep = self.prepare_run(args, need_report_usage, err)?;
+        let pass = self.run_prepared(&mut prep, args, true, err)?;
+        Ok(prep.into_analysis(pass))
+    }
+
+    /// Load config, compile rules, validate flags, and create the worker pool once per CLI invocation.
+    fn prepare_run(
+        &self,
+        args: &Cli,
+        need_report_usage: bool,
+        err: &mut dyn Write,
+    ) -> Result<PreparedRun, CliRunResult> {
         let cwd = match self.canonical_cwd(args) {
             Ok(c) => c,
             Err(e) => return Err(fail(err, e)),
@@ -840,24 +879,21 @@ impl CliRunner {
                 }
             }
         };
-        // Resolve `--diff` up front so invalid git refs or non-git directories fail fast with exit 2.
-        let mut diff_timings = DiffTimings::default();
-        let git_diff_input = match (args.diff.as_deref(), opts.as_ref()) {
-            (Some(git_ref), Some(o)) => {
-                let t = Instant::now();
-                match crate::git_diff::resolve_git_diff(&cwd, git_ref, &o.ignore) {
-                    Ok(g) => {
-                        diff_timings.git_diff = t.elapsed();
-                        Some(g)
-                    }
-                    Err(e) => {
-                        pre_errors.push(e);
-                        None
-                    }
+        // Validate `--diff` up front so invalid git refs or non-git directories fail fast with exit 2.
+        let mut initial_git_diff = None;
+        let mut initial_git_diff_elapsed = Duration::ZERO;
+        if let (Some(git_ref), Some(o)) = (args.diff.as_deref(), opts.as_ref()) {
+            let t = Instant::now();
+            match crate::git_diff::resolve_git_diff(&cwd, git_ref, &o.ignore) {
+                Ok(g) => {
+                    initial_git_diff_elapsed = t.elapsed();
+                    initial_git_diff = Some(g);
+                }
+                Err(e) => {
+                    pre_errors.push(e);
                 }
             }
-            _ => None,
-        };
+        }
         if !pre_errors.is_empty() {
             for msg in pre_errors {
                 let _ = writeln!(err, "error: {msg}");
@@ -894,23 +930,74 @@ impl CliRunner {
             Err(e) => return Err(fail(err, e)),
         };
         let base_needs_symbols = engine.wants_symbols() || plugins_need_symbols;
+
+        Ok(PreparedRun {
+            cwd,
+            loaded_baseline,
+            loaded_warnings: loaded.warnings,
+            engine,
+            opts,
+            affected_changed,
+            workspace_matcher,
+            initial_git_diff,
+            initial_git_diff_elapsed,
+            is_visualize,
+            plugins_need_symbols,
+            need_report_usage,
+            symbols,
+            base_needs_symbols,
+            production: args.production,
+            pool,
+        })
+    }
+
+    /// Execute one graph cruise + rule evaluation pass using a [`PreparedRun`].
+    fn run_prepared(
+        &self,
+        prep: &mut PreparedRun,
+        args: &Cli,
+        emit_warnings: bool,
+        err: &mut dyn Write,
+    ) -> Result<PassResult, CliRunResult> {
+        let mut diff_timings = DiffTimings::default();
+        let git_diff_input = if let Some(initial) = prep.initial_git_diff.take() {
+            diff_timings.git_diff = prep.initial_git_diff_elapsed;
+            Some(initial)
+        } else if let Some(git_ref) = args.diff.as_deref() {
+            let t = Instant::now();
+            match crate::git_diff::resolve_git_diff(&prep.cwd, git_ref, &prep.opts.ignore) {
+                Ok(g) => {
+                    diff_timings.git_diff = t.elapsed();
+                    Some(g)
+                }
+                Err(e) => return Err(fail(err, e)),
+            }
+        } else {
+            None
+        };
+
         let need_base_cruise = git_diff_input.as_ref().is_some_and(|g| !g.is_empty());
         let (output, reuse_cache) = if need_base_cruise {
-            match cruise_in_pool_with_cache(&opts, &pool, base_needs_symbols) {
+            match cruise_in_pool_with_cache(&prep.opts, &prep.pool, prep.base_needs_symbols) {
                 Ok((o, c)) => (o, Some(c)),
                 Err(e) => return Err(fail(err, e)),
             }
         } else {
-            match cruise_in_pool(&opts, &pool) {
+            match cruise_in_pool(&prep.opts, &prep.pool) {
                 Ok(o) => (o, None),
                 Err(e) => return Err(fail(err, e)),
             }
         };
-        let run = pool.install(|| {
+        let engine = &prep.engine;
+        let cwd = &prep.cwd;
+        let is_visualize = prep.is_visualize;
+        let symbols = prep.symbols;
+        let need_report_usage = prep.need_report_usage;
+        let run = prep.pool.install(|| {
             if is_visualize {
                 engine.run_for_visualize(
                     &output.graph,
-                    &cwd,
+                    cwd,
                     &output.workspace,
                     &output.manifests,
                     output.file_tree.as_ref(),
@@ -919,7 +1006,7 @@ impl CliRunner {
             } else {
                 engine.run_for_report(
                     &output.graph,
-                    &cwd,
+                    cwd,
                     &output.workspace,
                     &output.manifests,
                     output.file_tree.as_ref(),
@@ -934,48 +1021,58 @@ impl CliRunner {
             }
             return Err(CliRunResult::InvalidOptions);
         }
-        let raw_violations = match affected_changed {
+        let raw_violations = match prep.affected_changed.as_deref() {
             Some(changed) => {
                 let (_changed_set, affected_set) =
-                    crate::affected::changed_and_affected_modules(&output.graph, &changed);
+                    crate::affected::changed_and_affected_modules(&output.graph, changed);
                 crate::affected::filter_violations(&output.graph, &affected_set, run.violations)
             }
             None => run.violations,
         };
-        let mut extra_warnings: Vec<String> = vec![];
-        let raw_violations = match workspace_matcher.as_ref() {
-            Some(matcher) => {
-                let (filtered, matched_any) = filter_violations_by_workspace(
-                    &output.graph,
-                    &output.workspace,
-                    matcher,
-                    raw_violations,
-                );
-                if !output.workspace.is_empty() && !matched_any {
-                    extra_warnings.push("`--workspace` matched no workspace packages".to_string());
-                }
-                filtered
-            }
-            None => raw_violations,
-        };
         let baseline_for_base = if need_base_cruise {
-            loaded_baseline.clone()
+            prep.loaded_baseline.clone()
         } else {
             None
         };
-        let (mut violations, baselined, stale_baseline) = match loaded_baseline {
+        // Apply `--baseline` before `--workspace` so entries belonging to other workspaces are
+        // not falsely reported as stale when scoping a check to one workspace.
+        let (baselined_remaining, baselined, stale_baseline) = match prep.loaded_baseline.clone() {
             Some(b) => {
                 let applied = b.apply(&output.graph, raw_violations);
                 (applied.remaining, applied.baselined, applied.stale)
             }
             None => (raw_violations, 0, vec![]),
         };
+        let mut extra_warnings: Vec<String> = vec![];
+        let mut violations = match prep.workspace_matcher.as_ref() {
+            Some(matcher) => {
+                let (filtered, matched_any) = filter_violations_by_workspace(
+                    &output.graph,
+                    &output.workspace,
+                    matcher,
+                    baselined_remaining,
+                );
+                if !matched_any {
+                    if output.workspace.is_empty() {
+                        extra_warnings.push(
+                            "`--workspace` matched no workspace packages (no workspaces found)"
+                                .to_string(),
+                        );
+                    } else {
+                        extra_warnings
+                            .push("`--workspace` matched no workspace packages".to_string());
+                    }
+                }
+                filtered
+            }
+            None => baselined_remaining,
+        };
 
         // Run incremental Base cruise when `--diff` is active (either for `--visualize --diff`
         // structural blast radius, or check-mode PR gating on newly introduced violations).
         let diff = match (git_diff_input.as_ref(), reuse_cache.as_ref()) {
             (Some(git_in), None) => {
-                if is_visualize {
+                if prep.is_visualize {
                     Some(git_in.empty_viz_diff(&output.graph))
                 } else {
                     // Base and Head are identical for all inputs: zero newly introduced violations.
@@ -983,23 +1080,25 @@ impl CliRunner {
                     None
                 }
             }
-            (Some(_), Some(_)) if !is_visualize && violations.is_empty() => {
+            (Some(_), Some(_)) if !prep.is_visualize && violations.is_empty() => {
                 // Head has no violations at all, so Base cannot have fewer: skip Base cruise.
                 None
             }
             (Some(git_in), Some(cache)) => {
-                let mut base_opts = opts.clone();
-                base_opts.extract.symbols = base_needs_symbols;
-                base_opts.manifests = engine.wants_manifests();
-                base_opts.manifest_peers = engine.wants_peers();
-                base_opts.manifest_tool_configs = engine.wants_tool_configs();
-                base_opts.manifest_tool_config_entries = engine.wants_tool_config_entries();
-                base_opts.file_tree = engine.wants_file_tree();
+                let mut base_opts = prep.opts.clone();
+                base_opts.extract.symbols = prep.base_needs_symbols;
+                base_opts.manifests = prep.engine.wants_manifests() || base_opts.extract.symbols;
+                base_opts.manifest_peers = prep.engine.wants_peers();
+                base_opts.manifest_tool_configs =
+                    prep.engine.wants_tool_configs() || base_opts.extract.symbols;
+                base_opts.manifest_tool_config_entries =
+                    prep.engine.wants_tool_config_entries() || base_opts.extract.symbols;
+                base_opts.file_tree = prep.engine.wants_file_tree();
 
                 let t_base = Instant::now();
                 let base_out = match cruise_base_in_pool(
                     &base_opts,
-                    &pool,
+                    &prep.pool,
                     Arc::clone(&git_in.overlay),
                     cache,
                 ) {
@@ -1009,11 +1108,12 @@ impl CliRunner {
                 diff_timings.base_cruise = t_base.elapsed();
 
                 let t_rules = Instant::now();
+                let plugins_need_symbols = prep.plugins_need_symbols;
                 let base_violations = if engine.has_active_rules() {
-                    let base_run = pool.install(|| {
+                    let base_run = prep.pool.install(|| {
                         engine.run_for_report(
                             &base_out.graph,
-                            &cwd,
+                            cwd,
                             &base_out.workspace,
                             &base_out.manifests,
                             base_out.file_tree.as_ref(),
@@ -1027,21 +1127,21 @@ impl CliRunner {
                         }
                         return Err(CliRunResult::InvalidOptions);
                     }
-                    let base_raw = match workspace_matcher.as_ref() {
+                    let base_after_baseline = match baseline_for_base {
+                        Some(b) => b.apply(&base_out.graph, base_run.violations).remaining,
+                        None => base_run.violations,
+                    };
+                    match prep.workspace_matcher.as_ref() {
                         Some(matcher) => {
                             filter_violations_by_workspace(
                                 &base_out.graph,
                                 &base_out.workspace,
                                 matcher,
-                                base_run.violations,
+                                base_after_baseline,
                             )
                             .0
                         }
-                        None => base_run.violations,
-                    };
-                    match baseline_for_base {
-                        Some(b) => b.apply(&base_out.graph, base_raw).remaining,
-                        None => base_raw,
+                        None => base_after_baseline,
                     }
                 } else {
                     vec![]
@@ -1049,9 +1149,9 @@ impl CliRunner {
                 diff_timings.base_rules = t_rules.elapsed();
 
                 let t_diff = Instant::now();
-                let computed = if is_visualize {
+                let computed = if prep.is_visualize {
                     let pkg_changes = crate::git_diff::collect_package_changes(
-                        &cwd,
+                        &prep.cwd,
                         &base_out.workspace,
                         &output.workspace,
                         &git_in.overlay,
@@ -1089,20 +1189,18 @@ impl CliRunner {
                 .filter(|v| v.level == ViolationLevel::Warn)
                 .count(),
         );
-        // problems with the config itself (a forbid rule that matches nothing) go to stderr
-        if !args.quiet {
-            for w in run.warnings.iter().chain(extra_warnings.iter()) {
+        let mut pass_warnings = run.warnings;
+        pass_warnings.extend(extra_warnings);
+        if emit_warnings && !args.quiet {
+            for w in &pass_warnings {
                 let _ = writeln!(err, "warning: {w}");
             }
         }
-        let mut report_warnings = loaded.warnings;
-        report_warnings.extend(run.warnings);
-        report_warnings.extend(extra_warnings);
         let usage = run.usage.or_else(|| {
-            (symbols && need_report_usage).then(|| ExportUsage::empty(output.graph.module_count()))
+            (prep.symbols && prep.need_report_usage)
+                .then(|| ExportUsage::empty(output.graph.module_count()))
         });
-        Ok(Analysis {
-            cwd,
+        Ok(PassResult {
             graph: output.graph,
             workspace: output.workspace,
             violations,
@@ -1114,16 +1212,102 @@ impl CliRunner {
             entries: run.entries,
             layers: run.layers,
             diff,
-            production: args.production,
             errors,
             warnings,
-            report_warnings,
+            pass_warnings,
             cruise_timings: output.timings,
             run_timings: run.timings,
             diff_timings,
-            pool,
         })
     }
+}
+
+struct PreparedRun {
+    cwd: PathBuf,
+    loaded_baseline: Option<Baseline>,
+    loaded_warnings: Vec<String>,
+    engine: Engine,
+    opts: oxcruise_graph::CruiseOptions,
+    affected_changed: Option<Vec<String>>,
+    workspace_matcher: Option<oxcruise_graph::PathMatcher>,
+    initial_git_diff: Option<crate::git_diff::GitDiffInput>,
+    initial_git_diff_elapsed: Duration,
+    is_visualize: bool,
+    plugins_need_symbols: bool,
+    need_report_usage: bool,
+    symbols: bool,
+    base_needs_symbols: bool,
+    production: bool,
+    pool: rayon::ThreadPool,
+}
+
+impl PreparedRun {
+    fn into_analysis(self, pass: PassResult) -> Analysis {
+        let mut report_warnings = self.loaded_warnings;
+        report_warnings.extend(pass.pass_warnings);
+        Analysis {
+            cwd: self.cwd,
+            graph: pass.graph,
+            workspace: pass.workspace,
+            violations: pass.violations,
+            suppressed: pass.suppressed,
+            baselined: pass.baselined,
+            stale_baseline: pass.stale_baseline,
+            usage: pass.usage,
+            scc_all: pass.scc_all,
+            entries: pass.entries,
+            layers: pass.layers,
+            diff: pass.diff,
+            production: self.production,
+            errors: pass.errors,
+            warnings: pass.warnings,
+            report_warnings,
+            cruise_timings: pass.cruise_timings,
+            run_timings: pass.run_timings,
+            diff_timings: pass.diff_timings,
+            pool: self.pool,
+        }
+    }
+}
+
+struct PassResult {
+    graph: oxcruise_core::Graph,
+    workspace: Vec<oxcruise_resolve::WorkspacePackage>,
+    violations: Vec<oxcruise_core::Violation>,
+    suppressed: usize,
+    baselined: usize,
+    stale_baseline: Vec<String>,
+    usage: Option<ExportUsage>,
+    scc_all: Option<Scc>,
+    entries: Option<EntrySet>,
+    layers: Option<LayersInfo>,
+    diff: Option<oxcruise_visualize::VizDiffInput>,
+    errors: usize,
+    warnings: usize,
+    pass_warnings: Vec<String>,
+    cruise_timings: CruiseTimings,
+    run_timings: RunTimings,
+    diff_timings: DiffTimings,
+}
+
+fn workspace_of_path(
+    workspace: &[oxcruise_resolve::WorkspacePackage],
+    path: &str,
+) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (i, ws) in workspace.iter().enumerate() {
+        let matches = if ws.rel_dir.is_empty() {
+            true
+        } else {
+            path == ws.rel_dir
+                || (path.starts_with(&ws.rel_dir)
+                    && path.as_bytes().get(ws.rel_dir.len()) == Some(&b'/'))
+        };
+        if matches && best.is_none_or(|(_, len)| ws.rel_dir.len() >= len) {
+            best = Some((i, ws.rel_dir.len()));
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 fn filter_violations_by_workspace(
@@ -1140,19 +1324,12 @@ fn filter_violations_by_workspace(
     if !matched_any {
         return (vec![], false);
     }
-    let path_in_selected = |path: &str| {
-        workspace.iter().enumerate().any(|(i, ws)| {
-            selected[i]
-                && (path == ws.rel_dir
-                    || (path.starts_with(&ws.rel_dir)
-                        && path.as_bytes().get(ws.rel_dir.len()) == Some(&b'/')))
-        })
-    };
     let filtered = violations
         .into_iter()
         .filter(|v| match &v.subject {
             oxcruise_core::Subject::File(path) | oxcruise_core::Subject::Path(path) => {
-                path_in_selected(path)
+                workspace_of_path(workspace, path)
+                    .is_some_and(|idx| selected.get(idx).copied().unwrap_or(false))
             }
             _ => graph
                 .module(v.from)

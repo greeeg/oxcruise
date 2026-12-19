@@ -1499,7 +1499,22 @@ pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact 
             return None;
         }
         if let Some(rest) = s.strip_prefix("plugin:") {
-            let plugin = rest.split('/').next()?;
+            // Unscoped: `plugin:react/recommended` -> `react` -> `eslint-plugin-react`.
+            // Scoped with 2 segments: `plugin:@typescript-eslint/recommended` -> `@typescript-eslint` -> `@typescript-eslint/eslint-plugin`.
+            // Scoped with 3+ segments: `plugin:@next/next/recommended` -> `@next/next` -> `@next/eslint-plugin-next`.
+            let plugin = if rest.starts_with('@') {
+                let mut parts = rest.split('/');
+                let scope = parts.next()?;
+                let second = parts.next()?;
+                if parts.next().is_some() {
+                    // 3+ segments: `@scope/pkg/config` -> `@scope/pkg`
+                    &rest[..scope.len() + 1 + second.len()]
+                } else {
+                    scope
+                }
+            } else {
+                rest.split('/').next()?
+            };
             return normalize_eslint_pkg(plugin, "eslint-plugin-");
         }
         if let Some(rest) = s.strip_prefix('@') {
@@ -2121,7 +2136,15 @@ mod tests {
         );
 
         let eslint = serde_json::json!({
-            "extends": ["eslint:recommended", "prettier", "plugin:react/recommended", "@acme/base"],
+            "extends": [
+                "eslint:recommended",
+                "prettier",
+                "plugin:react/recommended",
+                "plugin:@typescript-eslint/recommended",
+                "plugin:@next/next/recommended",
+                "plugin:@tanstack/eslint-plugin-query/recommended",
+                "@acme/base"
+            ],
             "plugins": ["import", "@typescript-eslint"],
             "parser": "@typescript-eslint/parser"
         });
@@ -2130,6 +2153,8 @@ mod tests {
             es_fact.packages,
             [
                 "@acme/eslint-config-base",
+                "@next/eslint-plugin-next",
+                "@tanstack/eslint-plugin-query",
                 "@typescript-eslint/eslint-plugin",
                 "@typescript-eslint/parser",
                 "eslint-config-prettier",

@@ -7,7 +7,7 @@ description: "Reports source modules that no path from an entry point reaches."
 
 # unused-modules
 
-Category: [suspicious](/reference/rules#suspicious). Default: `warn`. Fixable: no. Since: 0.1.0.
+Category: [suspicious](/reference/rules#suspicious). Default: `warn`. Fixable: yes. Since: 0.1.0.
 
 ## What it does
 
@@ -52,6 +52,12 @@ To keep a module and the modules that it imports, mark it with `// oxcruise-igno
   "ignore": ["src/generated/**"]
 }
 ```
+
+## Fix
+
+This rule has a destructive automatic fix that deletes each unreachable module from disk.
+Plain `oxcruise --fix` skips it. Run `oxcruise --fix-dry-run --fix-dangerously` to preview
+deletions and `oxcruise --fix-dangerously` to apply them.
 
 ## Configure the rule
 

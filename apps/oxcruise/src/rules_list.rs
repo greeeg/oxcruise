@@ -46,7 +46,7 @@ pub fn json(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
                 "category": r.category.as_str(),
                 "version": r.version,
                 "defaultLevel": default_level,
-                "fixable": matches!(r.name, "unused-exports" | "unused-packages"),
+                "fixable": r.docs.lines().any(|l| l.trim() == "### Fix"),
                 "hasProductionOption": RuleEnum::has_production_option(r.name),
                 "docs": r.docs,
             });
@@ -179,10 +179,16 @@ fn summary(docs: &str) -> String {
         paragraph.push(line.trim());
     }
     let text = paragraph.join(" ");
-    match text.find(". ") {
-        Some(i) => text[..=i].to_string(),
-        None => text,
+    let bytes = text.as_bytes();
+    let mut in_code = false;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+        } else if !in_code && bytes[i] == b'.' && bytes.get(i + 1) == Some(&b' ') {
+            return text[..=i].to_string();
+        }
     }
+    text
 }
 
 #[cfg(test)]

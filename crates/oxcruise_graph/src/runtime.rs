@@ -1897,7 +1897,7 @@ fn export_of(e: ExportFact, from: Option<ModuleId>) -> Export {
         duplicate_of: e.duplicate_of,
         fix: e.fix,
         flags: e.flags,
-        tags: (!e.tags.is_empty()).then(|| Box::new(e.tags)),
+        tags: e.tags,
     }
 }
 

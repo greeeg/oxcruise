@@ -62,8 +62,13 @@ impl Rule for TypeOnlyDependencies {
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: TypeOnlyDependenciesConfig = parse_options(Self::NAME, value)?;
         crate::conventions::validate_filter(&c.conventions)?;
+        let ignore = if c.ignore.is_empty() {
+            None
+        } else {
+            Some(PathPatterns::new(&c.ignore, Role::Referencing)?)
+        };
         Ok(Self {
-            ignore: Some(PathPatterns::new(&c.ignore, Role::Referencing)?),
+            ignore,
             conventions: c.conventions,
         })
     }
@@ -87,6 +92,14 @@ impl Rule for TypeOnlyDependencies {
         let mut runtime_used: Vec<FxHashSet<&str>> = vec![FxHashSet::default(); manifests.len()];
         let mut owner: Vec<Option<ModuleId>> = vec![None; manifests.len()];
 
+        let declared_sets: Vec<FxHashSet<&str>> = manifests
+            .iter()
+            .map(|m| m.declared.iter().map(String::as_str).collect())
+            .collect();
+        let ancestors_by_manifest: Vec<Vec<usize>> = (0..manifests.len())
+            .map(|i| ancestor_manifests(manifests, i))
+            .collect();
+
         for m in g.module_ids() {
             let module = g.module(m);
             if module.kind != ModuleKind::Local {
@@ -95,7 +108,10 @@ impl Rule for TypeOnlyDependencies {
             let Some(i) = module.manifest else {
                 continue;
             };
-            owner[i as usize].get_or_insert(m);
+            let ancestors = &ancestors_by_manifest[i as usize];
+            for &anc in ancestors {
+                owner[anc].get_or_insert(m);
+            }
             for id in g.out_edge_ids(m) {
                 let e = g.edge(id);
                 let bare = !e.specifier.starts_with(['.', '/']);
@@ -110,19 +126,20 @@ impl Rule for TypeOnlyDependencies {
                     if e.kinds
                         .intersects(DepKinds::TYPE_ONLY | DepKinds::TYPE_IMPORT)
                     {
-                        type_used[i as usize].insert(pkg);
+                        mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut type_used);
                     } else {
-                        runtime_used[i as usize].insert(pkg);
+                        mark_package_in_ancestors(
+                            &declared_sets,
+                            ancestors,
+                            pkg,
+                            &mut runtime_used,
+                        );
                     }
                 }
             }
         }
 
         // Packages referenced by `package.json` scripts or tool configs count as runtime usage.
-        let declared_sets: Vec<FxHashSet<&str>> = manifests
-            .iter()
-            .map(|m| m.declared.iter().map(String::as_str).collect())
-            .collect();
         let any_script_bins = manifests.iter().any(|m| !m.script_bins.is_empty());
         let bin_maps: Vec<FxHashMap<&str, Vec<&str>>> = if any_script_bins {
             manifests
@@ -153,9 +170,9 @@ impl Rule for TypeOnlyDependencies {
             {
                 continue;
             }
-            let ancestors = ancestor_manifests(manifests, i);
+            let ancestors = &ancestors_by_manifest[i];
             for bin in &manifest.script_bins {
-                for &anc in &ancestors {
+                for &anc in ancestors {
                     if let Some(providers) = bin_maps[anc].get(bin.as_str()) {
                         for &name in providers {
                             runtime_used[anc].insert(name);
@@ -165,19 +182,20 @@ impl Rule for TypeOnlyDependencies {
                 }
             }
             for pkg in &manifest.script_packages {
-                mark_package_in_ancestors(&declared_sets, &ancestors, pkg, &mut runtime_used);
+                mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut runtime_used);
             }
             for tc in &manifest.tool_configs {
                 if !self.conventions.allows(&tc.convention) {
                     continue;
                 }
                 for pkg in &tc.packages {
-                    mark_package_in_ancestors(&declared_sets, &ancestors, pkg, &mut runtime_used);
+                    mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut runtime_used);
                 }
             }
         }
 
         let none = Captures::default();
+        let filters = [self.conventions.clone()];
         for (i, manifest) in manifests.iter().enumerate() {
             let Some(first_module) = owner[i] else {
                 continue;
@@ -192,7 +210,7 @@ impl Rule for TypeOnlyDependencies {
                     dep_index.entry(d.name.as_str()).or_default().push(idx);
                 }
             }
-            let mut runtime_live: FxHashSet<&str> = runtime_used[i].clone();
+            let mut runtime_live: FxHashSet<&str> = std::mem::take(&mut runtime_used[i]);
             let mut queue: Vec<&str> = runtime_live.iter().copied().collect();
             while let Some(name) = queue.pop() {
                 if let Some(indices) = dep_index.get(name) {
@@ -206,7 +224,6 @@ impl Rule for TypeOnlyDependencies {
                 }
             }
 
-            let filters = [self.conventions.clone()];
             let active_convs: Vec<_> = conventions::active(manifest, &filters)
                 .filter(|c| !c.uses.is_empty())
                 .collect();

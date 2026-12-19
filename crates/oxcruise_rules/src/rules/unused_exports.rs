@@ -217,8 +217,9 @@ declare_rule! {
     /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
     ///   They are public in a normal run, and `production` mode skips them.
     /// * `conventions`: `false`, or a list of names, to use only some tool [conventions](/reference/rules#conventions) and [tool configuration files](/reference/rules#tool-configuration-files).
-    /// * `includeEntryExports`: also check the exports of entry points.
+    /// * `includeEntryExports`: also check the exports of entry points. Known framework exports (for example Next.js `metadata` or Remix `loader`) stay allowed unless `conventions` is `false`.
     /// * `ignoreExportsUsedInFile`: skip an export that its own file uses.
+    /// * `ignoreTagged`: JSDoc tags that keep an export alive. Supports built-in `@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`, and custom `@tag-name` tags. Defaults to `["@public", "@ignore"]`.
     /// * `types`: set to `false` to skip unused types and interfaces.
     /// * `members`: set to `false` to skip unused enum and namespace members, or `{ enum, namespace }` to configure each kind.
     /// * `duplicates`: `"all"` (default) reports all duplicate exports, `"aliases"` skips `default` with one named export, and `"off"` disables duplicate checks.
@@ -258,6 +259,8 @@ pub struct UnusedExports {
     usage: OnceLock<(ExportUsage, Option<BitSet>)>,
     /// Modules excluded in production mode (tests, convention/plugin dev entries, `devEntries`).
     non_prod: OnceLock<BitSet>,
+    /// Active framework conventions that declare `exports`, indexed by manifest id.
+    framework_convs: OnceLock<Vec<Vec<&'static crate::conventions::Convention>>>,
 }
 
 impl UnusedExports {
@@ -273,7 +276,28 @@ impl UnusedExports {
             test: self.test.clone(),
             usage: OnceLock::new(),
             non_prod: OnceLock::new(),
+            framework_convs: OnceLock::new(),
         }
+    }
+
+    fn framework_convs_by_manifest<'a>(
+        &'a self,
+        cx: &RuleCtx<'a>,
+    ) -> &'a [Vec<&'static crate::conventions::Convention>] {
+        self.framework_convs.get_or_init(|| {
+            if !self.config.include_entry_exports || !self.config.conventions.is_enabled() {
+                return vec![];
+            }
+            let filters = [self.config.conventions.clone()];
+            cx.manifests()
+                .iter()
+                .map(|manifest| {
+                    crate::conventions::active(manifest, &filters)
+                        .filter(|c| !c.exports.is_empty())
+                        .collect()
+                })
+                .collect()
+        })
     }
 
     pub(crate) fn custom_jsdoc_tags(&self) -> &[String] {
@@ -458,6 +482,7 @@ impl Rule for UnusedExports {
             config,
             usage: OnceLock::new(),
             non_prod: OnceLock::new(),
+            framework_convs: OnceLock::new(),
         })
     }
 
@@ -482,6 +507,7 @@ impl Rule for UnusedExports {
             let _ = self.non_prod(cx);
         }
         let _ = self.usage(cx);
+        let _ = self.framework_convs_by_manifest(cx);
     }
 
     fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {
@@ -503,33 +529,36 @@ impl Rule for UnusedExports {
         {
             return;
         }
-        let framework_convs: Vec<&crate::conventions::Convention> =
-            if self.config.include_entry_exports && self.config.conventions.is_enabled() {
-                module
-                    .manifest
-                    .and_then(|idx| cx.manifests().get(idx as usize))
-                    .map(|manifest| {
-                        let rel = if manifest.rel_dir.is_empty() {
-                            module.path.as_str()
-                        } else {
-                            module
-                                .path
-                                .strip_prefix(manifest.rel_dir.as_str())
-                                .and_then(|s| s.strip_prefix('/'))
-                                .unwrap_or(module.path.as_str())
-                        };
-                        let filters = [self.config.conventions.clone()];
-                        crate::conventions::active(manifest, &filters)
-                            .filter(|c| {
-                                !c.exports.is_empty()
-                                    && (c.matches_entry(rel) || c.matches_dev_entry(rel))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                vec![]
-            };
+        let convs_by_manifest = self.framework_convs_by_manifest(cx);
+        let candidate_convs: &[&crate::conventions::Convention] = module
+            .manifest
+            .and_then(|idx| convs_by_manifest.get(idx as usize))
+            .map_or(&[], Vec::as_slice);
+        let matching_conv_mask: u64 = if candidate_convs.is_empty() {
+            0
+        } else {
+            let rel = module
+                .manifest
+                .and_then(|idx| cx.manifests().get(idx as usize))
+                .map_or(module.path.as_str(), |manifest| {
+                    if manifest.rel_dir.is_empty() {
+                        module.path.as_str()
+                    } else {
+                        module
+                            .path
+                            .strip_prefix(manifest.rel_dir.as_str())
+                            .and_then(|s| s.strip_prefix('/'))
+                            .unwrap_or(module.path.as_str())
+                    }
+                });
+            let mut mask = 0u64;
+            for (ci, c) in candidate_convs.iter().enumerate().take(64) {
+                if c.matches_entry(rel) || c.matches_dev_entry(rel) {
+                    mask |= 1u64 << ci;
+                }
+            }
+            mask
+        };
         for (i, x) in module.exports.iter().enumerate() {
             if x.kind == ExportKind::Star {
                 continue;
@@ -556,7 +585,10 @@ impl Rule for UnusedExports {
                                 tags.iter()
                                     .any(|t| self.ignore_custom_tags.iter().any(|w| w == t))
                             }))
-                        || framework_convs.iter().any(|c| c.has_export(&x.name))
+                        || (matching_conv_mask != 0
+                            && candidate_convs.iter().enumerate().take(64).any(|(ci, c)| {
+                                (matching_conv_mask & (1u64 << ci)) != 0 && c.has_export(&x.name)
+                            }))
                     {
                         continue;
                     }

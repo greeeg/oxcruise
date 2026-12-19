@@ -684,6 +684,7 @@ fn fix_dry_run_does_not_modify_files_and_fix_dangerously_deletes_unused_modules(
     // 1. `--fix-dry-run` with `-f json` reports valid JSON and does not touch disk.
     let dry = run_in(d.path(), &["--fix-dry-run", "-f", "json"]);
     assert!(dry.stderr.contains("would fix"), "{}", dry.stderr);
+    assert!(dry.stderr.contains("edit src/lib.ts"), "{}", dry.stderr);
     let dry_json: serde_json::Value = serde_json::from_str(&dry.stdout).expect("valid JSON");
     // Safe fixes (unused-exports, unused-packages) are excluded from remaining; unused-modules stay.
     assert!(
@@ -706,6 +707,11 @@ fn fix_dry_run_does_not_modify_files_and_fix_dangerously_deletes_unused_modules(
         &["--fix-dry-run", "--fix-dangerously", "-f", "json"],
     );
     assert!(dry_dang.stderr.contains("would fix"), "{}", dry_dang.stderr);
+    assert!(
+        dry_dang.stderr.contains("delete src/dead.ts"),
+        "{}",
+        dry_dang.stderr
+    );
     let dry_dang_json: serde_json::Value = serde_json::from_str(&dry_dang.stdout).unwrap();
     assert_eq!(dry_dang_json["violations"].as_array().unwrap().len(), 0);
     assert!(d.path().join("src/dead.ts").exists());
@@ -2598,4 +2604,191 @@ fn write_baseline_is_deterministic_across_thread_counts() {
         .collect();
     assert_eq!(outputs[0], outputs[1]);
     assert_eq!(outputs[0], outputs[2]);
+}
+
+#[test]
+fn review_fixes_workspace_hoisting_barrels_dry_run_and_prod_tool_configs() {
+    // 1. `--workspace` in a single-package repo warns instead of silently exiting 0.
+    let single = project(&[
+        (
+            "package.json",
+            r#"{ "name": "single", "main": "src/index.ts" }"#,
+        ),
+        ("src/index.ts", "import './a';\n"),
+        ("src/a.ts", "import './b';\n"),
+        ("src/b.ts", "import './a';\n"),
+    ]);
+    let single_ws = run_in(single.path(), &["--workspace", "single", "-f", "json"]);
+    assert_eq!(single_ws.result, CliRunResult::Success);
+    assert!(
+        single_ws.stderr.contains("matched no workspace packages"),
+        "{}",
+        single_ws.stderr
+    );
+
+    // 2. `--prune-baseline` rejects `--fix`, `--fix-dangerously`, and `--workspace`.
+    for bad in [
+        &["--prune-baseline", "base.json", "--fix"][..],
+        &["--prune-baseline", "base.json", "--fix-dangerously"],
+        &["--prune-baseline", "base.json", "--workspace", "pkg"],
+    ] {
+        assert_eq!(
+            run_in(single.path(), bad).result,
+            CliRunResult::InvalidOptions,
+            "{bad:?}"
+        );
+    }
+
+    // 3. `type-only-dependencies` respects monorepo hoisted dependencies across ancestor manifests.
+    let mono = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "root",
+              "private": true,
+              "workspaces": ["packages/*"],
+              "dependencies": {
+                "hoisted-runtime": "^1.0.0",
+                "hoisted-type-only": "^1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "src/root.ts",
+            "import type { R } from 'hoisted-runtime';\nexport type RootT = R;\n",
+        ),
+        (
+            "packages/app/package.json",
+            r#"{ "name": "@acme/app", "main": "src/index.ts" }"#,
+        ),
+        (
+            "packages/app/src/index.ts",
+            "import { run } from 'hoisted-runtime';\nimport type { T } from 'hoisted-type-only';\nexport const x = run;\nexport type AppT = T;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src", "packages"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "type-only-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+    let mono_out = run_in(mono.path(), &["-f", "json"]);
+    assert_eq!(
+        mono_out.result.code(),
+        1,
+        "{}\n{}",
+        mono_out.stdout,
+        mono_out.stderr
+    );
+    let mono_json: serde_json::Value = serde_json::from_str(&mono_out.stdout).unwrap();
+    let mono_viols = mono_json["violations"].as_array().unwrap();
+    assert_eq!(mono_viols.len(), 1, "{mono_viols:#?}");
+    assert!(
+        mono_viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("hoisted-type-only"),
+        "{mono_viols:#?}"
+    );
+
+    // 4. `--baseline` + `--workspace` does not mark unselected workspace entries as stale.
+    let ws_base = project(&[
+        (
+            "package.json",
+            r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#,
+        ),
+        (
+            "packages/a/package.json",
+            r#"{ "name": "@acme/a", "main": "src/index.ts" }"#,
+        ),
+        ("packages/a/src/index.ts", "import './x';\n"),
+        ("packages/a/src/x.ts", "import './y';\n"),
+        ("packages/a/src/y.ts", "import './x';\n"),
+        (
+            "packages/b/package.json",
+            r#"{ "name": "@acme/b", "main": "src/index.ts" }"#,
+        ),
+        ("packages/b/src/index.ts", "export const ok = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{ "entries": ["packages"], "categories": { "correctness": "error", "suspicious": "off" } }"#,
+        ),
+    ]);
+    let wb = run_in(ws_base.path(), &["--write-baseline", "base.json"]);
+    assert_eq!(wb.result, CliRunResult::Success, "{}", wb.stderr);
+    let scoped = run_in(
+        ws_base.path(),
+        &[
+            "--baseline",
+            "base.json",
+            "--fail-on-stale-baseline",
+            "--workspace",
+            "@acme/b",
+        ],
+    );
+    assert_eq!(scoped.result, CliRunResult::Success, "{}", scoped.stderr);
+
+    // 5. `no-barrel-files` rejects `minReexports: 0` with exit 2 and ignores `unused-modules` file suppressions.
+    let barrel = project(&[
+        ("package.json", r#"{ "name": "demo" }"#),
+        (
+            "src/index.ts",
+            "// oxcruise-ignore-file unused-modules\nexport * from './a';\n",
+        ),
+        ("src/a.ts", "export const a = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "no-barrel-files": "error" }
+            }"#,
+        ),
+    ]);
+    assert_eq!(
+        run_in(barrel.path(), &["--rule", "no-barrel-files:minReexports=0"]).result,
+        CliRunResult::InvalidOptions
+    );
+    let barrel_out = run_in(barrel.path(), &["-f", "json"]);
+    assert_eq!(barrel_out.result.code(), 1, "{}", barrel_out.stdout);
+
+    // 6. `webpack.config.js` entry files stay production entries under `--production`.
+    let wp = project(&[
+        ("package.json", r#"{ "name": "wp-app" }"#),
+        (
+            "webpack.config.js",
+            "module.exports = { entry: './src/app.ts' };\n",
+        ),
+        ("src/app.ts", "export const boot = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-modules": "error" }
+            }"#,
+        ),
+    ]);
+    let wp_prod = run_in(wp.path(), &["--production", "-f", "json"]);
+    assert_eq!(
+        wp_prod.result,
+        CliRunResult::Success,
+        "{}\n{}",
+        wp_prod.stdout,
+        wp_prod.stderr
+    );
+
+    // 7. `--rules -f json` reports `unused-modules` as fixable.
+    let rules_json = run(&["--rules", "-f", "json"]);
+    assert_eq!(rules_json.result, CliRunResult::Success);
+    let list: serde_json::Value = serde_json::from_str(&rules_json.stdout).unwrap();
+    let unused_mods = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "unused-modules")
+        .unwrap();
+    assert_eq!(unused_mods["fixable"], true);
 }

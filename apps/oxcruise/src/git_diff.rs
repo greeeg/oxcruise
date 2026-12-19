@@ -290,25 +290,63 @@ fn is_resolve_config_path(path: &Path) -> bool {
             && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
 }
 
-/// Static tool configs that can affect entry-point discovery without affecting module resolution.
+/// Static tool configs that can affect entry-point or package discovery without affecting module resolution.
 fn is_tool_config_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    name == "index.html"
-        || name.starts_with("oxcruise.config.")
-        || name == ".oxcruiserc.json"
-        || name.starts_with("vite.config.")
-        || name.starts_with("vitest.config.")
-        || name.starts_with("webpack.config.")
-        || name.starts_with("next.config.")
-        || name.starts_with("nuxt.config.")
-        || name.starts_with("astro.config.")
-        || name.starts_with("svelte.config.")
-        || name.starts_with("jest.config.")
-        || name.starts_with("eslint.config.")
-        || name.starts_with("playwright.config.")
-        || name.starts_with("storybook")
+    if path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        == Some(".storybook")
+        && name.starts_with("main.")
+    {
+        return true;
+    }
+    matches!(
+        name,
+        "index.html"
+            | ".oxcruiserc.json"
+            | ".babelrc"
+            | ".eslintrc"
+            | ".prettierrc"
+            | ".stylelintrc"
+    ) || [
+        "oxcruise.config.",
+        "vite.config.",
+        "vitest.config.",
+        "vitest.workspace.",
+        "jest.config.",
+        "playwright.config.",
+        "cypress.config.",
+        "babel.config.",
+        ".babelrc.",
+        "eslint.config.",
+        ".eslintrc.",
+        "next.config.",
+        "nuxt.config.",
+        "astro.config.",
+        "svelte.config.",
+        "webpack.config.",
+        "rspack.config.",
+        "rsbuild.config.",
+        "rollup.config.",
+        "rolldown.config.",
+        "tsup.config.",
+        "tsdown.config.",
+        "postcss.config.",
+        "tailwind.config.",
+        "prettier.config.",
+        ".prettierrc.",
+        "stylelint.config.",
+        ".stylelintrc.",
+        "commitlint.config.",
+        ".commitlintrc.",
+        "drizzle.config.",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 fn load_blobs_batch(

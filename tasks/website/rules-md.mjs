@@ -33,8 +33,15 @@ const firstSentence = (docs) => {
     .split(/\n\s*\n/)[0]
     .replace(/\s+/g, " ");
   if (!paragraph) throw new Error("a rule has no 'What it does' paragraph");
-  const end = paragraph.indexOf(". ");
-  return end === -1 ? paragraph : paragraph.slice(0, end + 1);
+  let inCode = false;
+  for (let i = 0; i < paragraph.length; i++) {
+    if (paragraph[i] === "`") {
+      inCode = !inCode;
+    } else if (!inCode && paragraph[i] === "." && paragraph[i + 1] === " ") {
+      return paragraph.slice(0, i + 1);
+    }
+  }
+  return paragraph;
 };
 
 // The example of the rule page. The first `json` block of the "Example" section of the docs is the
@@ -105,7 +112,8 @@ When a convention lists no packages, it is always active.
 
 * The entry points are globs relative to that \`package.json\`. They are production files that the tool loads.
 * The dev entry points are globs for tests, stories and tool configuration files. They are entry points in a normal run, and \`--production\` skips them.
-* The \`unused-packages\` rule counts the packages of a convention as used.
+* The \`unused-packages\` and \`type-only-dependencies\` rules count the packages of a convention as used.
+* Framework conventions (such as \`next\`, \`remix\`, \`react-router\`, \`astro\` and \`sveltekit\`) also list framework export names that \`unused-exports\` keeps alive when \`includeEntryExports\` is \`true\`.
 * Use the \`conventions\` option of the rules to switch conventions off or to select some of them.
 
 | Convention | Active when it declares | Entry points | Dev entry points | Packages used |
@@ -118,16 +126,27 @@ Oxcruise also reads the configuration files of these tools statically without ru
 This discovery runs whenever a supported file exists beside a \`package.json\`, even if a workspace root declares the tool.
 In JS and TS configuration files, static \`import\`, \`export\` and \`require\` statements also mark packages as used.
 The \`conventions\` option controls this discovery together with the table above.
-Only Vite entries are production entry points; the others are dev entry points that \`--production\` skips.
+Bundler, Next.js and Drizzle entries are production entry points; test runners, Storybook and Babel entries are dev entry points that \`--production\` skips.
 
 | Convention | Files read | Entry points | Packages used |
 |---|---|---|---|
 | vite | \`vite.config.*\`<br />\`index.html\` and custom HTML inputs | \`build.rollupOptions.input\`, \`build.rolldownOptions.input\`, \`build.lib.entry\`, HTML \`<script src>\` | Packages loaded by \`vite.config.*\` |
+| webpack / rspack | \`webpack.config.*\`<br />\`rspack.config.*\` | \`entry\` (strings, arrays, objects, \`import\`) | \`module.rules[].loader\`, \`use\`, \`oneOf\`, nested \`rules\` |
+| next | \`next.config.*\` | \`images.loaderFile\` | \`transpilePackages\`, \`serverExternalPackages\`, \`experimental.swcPlugins\` |
+| rollup / rolldown | \`rollup.config.*\`<br />\`rolldown.config.*\` | \`input\` | Packages imported by the config file |
+| tsup / tsdown | \`tsup.config.*\`<br />\`tsdown.config.*\` | \`entry\` | Packages imported by the config file |
+| drizzle | \`drizzle.config.*\` | \`schema\` | Packages imported by the config file |
 | jest | \`jest.config.*\`<br />\`package.json#jest\` | Relative and \`<rootDir>\` paths in setup, transform, environment, reporters, serializers, \`moduleNameMapper\` (including inline \`projects\` objects) | Bare package names in those fields, \`testEnvironment: "jsdom"\` |
 | vitest | \`vitest.config.*\`<br />\`vitest.workspace.*\`<br />\`vite.config.*#test\` | Relative paths in \`setupFiles\`, \`globalSetup\`, \`environment\`, \`reporters\`, \`runner\`, \`sequence.sequencer\`, \`snapshotSerializers\`, \`coverage.customProviderModule\` (including inline \`projects\`/\`workspace\` objects) | Bare package names in those fields, \`environment\`, \`coverage.provider\`, \`browser.provider\` |
 | playwright | \`playwright.config.*\` | \`globalSetup\`, \`globalTeardown\`, \`testDir\`, \`projects[].testDir\`, relative \`reporter\` paths | Custom \`reporter\` packages |
+| cypress | \`cypress.config.*\` | \`e2e\` and \`component\` \`specPattern\`, \`supportFile\`, \`indexHtmlFile\` | Packages imported by \`cypress.config.*\` |
 | storybook | \`.storybook/main.*\` | \`stories\`, relative \`addons\`, \`framework\` and \`core.builder\` paths | \`addons\`, \`framework\`, \`core.builder\` |
 | babel | \`babel.config.*\`<br />\`.babelrc*\`<br />\`package.json#babel\` | Relative \`presets\`, \`plugins\` and \`extends\` paths (including \`env\` and \`overrides\`) | \`presets\`, \`plugins\` (with Babel shorthand resolution) and \`extends\` |
+| eslint | \`eslint.config.*\`<br />\`.eslintrc*\` | – | \`extends\`, \`plugins\`, \`parser\` (including \`overrides\` and ESLint shorthand resolution) |
+| tailwindcss / postcss | \`tailwind.config.*\`<br />\`postcss.config.*\` | – | \`plugins\`, \`presets\` |
+| prettier / stylelint / commitlint | \`prettier.config.*\` / \`.prettierrc*\`<br />\`stylelint.config.*\` / \`.stylelintrc*\`<br />\`commitlint.config.*\` / \`.commitlintrc*\` | – | \`extends\`, \`plugins\` |
+| nuxt / astro / sveltekit / rsbuild | \`nuxt.config.*\`<br />\`astro.config.*\`<br />\`svelte.config.*\`<br />\`rsbuild.config.*\` | – | \`modules\`, \`extends\` (Nuxt) and static config imports |
+| typescript | \`tsconfig.json\`<br />\`tsconfig.*.json\` | – | \`extends\`, \`types\`, \`plugins\` |
 `;
 write(join(rulesDir, "index.mdx"), index);
 

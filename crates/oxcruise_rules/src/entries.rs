@@ -22,6 +22,8 @@ pub struct EntrySet {
     pub roots: BitSet,
     /// Production entries declared by a manifest, a convention, a plugin, or `oxcruise-ignore-file`.
     pub declared: BitSet,
+    /// Entry points explicitly published by `package.json` (`main`, `module`, `types`, `bin`, `exports`).
+    pub package_entries: BitSet,
     /// Dev/support entries declared by a convention or a plugin. Entry points in a normal run;
     /// excluded in `--production` mode.
     pub dev_declared: BitSet,
@@ -58,6 +60,7 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
     let n = graph.module_count();
     let mut roots = BitSet::new(n);
     let mut declared = BitSet::new(n);
+    let mut package_entries = BitSet::new(n);
     let mut dev_declared = BitSet::new(n);
     let none = Captures::default();
     let plugins = PathPatterns::new(inputs.plugin_entries, Role::Referencing).ok();
@@ -118,6 +121,7 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
                     && graph.module(m).kind == ModuleKind::Local
                 {
                     declared.insert(m.idx());
+                    package_entries.insert(m.idx());
                     break;
                 }
             }
@@ -135,6 +139,7 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
             for &m in owned {
                 if p.is_match(&graph.module(m).path, &none) {
                     declared.insert(m.idx());
+                    package_entries.insert(m.idx());
                 }
             }
         }
@@ -274,6 +279,7 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
     EntrySet {
         roots,
         declared,
+        package_entries,
         dev_declared,
     }
 }
@@ -451,10 +457,21 @@ fn with_source_extensions(path: &str) -> Vec<String> {
 
 const TOOL_EXTS: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"];
 
-/// Only Vite build/HTML entries are production entries; test runners, Storybook and Babel
-/// config entries are dev/support entries skipped in `--production` mode.
+/// Build, bundler, framework, and schema config entries are production entries; test runners,
+/// Storybook, and Babel config entries are dev/support entries skipped in `--production` mode.
 fn is_prod_tool_config(convention: &str) -> bool {
-    convention == "vite"
+    matches!(
+        convention,
+        "vite"
+            | "webpack"
+            | "rspack"
+            | "next"
+            | "rollup"
+            | "rolldown"
+            | "tsup"
+            | "tsdown"
+            | "drizzle"
+    )
 }
 
 fn is_glob_pattern(s: &str) -> bool {
