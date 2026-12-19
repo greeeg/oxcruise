@@ -8,6 +8,7 @@ mod dependency_types;
 mod dev_dependencies_in_production;
 mod folder_structure;
 mod layers;
+mod no_barrel_files;
 mod orphan_modules;
 mod package_exports;
 mod type_only_dependencies;
@@ -26,6 +27,7 @@ pub use dev_dependencies_in_production::{
 };
 pub use folder_structure::{FolderStructure, FolderStructureConfig};
 pub use layers::{Layers, LayersConfig, LayersInfo};
+pub use no_barrel_files::{NoBarrelFiles, NoBarrelFilesConfig};
 pub use orphan_modules::{OrphanModules, OrphanModulesConfig};
 pub use package_exports::{PackageExports, PackageExportsConfig};
 pub use type_only_dependencies::{TypeOnlyDependencies, TypeOnlyDependenciesConfig};

@@ -83,6 +83,10 @@ export const rulesSidebar = [
         "link": "/reference/rules/layers"
       },
       {
+        "text": "no-barrel-files",
+        "link": "/reference/rules/no-barrel-files"
+      },
+      {
         "text": "optional-dependencies",
         "link": "/reference/rules/optional-dependencies"
       },

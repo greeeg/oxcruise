@@ -304,6 +304,11 @@
           "const": "disallow",
           "description": "Unlisted layers cannot import other layers, and layers cannot import unmatched local modules.",
           "type": "string"
+        },
+        {
+          "const": "strict",
+          "description": "Same edge restrictions as `\"disallow\"`, and also reports every local module that does not\nbelong to any declared layer.",
+          "type": "string"
         }
       ]
     },
@@ -808,7 +813,12 @@
                 },
                 "default": {
                   "$ref": "#/$defs/LayerDefault",
-                  "description": "`\"allow\"` (default) leaves unlisted layers and unmatched local targets unrestricted;\n`\"disallow\"` denies unlisted layers and imports into unmatched local modules."
+                  "description": "`\"allow\"` (default) leaves unlisted layers and unmatched local targets unrestricted;\n`\"disallow\"` denies unlisted layers and imports into unmatched local modules;\n`\"strict\"` enforces `\"disallow\"` and also reports unlayered local modules."
+                },
+                "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of local modules excluded from `default: \"strict\"` coverage checks."
                 },
                 "ignoreTypeOnly": {
                   "default": false,
@@ -832,6 +842,45 @@
             }
           ],
           "description": "Enforces a layered architecture: a layer can import only the layers that `allow` lists for it."
+        },
+        "no-barrel-files": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "forbidStar": {
+                  "default": true,
+                  "description": "Flag any pure re-export module containing `export * from \"...\"` even if it re-exports from\na single source (default: `true`).",
+                  "type": "boolean"
+                },
+                "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of modules to skip."
+                },
+                "ignoreEntries": {
+                  "default": true,
+                  "description": "Skip package entry points declared in `package.json` (`main`, `module`, `exports`, `bin`)\n(default: `true`).",
+                  "type": "boolean"
+                },
+                "level": {
+                  "$ref": "#/$defs/Level"
+                },
+                "minReexports": {
+                  "default": 1,
+                  "description": "Minimum number of distinct re-exported source modules before a pure re-export module is\nflagged as a barrel file (default: `1`).",
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Reports pure barrel files: modules that define no local exports of their own and only re-export symbols from other modules (`export { ..."
         },
         "optional-dependencies": {
           "anyOf": [

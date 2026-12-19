@@ -131,3 +131,65 @@ export function monorepoStrictPreset(
     },
   };
 }
+
+export interface BulletproofPresetOptions {
+  /** Root directory containing `app`, `features`, and shared folders (default: `"src"`). */
+  root?: string;
+  /** Severity for architecture rules (default: `"error"`). */
+  level?: "error" | "warn";
+}
+
+/** Bulletproof React architecture preset: unidirectional flow (`shared` <- `features` <- `app`) with feature slice isolation. */
+export function bulletproofPreset(options: BulletproofPresetOptions = {}): OxcruiseConfigInput {
+  const root = (options.root ?? "src").replace(/\/+$/, "");
+  const level = options.level ?? "error";
+  return {
+    rules: {
+      layers: {
+        level,
+        layers: {
+          app: `${root}/app/**`,
+          features: `${root}/features/{feature}/**`,
+          shared: [
+            `${root}/components/**`,
+            `${root}/hooks/**`,
+            `${root}/lib/**`,
+            `${root}/utils/**`,
+            `${root}/types/**`,
+            `${root}/config/**`,
+            `${root}/stores/**`,
+            `${root}/testing/**`,
+          ],
+        },
+        allow: {
+          app: ["features", "shared"],
+          features: ["shared"],
+          shared: [],
+        },
+        isolate: ["features"],
+      },
+    },
+  };
+}
+
+export interface DeepModulesPresetOptions {
+  /** Severity for architecture rules (default: `"warn"`). */
+  level?: "error" | "warn";
+  /** Maximum outgoing dependencies per module (default: `12`). */
+  maxFanOut?: number;
+}
+
+/** Deep-modules preset: discourages shallow barrel files, high fan-out hubs, and circular dependencies. */
+export function deepModulesPreset(options: DeepModulesPresetOptions = {}): OxcruiseConfigInput {
+  const level = options.level ?? "warn";
+  return {
+    rules: {
+      "circular-dependencies": level,
+      "no-barrel-files": level,
+      coupling: {
+        level,
+        maxFanOut: options.maxFanOut ?? 12,
+      },
+    },
+  };
+}

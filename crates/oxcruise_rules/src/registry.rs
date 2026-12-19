@@ -151,6 +151,7 @@ register_rules! {
     OptionalDependencies,
     PeerDependencies,
     Layers,
+    NoBarrelFiles,
     Coupling,
     PackageExports,
     FolderStructure,

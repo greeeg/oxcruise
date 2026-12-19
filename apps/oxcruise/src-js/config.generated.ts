@@ -110,7 +110,7 @@ export type DuplicateExports = "all" | "aliases" | "off";
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "LayerDefault".
  */
-export type LayerDefault = "allow" | "disallow";
+export type LayerDefault = "allow" | "disallow" | "strict";
 /**
  * Report unused members of exported enums and namespaces: `true` (all, the default), `false`
  * (none), or `{ enum, namespace }` to configure each kind on its own.
@@ -574,9 +574,14 @@ export interface Rules {
         };
         /**
          * `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
-         * `"disallow"` denies unlisted layers and imports into unmatched local modules.
+         * `"disallow"` denies unlisted layers and imports into unmatched local modules;
+         * `"strict"` enforces `"disallow"` and also reports unlayered local modules.
          */
-        default?: "allow" | "disallow";
+        default?: "allow" | "disallow" | "strict";
+        /**
+         * Globs of local modules excluded from `default: "strict"` coverage checks.
+         */
+        ignore?: string | readonly string[];
         /**
          * Ignore `import type` and `export type` edges (default: `false`).
          */
@@ -588,6 +593,33 @@ export interface Rules {
         isolate?: string | readonly string[];
         layers?: OrderedLayers;
         level?: Level;
+      };
+  /**
+   * Reports pure barrel files: modules that define no local exports of their own and only re-export symbols from other modules (`export { ...
+   */
+  "no-barrel-files"?:
+    | Level
+    | {
+        /**
+         * Flag any pure re-export module containing `export * from "..."` even if it re-exports from
+         * a single source (default: `true`).
+         */
+        forbidStar?: boolean;
+        /**
+         * Globs of modules to skip.
+         */
+        ignore?: string | readonly string[];
+        /**
+         * Skip package entry points declared in `package.json` (`main`, `module`, `exports`, `bin`)
+         * (default: `true`).
+         */
+        ignoreEntries?: boolean;
+        level?: Level;
+        /**
+         * Minimum number of distinct re-exported source modules before a pure re-export module is
+         * flagged as a barrel file (default: `1`).
+         */
+        minReexports?: number;
       };
   /**
    * Reports use of optional dependencies.

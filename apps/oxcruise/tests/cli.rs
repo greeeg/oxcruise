@@ -968,6 +968,51 @@ fn workspace_flag_scopes_violations_and_fixes_while_preserving_cross_package_res
 }
 
 #[test]
+fn no_barrel_files_flags_pure_reexport_barrels_and_respects_entries() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "demo", "main": "src/index.ts" }"#,
+        ),
+        ("src/index.ts", "export * from './components/index';\n"),
+        (
+            "src/components/index.ts",
+            "export { Button } from './Button';\nexport { Input } from './Input';\n",
+        ),
+        ("src/components/star.ts", "export * from './Button';\n"),
+        (
+            "src/components/mixed.ts",
+            "export { Button } from './Button';\nexport const localVal = 1;\n",
+        ),
+        ("src/components/Button.ts", "export const Button = 'btn';\n"),
+        ("src/components/Input.ts", "export const Input = 'inp';\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "no-barrel-files": { "level": "error", "minReexports": 2 }
+              }
+            }"#,
+        ),
+    ]);
+
+    let o = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(o.result.code(), 1, "{}\n{}", o.stdout, o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let viols = v["violations"].as_array().unwrap();
+    let paths: Vec<&str> = viols.iter().map(|x| x["from"].as_str().unwrap()).collect();
+    // src/index.ts is skipped (package entry), mixed.ts has a local export,
+    // components/index.ts has 2 re-export sources, components/star.ts has `export *`.
+    assert_eq!(
+        paths,
+        vec!["src/components/index.ts", "src/components/star.ts"],
+        "{viols:#?}"
+    );
+}
+
+#[test]
 fn unused_modules_warns_when_it_finds_no_entry_point() {
     let d = project(&[
         ("package.json", r#"{ "name": "p" }"#),

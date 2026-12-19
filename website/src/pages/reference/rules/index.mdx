@@ -7,7 +7,7 @@ description: "All built-in oxcruise rules, by category."
 
 # Rules
 
-Oxcruise has 20 built-in rules. Each rule is in one category.
+Oxcruise has 21 built-in rules. Each rule is in one category.
 A category switches all its rules on or off together. See [Rules and categories](/features/rules-and-categories).
 
 | Rule | Category | Default |
@@ -21,6 +21,7 @@ A category switches all its rules on or off together. See [Rules and categories]
 | [`duplicate-packages`](/reference/rules/duplicate-packages) | suspicious | warn |
 | [`folder-structure`](/reference/rules/folder-structure) | style | off |
 | [`layers`](/reference/rules/layers) | restriction | off |
+| [`no-barrel-files`](/reference/rules/no-barrel-files) | restriction | off |
 | [`optional-dependencies`](/reference/rules/optional-dependencies) | restriction | off |
 | [`orphan-modules`](/reference/rules/orphan-modules) | suspicious | warn |
 | [`package-exports`](/reference/rules/package-exports) | restriction | off |
@@ -67,6 +68,7 @@ Default level: `off`.
 
 * [`coupling`](/reference/rules/coupling): Enforces Robert Martin's module coupling thresholds: maximum fan-out (`ce`), maximum fan-in (`ca`), and the Stable Dependencies Principle (`from.instability >= to.instability`).
 * [`layers`](/reference/rules/layers): Enforces a layered architecture: a layer can import only the layers that `allow` lists for it.
+* [`no-barrel-files`](/reference/rules/no-barrel-files): Reports pure barrel files: modules that define no local exports of their own and only re-export symbols from other modules (`export \{ ...
 * [`optional-dependencies`](/reference/rules/optional-dependencies): Reports use of optional dependencies.
 * [`package-exports`](/reference/rules/package-exports): Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`).
 * [`peer-dependencies`](/reference/rules/peer-dependencies): Reports use of peer dependencies.

@@ -511,7 +511,7 @@ fn the_config_schema_types_the_options_of_each_rule() {
 #[test]
 fn every_builtin_documents_itself() {
     let rules = oxcruise_rules::builtin_rules();
-    assert_eq!(rules.len(), 20);
+    assert_eq!(rules.len(), 21);
     for r in &rules {
         assert!(r.docs.len() > 20, "{} has no docs", r.name);
         assert!(
@@ -1214,4 +1214,37 @@ fn dependencies_on_tests_accepts_custom_test_globs() {
     let res = t.run_graph(&g);
     assert_eq!(res.violations.len(), 1);
     assert_eq!(g.module(res.violations[0].from).path, "src/app.ts");
+}
+
+#[test]
+fn layers_strict_flags_unlayered_modules_and_respects_ignore() {
+    let t = Tester::rule(
+        "layers",
+        json!({
+            "layers": { "ui": "src/ui/**", "domain": "src/domain/**" },
+            "allow": { "ui": ["domain"], "domain": [] },
+            "default": "strict",
+            "ignore": ["src/main.ts"]
+        }),
+    );
+    let g = t.graph(&[
+        "src/main.ts -> src/ui/app.ts",
+        "src/ui/app.ts -> src/domain/user.ts",
+        "src/ui/app.ts -> src/stray/helper.ts",
+        "src/stray/helper.ts -> src/domain/user.ts",
+    ]);
+    let res = t.run_graph(&g);
+    // 1. Edge violation: ui -> unlayered src/stray/helper.ts
+    // 2. Module violation: src/stray/helper.ts does not belong to any declared layer
+    // (src/main.ts is ignored)
+    assert_eq!(res.violations.len(), 2, "{:#?}", res.violations);
+    assert!(
+        res.violations
+            .iter()
+            .any(|v| g.module(v.from).path == "src/stray/helper.ts"
+                && v.message.contains("does not belong to any declared layer"))
+    );
+    assert!(res.violations.iter().any(
+        |v| g.module(v.from).path == "src/ui/app.ts" && v.message.contains("unlayered module")
+    ));
 }

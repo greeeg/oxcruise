@@ -11,6 +11,7 @@ dev-dependencies-in-production correctness 0.1.0
 duplicate-packages suspicious 0.1.0
 folder-structure style 0.1.0
 layers restriction 0.1.0
+no-barrel-files restriction 0.9.0
 optional-dependencies restriction 0.1.0
 orphan-modules suspicious 0.1.0
 package-exports restriction 0.1.0

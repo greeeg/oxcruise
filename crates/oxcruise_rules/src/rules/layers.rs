@@ -71,6 +71,9 @@ pub enum LayerDefault {
     Allow,
     /// Unlisted layers cannot import other layers, and layers cannot import unmatched local modules.
     Disallow,
+    /// Same edge restrictions as `"disallow"`, and also reports every local module that does not
+    /// belong to any declared layer.
+    Strict,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
@@ -83,8 +86,13 @@ pub struct LayersConfig {
     /// Importing within the same layer is always allowed unless listed in `isolate`.
     pub allow: BTreeMap<String, OneOrMany<String>>,
     /// `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
-    /// `"disallow"` denies unlisted layers and imports into unmatched local modules.
+    /// `"disallow"` denies unlisted layers and imports into unmatched local modules;
+    /// `"strict"` enforces `"disallow"` and also reports unlayered local modules.
     pub default: LayerDefault,
+    /// Globs of local modules excluded from `default: "strict"` coverage checks.
+    #[serde(default, deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "Paths")]
+    pub ignore: Vec<String>,
     /// Optional per-layer package/builtin allowlists (e.g. `{ "domain": ["!react", "!node:*"] }`).
     pub allow_external: BTreeMap<String, Paths>,
     /// Ignore `import type` and `export type` edges (default: `false`).
@@ -110,7 +118,9 @@ declare_rule! {
     ///   A module can import a module in its own layer unless `isolate` lists that layer.
     ///   If `allow` names a layer that `layers` does not define, the config is not valid.
     /// * `default`: `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
-    ///   `"disallow"` denies unlisted layers and imports into unmatched local modules.
+    ///   `"disallow"` denies unlisted layers and imports into unmatched local modules;
+    ///   `"strict"` enforces `"disallow"` and also reports local modules that do not match any layer.
+    /// * `ignore`: globs of local modules skipped by `default: "strict"` coverage checks.
     /// * `allowExternal`: maps a layer name to package/builtin globs it may import (supports `!` negations).
     /// * `ignoreTypeOnly`: ignore `import type` and `export type` edges (default: `false`).
     /// * `isolate`: layer names whose `{capture}` slices cannot import across different captured values.
@@ -150,6 +160,8 @@ pub struct Layers {
     allow_external: Arc<[Option<PathPatterns>]>,
     /// Per layer index: whether `{capture}` slice isolation is enabled.
     isolate: Arc<[bool]>,
+    /// Globs excluded from `default: "strict"` coverage checks.
+    ignore: Option<Arc<PathPatterns>>,
     default: LayerDefault,
     ignore_type_only: bool,
     /// Precomputed `(layer_idx, captures)` per module (`None` if not in any layer), built once per run.
@@ -163,6 +175,7 @@ impl Layers {
             allow: Arc::clone(&self.allow),
             allow_external: Arc::clone(&self.allow_external),
             isolate: Arc::clone(&self.isolate),
+            ignore: self.ignore.clone(),
             default: self.default,
             ignore_type_only: self.ignore_type_only,
             module_layers: OnceLock::new(),
@@ -228,7 +241,7 @@ impl Layers {
 }
 
 impl Rule for Layers {
-    const HOOKS: Hooks = Hooks::EDGE;
+    const HOOKS: Hooks = Hooks::EDGE.union(Hooks::MODULE);
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: LayersConfig = parse_options(Self::NAME, value)?;
@@ -275,6 +288,17 @@ impl Rule for Layers {
                 }
             }
         }
+        let ignore = if c.ignore.is_empty() {
+            None
+        } else {
+            match PathPatterns::new(&c.ignore, Role::Referencing) {
+                Ok(p) => Some(Arc::new(p)),
+                Err(e) => {
+                    errors.push(format!("ignore: {e}"));
+                    None
+                }
+            }
+        };
         if !errors.is_empty() {
             return Err(format!(
                 "invalid options for `{}`: {}",
@@ -299,6 +323,7 @@ impl Rule for Layers {
             allow: allow.into(),
             allow_external: allow_external.into(),
             isolate: isolate.into(),
+            ignore,
             default: c.default,
             ignore_type_only: c.ignore_type_only,
             module_layers: OnceLock::new(),
@@ -309,6 +334,25 @@ impl Rule for Layers {
         if !self.layers.is_empty() {
             let _ = self.module_layers(cx.graph());
         }
+    }
+
+    fn check_module(&self, m: oxcruise_core::ModuleId, cx: &RuleCtx<'_>) {
+        if self.default != LayerDefault::Strict || self.layers.is_empty() {
+            return;
+        }
+        let module = cx.module(m);
+        if module.kind != ModuleKind::Local || module.not_followed {
+            return;
+        }
+        if self.module_layers(cx.graph())[m.idx()].is_some() {
+            return;
+        }
+        if let Some(ignore) = &self.ignore
+            && ignore.is_match(&module.path, &Captures::default())
+        {
+            return;
+        }
+        cx.report_module(m, "module does not belong to any declared layer");
     }
 
     fn check_edge(&self, e: EdgeId, cx: &RuleCtx<'_>) {
@@ -341,7 +385,7 @@ impl Rule for Layers {
             return;
         }
         let Some((b, ref b_caps)) = layers[edge.to.idx()] else {
-            if self.default == LayerDefault::Disallow {
+            if self.default != LayerDefault::Allow {
                 cx.report_edge(
                     e,
                     format!(
