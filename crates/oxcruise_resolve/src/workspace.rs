@@ -84,19 +84,13 @@ impl Workspace {
             .max()
             .unwrap_or(1);
 
-        let walk_threads = match threads {
-            Some(t) => t,
-            None => {
-                #[cfg(target_os = "macos")]
-                {
-                    std::thread::available_parallelism().map_or(4, |n| n.get().min(4))
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    0
-                }
+        let walk_threads = threads.unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                std::thread::available_parallelism().map_or(4, |n| n.get().min(4))
+            } else {
+                0
             }
-        };
+        });
         let packages = std::sync::Mutex::new(vec![]);
         WalkBuilder::new(root)
             .standard_filters(false)
