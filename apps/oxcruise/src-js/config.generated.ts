@@ -667,7 +667,7 @@ export interface Rules {
         level?: Level;
       };
   /**
-   * Reports packages listed in `package.json` `dependencies` that are only imported for types (`import type` or `export type`) and never imported at runtime.
+   * Reports packages in `package.json` `dependencies` that code imports only for types (`import type` or `export type`) and never at runtime.
    */
   "type-only-dependencies"?:
     | Level
