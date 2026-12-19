@@ -503,6 +503,33 @@ impl Rule for UnusedExports {
         {
             return;
         }
+        let framework_convs: Vec<&crate::conventions::Convention> =
+            if self.config.include_entry_exports && self.config.conventions.is_enabled() {
+                module
+                    .manifest
+                    .and_then(|idx| cx.manifests().get(idx as usize))
+                    .map(|manifest| {
+                        let rel = if manifest.rel_dir.is_empty() {
+                            module.path.as_str()
+                        } else {
+                            module
+                                .path
+                                .strip_prefix(manifest.rel_dir.as_str())
+                                .and_then(|s| s.strip_prefix('/'))
+                                .unwrap_or(module.path.as_str())
+                        };
+                        let filters = [self.config.conventions.clone()];
+                        crate::conventions::active(manifest, &filters)
+                            .filter(|c| {
+                                !c.exports.is_empty()
+                                    && (c.matches_entry(rel) || c.matches_dev_entry(rel))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
         for (i, x) in module.exports.iter().enumerate() {
             if x.kind == ExportKind::Star {
                 continue;
@@ -528,6 +555,7 @@ impl Rule for UnusedExports {
                             && x.tags
                                 .iter()
                                 .any(|t| self.ignore_custom_tags.iter().any(|w| w == t)))
+                        || framework_convs.iter().any(|c| c.has_export(&x.name))
                     {
                         continue;
                     }

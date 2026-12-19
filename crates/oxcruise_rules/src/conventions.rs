@@ -22,6 +22,8 @@ struct RawConvention {
     #[serde(default)]
     dev_entries: Vec<String>,
     uses: Vec<String>,
+    #[serde(default)]
+    exports: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -36,6 +38,8 @@ pub struct Convention {
     pub dev_entries: Vec<String>,
     /// Package-name globs counted as used while the convention is active.
     pub uses: Vec<String>,
+    /// Export names consumed by the framework on files matching `entries` or `dev_entries`.
+    pub exports: Vec<String>,
     /// Lazily compiled production entry globs (matched against manifest-relative paths).
     entry_patterns: OnceLock<PathPatterns>,
     /// Lazily compiled dev entry globs (matched against manifest-relative paths).
@@ -83,6 +87,10 @@ impl Convention {
     pub fn matches_use(&self, pkg: &str) -> bool {
         !self.uses.is_empty() && self.uses_patterns().is_match(pkg, &Captures::default())
     }
+
+    pub fn has_export(&self, name: &str) -> bool {
+        self.exports.iter().any(|e| e == name)
+    }
 }
 
 static TABLE: LazyLock<Vec<Convention>> = LazyLock::new(|| {
@@ -95,6 +103,7 @@ static TABLE: LazyLock<Vec<Convention>> = LazyLock::new(|| {
             entries: r.entries,
             dev_entries: r.dev_entries,
             uses: r.uses,
+            exports: r.exports,
             entry_patterns: OnceLock::new(),
             dev_entry_patterns: OnceLock::new(),
             uses_patterns: OnceLock::new(),

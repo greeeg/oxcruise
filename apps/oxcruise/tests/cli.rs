@@ -1092,6 +1092,50 @@ export const stillUnused = 6;
 }
 
 #[test]
+fn framework_convention_exports_are_recognized_under_include_entry_exports() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "next-app", "dependencies": { "next": "^15.0.0" } }"#,
+        ),
+        (
+            "app/page.tsx",
+            r#"
+export const metadata = { title: 'Home' };
+export function generateMetadata() { return { title: 'Home' }; }
+export const strayHelper = 42;
+export default function Page() { return null; }
+"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["app"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-exports": { "level": "error", "includeEntryExports": true }
+              }
+            }"#,
+        ),
+    ]);
+
+    let o = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(o.result.code(), 1, "{}\n{}", o.stdout, o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let viols = v["violations"].as_array().unwrap();
+    // `default`, `metadata`, and `generateMetadata` are recognized Next.js exports;
+    // only `strayHelper` is reported.
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("strayHelper"),
+        "{viols:#?}"
+    );
+}
+
+#[test]
 fn unused_modules_warns_when_it_finds_no_entry_point() {
     let d = project(&[
         ("package.json", r#"{ "name": "p" }"#),

@@ -1367,6 +1367,296 @@ pub fn extract_tsconfig(val: &Value) -> ToolConfigFact {
 /// Extract entries and packages from generic JS/TS/JSON tool configs (`eslint`, `next`, `astro`,
 /// `nuxt`, `svelte`, `webpack`, `rspack`, `rsbuild`, `rollup`, `rolldown`, `tsdown`, `tsup`,
 /// `postcss`, `tailwind`, `prettier`, `stylelint`, `commitlint`, `drizzle`).
+fn finish_fact(
+    convention: &str,
+    entries: Vec<String>,
+    mut packages: Vec<String>,
+) -> ToolConfigFact {
+    let entries = normalize_and_dedup_entries(entries);
+    packages.sort();
+    packages.dedup();
+    ToolConfigFact {
+        convention: convention.to_string(),
+        entries,
+        packages,
+    }
+}
+
+/// Extract entries (`entry`) and loader packages (`module.rules[].loader` / `use`) from
+/// `webpack.config.*` or `rspack.config.*`.
+pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut entries: Vec<String> = Vec::new();
+    let mut packages: Vec<String> = imports.to_vec();
+
+    fn collect_entry(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                let norm = normalize_rel_path(s);
+                if !norm.is_empty() && !norm.starts_with("..") {
+                    out.push(norm);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_entry(item, out);
+                }
+            }
+            Value::Object(map) => {
+                if let Some(imp) = map.get("import") {
+                    collect_entry(imp, out);
+                } else {
+                    for item in map.values() {
+                        collect_entry(item, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_loader(raw: &str, out: &mut Vec<String>) {
+        let stripped = raw.split('?').next().unwrap_or(raw).trim();
+        if stripped.is_empty() || stripped.starts_with('.') || stripped.starts_with('/') {
+            return;
+        }
+        if let Some(pkg) = bare_package_name(stripped) {
+            out.push(pkg);
+        }
+    }
+
+    fn collect_use(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => push_loader(s, out),
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_use(item, out);
+                }
+            }
+            Value::Object(map) => {
+                if let Some(Value::String(loader)) = map.get("loader") {
+                    push_loader(loader, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_rules(v: &Value, out: &mut Vec<String>) {
+        let Some(arr) = v.as_array() else {
+            return;
+        };
+        for rule in arr {
+            let Some(obj) = rule.as_object() else {
+                continue;
+            };
+            if let Some(Value::String(loader)) = obj.get("loader") {
+                push_loader(loader, out);
+            }
+            if let Some(u) = obj.get("use") {
+                collect_use(u, out);
+            }
+            if let Some(one_of) = obj.get("oneOf") {
+                collect_rules(one_of, out);
+            }
+            if let Some(nested) = obj.get("rules") {
+                collect_rules(nested, out);
+            }
+        }
+    }
+
+    let inspect_obj =
+        |obj: &Map<String, Value>, entries: &mut Vec<String>, packages: &mut Vec<String>| {
+            if let Some(entry) = obj.get("entry") {
+                collect_entry(entry, entries);
+            }
+            if let Some(rules) = obj.get("module").and_then(|m| m.get("rules")) {
+                collect_rules(rules, packages);
+            }
+        };
+
+    match val {
+        Value::Object(map) => inspect_obj(map, &mut entries, &mut packages),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Value::Object(map) = item {
+                    inspect_obj(map, &mut entries, &mut packages);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    finish_fact(convention, entries, packages)
+}
+
+/// Extract `extends`, `plugins`, and `parser` packages from `eslint.config.*` and `.eslintrc.*`.
+pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut packages: Vec<String> = imports.to_vec();
+
+    fn normalize_eslint_pkg(raw: &str, prefix: &str) -> Option<String> {
+        let s = raw.trim();
+        if s.is_empty() || s.starts_with('.') || s.starts_with('/') || s.starts_with("eslint:") {
+            return None;
+        }
+        if let Some(rest) = s.strip_prefix("plugin:") {
+            let plugin = rest.split('/').next()?;
+            return normalize_eslint_pkg(plugin, "eslint-plugin-");
+        }
+        if let Some(rest) = s.strip_prefix('@') {
+            let mut parts = rest.splitn(2, '/');
+            let scope = parts.next()?;
+            return match parts.next() {
+                None => Some(format!("@{scope}/{}", prefix.trim_end_matches('-'))),
+                Some(name) => {
+                    let pkg_name = name.split('/').next().unwrap_or(name);
+                    if pkg_name.starts_with(prefix) || pkg_name == prefix.trim_end_matches('-') {
+                        Some(format!("@{scope}/{pkg_name}"))
+                    } else {
+                        Some(format!("@{scope}/{prefix}{pkg_name}"))
+                    }
+                }
+            };
+        }
+        let head = s.split('/').next().unwrap_or(s);
+        if head.starts_with(prefix) {
+            Some(head.to_string())
+        } else {
+            Some(format!("{prefix}{head}"))
+        }
+    }
+
+    fn inspect(obj: &Map<String, Value>, packages: &mut Vec<String>) {
+        if let Some(ext) = obj.get("extends") {
+            let items: Vec<&str> = match ext {
+                Value::String(s) => vec![s.as_str()],
+                Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+                _ => vec![],
+            };
+            for item in items {
+                if let Some(pkg) = normalize_eslint_pkg(item, "eslint-config-") {
+                    packages.push(pkg);
+                }
+            }
+        }
+        if let Some(Value::Array(plugins)) = obj.get("plugins") {
+            for p in plugins {
+                if let Some(s) = p.as_str()
+                    && let Some(pkg) = normalize_eslint_pkg(s, "eslint-plugin-")
+                {
+                    packages.push(pkg);
+                }
+            }
+        }
+        if let Some(Value::String(parser)) = obj.get("parser")
+            && let Some(pkg) = bare_package_name(parser)
+        {
+            packages.push(pkg);
+        }
+        if let Some(Value::Array(overrides)) = obj.get("overrides") {
+            for ov in overrides {
+                if let Value::Object(map) = ov {
+                    inspect(map, packages);
+                }
+            }
+        }
+    }
+
+    match val {
+        Value::Object(map) => inspect(map, &mut packages),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Value::Object(map) = item {
+                    inspect(map, &mut packages);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    finish_fact("eslint", vec![], packages)
+}
+
+/// Extract spec and support file entries from `cypress.config.*`.
+pub fn extract_cypress_config(val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut entries: Vec<String> = Vec::new();
+    let packages: Vec<String> = imports.to_vec();
+
+    if let Some(obj) = val.as_object() {
+        for section in ["e2e", "component"] {
+            let Some(sec) = obj.get(section).and_then(Value::as_object) else {
+                continue;
+            };
+            for key in ["specPattern", "supportFile", "indexHtmlFile"] {
+                match sec.get(key) {
+                    Some(Value::String(s)) => {
+                        let norm = normalize_rel_path(s);
+                        if !norm.is_empty() && !norm.starts_with("..") {
+                            entries.push(norm);
+                        }
+                    }
+                    Some(Value::Array(arr)) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                let norm = normalize_rel_path(s);
+                                if !norm.is_empty() && !norm.starts_with("..") {
+                                    entries.push(norm);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    finish_fact("cypress", entries, packages)
+}
+
+/// Extract packages and custom image loader entry from `next.config.*`.
+pub fn extract_next_config(val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut entries: Vec<String> = Vec::new();
+    let mut packages: Vec<String> = imports.to_vec();
+
+    if let Some(obj) = val.as_object() {
+        for key in ["transpilePackages", "serverExternalPackages"] {
+            if let Some(Value::Array(arr)) = obj.get(key) {
+                for item in arr {
+                    if let Some(s) = item.as_str()
+                        && let Some(pkg) = bare_package_name(s)
+                    {
+                        packages.push(pkg);
+                    }
+                }
+            }
+        }
+        if let Some(Value::String(loader)) = obj.get("images").and_then(|i| i.get("loaderFile")) {
+            let norm = normalize_rel_path(loader);
+            if !norm.is_empty() && !norm.starts_with("..") {
+                entries.push(norm);
+            }
+        }
+        if let Some(Value::Array(swc_plugins)) =
+            obj.get("experimental").and_then(|e| e.get("swcPlugins"))
+        {
+            for item in swc_plugins {
+                let raw = item.as_str().or_else(|| {
+                    item.as_array()
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                });
+                if let Some(s) = raw
+                    && let Some(pkg) = bare_package_name(s)
+                {
+                    packages.push(pkg);
+                }
+            }
+        }
+    }
+
+    finish_fact("next", entries, packages)
+}
+
 pub fn extract_generic_config(
     convention: &str,
     val: &Value,
@@ -1810,5 +2100,60 @@ mod tests {
             extract_html_script_entries(html, "pages", Some("client")),
             ["client/src/main.tsx", "pages/local.js"]
         );
+    }
+
+    #[test]
+    fn extract_webpack_eslint_cypress_and_next_configs() {
+        let wp = serde_json::json!({
+            "entry": { "main": { "import": "./src/main.ts" }, "worker": ["./src/worker.ts"] },
+            "module": {
+                "rules": [
+                    { "use": ["style-loader", { "loader": "css-loader?modules" }] },
+                    { "loader": "babel-loader" }
+                ]
+            }
+        });
+        let wp_fact = extract_webpack_config("webpack", &wp, &[]);
+        assert_eq!(wp_fact.entries, ["src/main.ts", "src/worker.ts"]);
+        assert_eq!(
+            wp_fact.packages,
+            ["babel-loader", "css-loader", "style-loader"]
+        );
+
+        let eslint = serde_json::json!({
+            "extends": ["eslint:recommended", "prettier", "plugin:react/recommended", "@acme/base"],
+            "plugins": ["import", "@typescript-eslint"],
+            "parser": "@typescript-eslint/parser"
+        });
+        let es_fact = extract_eslint_config(&eslint, &[]);
+        assert_eq!(
+            es_fact.packages,
+            [
+                "@acme/eslint-config-base",
+                "@typescript-eslint/eslint-plugin",
+                "@typescript-eslint/parser",
+                "eslint-config-prettier",
+                "eslint-plugin-import",
+                "eslint-plugin-react",
+            ]
+        );
+
+        let cy = serde_json::json!({
+            "e2e": { "specPattern": "cypress/e2e/**/*.cy.ts", "supportFile": "cypress/support/e2e.ts" }
+        });
+        let cy_fact = extract_cypress_config(&cy, &[]);
+        assert_eq!(
+            cy_fact.entries,
+            ["cypress/e2e/**/*.cy.ts", "cypress/support/e2e.ts"]
+        );
+
+        let next = serde_json::json!({
+            "transpilePackages": ["@acme/ui"],
+            "images": { "loaderFile": "./src/image-loader.ts" },
+            "experimental": { "swcPlugins": [["next-superjson-plugin", {}]] }
+        });
+        let next_fact = extract_next_config(&next, &[]);
+        assert_eq!(next_fact.entries, ["src/image-loader.ts"]);
+        assert_eq!(next_fact.packages, ["@acme/ui", "next-superjson-plugin"]);
     }
 }

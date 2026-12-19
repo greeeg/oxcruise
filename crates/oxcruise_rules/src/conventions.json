@@ -76,43 +76,147 @@
     "name": "next",
     "when": ["next"],
     "entries": [
-      "app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*",
-      "src/app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*",
+      "app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*",
+      "src/app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*",
       "pages/**",
       "src/pages/**",
       "{src/,}middleware.*",
-      "{src/,}instrumentation.*"
+      "{src/,}proxy.*",
+      "{src/,}instrumentation.*",
+      "{src/,}instrumentation-client.*",
+      "{src/,}mdx-components.*"
     ],
     "devEntries": ["next.config.*"],
-    "uses": ["@next/*", "eslint-config-next"]
+    "uses": ["@next/*", "eslint-config-next"],
+    "exports": [
+      "default",
+      "metadata",
+      "generateMetadata",
+      "viewport",
+      "generateViewport",
+      "generateStaticParams",
+      "generateImageMetadata",
+      "GET",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "HEAD",
+      "OPTIONS",
+      "dynamic",
+      "dynamicParams",
+      "revalidate",
+      "fetchCache",
+      "runtime",
+      "preferredRegion",
+      "maxDuration",
+      "config",
+      "middleware",
+      "proxy",
+      "register",
+      "onRequestError",
+      "useMDXComponents"
+    ]
   },
   {
     "name": "remix",
     "when": ["@remix-run/*"],
     "entries": ["app/routes/**", "app/root.*", "app/entry.client.*", "app/entry.server.*"],
     "devEntries": ["remix.config.*"],
-    "uses": ["@remix-run/*"]
+    "uses": ["@remix-run/*"],
+    "exports": [
+      "default",
+      "loader",
+      "clientLoader",
+      "action",
+      "clientAction",
+      "meta",
+      "links",
+      "headers",
+      "handle",
+      "shouldRevalidate",
+      "ErrorBoundary",
+      "HydrateFallback",
+      "Layout"
+    ]
   },
   {
     "name": "react-router",
     "when": ["@react-router/dev"],
     "entries": ["app/routes/**", "app/routes.*", "app/root.*", "app/entry.client.*", "app/entry.server.*"],
     "devEntries": ["react-router.config.*"],
-    "uses": ["@react-router/*"]
+    "uses": ["@react-router/*"],
+    "exports": [
+      "default",
+      "loader",
+      "clientLoader",
+      "action",
+      "clientAction",
+      "meta",
+      "links",
+      "headers",
+      "handle",
+      "shouldRevalidate",
+      "ErrorBoundary",
+      "HydrateFallback",
+      "Layout",
+      "middleware",
+      "clientMiddleware"
+    ]
   },
   {
     "name": "astro",
     "when": ["astro"],
     "entries": ["src/pages/**", "src/content/**", "src/content.config.*", "src/middleware.*", "src/actions/**"],
     "devEntries": ["astro.config.*"],
-    "uses": ["@astrojs/*"]
+    "uses": ["@astrojs/*"],
+    "exports": [
+      "getStaticPaths",
+      "prerender",
+      "GET",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "HEAD",
+      "OPTIONS",
+      "ALL",
+      "onRequest",
+      "collections",
+      "server"
+    ]
   },
   {
     "name": "sveltekit",
     "when": ["@sveltejs/kit"],
     "entries": ["src/routes/**", "src/hooks.*", "src/hooks.*.*", "src/params/**"],
     "devEntries": ["svelte.config.*", "vite.config.*"],
-    "uses": ["@sveltejs/*"]
+    "uses": ["@sveltejs/*"],
+    "exports": [
+      "load",
+      "actions",
+      "GET",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "HEAD",
+      "OPTIONS",
+      "fallback",
+      "prerender",
+      "ssr",
+      "csr",
+      "trailingSlash",
+      "config",
+      "entries",
+      "handle",
+      "handleFetch",
+      "handleError",
+      "reroute",
+      "transport",
+      "init",
+      "match"
+    ]
   },
   {
     "name": "nuxt",
@@ -785,5 +889,49 @@
     "entries": ["entrypoints/**", "src/entrypoints/**"],
     "devEntries": ["wxt.config.*"],
     "uses": ["@wxt-dev/*"]
+  },
+  {
+    "name": "tailwindcss",
+    "when": ["tailwindcss"],
+    "entries": [],
+    "devEntries": ["tailwind.config.*"],
+    "uses": ["@tailwindcss/*", "autoprefixer", "postcss"]
+  },
+  {
+    "name": "tanstack-start",
+    "when": ["@tanstack/react-start", "@tanstack/start"],
+    "entries": [
+      "app/router.*",
+      "app/client.*",
+      "app/ssr.*",
+      "app/routes/**",
+      "src/router.*",
+      "src/client.*",
+      "src/ssr.*",
+      "src/routes/**"
+    ],
+    "devEntries": ["app.config.*"],
+    "uses": ["@tanstack/*", "vinxi"]
+  },
+  {
+    "name": "bun",
+    "when": ["bun-types", "@types/bun"],
+    "entries": [],
+    "devEntries": ["**/*.test.*", "**/*.spec.*"],
+    "uses": ["bun-types", "@types/bun"]
+  },
+  {
+    "name": "knip",
+    "when": ["knip"],
+    "entries": [],
+    "devEntries": ["knip.config.*", "knip.*"],
+    "uses": []
+  },
+  {
+    "name": "oxcruise",
+    "when": ["oxcruise"],
+    "entries": [],
+    "devEntries": ["oxcruise.config.*"],
+    "uses": []
   }
 ]
