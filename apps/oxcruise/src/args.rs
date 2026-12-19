@@ -23,6 +23,7 @@ const CHECK_ONLY: &[&str] = &[
     "affected",
     "affected_files",
     "diff",
+    "workspace",
     "report_unused_disable_directives",
     "threads",
 ];
@@ -38,6 +39,7 @@ const NOT_FOR_VISUALIZE: &[&str] = &[
     "fail_on_stale_baseline",
     "affected",
     "affected_files",
+    "workspace",
 ];
 
 /// Flags that a check has but `--write-baseline` / `--prune-baseline` refuses: it writes a baseline file, it does not report or gate.
@@ -69,6 +71,7 @@ const NOT_FOR_RULES: &[&str] = &[
     "affected",
     "affected_files",
     "diff",
+    "workspace",
     "report_unused_disable_directives",
     "threads",
 ];
@@ -180,6 +183,9 @@ pub struct Cli {
         help_heading = "Input Options"
     )]
     pub diff: Option<String>,
+    /// Only report violations (and apply fixes) in matching workspace packages (by package name or directory glob). Repeat for more workspaces
+    #[arg(long, value_name = "GLOB", help_heading = "Input Options")]
+    pub workspace: Vec<String>,
 
     /// The output format: default, long, json, github, sarif, text, or plugin/reporter
     #[arg(

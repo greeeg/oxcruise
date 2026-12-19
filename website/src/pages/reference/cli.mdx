@@ -71,6 +71,7 @@ The exit code is:
 | `--affected [<GIT_REF>]` | Only report violations in files changed since GIT_REF (default: `HEAD`) and their transitive dependents |
 | `--affected-files <FILE>` | Only report violations in these changed files and their transitive dependents (for non-git CI). Repeat the flag for more files |
 | `--diff[=<GIT_REF>]` | Compare against GIT_REF (default: `HEAD`). In check mode, report only newly introduced violations; with `--visualize`, highlight the diff and blast radius |
+| `--workspace <GLOB>` | Only report violations (and apply fixes) in matching workspace packages (by package name or directory glob). Repeat for more workspaces |
 | `--symbols` | Extract exports and the names that each import uses, for `json` output, `--visualize` and plugins. Rules that need them enable this flag |
 | `--production` | Production mode for `unused-exports`, `unused-packages` and `unused-modules`. The rules ignore tests and dev entries, and they do not check `devDependencies` |
 

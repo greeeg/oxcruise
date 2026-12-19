@@ -828,6 +828,18 @@ impl CliRunner {
             } else {
                 None
             };
+        // Compile `--workspace` globs up front so invalid patterns fail fast with exit 2.
+        let workspace_matcher = if args.workspace.is_empty() {
+            None
+        } else {
+            match oxcruise_graph::PathMatcher::new(&args.workspace) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    pre_errors.push(format!("invalid `--workspace` glob: {e}"));
+                    None
+                }
+            }
+        };
         // Resolve `--diff` up front so invalid git refs or non-git directories fail fast with exit 2.
         let mut diff_timings = DiffTimings::default();
         let git_diff_input = match (args.diff.as_deref(), opts.as_ref()) {
@@ -929,6 +941,22 @@ impl CliRunner {
             }
             None => run.violations,
         };
+        let mut extra_warnings: Vec<String> = vec![];
+        let raw_violations = match workspace_matcher.as_ref() {
+            Some(matcher) => {
+                let (filtered, matched_any) = filter_violations_by_workspace(
+                    &output.graph,
+                    &output.workspace,
+                    matcher,
+                    raw_violations,
+                );
+                if !output.workspace.is_empty() && !matched_any {
+                    extra_warnings.push("`--workspace` matched no workspace packages".to_string());
+                }
+                filtered
+            }
+            None => raw_violations,
+        };
         let baseline_for_base = if need_base_cruise {
             loaded_baseline.clone()
         } else {
@@ -998,9 +1026,21 @@ impl CliRunner {
                         }
                         return Err(CliRunResult::InvalidOptions);
                     }
-                    match baseline_for_base {
-                        Some(b) => b.apply(&base_out.graph, base_run.violations).remaining,
+                    let base_raw = match workspace_matcher.as_ref() {
+                        Some(matcher) => {
+                            filter_violations_by_workspace(
+                                &base_out.graph,
+                                &base_out.workspace,
+                                matcher,
+                                base_run.violations,
+                            )
+                            .0
+                        }
                         None => base_run.violations,
+                    };
+                    match baseline_for_base {
+                        Some(b) => b.apply(&base_out.graph, base_raw).remaining,
+                        None => base_raw,
                     }
                 } else {
                     vec![]
@@ -1050,12 +1090,13 @@ impl CliRunner {
         );
         // problems with the config itself (a forbid rule that matches nothing) go to stderr
         if !args.quiet {
-            for w in &run.warnings {
+            for w in run.warnings.iter().chain(extra_warnings.iter()) {
                 let _ = writeln!(err, "warning: {w}");
             }
         }
         let mut report_warnings = loaded.warnings;
         report_warnings.extend(run.warnings);
+        report_warnings.extend(extra_warnings);
         let usage = run.usage.or_else(|| {
             (symbols && need_report_usage).then(|| ExportUsage::empty(output.graph.module_count()))
         });
@@ -1082,6 +1123,43 @@ impl CliRunner {
             pool,
         })
     }
+}
+
+fn filter_violations_by_workspace(
+    graph: &oxcruise_core::Graph,
+    workspace: &[oxcruise_resolve::WorkspacePackage],
+    matcher: &oxcruise_graph::PathMatcher,
+    violations: Vec<oxcruise_core::Violation>,
+) -> (Vec<oxcruise_core::Violation>, bool) {
+    let selected: Vec<bool> = workspace
+        .iter()
+        .map(|ws| matcher.is_match(&ws.name) || matcher.is_match(&ws.rel_dir))
+        .collect();
+    let matched_any = selected.iter().any(|&s| s);
+    if !matched_any {
+        return (vec![], false);
+    }
+    let path_in_selected = |path: &str| {
+        workspace.iter().enumerate().any(|(i, ws)| {
+            selected[i]
+                && (path == ws.rel_dir
+                    || (path.starts_with(&ws.rel_dir)
+                        && path.as_bytes().get(ws.rel_dir.len()) == Some(&b'/')))
+        })
+    };
+    let filtered = violations
+        .into_iter()
+        .filter(|v| match &v.subject {
+            oxcruise_core::Subject::File(path) | oxcruise_core::Subject::Path(path) => {
+                path_in_selected(path)
+            }
+            _ => graph
+                .module(v.from)
+                .package
+                .is_some_and(|idx| selected.get(idx as usize).copied().unwrap_or(false)),
+        })
+        .collect();
+    (filtered, true)
 }
 
 fn threads(n: Option<usize>) -> usize {
