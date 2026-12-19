@@ -20,6 +20,7 @@ const CHECK_ONLY: &[&str] = &[
     "fail_on_stale_baseline",
     "affected",
     "affected_files",
+    "diff",
     "report_unused_disable_directives",
     "threads",
 ];
@@ -42,6 +43,7 @@ const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "max_warnings",
     "baseline",
     "fail_on_stale_baseline",
+    "diff",
 ];
 
 /// [`CHECK_ONLY`] without `--format` (`--rules` accepts `-c` and `--cwd` to show effective levels and plugin/forbid rules).
@@ -59,6 +61,7 @@ const NOT_FOR_RULES: &[&str] = &[
     "fail_on_stale_baseline",
     "affected",
     "affected_files",
+    "diff",
     "report_unused_disable_directives",
     "threads",
 ];
@@ -109,17 +112,6 @@ pub struct Cli {
         conflicts_with_all = NOT_FOR_VISUALIZE
     )]
     pub visualize: Option<Option<PathBuf>>,
-    /// Compare the current git state against GIT_REF (default: `HEAD`) and highlight the blast radius. Requires `--visualize`
-    #[arg(
-        long,
-        value_name = "GIT_REF",
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "HEAD",
-        requires = "visualize",
-        help_heading = "Mode Options"
-    )]
-    pub diff: Option<String>,
     /// Open the generated report in the default browser. Requires `--visualize`
     #[arg(long, help_heading = "Mode Options", requires = "visualize")]
     pub open: bool,
@@ -170,6 +162,17 @@ pub struct Cli {
     /// Only report violations in these changed files and their transitive dependents (for non-git CI). Repeat the flag for more files
     #[arg(long, value_name = "FILE", help_heading = "Input Options")]
     pub affected_files: Vec<String>,
+    /// Compare against GIT_REF (default: `HEAD`). In check mode, report only newly introduced violations; with `--visualize`, highlight the diff and blast radius
+    #[arg(
+        long,
+        value_name = "GIT_REF",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "HEAD",
+        conflicts_with_all = ["affected", "affected_files"],
+        help_heading = "Input Options"
+    )]
+    pub diff: Option<String>,
 
     /// The output format: default, long, json, github, sarif, text, or plugin/reporter
     #[arg(

@@ -892,7 +892,7 @@ impl CliRunner {
         } else {
             None
         };
-        let (violations, baselined, stale_baseline) = match loaded_baseline {
+        let (mut violations, baselined, stale_baseline) = match loaded_baseline {
             Some(b) => {
                 let applied = b.apply(&output.graph, raw_violations);
                 (applied.remaining, applied.baselined, applied.stale)
@@ -900,9 +900,22 @@ impl CliRunner {
             None => (raw_violations, 0, vec![]),
         };
 
-        // Run incremental Base cruise & structural diff when `--visualize --diff` is active.
+        // Run incremental Base cruise when `--diff` is active (either for `--visualize --diff`
+        // structural blast radius, or check-mode PR gating on newly introduced violations).
         let diff = match (git_diff_input.as_ref(), reuse_cache.as_ref()) {
-            (Some(git_in), None) => Some(git_in.empty_viz_diff(&output.graph)),
+            (Some(git_in), None) => {
+                if is_visualize {
+                    Some(git_in.empty_viz_diff(&output.graph))
+                } else {
+                    // Base and Head are identical for all inputs: zero newly introduced violations.
+                    violations.clear();
+                    None
+                }
+            }
+            (Some(_), Some(_)) if !is_visualize && violations.is_empty() => {
+                // Head has no violations at all, so Base cannot have fewer: skip Base cruise.
+                None
+            }
             (Some(git_in), Some(cache)) => {
                 let mut base_opts = opts.clone();
                 base_opts.extract.symbols = base_needs_symbols;
@@ -953,23 +966,33 @@ impl CliRunner {
                 diff_timings.base_rules = t_rules.elapsed();
 
                 let t_diff = Instant::now();
-                let pkg_changes = crate::git_diff::collect_package_changes(
-                    &cwd,
-                    &base_out.workspace,
-                    &output.workspace,
-                    &git_in.overlay,
-                );
-                let computed = crate::git_diff::compute_graph_diff(
-                    &base_out.graph,
-                    &base_out.workspace,
-                    &output.graph,
-                    &base_violations,
-                    &violations,
-                    git_in,
-                    pkg_changes,
-                );
+                let computed = if is_visualize {
+                    let pkg_changes = crate::git_diff::collect_package_changes(
+                        &cwd,
+                        &base_out.workspace,
+                        &output.workspace,
+                        &git_in.overlay,
+                    );
+                    Some(crate::git_diff::compute_graph_diff(
+                        &base_out.graph,
+                        &base_out.workspace,
+                        &output.graph,
+                        &base_violations,
+                        &violations,
+                        git_in,
+                        pkg_changes,
+                    ))
+                } else {
+                    violations = crate::git_diff::filter_added_violations(
+                        &base_out.graph,
+                        &output.graph,
+                        &base_violations,
+                        violations,
+                    );
+                    None
+                };
                 diff_timings.compute_diff = t_diff.elapsed();
-                Some(computed)
+                computed
             }
             (None, _) => None,
         };

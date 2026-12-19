@@ -860,40 +860,15 @@ pub fn compute_graph_diff(
 
     // 4. Violation diff using borrowed keys directly from `(Graph, Violation)` — avoids
     // materialising `ViolationOut` for Head or non-resolved Base violations.
-    type ViolKey<'a> = (
-        &'a str,
-        ViolationLevel,
-        ViolationKind,
-        &'a str,
-        Option<&'a str>,
-        &'a str,
-    );
-    fn key_of<'a>(graph: &'a Graph, v: &'a Violation) -> ViolKey<'a> {
-        let kind = match (&v.subject, v.edge, v.path.len()) {
-            (Subject::Export(_), ..) => ViolationKind::Export,
-            (Subject::File(_) | Subject::Path(_), ..) => ViolationKind::File,
-            (_, Some(_), n) if n > 0 => ViolationKind::Cycle,
-            (_, Some(_), _) => ViolationKind::Dependency,
-            (_, None, n) if n > 0 => ViolationKind::Reachability,
-            (_, None, _) => ViolationKind::Module,
-        };
-        let from = match &v.subject {
-            Subject::File(f) | Subject::Path(f) => f.as_str(),
-            _ => graph.module(v.from).path.as_str(),
-        };
-        let to = v.to.map(|m| graph.module(m).path.as_str());
-        (v.rule.as_str(), v.level, kind, from, to, v.message.as_str())
-    }
-
     let mut base_counts: FxHashMap<ViolKey<'_>, usize> =
         FxHashMap::with_capacity_and_hasher(base_violations.len(), Default::default());
     for v in base_violations {
-        *base_counts.entry(key_of(base_graph, v)).or_default() += 1;
+        *base_counts.entry(violation_key(base_graph, v)).or_default() += 1;
     }
 
     let mut added_violation_indices = Vec::new();
     for (i, v) in head_violations.iter().enumerate() {
-        let k = key_of(head_graph, v);
+        let k = violation_key(head_graph, v);
         if let Some(c) = base_counts.get_mut(&k)
             && *c > 0
         {
@@ -906,12 +881,12 @@ pub fn compute_graph_diff(
     let mut head_counts: FxHashMap<ViolKey<'_>, usize> =
         FxHashMap::with_capacity_and_hasher(head_violations.len(), Default::default());
     for v in head_violations {
-        *head_counts.entry(key_of(head_graph, v)).or_default() += 1;
+        *head_counts.entry(violation_key(head_graph, v)).or_default() += 1;
     }
 
     let mut resolved_raw: Vec<Violation> = Vec::new();
     for v in base_violations {
-        let k = key_of(base_graph, v);
+        let k = violation_key(base_graph, v);
         if let Some(c) = head_counts.get_mut(&k)
             && *c > 0
         {
@@ -953,6 +928,68 @@ pub fn compute_graph_diff(
         resolved_violations,
         package_changes: pkg_changes,
     }
+}
+
+type ViolKey<'a> = (
+    &'a str,
+    ViolationLevel,
+    ViolationKind,
+    &'a str,
+    Option<&'a str>,
+    &'a str,
+);
+
+fn violation_key<'a>(graph: &'a Graph, v: &'a Violation) -> ViolKey<'a> {
+    let kind = match (&v.subject, v.edge, v.path.len()) {
+        (Subject::Export(_), ..) => ViolationKind::Export,
+        (Subject::File(_) | Subject::Path(_), ..) => ViolationKind::File,
+        (_, Some(_), n) if n > 0 => ViolationKind::Cycle,
+        (_, Some(_), _) => ViolationKind::Dependency,
+        (_, None, n) if n > 0 => ViolationKind::Reachability,
+        (_, None, _) => ViolationKind::Module,
+    };
+    let from = match &v.subject {
+        Subject::File(f) | Subject::Path(f) => f.as_str(),
+        _ => graph.module(v.from).path.as_str(),
+    };
+    let to = v.to.map(|m| graph.module(m).path.as_str());
+    (v.rule.as_str(), v.level, kind, from, to, v.message.as_str())
+}
+
+/// Filter `head_violations` down to only those newly introduced relative to `base_violations`,
+/// preserving the original deterministic order of `head_violations`.
+pub fn filter_added_violations(
+    base_graph: &Graph,
+    head_graph: &Graph,
+    base_violations: &[Violation],
+    head_violations: Vec<Violation>,
+) -> Vec<Violation> {
+    let keep: Vec<bool> = {
+        let mut base_counts: FxHashMap<ViolKey<'_>, usize> =
+            FxHashMap::with_capacity_and_hasher(base_violations.len(), Default::default());
+        for v in base_violations {
+            *base_counts.entry(violation_key(base_graph, v)).or_default() += 1;
+        }
+        head_violations
+            .iter()
+            .map(|v| {
+                let k = violation_key(head_graph, v);
+                if let Some(c) = base_counts.get_mut(&k)
+                    && *c > 0
+                {
+                    *c -= 1;
+                    return false;
+                }
+                true
+            })
+            .collect()
+    };
+
+    head_violations
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(v, k)| k.then_some(v))
+        .collect()
 }
 
 fn removed_module_of(m: &oxcruise_core::Module, base_ws: &[WorkspacePackage]) -> VizRemovedModule {

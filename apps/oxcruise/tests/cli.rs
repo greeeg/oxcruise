@@ -825,7 +825,6 @@ fn visualize_supports_symbols_and_production() {
 #[test]
 fn open_flag_requires_visualize() {
     assert_eq!(run(&["--open"]).result, CliRunResult::InvalidOptions);
-    assert_eq!(run(&["--diff"]).result, CliRunResult::InvalidOptions);
 }
 
 #[test]
@@ -1028,6 +1027,141 @@ fn visualize_diff_with_folder_structure_does_not_panic_and_diffs_violations() {
     let v = extract_viz_data(&std::fs::read_to_string(&out).unwrap());
     assert_eq!(v["diff"]["addedViolations"], 1);
     assert_eq!(v["diff"]["resolvedViolations"], 1);
+}
+
+#[test]
+fn check_diff_gates_only_newly_introduced_violations() {
+    let d = project(&[
+        (
+            "oxcruise.config.json",
+            r#"{
+              "entries": ["src/index.ts"],
+              "categories": { "correctness": "error", "suspicious": "error" },
+              "rules": {
+                "circular-dependencies": "error",
+                "unused-exports": "warn"
+              }
+            }"#,
+        ),
+        ("src/index.ts", "import './old-a';\n"),
+        (
+            "src/old-a.ts",
+            "import './old-b';\nexport const oldUnused = 1;\n",
+        ),
+        ("src/old-b.ts", "import './old-a';\n"),
+    ]);
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+
+    // Baseline check (without --diff) fails on the pre-existing cycle.
+    let full = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(full.result.code(), 1, "{}", full.stderr);
+    let full_json: serde_json::Value = serde_json::from_str(&full.stdout).unwrap();
+    assert!(full_json["summary"]["error"].as_u64().unwrap() >= 1);
+
+    // Zero-diff fast path: working tree == HEAD -> 0 newly introduced violations, exits 0.
+    let clean = run_in(d.path(), &["--diff", "-f", "json"]);
+    assert_eq!(clean.result, CliRunResult::Success, "{}", clean.stderr);
+    let clean_json: serde_json::Value = serde_json::from_str(&clean.stdout).unwrap();
+    assert_eq!(clean_json["violations"].as_array().unwrap().len(), 0);
+    assert_eq!(clean_json["summary"]["error"], 0);
+    assert_eq!(clean_json["summary"]["warn"], 0);
+
+    // Invalid ref exits 2.
+    assert_eq!(
+        run_in(d.path(), &["--diff=nonexistent-ref"]).result,
+        CliRunResult::InvalidOptions
+    );
+
+    // Introduce a new cycle and a new unused export in working tree while old ones remain.
+    std::fs::write(
+        d.path().join("src/index.ts"),
+        "import './old-a';\nimport './new-a';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("src/new-a.ts"),
+        "import './new-b';\nexport const newUnused = 2;\n",
+    )
+    .unwrap();
+    std::fs::write(d.path().join("src/new-b.ts"), "import './new-a';\n").unwrap();
+
+    // Check mode `--diff=HEAD` reports ONLY the newly introduced cycle and unused export,
+    // and is deterministic across 1, 2, and 8 threads.
+    let mut first_stdout = String::new();
+    for threads in ["1", "2", "8"] {
+        let o = run_in(
+            d.path(),
+            &["--diff=HEAD", "-f", "json", "--threads", threads],
+        );
+        assert_eq!(o.result.code(), 1, "{}", o.stderr);
+        if first_stdout.is_empty() {
+            first_stdout = o.stdout.clone();
+        } else {
+            assert_eq!(
+                o.stdout, first_stdout,
+                "diff output differed on threads={threads}"
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+        let viols = v["violations"].as_array().unwrap();
+        assert_eq!(viols.len(), 2, "expected only 2 new violations: {viols:#?}");
+        assert!(
+            viols
+                .iter()
+                .all(|x| !x["from"].as_str().unwrap().contains("old-"))
+        );
+        assert!(viols.iter().any(|x| x["rule"] == "circular-dependencies"));
+        assert!(viols.iter().any(|x| x["rule"] == "unused-exports"));
+    }
+
+    // Bare `--diff` with positional path treats `src/index.ts` as path, not GIT_REF.
+    let bare = run_in(d.path(), &["--diff", "src/index.ts", "-f", "json"]);
+    assert_eq!(bare.result.code(), 1, "{}", bare.stderr);
+
+    // `--quiet` hides warnings while still failing on errors; `--max-warnings=0` works.
+    let quiet = run_in(d.path(), &["--diff=HEAD", "--quiet", "-f", "json"]);
+    assert_eq!(quiet.result.code(), 1, "{}", quiet.stderr);
+    let quiet_json: serde_json::Value = serde_json::from_str(&quiet.stdout).unwrap();
+    assert_eq!(quiet_json["violations"].as_array().unwrap().len(), 1);
+    assert_eq!(quiet_json["violations"][0]["rule"], "circular-dependencies");
+
+    // Commit and test merge-base range `--diff=HEAD~1...HEAD`.
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "add new cycle"]);
+    let range = run_in(d.path(), &["--diff=HEAD~1...HEAD", "-f", "json"]);
+    assert_eq!(range.result.code(), 1, "{}", range.stderr);
+    let range_json: serde_json::Value = serde_json::from_str(&range.stdout).unwrap();
+    assert_eq!(range_json["violations"].as_array().unwrap().len(), 2);
+
+    // Conflicts with incompatible flags.
+    for args in [
+        &["--diff", "--affected"][..],
+        &["--diff", "--affected-files", "src/index.ts"],
+        &["--diff", "--write-baseline", "base.json"],
+        &["--diff", "--prune-baseline", "base.json"],
+        &["--diff", "--init"],
+        &["--diff", "--rules"],
+    ] {
+        assert_eq!(
+            run_in(d.path(), args).result,
+            CliRunResult::InvalidOptions,
+            "{args:?}"
+        );
+    }
 }
 
 fn folder_structure_fixture() -> PathBuf {
