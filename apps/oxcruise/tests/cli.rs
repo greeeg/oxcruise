@@ -813,6 +813,68 @@ fn fix_removes_neighbouring_unused_dependencies_in_one_run() {
 }
 
 #[test]
+fn type_only_dependencies_reports_runtime_deps_only_imported_for_types() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "demo",
+              "main": "src/index.ts",
+              "scripts": { "check": "script-pkg run" },
+              "dependencies": {
+                "type-only-pkg": "^1.0.0",
+                "runtime-pkg": "^1.0.0",
+                "unused-pkg": "^1.0.0",
+                "ignored-type-pkg": "^1.0.0",
+                "script-pkg": "^1.0.0"
+              },
+              "devDependencies": {
+                "dev-type-pkg": "^1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            r#"
+            import type { A } from 'type-only-pkg';
+            import type { B } from 'runtime-pkg';
+            import { bVal } from 'runtime-pkg';
+            import type { C } from 'dev-type-pkg';
+            import type { D } from 'ignored-type-pkg';
+            import type { E } from 'script-pkg';
+            export type All = [A, B, C, D, E];
+            export const val = bVal;
+            "#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "type-only-dependencies": { "level": "error", "ignore": ["ignored-*"] }
+              }
+            }"#,
+        ),
+    ]);
+
+    let o = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(o.result.code(), 1, "{}\n{}", o.stdout, o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let viols = v["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert_eq!(viols[0]["rule"], "type-only-dependencies");
+    assert_eq!(viols[0]["from"], "package.json");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("type-only-pkg"),
+        "{viols:#?}"
+    );
+}
+
+#[test]
 fn unused_modules_warns_when_it_finds_no_entry_point() {
     let d = project(&[
         ("package.json", r#"{ "name": "p" }"#),

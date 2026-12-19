@@ -511,7 +511,7 @@ fn the_config_schema_types_the_options_of_each_rule() {
 #[test]
 fn every_builtin_documents_itself() {
     let rules = oxcruise_rules::builtin_rules();
-    assert_eq!(rules.len(), 19);
+    assert_eq!(rules.len(), 20);
     for r in &rules {
         assert!(r.docs.len() > 20, "{} has no docs", r.name);
         assert!(

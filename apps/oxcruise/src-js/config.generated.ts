@@ -635,6 +635,23 @@ export interface Rules {
         level?: Level;
       };
   /**
+   * Reports packages listed in `package.json` `dependencies` that are only imported for types (`import type` or `export type`) and never imported at runtime.
+   */
+  "type-only-dependencies"?:
+    | Level
+    | {
+        /**
+         * Which tool conventions and tool configuration files count as runtime usage: `true` (all,
+         * the default), `false`, or names.
+         */
+        conventions?: boolean | string | readonly string[];
+        /**
+         * Globs of package names to skip.
+         */
+        ignore?: string | readonly string[];
+        level?: Level;
+      };
+  /**
    * Reports imports of installed npm packages that no `package.json` section declares.
    */
   "undeclared-packages"?:

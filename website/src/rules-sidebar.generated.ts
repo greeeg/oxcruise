@@ -95,6 +95,10 @@ export const rulesSidebar = [
         "link": "/reference/rules/peer-dependencies"
       },
       {
+        "text": "type-only-dependencies",
+        "link": "/reference/rules/type-only-dependencies"
+      },
+      {
         "text": "visibility",
         "link": "/reference/rules/visibility"
       }

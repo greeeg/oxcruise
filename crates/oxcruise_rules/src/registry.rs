@@ -156,6 +156,7 @@ register_rules! {
     FolderStructure,
     Visibility,
     CrossPackageRelativeDependencies,
+    TypeOnlyDependencies,
     UnusedExports,
     UnusedPackages,
     UnusedModules,

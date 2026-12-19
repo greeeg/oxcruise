@@ -7,7 +7,7 @@ description: "All built-in oxcruise rules, by category."
 
 # Rules
 
-Oxcruise has 19 built-in rules. Each rule is in one category.
+Oxcruise has 20 built-in rules. Each rule is in one category.
 A category switches all its rules on or off together. See [Rules and categories](/features/rules-and-categories).
 
 | Rule | Category | Default |
@@ -25,6 +25,7 @@ A category switches all its rules on or off together. See [Rules and categories]
 | [`orphan-modules`](/reference/rules/orphan-modules) | suspicious | warn |
 | [`package-exports`](/reference/rules/package-exports) | restriction | off |
 | [`peer-dependencies`](/reference/rules/peer-dependencies) | restriction | off |
+| [`type-only-dependencies`](/reference/rules/type-only-dependencies) | restriction | off |
 | [`undeclared-packages`](/reference/rules/undeclared-packages) | correctness | error |
 | [`unresolved-dependencies`](/reference/rules/unresolved-dependencies) | correctness | error |
 | [`unused-exports`](/reference/rules/unused-exports) | suspicious | warn |
@@ -69,6 +70,7 @@ Default level: `off`.
 * [`optional-dependencies`](/reference/rules/optional-dependencies): Reports use of optional dependencies.
 * [`package-exports`](/reference/rules/package-exports): Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`).
 * [`peer-dependencies`](/reference/rules/peer-dependencies): Reports use of peer dependencies.
+* [`type-only-dependencies`](/reference/rules/type-only-dependencies): Reports packages listed in `package.json` `dependencies` that are only imported for types (`import type` or `export type`) and never imported at runtime.
 * [`visibility`](/reference/rules/visibility): Restricts what a folder shows to the code outside it.
 
 ## Conventions

@@ -916,6 +916,33 @@
           ],
           "description": "Reports use of peer dependencies."
         },
+        "type-only-dependencies": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "conventions": {
+                  "$ref": "#/$defs/ConventionFilter",
+                  "default": true,
+                  "description": "Which tool conventions and tool configuration files count as runtime usage: `true` (all,\nthe default), `false`, or names."
+                },
+                "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of package names to skip."
+                },
+                "level": {
+                  "$ref": "#/$defs/Level"
+                }
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Reports packages listed in `package.json` `dependencies` that are only imported for types (`import type` or `export type`) and never imported at runtime."
+        },
         "undeclared-packages": {
           "anyOf": [
             {

@@ -178,7 +178,7 @@ fn fix_ranges(deps: &[DeclaredDep], unused: &[bool]) -> Vec<(u32, u32)> {
 }
 
 /// `@scope/name/sub/path` -> `@scope/name`, `name/sub` -> `name`.
-fn package_name(specifier: &str) -> &str {
+pub(crate) fn package_name(specifier: &str) -> &str {
     let mut parts = specifier.splitn(if specifier.starts_with('@') { 3 } else { 2 }, '/');
     let first = parts.next().unwrap_or(specifier);
     match (specifier.starts_with('@'), parts.next()) {
@@ -197,7 +197,10 @@ fn types_target(name: &str) -> Option<String> {
 }
 
 /// Indices of `manifests` that are `i` or an ancestor directory of `i`, nearest first.
-fn ancestor_manifests(manifests: &[oxcruise_core::DeclaredManifest], i: usize) -> Vec<usize> {
+pub(crate) fn ancestor_manifests(
+    manifests: &[oxcruise_core::DeclaredManifest],
+    i: usize,
+) -> Vec<usize> {
     let dir = &manifests[i].rel_dir;
     let mut anc: Vec<usize> = manifests
         .iter()
@@ -215,7 +218,7 @@ fn ancestor_manifests(manifests: &[oxcruise_core::DeclaredManifest], i: usize) -
     anc
 }
 
-fn mark_package_in_ancestors<'a>(
+pub(crate) fn mark_package_in_ancestors<'a>(
     declared_sets: &[FxHashSet<&str>],
     ancestors: &[usize],
     pkg: &'a str,
