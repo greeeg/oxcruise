@@ -65,6 +65,7 @@ fn symbol_parts(n: usize) -> (Vec<Module>, Vec<Edge>) {
         duplicate_of: None,
         fix: None,
         flags: oxcruise_core::ExportFlags::empty(),
+        tags: vec![],
     };
     let mut first_import: Vec<Option<u32>> = vec![None; n];
     for e in &mut edges {

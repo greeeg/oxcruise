@@ -876,6 +876,7 @@ impl CliRunner {
         let need_report_usage = need_report_usage || plugins_need_symbols;
         opts.extract.symbols =
             engine.wants_symbols() || config.symbols() || args.symbols || plugins_need_symbols;
+        opts.extract.custom_jsdoc_tags = engine.custom_jsdoc_tags();
         // what is used depends on the manifests (entry points), whichever rules are on
         opts.manifests = engine.wants_manifests() || opts.extract.symbols || is_visualize;
         opts.manifest_peers = engine.wants_peers();

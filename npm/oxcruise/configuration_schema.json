@@ -1074,7 +1074,7 @@
                     "@public",
                     "@ignore"
                   ],
-                  "description": "JSDoc tags that mark an export as intentionally public or ignored (`@public`, `@internal`, `@ignore`).\nDefaults to `[\"@public\", \"@ignore\"]`."
+                  "description": "JSDoc tags that mark an export as intentionally retained (built-in `@public`, `@internal`,\n`@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).\nDefaults to `[\"@public\", \"@ignore\"]`."
                 },
                 "includeEntryExports": {
                   "default": false,

@@ -114,6 +114,13 @@ macro_rules! register_rules {
             pub(crate) fn is_plain_unused_exports(&self) -> bool {
                 matches!(self, RuleEnum::UnusedExports(r) if r.is_plain())
             }
+
+            pub(crate) fn custom_jsdoc_tags(&self) -> &[String] {
+                match self {
+                    RuleEnum::UnusedExports(r) => r.custom_jsdoc_tags(),
+                    _ => &[],
+                }
+            }
         }
 
         /// The JSON schema of the options of every built-in rule, sorted by name. `None` for a rule

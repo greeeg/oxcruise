@@ -739,7 +739,8 @@ export interface Rules {
          */
         ignoreExportsUsedInFile?: boolean;
         /**
-         * JSDoc tags that mark an export as intentionally public or ignored (`@public`, `@internal`, `@ignore`).
+         * JSDoc tags that mark an export as intentionally retained (built-in `@public`, `@internal`,
+         * `@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).
          * Defaults to `["@public", "@ignore"]`.
          */
         ignoreTagged?: string | readonly string[];

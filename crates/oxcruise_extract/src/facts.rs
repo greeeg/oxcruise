@@ -15,6 +15,9 @@ pub struct ExtractOptions {
     /// Skip building `FileFacts::imports` and `FileFacts::exports` when `symbols` is false.
     /// Used by graph discovery, which discards those lists unless `symbols` is enabled.
     pub skip_bindings: bool,
+    /// Custom JSDoc tag names (without leading `@`) to collect on exports in addition to the
+    /// built-in `ExportFlags` tags. Empty by default so zero allocations happen on the hot path.
+    pub custom_jsdoc_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -72,9 +75,12 @@ pub struct ExportFact {
     /// Byte range to delete to remove this export from the file; set when that is safe.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<(u32, u32)>,
-    /// JSDoc tags (`@public`, `@internal`, `@ignore`) on the exported declaration.
+    /// Built-in JSDoc tags (`@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`).
     #[serde(skip_serializing_if = "ExportFlags::is_empty")]
     pub flags: ExportFlags,
+    /// Custom JSDoc tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl ExportFact {
@@ -93,6 +99,7 @@ impl ExportFact {
             duplicate_of: None,
             fix: None,
             flags: ExportFlags::empty(),
+            tags: vec![],
         }
     }
 }
@@ -167,7 +174,8 @@ pub(crate) struct FactsBuilder<'s> {
     pub deps: Vec<PendingDep>,
     pub suppressions: Vec<PendingSuppression>,
     /// JSDoc `@public` / `@internal` / `@ignore` tags: `(comment_end_offset, flags)`.
-    pub jsdoc_tags: Vec<(u32, ExportFlags)>,
+    /// `(comment_end_offset, flags, custom_tags)` for JSDoc blocks carrying export tags.
+    pub jsdoc_tags: Vec<(u32, ExportFlags, Vec<String>)>,
     pub exports: Vec<ExportFact>,
     /// `(name start, statement start)` of each export, in step with `exports`.
     pub export_pos: Vec<(u32, u32)>,
@@ -389,7 +397,7 @@ impl<'s> FactsBuilder<'s> {
             let jsdoc_tag_lines: Vec<u32> = self
                 .jsdoc_tags
                 .iter()
-                .map(|&(end, _)| li.loc(end).line)
+                .map(|(end, _, _)| li.loc(*end).line)
                 .collect();
             for (e, &(at, stmt)) in exports.iter_mut().zip(&self.export_pos) {
                 let loc = li.loc(at);
@@ -403,13 +411,20 @@ impl<'s> FactsBuilder<'s> {
                 }
                 if !jsdoc_tag_lines.is_empty() {
                     let stmt_line = li.loc(stmt).line;
-                    for (&(_, flags), &end_line) in self.jsdoc_tags.iter().zip(&jsdoc_tag_lines) {
+                    for ((_, flags, custom), &end_line) in
+                        self.jsdoc_tags.iter().zip(&jsdoc_tag_lines)
+                    {
                         if end_line == stmt_line
                             || end_line + 1 == stmt_line
                             || end_line == loc.line
                             || end_line + 1 == loc.line
                         {
-                            e.flags |= flags;
+                            e.flags |= *flags;
+                            for tag in custom {
+                                if !e.tags.contains(tag) {
+                                    e.tags.push(tag.clone());
+                                }
+                            }
                         }
                     }
                 }

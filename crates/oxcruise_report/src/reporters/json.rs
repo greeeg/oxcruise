@@ -683,6 +683,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: vec![],
             },
             Export {
                 name: "MyType".into(),
@@ -697,6 +698,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: vec![],
             },
             Export {
                 name: "*".into(),
@@ -711,6 +713,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: vec![],
             },
             Export {
                 name: "ns\"\\\n".into(),
@@ -725,6 +728,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: vec![],
             },
         ];
 
@@ -1019,6 +1023,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: vec![],
             });
             modules.push(m);
         }

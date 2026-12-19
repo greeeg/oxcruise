@@ -48,6 +48,7 @@ fn parse_export(token: &str, line: u32) -> Export {
         duplicate_of: None,
         fix: None,
         flags: oxcruise_core::ExportFlags::empty(),
+        tags: vec![],
     };
     let mut member_kind = MemberKind::Enum;
     let mut rest = &token[end..];
@@ -407,6 +408,7 @@ impl Tester {
                 duplicate_of: None,
                 fix: None,
                 flags: oxcruise_core::ExportFlags::empty(),
+                tags: vec![],
             };
             for tok in &tokens {
                 if let Some(r) = tok.strip_prefix("reexport=") {

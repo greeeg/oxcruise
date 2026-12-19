@@ -762,6 +762,39 @@ impl Engine {
         self.wanted().contains(Analyses::SYMBOLS)
     }
 
+    /// Custom JSDoc tag names (without leading `@`) configured in any active `unused-exports` rule.
+    pub fn custom_jsdoc_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = vec![];
+        for plan in &self.plans {
+            if !matches!(plan.source, Source::Builtin) {
+                continue;
+            }
+            let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
+            let some_on = on(plan.base.as_ref().map(|b| b.level))
+                || plan.overrides.iter().any(|(_, o)| on(o.level));
+            let compiled = plan
+                .base
+                .iter()
+                .filter(|e| e.level != Level::Off)
+                .filter_map(|e| e.compiled.as_deref())
+                .chain(
+                    plan.overrides
+                        .iter()
+                        .filter(|(_, o)| o.level.map_or(some_on, |l| l != Level::Off))
+                        .filter_map(|(_, o)| o.compiled.as_deref()),
+                );
+            for rule in compiled {
+                for t in rule.custom_jsdoc_tags() {
+                    if !tags.contains(t) {
+                        tags.push(t.clone());
+                    }
+                }
+            }
+        }
+        tags.sort();
+        tags
+    }
+
     /// Whether `cruise` must read the `package.json` of every module.
     pub fn wants_manifests(&self) -> bool {
         self.wanted()

@@ -1013,6 +1013,74 @@ fn no_barrel_files_flags_pure_reexport_barrels_and_respects_entries() {
 }
 
 #[test]
+fn unused_exports_ignore_tagged_supports_extended_and_custom_jsdoc_tags() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "demo", "main": "src/index.ts" }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        (
+            "src/lib.ts",
+            r#"
+export const used = 1;
+
+/** @alpha */
+export const alphaApi = 2;
+
+/** @beta */
+export const betaApi = 3;
+
+/** @deprecated */
+export const oldApi = 4;
+
+/** @expected-unused */
+export const customTagged = 5;
+
+/** @other-tag */
+export const stillUnused = 6;
+"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-exports": {
+                  "level": "error",
+                  "ignoreTagged": ["@alpha", "@beta", "@deprecated", "@expected-unused"]
+                }
+              }
+            }"#,
+        ),
+    ]);
+
+    let o = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(o.result.code(), 1, "{}\n{}", o.stdout, o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let viols = v["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stillUnused"),
+        "{viols:#?}"
+    );
+
+    // Invalid tag syntax exits 2.
+    let bad = run_in(
+        d.path(),
+        &["--rule", r#"unused-exports:ignoreTagged=["@123bad"]"#],
+    );
+    assert_eq!(bad.result, CliRunResult::InvalidOptions);
+}
+
+#[test]
 fn unused_modules_warns_when_it_finds_no_entry_point() {
     let d = project(&[
         ("package.json", r#"{ "name": "p" }"#),

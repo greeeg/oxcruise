@@ -147,7 +147,8 @@ pub struct UnusedExportsConfig {
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub test: Vec<String>,
-    /// JSDoc tags that mark an export as intentionally public or ignored (`@public`, `@internal`, `@ignore`).
+    /// JSDoc tags that mark an export as intentionally retained (built-in `@public`, `@internal`,
+    /// `@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).
     /// Defaults to `["@public", "@ignore"]`.
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
@@ -248,6 +249,7 @@ declare_rule! {
 pub struct UnusedExports {
     config: UnusedExportsConfig,
     ignore_flags: ExportFlags,
+    ignore_custom_tags: Arc<[String]>,
     entries: Option<Arc<PathPatterns>>,
     dev_entries: Option<Arc<PathPatterns>>,
     ignore: Option<Arc<PathPatterns>>,
@@ -264,6 +266,7 @@ impl UnusedExports {
         Self {
             config: self.config.clone(),
             ignore_flags: self.ignore_flags,
+            ignore_custom_tags: Arc::clone(&self.ignore_custom_tags),
             entries: self.entries.clone(),
             dev_entries: self.dev_entries.clone(),
             ignore: self.ignore.clone(),
@@ -271,6 +274,10 @@ impl UnusedExports {
             usage: OnceLock::new(),
             non_prod: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn custom_jsdoc_tags(&self) -> &[String] {
+        &self.ignore_custom_tags
     }
 
     fn has_default_non_prod(&self) -> bool {
@@ -401,21 +408,37 @@ impl Rule for UnusedExports {
         let config: UnusedExportsConfig = parse_options(Self::NAME, value)?;
         crate::conventions::validate_filter(&config.conventions)?;
         let mut ignore_flags = ExportFlags::empty();
+        let mut ignore_custom_tags: Vec<String> = vec![];
         for tag in &config.ignore_tagged {
-            match tag.trim_start_matches('@') {
+            let bare = tag.trim_start_matches('@');
+            match bare {
                 "public" => ignore_flags |= ExportFlags::PUBLIC,
                 "internal" => ignore_flags |= ExportFlags::INTERNAL,
                 "ignore" => ignore_flags |= ExportFlags::IGNORE,
+                "alpha" => ignore_flags |= ExportFlags::ALPHA,
+                "beta" => ignore_flags |= ExportFlags::BETA,
+                "deprecated" => ignore_flags |= ExportFlags::DEPRECATED,
                 other => {
-                    return Err(format!(
-                        "invalid options for `{}`: unknown JSDoc tag `@{other}` in `ignoreTagged` (expected `@public`, `@internal`, or `@ignore`)",
-                        Self::NAME
-                    ));
+                    let valid = !other.is_empty()
+                        && other.as_bytes()[0].is_ascii_alphabetic()
+                        && other
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                    if !valid {
+                        return Err(format!(
+                            "invalid options for `{}`: invalid JSDoc tag `{tag}` in `ignoreTagged` (expected `@tag-name`)",
+                            Self::NAME
+                        ));
+                    }
+                    if !ignore_custom_tags.iter().any(|t| t == other) {
+                        ignore_custom_tags.push(other.to_string());
+                    }
                 }
             }
         }
         Ok(Self {
             ignore_flags,
+            ignore_custom_tags: ignore_custom_tags.into(),
             entries: Some(Arc::new(PathPatterns::new(
                 &config.entries,
                 Role::Referencing,
@@ -501,6 +524,10 @@ impl Rule for UnusedExports {
                     if (x.is_type && !self.config.types)
                         || (x.used_in_file && self.config.ignore_exports_used_in_file)
                         || x.flags.intersects(self.ignore_flags)
+                        || (!self.ignore_custom_tags.is_empty()
+                            && x.tags
+                                .iter()
+                                .any(|t| self.ignore_custom_tags.iter().any(|w| w == t)))
                     {
                         continue;
                     }

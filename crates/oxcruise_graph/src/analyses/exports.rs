@@ -887,6 +887,7 @@ mod tests {
             duplicate_of: None,
             fix: None,
             flags: oxcruise_core::ExportFlags::empty(),
+            tags: vec![],
         }
     }
 
