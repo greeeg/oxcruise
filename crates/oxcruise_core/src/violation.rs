@@ -255,7 +255,7 @@ mod tests {
             duplicate_of: None,
             fix: None,
             flags: crate::ExportFlags::empty(),
-            tags: vec![],
+            tags: None,
         }
     }
 

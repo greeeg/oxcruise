@@ -552,9 +552,10 @@ impl Rule for UnusedExports {
                         || (x.used_in_file && self.config.ignore_exports_used_in_file)
                         || x.flags.intersects(self.ignore_flags)
                         || (!self.ignore_custom_tags.is_empty()
-                            && x.tags
-                                .iter()
-                                .any(|t| self.ignore_custom_tags.iter().any(|w| w == t)))
+                            && x.tags.as_deref().is_some_and(|tags| {
+                                tags.iter()
+                                    .any(|t| self.ignore_custom_tags.iter().any(|w| w == t))
+                            }))
                         || framework_convs.iter().any(|c| c.has_export(&x.name))
                     {
                         continue;

@@ -143,7 +143,7 @@ fn export_reporting_with_zero_line_omits_loc_instead_of_panicking() {
         duplicate_of: None,
         fix: None,
         flags: oxcruise_core::ExportFlags::empty(),
-        tags: vec![],
+        tags: None,
     });
     let g = Graph::build(vec![m], vec![]);
     let e = engine(json!({

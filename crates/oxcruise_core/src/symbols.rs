@@ -107,8 +107,9 @@ pub struct Export {
     #[serde(default)]
     pub flags: ExportFlags,
     /// Custom JSDoc tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
+    /// Boxed behind `Option` so projects without custom tags pay only 8 bytes per export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Box<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

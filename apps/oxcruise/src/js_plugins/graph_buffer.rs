@@ -471,7 +471,7 @@ mod tests {
             duplicate_of: None,
             fix: None,
             flags: oxcruise_core::ExportFlags::empty(),
-            tags: vec![],
+            tags: None,
         };
         b.exports = vec![
             export("a", ExportKind::Local, None, None),
@@ -630,7 +630,7 @@ mod tests {
             duplicate_of: None,
             fix: None,
             flags: oxcruise_core::ExportFlags::empty(),
-            tags: vec![],
+            tags: None,
         };
         let mut lib = Module::new("lib.ts", ModuleKind::Local);
         lib.exports = vec![export("E"), export("F"), export("G")];
