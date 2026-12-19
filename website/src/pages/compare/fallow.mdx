@@ -38,12 +38,12 @@ At 1,000 modules, Oxcruise reports 1,318 violations (1,365 in `--production`) an
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| 1,000 modules (TS) | 0.015 s / 28 MB | 0.044 s / 58 MB | 0.057 s / 55 MB | 3.0x |
-| 1,000 modules (TS, `--production`) | 0.016 s / 23 MB | 0.074 s / 71 MB | 0.096 s / 68 MB | 4.5x |
-| 5,000 modules (TS) | 0.047 s / 60 MB | 0.176 s / 145 MB | 0.238 s / 137 MB | 3.8x |
-| 5,000 modules (TS, `--production`) | 0.048 s / 60 MB | 0.290 s / 194 MB | 0.302 s / 174 MB | 6.0x |
-| 20,000 modules (TS) | 0.181 s / 153 MB | 0.810 s / 425 MB | 0.866 s / 394 MB | 4.5x |
-| 20,000 modules (TS, `--production`) | 0.183 s / 147 MB | 1.345 s / 574 MB | 1.442 s / 532 MB | 7.3x |
+| 1,000 modules (TS) | 0.015 s / 27 MB | 0.045 s / 58 MB | 0.056 s / 55 MB | 3.0x |
+| 1,000 modules (TS, `--production`) | 0.016 s / 29 MB | 0.073 s / 69 MB | 0.094 s / 70 MB | 4.7x |
+| 5,000 modules (TS) | 0.048 s / 62 MB | 0.194 s / 142 MB | 0.245 s / 125 MB | 4.0x |
+| 5,000 modules (TS, `--production`) | 0.049 s / 64 MB | 0.296 s / 183 MB | 0.307 s / 178 MB | 6.0x |
+| 20,000 modules (TS) | 0.183 s / 151 MB | 0.835 s / 418 MB | 0.886 s / 402 MB | 4.6x |
+| 20,000 modules (TS, `--production`) | 0.187 s / 161 MB | 1.407 s / 560 MB | 1.494 s / 551 MB | 7.5x |
 
 ### Circular dependencies (JavaScript)
 
@@ -53,9 +53,9 @@ At 1,000 modules, Oxcruise reports 65 cycles and Fallow reports 70 cycles.
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| 1,000 modules (JS) | 0.012 s / 20 MB | 0.033 s / 46 MB | 0.045 s / 43 MB | 2.7x |
-| 5,000 modules (JS) | 0.039 s / 43 MB | 0.112 s / 91 MB | 0.178 s / 87 MB | 2.8x |
-| 20,000 modules (JS) | 0.151 s / 91 MB | 0.544 s / 237 MB | 0.599 s / 235 MB | 3.6x |
+| 1,000 modules (JS) | 0.012 s / 20 MB | 0.032 s / 47 MB | 0.045 s / 43 MB | 2.6x |
+| 5,000 modules (JS) | 0.039 s / 42 MB | 0.113 s / 94 MB | 0.175 s / 91 MB | 2.9x |
+| 20,000 modules (JS) | 0.153 s / 90 MB | 0.514 s / 234 MB | 0.643 s / 236 MB | 3.4x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 

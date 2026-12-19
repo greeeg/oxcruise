@@ -14,15 +14,15 @@ mostly acyclic like real code (~6 imports per module, ~1 in 200 pointing back up
 
 | target | oxcruise (time / peak RSS) | dependency-cruiser 18.9.1 | speedup |
 | --- | --- | --- | --- |
-| synthetic 1,000 modules (JS) | 0.02 s / 21 MB | 0.34 s / 148 MB | 19x |
-| synthetic 5,000 modules (JS) | 0.05 s / 43 MB | 1.09 s / 335 MB | 23x |
-| synthetic 20,000 modules (JS) | 0.18 s / 91 MB | 3.56 s / 967 MB | 19x |
-| synthetic 50,000 modules (JS, 1 run) | 0.55 s / 187 MB | not run | |
-| synthetic 100,000 modules (JS, 1 run) | 2.64 s / 336 MB | not run | |
+| synthetic 1,000 modules (JS) | 0.02 s / 21 MB | 0.35 s / 147 MB | 20x |
+| synthetic 5,000 modules (JS) | 0.05 s / 42 MB | 1.12 s / 334 MB | 23x |
+| synthetic 20,000 modules (JS) | 0.18 s / 93 MB | 3.93 s / 967 MB | 21x |
+| synthetic 50,000 modules (JS, 1 run) | 0.57 s / 191 MB | not run | |
+| synthetic 100,000 modules (JS, 1 run) | 1.99 s / 342 MB | not run | |
 
-- oxcruise is 19–23x faster than dependency-cruiser 18.9.1 across 1k–20k modules and uses 7–11x less
+- oxcruise is 20–23x faster than dependency-cruiser 18.9.1 across 1k–20k modules and uses 7–10x less
   peak memory.
-- At 50k–100k modules, oxcruise completes in 0.55–2.64 s with 187–336 MB peak RSS.
+- At 50k–100k modules, oxcruise completes in 0.57–1.99 s with 191–342 MB peak RSS.
 
 ## vs Knip (`node tasks/benchmark/knip.mjs`)
 
@@ -40,12 +40,12 @@ Best of 3 runs, JSON output discarded:
 
 | target | oxcruise (time / peak RSS) | Knip 6.56.2 | speedup |
 | --- | --- | --- | --- |
-| synthetic 1,000 modules (TS) | 0.02 s / 28 MB | 0.26 s / 116 MB | 12x |
-| synthetic 1,000 modules (TS, `--production`) | 0.02 s / 29 MB | 0.26 s / 116 MB | 13x |
-| synthetic 5,000 modules (TS) | 0.06 s / 64 MB | 0.56 s / 225 MB | 10x |
-| synthetic 5,000 modules (TS, `--production`) | 0.06 s / 63 MB | 0.54 s / 223 MB | 9x |
-| synthetic 20,000 modules (TS) | 0.21 s / 160 MB | 1.71 s / 547 MB | 8x |
-| synthetic 20,000 modules (TS, `--production`) | 0.22 s / 167 MB | 1.66 s / 526 MB | 8x |
+| synthetic 1,000 modules (TS) | 0.02 s / 29 MB | 0.28 s / 120 MB | 13x |
+| synthetic 1,000 modules (TS, `--production`) | 0.02 s / 29 MB | 0.27 s / 117 MB | 13x |
+| synthetic 5,000 modules (TS) | 0.06 s / 62 MB | 0.56 s / 223 MB | 10x |
+| synthetic 5,000 modules (TS, `--production`) | 0.07 s / 65 MB | 0.55 s / 224 MB | 8x |
+| synthetic 20,000 modules (TS) | 0.21 s / 158 MB | 1.76 s / 544 MB | 8x |
+| synthetic 20,000 modules (TS, `--production`) | 0.23 s / 162 MB | 1.73 s / 526 MB | 8x |
 
 - oxcruise is 8–13x faster than Knip across 1k–20k TypeScript modules and uses 3–4x less peak memory.
 
@@ -63,12 +63,12 @@ on the same synthetic repositories, best of 3 runs, JSON output discarded.
 
 | target | oxcruise (cold) | Fallow 3.59.1 (cold `--no-cache`) | Fallow 3.59.1 (warm cache) | speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| synthetic 1,000 modules (TS) | 0.015 s / 28 MB | 0.044 s / 58 MB | 0.057 s / 55 MB | 3.0x |
-| synthetic 1,000 modules (TS, `--production`) | 0.016 s / 23 MB | 0.074 s / 71 MB | 0.096 s / 68 MB | 4.5x |
-| synthetic 5,000 modules (TS) | 0.047 s / 60 MB | 0.176 s / 145 MB | 0.238 s / 137 MB | 3.8x |
-| synthetic 5,000 modules (TS, `--production`) | 0.048 s / 60 MB | 0.290 s / 194 MB | 0.302 s / 174 MB | 6.0x |
-| synthetic 20,000 modules (TS) | 0.181 s / 153 MB | 0.810 s / 425 MB | 0.866 s / 394 MB | 4.5x |
-| synthetic 20,000 modules (TS, `--production`) | 0.183 s / 147 MB | 1.345 s / 574 MB | 1.442 s / 532 MB | 7.3x |
+| synthetic 1,000 modules (TS) | 0.015 s / 27 MB | 0.045 s / 58 MB | 0.056 s / 55 MB | 3.0x |
+| synthetic 1,000 modules (TS, `--production`) | 0.016 s / 29 MB | 0.073 s / 69 MB | 0.094 s / 70 MB | 4.7x |
+| synthetic 5,000 modules (TS) | 0.048 s / 62 MB | 0.194 s / 142 MB | 0.245 s / 125 MB | 4.0x |
+| synthetic 5,000 modules (TS, `--production`) | 0.049 s / 64 MB | 0.296 s / 183 MB | 0.307 s / 178 MB | 6.0x |
+| synthetic 20,000 modules (TS) | 0.183 s / 151 MB | 0.835 s / 418 MB | 0.886 s / 402 MB | 4.6x |
+| synthetic 20,000 modules (TS, `--production`) | 0.187 s / 161 MB | 1.407 s / 560 MB | 1.494 s / 551 MB | 7.5x |
 
 ### Circular dependencies (JavaScript)
 
@@ -78,35 +78,35 @@ on the same synthetic repositories, best of 3 runs, JSON output discarded.
 
 | target | oxcruise (cold) | Fallow 3.59.1 (cold `--no-cache`) | Fallow 3.59.1 (warm cache) | speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| synthetic 1,000 modules (JS) | 0.012 s / 20 MB | 0.033 s / 46 MB | 0.045 s / 43 MB | 2.7x |
-| synthetic 5,000 modules (JS) | 0.039 s / 43 MB | 0.112 s / 91 MB | 0.178 s / 87 MB | 2.8x |
-| synthetic 20,000 modules (JS) | 0.151 s / 91 MB | 0.544 s / 237 MB | 0.599 s / 235 MB | 3.6x |
+| synthetic 1,000 modules (JS) | 0.012 s / 20 MB | 0.032 s / 47 MB | 0.045 s / 43 MB | 2.6x |
+| synthetic 5,000 modules (JS) | 0.039 s / 42 MB | 0.113 s / 94 MB | 0.175 s / 91 MB | 2.9x |
+| synthetic 20,000 modules (JS) | 0.153 s / 90 MB | 0.514 s / 234 MB | 0.643 s / 236 MB | 3.4x |
 
-- oxcruise is 3.0–7.3x faster than Fallow on TS dead-code checks, 2.7–3.6x faster on JS circular
-  dependencies, and uses 2.1–3.9x less peak memory across all sizes.
+- oxcruise is 3.0–7.5x faster than Fallow on TS dead-code checks, 2.6–3.4x faster on JS circular
+  dependencies, and uses 2.1–3.5x less peak memory across all sizes.
 
 ## Micro benchmarks (`cargo bench --workspace`, criterion)
 
 | benchmark | time |
 | --- | --- |
-| extract one TS file, 10 imports (6 KB) | 25.2 µs (~239 MiB/s) |
-| extract one TS file, 100 imports (60 KB) | 260 µs (~235 MiB/s) |
-| extract one TS file, 400 imports (250 KB) | 1.40 ms (~176 MiB/s) |
-| extract one MDX file, 20 imports | 6.10 µs (~435 MiB/s) |
-| extract one MDX file, prose only | 1.52 µs (~1.49 GiB/s) |
-| extract one MDX file, mixed prose + ESM | 8.82 µs (~264 MiB/s) |
-| freeze a 50k-module / ~300k-edge graph (sort + CSR) | 3.94 ms |
-| Tarjan SCC, same graph | 1.74 ms |
-| BFS reachability from one module | 649 µs |
-| shortest cycle for **every** cyclic edge, same graph (parallel, `oxcruise_graph` primitive) | 54.2 ms (53.6–54.9 ms) |
-| `circular-dependencies` rule on the same graph, default `maxCyclesPerComponent` (100) | 3.54 ms |
-| `circular-dependencies` rule on the same graph, `maxCyclesPerComponent: 0` (no limit) | 284 ms (279–289 ms) |
-| export usage (`unused-exports` analysis) on a 50k-module graph with re-exports | 30.6 ms |
-| file tree of a 50k-module graph | 2.15 ms |
-| `folder-structure`, `require` and `allow` with a capture | 10.3 ms |
-| `folder-structure`, a glob that matches every file | 5.47 ms |
-| `visibility` with `folders` | 1.38 ms |
-| `circular-dependencies` with `folders` | 5.88 ms |
+| extract one TS file, 10 imports (6 KB) | 27.0 µs (~222 MiB/s) |
+| extract one TS file, 100 imports (60 KB) | 269 µs (~227 MiB/s) |
+| extract one TS file, 400 imports (250 KB) | 1.44 ms (~171 MiB/s) |
+| extract one MDX file, 20 imports | 6.23 µs (~427 MiB/s) |
+| extract one MDX file, prose only | 1.62 µs (~1.40 GiB/s) |
+| extract one MDX file, mixed prose + ESM | 9.60 µs (~243 MiB/s) |
+| freeze a 50k-module / ~300k-edge graph (sort + CSR) | 4.04 ms |
+| Tarjan SCC, same graph | 1.80 ms |
+| BFS reachability from one module | 654 µs |
+| shortest cycle for **every** cyclic edge, same graph (parallel, `oxcruise_graph` primitive) | 53.9 ms (52.3–55.8 ms) |
+| `circular-dependencies` rule on the same graph, default `maxCyclesPerComponent` (100) | 3.78 ms |
+| `circular-dependencies` rule on the same graph, `maxCyclesPerComponent: 0` (no limit) | 284 ms (274–297 ms) |
+| export usage (`unused-exports` analysis) on a 50k-module graph with re-exports | 29.2 ms |
+| file tree of a 50k-module graph | 2.36 ms |
+| `folder-structure`, `require` and `allow` with a capture | 10.5 ms |
+| `folder-structure`, a glob that matches every file | 5.74 ms |
+| `visibility` with `folders` | 1.36 ms |
+| `circular-dependencies` with `folders` | 6.06 ms |
 
 The shortest-cycle row and the two `circular-dependencies` rows use a deliberately pathological
 graph: random edges place nearly every module in one giant strongly connected component, so ~300k
