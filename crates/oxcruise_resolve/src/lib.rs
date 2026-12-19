@@ -247,6 +247,31 @@ pub fn relative_to(root: &Path, path: &Path) -> String {
 
 /// [`relative_to`] for a `root` that is already plain.
 fn relative_plain(root: &Path, path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        let root_bytes = root.as_os_str().as_encoded_bytes();
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+        let root_trimmed = if root_bytes.len() > 1 {
+            root_bytes.strip_suffix(b"/").unwrap_or(root_bytes)
+        } else {
+            root_bytes
+        };
+        if let Some(rest) = path_bytes.strip_prefix(root_trimmed) {
+            let rel_bytes = if root_trimmed == b"/" || rest.is_empty() {
+                Some(rest)
+            } else {
+                rest.strip_prefix(b"/")
+            };
+            if let Some(rel_bytes) = rel_bytes
+                && !rel_bytes.starts_with(b"/")
+                && rel_bytes != b"."
+                && !rel_bytes.starts_with(b"./")
+                && let Ok(s) = std::str::from_utf8(rel_bytes)
+            {
+                return s.to_owned();
+            }
+        }
+    }
     let path = plain(path);
     let rel = match path.strip_prefix(root) {
         Ok(r) => Cow::Borrowed(r),
@@ -308,5 +333,25 @@ mod path_tests {
             relative_to(Path::new(r"\\?\D:\a"), Path::new(r"D:\a\src\x.ts")),
             "src/x.ts"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_plain_unix_fast_path_handles_edge_cases() {
+        let rel = |r: &str, p: &str| relative_plain(Path::new(r), Path::new(p));
+        // Inside root
+        assert_eq!(rel("/repo", "/repo/src/a.ts"), "src/a.ts");
+        assert_eq!(rel("/repo/", "/repo/src/a.ts"), "src/a.ts");
+        assert_eq!(rel("/", "/src/a.ts"), "src/a.ts");
+        // Equal to root
+        assert_eq!(rel("/repo", "/repo"), "");
+        assert_eq!(rel("/repo/", "/repo"), "");
+        // Sibling prefix must NOT be falsely stripped
+        assert_eq!(rel("/repo", "/repo2/src/a.ts"), "../repo2/src/a.ts");
+        // Outside root
+        assert_eq!(rel("/repo/sub", "/other/a.ts"), "../../other/a.ts");
+        // Redundant slashes / curdir fall back cleanly
+        assert_eq!(rel("/repo", "/repo/./src/a.ts"), "src/a.ts");
+        assert_eq!(rel("/repo", "/repo//src/a.ts"), "src/a.ts");
     }
 }

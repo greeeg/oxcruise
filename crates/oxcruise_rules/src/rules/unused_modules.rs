@@ -6,7 +6,6 @@ use oxcruise_macros::declare_rule;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::is_test_module;
 use crate::conventions::ConventionFilter;
 use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
@@ -121,25 +120,40 @@ impl UnusedModules {
         }
     }
 
-    fn is_test(&self, path: &str) -> bool {
-        self.test
+    fn has_default_non_prod(&self) -> bool {
+        self.dev_entries
             .as_deref()
-            .is_some_and(|t| is_test_module(path, t))
+            .is_none_or(PathPatterns::is_empty)
+            && self.test.as_deref().is_none_or(PathPatterns::is_empty)
+            && self.conventions == ConventionFilter::default()
     }
 
-    fn non_prod(&self, cx: &RuleCtx<'_>) -> &BitSet {
+    fn non_prod<'a>(&'a self, cx: &RuleCtx<'a>) -> &'a BitSet {
+        if self.has_default_non_prod() {
+            return cx
+                .analyses()
+                .default_prod_non_prod(cx.graph(), cx.entries());
+        }
         self.non_prod.get_or_init(|| {
             let g = cx.graph();
             let none = Captures::default();
             let dev_entries = self.dev_entries.as_deref().filter(|p| !p.is_empty());
+            let extra_test = self.test.as_deref().filter(|p| !p.is_empty());
             let mut set = cx.entries_for(&self.conventions).dev_declared.clone();
-            for m in g.module_ids() {
-                if set.contains(m.idx()) {
-                    continue;
-                }
-                let path = &g.module(m).path;
-                if self.is_test(path) || dev_entries.is_some_and(|p| p.is_match(path, &none)) {
-                    set.insert(m.idx());
+            if self.test.is_some() {
+                set.union_with(cx.analyses().default_test_modules(g));
+            }
+            if dev_entries.is_some() || extra_test.is_some() {
+                for m in g.module_ids() {
+                    if set.contains(m.idx()) {
+                        continue;
+                    }
+                    let path = &g.module(m).path;
+                    if extra_test.is_some_and(|p| p.is_match(path, &none))
+                        || dev_entries.is_some_and(|p| p.is_match(path, &none))
+                    {
+                        set.insert(m.idx());
+                    }
                 }
             }
             set
@@ -156,11 +170,32 @@ impl UnusedModules {
             && self.conventions == ConventionFilter::default()
     }
 
+    fn is_plain_prod(&self) -> bool {
+        self.production
+            && self.entries.as_deref().is_none_or(PathPatterns::is_empty)
+            && self.has_default_non_prod()
+    }
+
     fn reached<'a>(&'a self, cx: &RuleCtx<'a>) -> Option<&'a BitSet> {
         if self.is_plain()
             && let Some(shared) = &cx.analyses().usage_reached
         {
             return Some(shared);
+        }
+        if self.is_plain_prod() {
+            if let Some(shared) = cx.analyses().default_prod_reached(cx.graph(), cx.entries()) {
+                return Some(shared);
+            }
+            return self
+                .reached
+                .get_or_init(|| {
+                    cx.warn(
+                        "unused-modules: no entry point found (package.json entries, conventions, \
+                         `entries`/`devEntries` options); nothing is reported",
+                    );
+                    None
+                })
+                .as_ref();
         }
         self.reached
             .get_or_init(|| {

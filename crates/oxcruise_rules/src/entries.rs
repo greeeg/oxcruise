@@ -288,6 +288,27 @@ pub fn compute_usage(
     non_prod: Option<&BitSet>,
     include_entry_exports: bool,
 ) -> (ExportUsage, Option<BitSet>) {
+    compute_usage_with_reached(
+        graph,
+        entries,
+        extra_declared,
+        non_prod,
+        include_entry_exports,
+        None,
+    )
+}
+
+/// Like [`compute_usage`], optionally reusing a precomputed production reachability set
+/// (`precomputed_reached`). When `precomputed_reached` is `Some`, skips the `Reach` BFS and
+/// returns `(usage, None)` because the caller already owns/borrows the shared `BitSet`.
+pub fn compute_usage_with_reached(
+    graph: &Graph,
+    entries: &EntrySet,
+    extra_declared: Option<&BitSet>,
+    non_prod: Option<&BitSet>,
+    include_entry_exports: bool,
+    precomputed_reached: Option<&BitSet>,
+) -> (ExportUsage, Option<BitSet>) {
     let mut declared = if non_prod.is_some() {
         entries.declared.clone()
     } else {
@@ -300,6 +321,15 @@ pub fn compute_usage(
         for m in np.iter() {
             declared.remove(m);
         }
+    }
+    if let Some(reached) = precomputed_reached {
+        let seeds = if include_entry_exports {
+            BitSet::new(graph.module_count())
+        } else {
+            declared
+        };
+        let usage = export_usage(graph, &seeds, &|m| !reached.contains(m.idx()));
+        return (usage, None);
     }
     let starts: Vec<ModuleId> = declared.iter().map(|i| ModuleId(i as u32)).collect();
     if !starts.is_empty() {

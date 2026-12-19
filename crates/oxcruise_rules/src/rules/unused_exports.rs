@@ -6,7 +6,6 @@ use oxcruise_macros::declare_rule;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::is_test_module;
 use crate::conventions::ConventionFilter;
 use crate::entries;
 use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
@@ -274,28 +273,43 @@ impl UnusedExports {
         }
     }
 
-    fn is_test(&self, path: &str) -> bool {
-        self.test
+    fn has_default_non_prod(&self) -> bool {
+        self.dev_entries
             .as_deref()
-            .is_some_and(|t| is_test_module(path, t))
+            .is_none_or(PathPatterns::is_empty)
+            && self.test.as_deref().is_none_or(PathPatterns::is_empty)
+            && self.config.conventions == ConventionFilter::default()
     }
 
-    fn non_prod(&self, cx: &RuleCtx<'_>) -> &BitSet {
+    fn non_prod<'a>(&'a self, cx: &RuleCtx<'a>) -> &'a BitSet {
+        if self.has_default_non_prod() {
+            return cx
+                .analyses()
+                .default_prod_non_prod(cx.graph(), cx.entries());
+        }
         self.non_prod.get_or_init(|| {
             let g = cx.graph();
             let none = Captures::default();
             let dev_entries = self.dev_entries.as_deref().filter(|p| !p.is_empty());
+            let extra_test = self.test.as_deref().filter(|p| !p.is_empty());
             let mut set = cx
                 .entries_for(&self.config.conventions)
                 .dev_declared
                 .clone();
-            for m in g.module_ids() {
-                if set.contains(m.idx()) {
-                    continue;
-                }
-                let path = &g.module(m).path;
-                if self.is_test(path) || dev_entries.is_some_and(|p| p.is_match(path, &none)) {
-                    set.insert(m.idx());
+            if self.test.is_some() {
+                set.union_with(cx.analyses().default_test_modules(g));
+            }
+            if dev_entries.is_some() || extra_test.is_some() {
+                for m in g.module_ids() {
+                    if set.contains(m.idx()) {
+                        continue;
+                    }
+                    let path = &g.module(m).path;
+                    if extra_test.is_some_and(|p| p.is_match(path, &none))
+                        || dev_entries.is_some_and(|p| p.is_match(path, &none))
+                    {
+                        set.insert(m.idx());
+                    }
                 }
             }
             set
@@ -313,11 +327,31 @@ impl UnusedExports {
             && c.conventions == ConventionFilter::default()
     }
 
+    fn is_plain_prod_reach(&self) -> bool {
+        self.config.production && self.config.entries.is_empty() && self.has_default_non_prod()
+    }
+
     fn usage<'a>(&'a self, cx: &RuleCtx<'a>) -> (&'a ExportUsage, Option<&'a BitSet>) {
         if self.is_plain()
             && let Some(shared) = &cx.analyses().usage
         {
             return (shared, cx.analyses().usage_reached.as_ref());
+        }
+        if self.is_plain_prod_reach() {
+            let g = cx.graph();
+            let shared_reached = cx.analyses().default_prod_reached(g, cx.entries());
+            let (usage, _) = self.usage.get_or_init(|| {
+                let non_prod = self.non_prod(cx);
+                entries::compute_usage_with_reached(
+                    g,
+                    cx.entries(),
+                    None,
+                    Some(non_prod),
+                    self.config.include_entry_exports,
+                    shared_reached,
+                )
+            });
+            return (usage, shared_reached);
         }
         let (usage, reached) = self.usage.get_or_init(|| {
             let g = cx.graph();

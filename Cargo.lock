@@ -1345,6 +1345,7 @@ dependencies = [
  "oxcruise_graph",
  "oxcruise_resolve",
  "oxcruise_rules",
+ "rayon",
  "rustc-hash",
  "serde",
  "serde_json",

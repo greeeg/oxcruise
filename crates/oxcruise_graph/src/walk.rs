@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ignore::{WalkBuilder, WalkState};
+use rayon::prelude::*;
 
 use crate::options::CruiseOptions;
 
@@ -20,6 +21,16 @@ pub struct Expanded {
     pub unlisted: Vec<PathBuf>,
     /// Whether the walk (or an ancestor up to root) saw any `tsconfig*.json` or `jsconfig*.json`.
     pub has_tsconfig: bool,
+    /// Whether any entry or walked path was a symlink.
+    pub has_symlinks: bool,
+    /// Whether `.gitignore` or git exclude rules could have hidden files during the walk.
+    pub has_gitignore: bool,
+    /// Entry directories whose full source set was added to `sources`.
+    pub walked_dirs: Vec<PathBuf>,
+    /// Non-source regular files seen while walking `walked_dirs`.
+    pub non_source_files: Vec<PathBuf>,
+    /// Directories containing a `package.json` seen while walking `walked_dirs`.
+    pub pkg_json_dirs: Vec<PathBuf>,
 }
 
 /// Expand `opts.entries` into source files, and with `opts.file_tree` into every file below them.
@@ -34,13 +45,17 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     let mut walked_root = false;
     let mut entry_files = vec![];
     let mut entry_dirs = vec![];
+    let mut source_inputs = 0usize;
     let mut errors = vec![];
     for e in &opts.entries {
         if e.starts_with('!') || e.contains(['*', '?', '[', '{']) {
             glob_patterns.push(e.clone());
             continue;
         }
-        let abs = opts.root.join(e);
+        let abs = clean_join(&opts.root, e);
+        if has_symlink_component(&opts.root, &abs) {
+            out.has_symlinks = true;
+        }
         if abs.is_file() {
             let ignored = !opts.ignore.is_empty() && {
                 let rel = oxcruise_resolve::relative_to(&opts.root, &abs);
@@ -48,6 +63,7 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
             };
             if !ignored {
                 out.sources.push(abs.clone());
+                source_inputs += 1;
             }
             if opts.file_tree {
                 out.files.push(abs.clone());
@@ -56,10 +72,16 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
         } else if abs.is_dir() {
             walked_root |= abs == opts.root;
             entry_dirs.push(abs.clone());
-            let (sources, files, saw_ts) = walk_dir(&abs, opts);
-            out.has_tsconfig |= saw_ts;
-            out.sources.extend(sources);
-            out.files.extend(files);
+            source_inputs += 1;
+            let w = walk_dir(&abs, opts);
+            out.has_tsconfig |= w.saw_tsconfig;
+            out.has_symlinks |= w.saw_symlink;
+            out.has_gitignore |= w.saw_gitignore;
+            out.sources.extend(w.sources);
+            out.files.extend(w.files);
+            out.non_source_files.extend(w.non_source_files);
+            out.pkg_json_dirs.extend(w.pkg_json_dirs);
+            out.walked_dirs.push(abs);
         } else {
             errors.push(format!("entry `{e}` does not exist"));
         }
@@ -80,21 +102,32 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     }
     let whole_root = glob_matcher.is_some() || (opts.file_tree && entry_dirs.is_empty());
     if whole_root {
-        let (sources, files, saw_ts) = walk_dir(&opts.root, opts);
-        out.has_tsconfig |= saw_ts;
+        let w = walk_dir(&opts.root, opts);
+        out.has_tsconfig |= w.saw_tsconfig;
+        out.has_symlinks |= w.saw_symlink;
+        out.has_gitignore |= w.saw_gitignore;
         if let Some(matcher) = &glob_matcher {
-            out.sources.extend(sources.into_iter().filter(|p| {
+            source_inputs += 1;
+            out.sources.extend(w.sources.into_iter().filter(|p| {
                 let rel = oxcruise_resolve::relative_to(&opts.root, p);
                 matcher.is_match(&rel)
             }));
         }
         // an entry that is the root has walked it already
         if !walked_root {
-            out.files.extend(files);
+            out.files.extend(w.files);
         }
     }
-    out.sources.sort();
-    out.sources.dedup();
+    if out.sources.len() >= 1024 && rayon::current_thread_index().is_some() {
+        out.sources
+            .par_sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    } else {
+        out.sources
+            .sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    }
+    if source_inputs > 1 {
+        out.sources.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
+    }
     if !out.has_tsconfig {
         // Check root (and ancestors of entry dirs/files up to root) in case entries were a subfolder like `src`.
         out.has_tsconfig = dir_has_tsconfig(&opts.root)
@@ -224,6 +257,11 @@ pub fn patch_expanded_for_overlay(
         files,
         unlisted,
         has_tsconfig,
+        has_symlinks: head.has_symlinks,
+        has_gitignore: head.has_gitignore,
+        walked_dirs: vec![],
+        non_source_files: vec![],
+        pkg_json_dirs: vec![],
     }
 }
 
@@ -272,14 +310,55 @@ fn list_dir(dir: &Path, opts: &CruiseOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (files, dirs)
 }
 
+fn clean_join(root: &Path, entry: &str) -> PathBuf {
+    let joined = root.join(entry);
+    if entry == "."
+        || entry.starts_with("./")
+        || entry.ends_with('/')
+        || entry.contains("/./")
+        || entry.contains("//")
+    {
+        joined.components().collect()
+    } else {
+        joined
+    }
+}
+
 fn has_git_ancestor(dir: &Path) -> bool {
     dir.ancestors().any(|a| a.join(".git").exists())
 }
 
+fn has_gitignore_ancestor(dir: &Path) -> bool {
+    dir.ancestors().any(|a| a.join(".gitignore").exists())
+}
+
+fn has_symlink_component(root: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|a| *a != root && a.starts_with(root))
+        .any(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()))
+}
+
 fn walk_builder(dir: &Path, opts: &CruiseOptions) -> WalkBuilder {
+    walk_builder_with_git(dir, opts, has_git_ancestor(dir))
+}
+
+fn default_walk_threads(explicit: Option<usize>) -> usize {
+    if let Some(t) = explicit {
+        return t;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::available_parallelism().map_or(4, |n| n.get().min(4))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+fn walk_builder_with_git(dir: &Path, opts: &CruiseOptions, in_git: bool) -> WalkBuilder {
     let root = opts.root.clone();
     let ignore = opts.ignore.clone();
-    let in_git = has_git_ancestor(dir);
     let mut builder = WalkBuilder::new(dir);
     builder
         .standard_filters(false)
@@ -287,7 +366,7 @@ fn walk_builder(dir: &Path, opts: &CruiseOptions) -> WalkBuilder {
         .git_exclude(in_git)
         .parents(true)
         .require_git(in_git)
-        .threads(opts.threads.unwrap_or(0))
+        .threads(default_walk_threads(opts.threads))
         .filter_entry(move |e| {
             let name = e.file_name();
             if name == "node_modules" || name == ".git" {
@@ -327,61 +406,120 @@ fn dir_has_tsconfig(dir: &Path) -> bool {
     dir.join("tsconfig.json").is_file() || dir.join("jsconfig.json").is_file()
 }
 
-/// `(source files, all files, saw_tsconfig)` below `dir`. The second list is empty without `opts.file_tree`.
-fn walk_dir(dir: &Path, opts: &CruiseOptions) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
+struct WalkDirResult {
+    sources: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    non_source_files: Vec<PathBuf>,
+    pkg_json_dirs: Vec<PathBuf>,
+    saw_tsconfig: bool,
+    saw_symlink: bool,
+    saw_gitignore: bool,
+}
+
+#[derive(Default)]
+struct SharedWalkLists {
+    sources: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    non_source_files: Vec<PathBuf>,
+    pkg_json_dirs: Vec<PathBuf>,
+}
+
+/// Walk `dir` in parallel, collecting source files, optional full file list, and resolution metadata.
+fn walk_dir(dir: &Path, opts: &CruiseOptions) -> WalkDirResult {
     let tree = opts.file_tree;
-    let walker = walk_builder(dir, opts).build_parallel();
+    let in_git = has_git_ancestor(dir);
+    let walker = walk_builder_with_git(dir, opts, in_git).build_parallel();
     let saw_tsconfig = AtomicBool::new(false);
+    let saw_symlink = AtomicBool::new(false);
+    let saw_gitignore = AtomicBool::new(in_git || has_gitignore_ancestor(dir));
 
     struct LocalCollector<'a> {
         tree: bool,
         sources: Vec<PathBuf>,
         files: Vec<PathBuf>,
+        non_source_files: Vec<PathBuf>,
+        pkg_json_dirs: Vec<PathBuf>,
         saw_tsconfig: &'a AtomicBool,
-        shared: &'a Mutex<(Vec<PathBuf>, Vec<PathBuf>)>,
+        saw_symlink: &'a AtomicBool,
+        saw_gitignore: &'a AtomicBool,
+        shared: &'a Mutex<SharedWalkLists>,
     }
 
     impl Drop for LocalCollector<'_> {
         fn drop(&mut self) {
-            if self.sources.is_empty() && self.files.is_empty() {
+            if self.sources.is_empty()
+                && self.files.is_empty()
+                && self.non_source_files.is_empty()
+                && self.pkg_json_dirs.is_empty()
+            {
                 return;
             }
             let mut guard = self.shared.lock().expect("poisoned");
-            guard.0.append(&mut self.sources);
-            guard.1.append(&mut self.files);
+            guard.sources.append(&mut self.sources);
+            guard.files.append(&mut self.files);
+            guard.non_source_files.append(&mut self.non_source_files);
+            guard.pkg_json_dirs.append(&mut self.pkg_json_dirs);
         }
     }
 
-    let shared = Mutex::new((Vec::new(), Vec::new()));
+    let shared = Mutex::new(SharedWalkLists::default());
     walker.run(|| {
         let mut local = LocalCollector {
             tree,
             sources: Vec::new(),
             files: Vec::new(),
+            non_source_files: Vec::new(),
+            pkg_json_dirs: Vec::new(),
             saw_tsconfig: &saw_tsconfig,
+            saw_symlink: &saw_symlink,
+            saw_gitignore: &saw_gitignore,
             shared: &shared,
         };
         Box::new(move |entry| {
-            if let Ok(e) = entry
-                && e.file_type().is_some_and(|t| t.is_file())
-            {
-                if !local.saw_tsconfig.load(Ordering::Relaxed) && is_tsconfig_name(e.file_name()) {
-                    local.saw_tsconfig.store(true, Ordering::Relaxed);
+            if let Ok(e) = entry {
+                if e.path_is_symlink() {
+                    local.saw_symlink.store(true, Ordering::Relaxed);
                 }
-                let source = oxcruise_extract::is_source_path(e.path());
-                if source && local.tree {
-                    let p = e.into_path();
-                    local.files.push(p.clone());
-                    local.sources.push(p);
-                } else if source {
-                    local.sources.push(e.into_path());
-                } else if local.tree {
-                    local.files.push(e.into_path());
+                if e.file_type().is_some_and(|t| t.is_file()) {
+                    let name = e.file_name();
+                    if !local.saw_tsconfig.load(Ordering::Relaxed) && is_tsconfig_name(name) {
+                        local.saw_tsconfig.store(true, Ordering::Relaxed);
+                    }
+                    if !local.saw_gitignore.load(Ordering::Relaxed) && name == ".gitignore" {
+                        local.saw_gitignore.store(true, Ordering::Relaxed);
+                    }
+                    if name == "package.json"
+                        && let Some(parent) = e.path().parent()
+                    {
+                        local.pkg_json_dirs.push(parent.to_path_buf());
+                    }
+                    let source = oxcruise_extract::is_source_path(e.path());
+                    if source && local.tree {
+                        let p = e.into_path();
+                        local.files.push(p.clone());
+                        local.sources.push(p);
+                    } else if source {
+                        local.sources.push(e.into_path());
+                    } else if local.tree {
+                        let p = e.into_path();
+                        local.non_source_files.push(p.clone());
+                        local.files.push(p);
+                    } else {
+                        local.non_source_files.push(e.into_path());
+                    }
                 }
             }
             WalkState::Continue
         })
     });
-    let (sources, files) = shared.into_inner().expect("poisoned");
-    (sources, files, saw_tsconfig.load(Ordering::Relaxed))
+    let lists = shared.into_inner().expect("poisoned");
+    WalkDirResult {
+        sources: lists.sources,
+        files: lists.files,
+        non_source_files: lists.non_source_files,
+        pkg_json_dirs: lists.pkg_json_dirs,
+        saw_tsconfig: saw_tsconfig.load(Ordering::Relaxed),
+        saw_symlink: saw_symlink.load(Ordering::Relaxed),
+        saw_gitignore: saw_gitignore.load(Ordering::Relaxed),
+    }
 }

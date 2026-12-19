@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use bitflags::bitflags;
 use oxcruise_core::{
@@ -9,8 +9,8 @@ use oxcruise_core::{
     Subject, Violation, ViolationLevel,
 };
 use oxcruise_graph::analyses::{
-    BitSet, ExportUsage, Metrics, Scc, distinct_dependents, module_metrics, strongly_connected_all,
-    strongly_connected_runtime,
+    BitSet, ExportUsage, Metrics, Reach, Scc, distinct_dependents, module_metrics,
+    strongly_connected_all, strongly_connected_runtime,
 };
 use oxcruise_resolve::WorkspacePackage;
 use rayon::prelude::*;
@@ -95,6 +95,16 @@ pub struct AnalysisCache {
     pub usage_reached: Option<BitSet>,
     /// Per-module coupling metrics (`ca`, `ce`, `instability`), when `Analyses::METRICS` ran.
     pub metrics: Option<Vec<Metrics>>,
+    /// Modules matching the default test heuristic (`*.test.*`, `*.spec.*`, test dirs), computed
+    /// lazily once and shared across rules.
+    pub default_test_modules: OnceLock<BitSet>,
+    /// Modules excluded in `--production` mode with default options (`dev_declared` + default test
+    /// modules), computed lazily once and shared between `unused-modules` and `unused-exports`.
+    pub default_prod_non_prod: OnceLock<BitSet>,
+    /// Modules reachable from production declared entries in `--production` mode with default
+    /// options (`entries`/`devEntries`/`test` empty, default conventions), computed lazily once
+    /// and shared between `unused-modules` and `unused-exports`.
+    pub default_prod_reached: OnceLock<Option<BitSet>>,
 }
 
 impl AnalysisCache {
@@ -208,7 +218,55 @@ impl AnalysisCache {
             usage,
             usage_reached,
             metrics,
+            default_test_modules: OnceLock::new(),
+            default_prod_non_prod: OnceLock::new(),
+            default_prod_reached: OnceLock::new(),
         }
+    }
+
+    /// Modules matching the default test heuristic (`*.test.*`, `*.spec.*`, test dirs).
+    pub fn default_test_modules(&self, graph: &Graph) -> &BitSet {
+        self.default_test_modules.get_or_init(|| {
+            let mut set = BitSet::new(graph.module_count());
+            for m in graph.module_ids() {
+                if crate::rules::is_default_test_module(&graph.module(m).path) {
+                    set.insert(m.idx());
+                }
+            }
+            set
+        })
+    }
+
+    /// Modules excluded in `--production` mode with default options (`dev_declared` + default test
+    /// modules).
+    pub fn default_prod_non_prod(&self, graph: &Graph, entries: &EntrySet) -> &BitSet {
+        self.default_prod_non_prod.get_or_init(|| {
+            let mut set = entries.dev_declared.clone();
+            set.union_with(self.default_test_modules(graph));
+            set
+        })
+    }
+
+    /// Modules reachable from production declared entries in `--production` mode with default
+    /// options (`entries`/`devEntries`/`test` empty, default conventions).
+    pub fn default_prod_reached(&self, graph: &Graph, entries: &EntrySet) -> Option<&BitSet> {
+        self.default_prod_reached
+            .get_or_init(|| {
+                let non_prod = self.default_prod_non_prod(graph, entries);
+                let starts: Vec<ModuleId> = entries
+                    .declared
+                    .iter()
+                    .filter(|&m| !non_prod.contains(m))
+                    .map(|m| ModuleId(m as u32))
+                    .collect();
+                if starts.is_empty() {
+                    return None;
+                }
+                let mut reach = Reach::new(graph.module_count());
+                reach.run_excluding_targets(graph, &starts, non_prod);
+                Some(reach.reached)
+            })
+            .as_ref()
     }
 
     /// The SCC to use for cycle questions.
@@ -480,7 +538,7 @@ pub trait Rule: RuleMeta + Sized + Default + std::fmt::Debug + Send + Sync {
     /// it in step with the `check_*` methods; the default runs all of them.
     const HOOKS: Hooks = Hooks::all();
 
-    /// Optional single-threaded pre-pass invoked once before parallel `check_module`/`check_edge`
+    /// Optional pre-pass invoked in parallel across rules before `check_module`/`check_edge`
     /// evaluation, so per-run caches (`OnceLock`) initialize without futex contention inside `par_iter`.
     fn prepare(&self, _cx: &RuleCtx<'_>) {}
 

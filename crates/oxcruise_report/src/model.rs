@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 pub const RESULT_VERSION: u32 = 6;
 
 /// Whether the export `name` of a module is used.
-pub type ExportUsed<'a> = dyn Fn(ModuleId, &str) -> bool + 'a;
+pub type ExportUsed<'a> = dyn Fn(ModuleId, &str) -> bool + Sync + 'a;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -252,35 +252,34 @@ pub struct GraphReport<'a> {
     pub symbols: Option<&'a ExportUsed<'a>>,
 }
 
-struct EdgeAnnotations {
-    rules: FxHashMap<u32, Vec<RuleRef>>,
-    cycles: FxHashMap<u32, Vec<CycleHop>>,
+pub(crate) struct EdgeAnnotations {
+    pub(crate) rules: FxHashMap<u32, Vec<RuleRef>>,
+    pub(crate) cycles: FxHashMap<u32, Vec<CycleHop>>,
 }
 
-fn edge_annotations(graph: &Graph, violations: &[Violation]) -> EdgeAnnotations {
+pub(crate) fn edge_annotations(graph: &Graph, violations: &[Violation]) -> EdgeAnnotations {
     let mut rules: FxHashMap<u32, Vec<RuleRef>> = FxHashMap::default();
     let mut cycles: FxHashMap<u32, Vec<CycleHop>> = FxHashMap::default();
     for v in violations {
+        let Some(e) = v.edge else { continue };
         let r = RuleRef {
             name: v.rule.clone(),
             level: v.level,
         };
-        match v.edge {
-            Some(_) if !v.path.is_empty() && v.to.is_some() => {
-                // A cycle is reported once, but every edge on it is part of it.
-                let all = hops(graph, &v.path);
-                for (i, step) in v.path.iter().enumerate() {
-                    let Some(e) = step.edge else { continue };
-                    rules.entry(e.0).or_default().push(r.clone());
-                    cycles.entry(e.0).or_insert_with(|| {
-                        let mut rotated = all.clone();
-                        rotated.rotate_left(i);
-                        rotated
-                    });
-                }
+        if !v.path.is_empty() && v.to.is_some() {
+            // A cycle is reported once, but every edge on it is part of it.
+            let all = hops(graph, &v.path);
+            for (i, step) in v.path.iter().enumerate() {
+                let Some(e) = step.edge else { continue };
+                rules.entry(e.0).or_default().push(r.clone());
+                cycles.entry(e.0).or_insert_with(|| {
+                    let mut rotated = all.clone();
+                    rotated.rotate_left(i);
+                    rotated
+                });
             }
-            Some(e) => rules.entry(e.0).or_default().push(r),
-            None => {}
+        } else {
+            rules.entry(e.0).or_default().push(r);
         }
     }
     EdgeAnnotations { rules, cycles }
