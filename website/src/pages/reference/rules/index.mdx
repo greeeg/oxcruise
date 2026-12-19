@@ -72,7 +72,7 @@ Default level: `off`.
 * [`optional-dependencies`](/reference/rules/optional-dependencies): Reports use of optional dependencies.
 * [`package-exports`](/reference/rules/package-exports): Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`).
 * [`peer-dependencies`](/reference/rules/peer-dependencies): Reports use of peer dependencies.
-* [`type-only-dependencies`](/reference/rules/type-only-dependencies): Reports packages listed in `package.json` `dependencies` that are only imported for types (`import type` or `export type`) and never imported at runtime.
+* [`type-only-dependencies`](/reference/rules/type-only-dependencies): Reports packages in `package.json` `dependencies` that code imports only for types (`import type` or `export type`) and never at runtime.
 * [`visibility`](/reference/rules/visibility): Restricts what a folder shows to the code outside it.
 
 ## Conventions
@@ -96,7 +96,7 @@ When a convention lists no packages, it is always active.
 | playwright | `@playwright/test`<br />`playwright` | – | `playwright.config.*`<br />`e2e/**`<br />`tests/**`<br />`**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | `@playwright/*` |
 | cypress | `cypress` | – | `cypress.config.*`<br />`cypress/**` | `@cypress/*` |
 | storybook | `storybook`<br />`@storybook/*` | – | `**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue,mdx}`<br />`.storybook/**` | `@storybook/*`<br />`storybook` |
-| next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}instrumentation.*` | `next.config.*` | `@next/*`<br />`eslint-config-next` |
+| next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}proxy.*`<br />`{src/,}instrumentation.*`<br />`{src/,}instrumentation-client.*`<br />`{src/,}mdx-components.*` | `next.config.*` | `@next/*`<br />`eslint-config-next` |
 | remix | `@remix-run/*` | `app/routes/**`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `remix.config.*` | `@remix-run/*` |
 | react-router | `@react-router/dev` | `app/routes/**`<br />`app/routes.*`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `react-router.config.*` | `@react-router/*` |
 | astro | `astro` | `src/pages/**`<br />`src/content/**`<br />`src/content.config.*`<br />`src/middleware.*`<br />`src/actions/**` | `astro.config.*` | `@astrojs/*` |
@@ -197,6 +197,11 @@ When a convention lists no packages, it is always active.
 | vitepress | `vitepress` | `.vitepress/theme/**`<br />`docs/.vitepress/theme/**` | `.vitepress/config.*`<br />`docs/.vitepress/config.*` | – |
 | expo | `expo` | `app/**` | `app.config.*`<br />`metro.config.*` | `expo-*`<br />`@expo/*` |
 | wxt | `wxt` | `entrypoints/**`<br />`src/entrypoints/**` | `wxt.config.*` | `@wxt-dev/*` |
+| tailwindcss | `tailwindcss` | – | `tailwind.config.*` | `@tailwindcss/*`<br />`autoprefixer`<br />`postcss` |
+| tanstack-start | `@tanstack/react-start`<br />`@tanstack/start` | `app/router.*`<br />`app/client.*`<br />`app/ssr.*`<br />`app/routes/**`<br />`src/router.*`<br />`src/client.*`<br />`src/ssr.*`<br />`src/routes/**` | `app.config.*` | `@tanstack/*`<br />`vinxi` |
+| bun | `bun-types`<br />`@types/bun` | – | `**/*.test.*`<br />`**/*.spec.*` | `bun-types`<br />`@types/bun` |
+| knip | `knip` | – | `knip.config.*`<br />`knip.*` | – |
+| oxcruise | `oxcruise` | – | `oxcruise.config.*` | – |
 
 ### Tool configuration files
 

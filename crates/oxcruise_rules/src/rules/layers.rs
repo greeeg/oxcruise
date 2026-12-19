@@ -117,8 +117,8 @@ declare_rule! {
     /// * `allow`: maps the name of a layer to the layers that it can import.
     ///   A module can import a module in its own layer unless `isolate` lists that layer.
     ///   If `allow` names a layer that `layers` does not define, the config is not valid.
-    /// * `default`: `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
-    ///   `"disallow"` denies unlisted layers and imports into unmatched local modules;
+    /// * `default`: `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted.
+    ///   `"disallow"` denies unlisted layers and imports into unmatched local modules.
     ///   `"strict"` enforces `"disallow"` and also reports local modules that do not match any layer.
     /// * `ignore`: globs of local modules skipped by `default: "strict"` coverage checks.
     /// * `allowExternal`: maps a layer name to package/builtin globs it may import (supports `!` negations).

@@ -26,13 +26,13 @@ pub struct TypeOnlyDependenciesConfig {
 declare_rule! {
     /// ### What it does
     ///
-    /// Reports packages listed in `package.json` `dependencies` that are only imported for types
-    /// (`import type` or `export type`) and never imported at runtime.
+    /// Reports packages in `package.json` `dependencies` that code imports only for types
+    /// (`import type` or `export type`) and never at runtime.
     ///
     /// ### Why is this bad?
     ///
-    /// Packages that are only referenced for TypeScript types are erased at compile time.
-    /// Keeping them in `dependencies` installs them in production even though runtime code does not load them.
+    /// TypeScript erases type-only imports at compile time.
+    /// Keeping those packages in `dependencies` installs them in production even though runtime code does not load them.
     /// Move them to `devDependencies`, or ignore packages whose types your library re-exports in its public API.
     ///
     /// ### Options

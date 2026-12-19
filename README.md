@@ -33,7 +33,7 @@ Works out of the box with no config: catches circular imports, unresolved import
 - **Sensible defaults.** Rules are grouped into categories (`correctness` as `error`, `suspicious` as `warn`), globs are the only pattern language, and type-only cycles are ignored.
 - **Expressive architecture rules.** Built-in layers, visibility, folder structure, and `forbid` rules with `{name}` captures and `!` negation.
 - **Unused code detection.** Finds unused exports, packages, and files with `package.json` `scripts` and tool-config awareness ([vs. Knip](website/src/pages/compare/knip.mdx)).
-- **Incremental adoption.** Ratcheting baselines (`--baseline`), automatic fixes (`--fix`), interactive graph visualization (`--visualize`), and TypeScript plugins.
+- **Incremental adoption.** Git-diff PR gating (`--diff=origin/main`), ratcheting baselines (`--baseline`, `--prune-baseline`), workspace scoping (`--workspace`), multi-pass automatic fixes (`--fix`, `--fix-dry-run`, `--fix-dangerously`), interactive graph visualization (`--visualize`), and TypeScript plugins.
 
 ## Quick start
 
@@ -49,12 +49,16 @@ npx oxcruise --init    # scaffold oxcruise.config.ts
 Common workflows:
 
 ```sh
+npx oxcruise --diff=origin/main                           # fail only on newly introduced violations
+npx oxcruise --diff=origin/main -f markdown               # concise Markdown summary for PR comments
+npx oxcruise --workspace "@acme/web"                      # scope checks and fixes to matching workspaces
 npx oxcruise --visualize                                  # self-contained HTML report in ./oxcruise-report.html
 npx oxcruise --visualize --diff=origin/main               # git diff and blast-radius HTML report
 npx oxcruise --write-baseline .oxcruise-baseline.json     # snapshot existing violations
 npx oxcruise --baseline .oxcruise-baseline.json           # fail only on new violations
-npx oxcruise --fix                                        # apply automatic fixes
-npx oxcruise -f github                                    # GitHub Actions annotations
+npx oxcruise --fix-dry-run                                # preview automatic fixes without modifying disk
+npx oxcruise --fix                                        # apply automatic fixes (multi-pass)
+npx oxcruise -f github                                    # GitHub Actions annotations (also gitlab, sarif, markdown)
 npx oxcruise --rules                                      # list built-in rules
 ```
 
@@ -107,7 +111,7 @@ See [Configuration](website/src/pages/guide/configuration.mdx) and the [config r
 | `correctness` | error   | `circular-dependencies`, `unresolved-dependencies`, `undeclared-packages`, `dev-dependencies-in-production`, `dependencies-on-tests`, `cross-package-relative-dependencies` |
 | `suspicious`  | warn    | `orphan-modules`, `duplicate-packages`, `deprecated-dependencies`, `unused-exports`, `unused-packages`, `unused-modules`                                                    |
 | `style`       | off     | `folder-structure`                                                                                                                                                          |
-| `restriction` | off     | `layers`, `visibility`, `optional-dependencies`, `peer-dependencies`                                                                                                        |
+| `restriction` | off     | `layers`, `visibility`, `coupling`, `package-exports`, `no-barrel-files`, `type-only-dependencies`, `optional-dependencies`, `peer-dependencies` |
 
 Disable `unused-exports` to skip symbol extraction, or pass `--production` to exclude tests and dev entries. See the [rules reference](website/src/pages/reference/rules/index.mdx).
 

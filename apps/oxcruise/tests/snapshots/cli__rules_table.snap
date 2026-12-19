@@ -28,7 +28,7 @@ restriction (default: off)
   optional-dependencies                Reports use of optional dependencies.
   package-exports                      Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`).
   peer-dependencies                    Reports use of peer dependencies.
-  type-only-dependencies               Reports packages listed in `package.json` `dependencies` that are only imported for types (`import type` or `export type`) and never imported at runtime.
+  type-only-dependencies               Reports packages in `package.json` `dependencies` that code imports only for types (`import type` or `export type`) and never at runtime.
   visibility                           Restricts what a folder shows to the code outside it.
 
 21 rules
