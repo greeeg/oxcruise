@@ -430,9 +430,8 @@ impl Rule for UnusedPackages {
                 if !unused[k] {
                     continue;
                 }
-                let fix = Some(ranges[k]).filter(|r| r.1 > r.0).map(|(s, e)| Fix {
-                    file: manifest.rel_path.clone(),
-                    edits: vec![(s, e, String::new())],
+                let fix = Some(ranges[k]).filter(|r| r.1 > r.0).map(|(s, e)| {
+                    Fix::safe(manifest.rel_path.clone(), vec![(s, e, String::new())])
                 });
                 cx.report_file(
                     first_module,

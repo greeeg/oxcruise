@@ -630,6 +630,92 @@ fn fix_removes_unused_exports_and_dependencies() {
 fn fix_refuses_the_file_writing_modes() {
     let o = run_in(&unused_fixture(), &["--init", "--fix"]);
     assert_eq!(o.result.code(), 2, "{}", o.stderr);
+    let o = run_in(&unused_fixture(), &["--init", "--fix-dry-run"]);
+    assert_eq!(o.result.code(), 2, "{}", o.stderr);
+    let o = run_in(&unused_fixture(), &["--init", "--fix-dangerously"]);
+    assert_eq!(o.result.code(), 2, "{}", o.stderr);
+    let o = run_in(
+        &unused_fixture(),
+        &["--write-baseline", "b.json", "--fix-dry-run"],
+    );
+    assert_eq!(o.result.code(), 2, "{}", o.stderr);
+}
+
+#[test]
+fn fix_dry_run_does_not_modify_files_and_fix_dangerously_deletes_unused_modules() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "demo", "main": "src/index.ts", "dependencies": { "dead-pkg": "1.0.0" } }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        (
+            "src/lib.ts",
+            "export const used = 1;\nexport const unusedExport = 2;\n",
+        ),
+        (
+            "src/dead.ts",
+            "import './dead-leaf';\nexport const dead = 1;\n",
+        ),
+        ("src/dead-leaf.ts", "export const leaf = 2;\n"),
+        (
+            "oxcruise.config.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "error" }
+            }"#,
+        ),
+    ]);
+
+    // 1. `--fix-dry-run` with `-f json` reports valid JSON and does not touch disk.
+    let dry = run_in(d.path(), &["--fix-dry-run", "-f", "json"]);
+    assert!(dry.stderr.contains("would fix"), "{}", dry.stderr);
+    let dry_json: serde_json::Value = serde_json::from_str(&dry.stdout).expect("valid JSON");
+    // Safe fixes (unused-exports, unused-packages) are excluded from remaining; unused-modules stay.
+    assert!(
+        dry_json["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["rule"] == "unused-modules")
+    );
+    assert!(
+        std::fs::read_to_string(d.path().join("src/lib.ts"))
+            .unwrap()
+            .contains("export const unusedExport")
+    );
+    assert!(d.path().join("src/dead.ts").exists());
+
+    // 2. `--fix-dry-run --fix-dangerously` previews deleting unused-modules too, still no writes.
+    let dry_dang = run_in(
+        d.path(),
+        &["--fix-dry-run", "--fix-dangerously", "-f", "json"],
+    );
+    assert!(dry_dang.stderr.contains("would fix"), "{}", dry_dang.stderr);
+    let dry_dang_json: serde_json::Value = serde_json::from_str(&dry_dang.stdout).unwrap();
+    assert_eq!(dry_dang_json["violations"].as_array().unwrap().len(), 0);
+    assert!(d.path().join("src/dead.ts").exists());
+    assert!(d.path().join("src/dead-leaf.ts").exists());
+
+    // 3. Plain `--fix` removes unused export and unused package, but NEVER deletes unused modules.
+    let safe = run_in(d.path(), &["--fix", "-f", "json"]);
+    assert!(safe.stderr.contains("fixed"), "{}", safe.stderr);
+    assert!(
+        !std::fs::read_to_string(d.path().join("src/lib.ts"))
+            .unwrap()
+            .contains("export const unusedExport")
+    );
+    assert!(d.path().join("src/dead.ts").exists());
+    assert!(d.path().join("src/dead-leaf.ts").exists());
+
+    // 4. `--fix-dangerously` deletes unused modules and converges to 0 violations.
+    let dang = run_in(d.path(), &["--fix-dangerously", "-f", "json"]);
+    assert_eq!(dang.result, CliRunResult::Success, "{}", dang.stderr);
+    assert!(!d.path().join("src/dead.ts").exists());
+    assert!(!d.path().join("src/dead-leaf.ts").exists());
 }
 
 /// `used` of every export of the json report, as `module:name -> used`.

@@ -79,7 +79,9 @@ The exit code is:
 | Flag | Description |
 |---|---|
 | `-f, --format <FORMAT>` | The output format: default, long, json, github, sarif, text, or plugin/reporter (default: `default`) |
-| `--fix` | Apply the automatic fixes of `unused-exports` and `unused-packages`: remove an `export` keyword, a list entry or a `package.json` entry. Run again for the fixes that these changes unlock |
+| `--fix` | Apply automatic fixes (`unused-exports` and `unused-packages`), repeating until convergence |
+| `--fix-dry-run` | Compute automatic fixes without modifying any files on disk and report what would be fixed |
+| `--fix-dangerously` | Also apply destructive fixes, such as deleting files reported by `unused-modules`. Implies `--fix` unless `--fix-dry-run` is passed |
 | `--quiet` | Report errors only. Warnings still count for the warning limits |
 
 ## Handle warnings

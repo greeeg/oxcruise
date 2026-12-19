@@ -17,4 +17,4 @@ pub use symbols::{
     DeclaredDep, DeclaredManifest, DepSection, Export, ExportFlags, ExportKind, ExportMember,
     MemberKind, ToolConfigFact, UsedNames, bare_package_name,
 };
-pub use violation::{CycleStep, Fix, Subject, Violation, ViolationLevel};
+pub use violation::{CycleStep, Fix, FixKind, Subject, Violation, ViolationLevel};

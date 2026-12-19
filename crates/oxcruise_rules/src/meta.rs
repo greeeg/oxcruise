@@ -390,6 +390,12 @@ impl<'a> RuleCtx<'a> {
             .push(Violation::module(self.rule, self.level, m, message.into()));
     }
 
+    pub fn report_module_fix(&self, m: ModuleId, message: impl Into<String>, fix: Fix) {
+        let mut v = Violation::module(self.rule, self.level, m, message.into());
+        v.fix = Some(fix);
+        self.out.borrow_mut().push(v);
+    }
+
     /// Violation on a dependency; carries its line and column.
     pub fn report_edge(&self, e: EdgeId, message: impl Into<String>) {
         self.report_edge_with_path(e, message, vec![]);
@@ -438,10 +444,7 @@ impl<'a> RuleCtx<'a> {
         v.fix = module.exports[export]
             .fix
             .filter(|_| fixable)
-            .map(|(s, e)| Fix {
-                file: module.path.clone(),
-                edits: vec![(s, e, String::new())],
-            });
+            .map(|(s, e)| Fix::safe(module.path.clone(), vec![(s, e, String::new())]));
         self.out.borrow_mut().push(v);
     }
 

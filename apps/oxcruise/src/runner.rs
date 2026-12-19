@@ -283,6 +283,14 @@ impl CliRunner {
             Ok(a) => a,
             Err(result) => return result,
         };
+        let analysis = if args.fix_enabled() {
+            match self.apply_fixes(args, need_report_usage, analysis, err) {
+                Ok(a) => a,
+                Err(result) => return result,
+            }
+        } else {
+            analysis
+        };
         let Analysis {
             cwd,
             graph,
@@ -301,30 +309,6 @@ impl CliRunner {
             pool,
             ..
         } = analysis;
-        let (violations, errors, warnings) = if args.fix {
-            match crate::fix::apply(&cwd, violations) {
-                Ok(applied) => {
-                    let count = |s| applied.fixed.iter().filter(|v| v.level == s).count();
-                    let (fixed_errors, fixed_warnings) =
-                        (count(ViolationLevel::Error), count(ViolationLevel::Warn));
-                    if !applied.fixed.is_empty() {
-                        let _ = writeln!(
-                            err,
-                            "fixed {} problem(s); run again to see what that unlocked",
-                            applied.fixed.len()
-                        );
-                    }
-                    (
-                        applied.remaining,
-                        errors - fixed_errors,
-                        warnings - fixed_warnings,
-                    )
-                }
-                Err(e) => return fail(err, e),
-            }
-        } else {
-            (violations, errors, warnings)
-        };
         let (violations, displayed_warnings) = if args.quiet {
             (
                 violations
@@ -465,11 +449,86 @@ impl CliRunner {
         CliRunResult::Success
     }
 
+    /// Apply `--fix`, `--fix-dry-run`, or `--fix-dangerously`. In write mode, repeats up to
+    /// [`crate::fix::MAX_FIX_PASSES`] passes until no further fixes apply.
+    fn apply_fixes(
+        &self,
+        args: &Cli,
+        need_report_usage: bool,
+        mut analysis: Analysis,
+        err: &mut dyn Write,
+    ) -> Result<Analysis, CliRunResult> {
+        let fix_opts = crate::fix::FixOptions {
+            dry_run: args.fix_dry_run,
+            dangerous: args.fix_dangerously,
+        };
+        if fix_opts.dry_run {
+            let applied = crate::fix::apply(&analysis.cwd, analysis.violations, fix_opts)
+                .map_err(|e| fail(err, e))?;
+            let count = |s| applied.fixed.iter().filter(|v| v.level == s).count();
+            let (fixed_errors, fixed_warnings) =
+                (count(ViolationLevel::Error), count(ViolationLevel::Warn));
+            if !applied.fixed.is_empty() {
+                let _ = writeln!(
+                    err,
+                    "would fix {} problem(s) (dry run)",
+                    applied.fixed.len()
+                );
+            }
+            analysis.violations = applied.remaining;
+            analysis.errors -= fixed_errors;
+            analysis.warnings -= fixed_warnings;
+            return Ok(analysis);
+        }
+
+        let mut total_fixed = 0usize;
+        let mut converged = false;
+        for pass in 0..crate::fix::MAX_FIX_PASSES {
+            let applied = crate::fix::apply(&analysis.cwd, analysis.violations, fix_opts)
+                .map_err(|e| fail(err, e))?;
+            if applied.fixed.is_empty() {
+                analysis.violations = applied.remaining;
+                converged = true;
+                break;
+            }
+            total_fixed += applied.fixed.len();
+            if pass + 1 < crate::fix::MAX_FIX_PASSES {
+                analysis = self.analyze(args, need_report_usage, err)?;
+            } else {
+                let count = |s| applied.fixed.iter().filter(|v| v.level == s).count();
+                let (fixed_errors, fixed_warnings) =
+                    (count(ViolationLevel::Error), count(ViolationLevel::Warn));
+                analysis.violations = applied.remaining;
+                analysis.errors -= fixed_errors;
+                analysis.warnings -= fixed_warnings;
+            }
+        }
+        if total_fixed > 0 {
+            if converged {
+                let _ = writeln!(err, "fixed {total_fixed} problem(s)");
+            } else {
+                let _ = writeln!(
+                    err,
+                    "fixed {total_fixed} problem(s); run again to see what that unlocked"
+                );
+            }
+        }
+        Ok(analysis)
+    }
+
     /// Write all current violations to a baseline file.
     fn write_baseline(&self, args: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> CliRunResult {
         let analysis = match self.analyze(args, false, err) {
             Ok(a) => a,
             Err(result) => return result,
+        };
+        let analysis = if args.fix_enabled() {
+            match self.apply_fixes(args, false, analysis, err) {
+                Ok(a) => a,
+                Err(result) => return result,
+            }
+        } else {
+            analysis
         };
         let Analysis {
             cwd,
@@ -477,23 +536,6 @@ impl CliRunner {
             violations,
             ..
         } = analysis;
-        let violations = if args.fix {
-            match crate::fix::apply(&cwd, violations) {
-                Ok(applied) => {
-                    if !applied.fixed.is_empty() {
-                        let _ = writeln!(
-                            err,
-                            "fixed {} problem(s); run again to see what that unlocked",
-                            applied.fixed.len()
-                        );
-                    }
-                    applied.remaining
-                }
-                Err(e) => return fail(err, e),
-            }
-        } else {
-            violations
-        };
         let target_arg = args
             .write_baseline
             .as_deref()

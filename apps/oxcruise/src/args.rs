@@ -14,6 +14,8 @@ const CHECK_ONLY: &[&str] = &[
     "production",
     "symbols",
     "fix",
+    "fix_dry_run",
+    "fix_dangerously",
     "max_depth",
     "max_warnings",
     "baseline",
@@ -29,6 +31,8 @@ const CHECK_ONLY: &[&str] = &[
 const NOT_FOR_VISUALIZE: &[&str] = &[
     "format",
     "fix",
+    "fix_dry_run",
+    "fix_dangerously",
     "quiet",
     "max_warnings",
     "fail_on_stale_baseline",
@@ -39,6 +43,7 @@ const NOT_FOR_VISUALIZE: &[&str] = &[
 /// Flags that a check has but `--write-baseline` / `--prune-baseline` refuses: it writes a baseline file, it does not report or gate.
 const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "format",
+    "fix_dry_run",
     "quiet",
     "max_warnings",
     "baseline",
@@ -55,6 +60,8 @@ const NOT_FOR_RULES: &[&str] = &[
     "production",
     "symbols",
     "fix",
+    "fix_dry_run",
+    "fix_dangerously",
     "max_depth",
     "max_warnings",
     "baseline",
@@ -188,10 +195,15 @@ pub struct Cli {
     #[arg(long, help_heading = "Input Options")]
     pub symbols: bool,
 
-    /// Apply the automatic fixes of `unused-exports` and `unused-packages`: remove an `export`
-    /// keyword, a list entry or a `package.json` entry. Run again for the fixes that these changes unlock
+    /// Apply automatic fixes (`unused-exports` and `unused-packages`), repeating until convergence
     #[arg(long, help_heading = "Output Options")]
     pub fix: bool,
+    /// Compute automatic fixes without modifying any files on disk and report what would be fixed
+    #[arg(long, help_heading = "Output Options")]
+    pub fix_dry_run: bool,
+    /// Also apply destructive fixes, such as deleting files reported by `unused-modules`. Implies `--fix` unless `--fix-dry-run` is passed
+    #[arg(long, help_heading = "Output Options")]
+    pub fix_dangerously: bool,
 
     /// Production mode for `unused-exports`, `unused-packages` and `unused-modules`.
     /// The rules ignore tests and dev entries, and they do not check `devDependencies`
@@ -277,6 +289,10 @@ pub enum Mode {
 }
 
 impl Cli {
+    pub fn fix_enabled(&self) -> bool {
+        self.fix || self.fix_dry_run || self.fix_dangerously
+    }
+
     pub fn mode(&self) -> Mode {
         if self.init {
             Mode::Init

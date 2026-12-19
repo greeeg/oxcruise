@@ -1,9 +1,21 @@
-//! `--fix`: apply the repairs that rules attach to their violations.
+//! `--fix`, `--fix-dry-run`, and `--fix-dangerously`: apply the repairs that rules attach to their violations.
 
 use std::path::Path;
 
-use oxcruise_core::{DepSection, Violation};
+use oxcruise_core::{DepSection, FixKind, Violation};
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Maximum number of analyze + fix passes before stopping.
+pub const MAX_FIX_PASSES: usize = 5;
+
+/// Controls how fixes are selected and applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FixOptions {
+    /// Compute fixes in memory without modifying or deleting any files on disk.
+    pub dry_run: bool,
+    /// Allow `FixKind::Dangerous` fixes (such as deleting files reported by `unused-modules`).
+    pub dangerous: bool,
+}
 
 /// A violation list split into what was repaired and what is left.
 pub struct Applied {
@@ -72,18 +84,36 @@ fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result
     Ok(out)
 }
 
-/// Apply the fixes of `violations`, in order. A fix is applied whole or not at all: when one of
-/// its edits overlaps an edit already accepted, its violation stays and a second run repairs it.
-/// Each file is written once.
-pub fn apply(root: &Path, violations: Vec<Violation>) -> Result<Applied, String> {
+/// Apply the eligible fixes of `violations`, in order. A fix is applied whole or not at all: when
+/// one of its edits overlaps an edit already accepted, its violation stays and the next pass
+/// repairs it. Each file is written (or deleted) at most once.
+pub fn apply(root: &Path, violations: Vec<Violation>, opts: FixOptions) -> Result<Applied, String> {
     // Accepted edits per file, kept sorted by start offset and non-overlapping.
     let mut accepted: FxHashMap<String, Edits> = FxHashMap::default();
+    let mut deleted: FxHashSet<String> = FxHashSet::default();
     let (mut remaining, mut fixed) = (vec![], vec![]);
     for (idx, v) in violations.into_iter().enumerate() {
         let Some(fix) = &v.fix else {
             remaining.push((idx, v));
             continue;
         };
+        if fix.kind == FixKind::Dangerous && !opts.dangerous {
+            remaining.push((idx, v));
+            continue;
+        }
+        if fix.delete_file {
+            if deleted.contains(&fix.file) || accepted.contains_key(&fix.file) {
+                remaining.push((idx, v));
+            } else {
+                deleted.insert(fix.file.clone());
+                fixed.push((idx, v));
+            }
+            continue;
+        }
+        if deleted.contains(&fix.file) {
+            remaining.push((idx, v));
+            continue;
+        }
         let taken = accepted.get(&fix.file);
         let clashes = fix.edits.iter().enumerate().any(|(i, &(s, e, _))| {
             let overlaps_taken = taken.is_some_and(|t| {
@@ -143,7 +173,19 @@ pub fn apply(root: &Path, violations: Vec<Violation>) -> Result<Applied, String>
                 continue;
             }
         }
-        std::fs::write(&path, out).map_err(|e| format!("cannot write {file}: {e}"))?;
+        if !opts.dry_run {
+            std::fs::write(&path, out).map_err(|e| format!("cannot write {file}: {e}"))?;
+        }
+    }
+    if !opts.dry_run {
+        let mut to_delete: Vec<String> = deleted.into_iter().collect();
+        to_delete.sort();
+        for file in to_delete {
+            let path = root.join(&file);
+            if path.exists() {
+                std::fs::remove_file(&path).map_err(|e| format!("cannot remove {file}: {e}"))?;
+            }
+        }
     }
     if !skipped_files.is_empty() {
         let mut kept_fixed = Vec::with_capacity(fixed.len());
@@ -174,10 +216,10 @@ mod tests {
 
     fn violation(file: &str, edits: &[(u32, u32)]) -> Violation {
         let mut v = Violation::module("r", ViolationLevel::Error, ModuleId(0), "m".into());
-        v.fix = Some(Fix {
-            file: file.into(),
-            edits: edits.iter().map(|&(s, e)| (s, e, String::new())).collect(),
-        });
+        v.fix = Some(Fix::safe(
+            file.into(),
+            edits.iter().map(|&(s, e)| (s, e, String::new())).collect(),
+        ));
         v
     }
 
@@ -198,12 +240,69 @@ mod tests {
                 violation("b.ts", &[(0, 1), (4, 6)]),
                 plain,
             ],
+            FixOptions::default(),
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.ts")).unwrap(), "034589");
         assert_eq!(std::fs::read_to_string(dir.join("b.ts")).unwrap(), "bcd");
         assert_eq!(applied.fixed.len(), 3);
         assert_eq!(applied.remaining.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dry_run_and_dangerous_flags_gate_writes_and_deletions() {
+        let dir = std::env::temp_dir().join(format!("oxcruise-fix-opts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(dir.join("dead.ts"), "export const y = 2;\n").unwrap();
+
+        let mut del = Violation::module(
+            "unused-modules",
+            ViolationLevel::Warn,
+            ModuleId(1),
+            "unused".into(),
+        );
+        del.fix = Some(Fix::delete_file("dead.ts".into()));
+
+        // Plain --fix: skips dangerous delete, applies safe edit? Test dry_run first:
+        let dry = apply(
+            &dir,
+            vec![violation("a.ts", &[(0, 7)]), del.clone()],
+            FixOptions {
+                dry_run: true,
+                dangerous: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dry.fixed.len(), 2);
+        assert_eq!(dry.remaining.len(), 0);
+        // Nothing touched on disk.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.ts")).unwrap(),
+            "export const x = 1;\n"
+        );
+        assert!(dir.join("dead.ts").exists());
+
+        // Safe --fix: skips dangerous delete.
+        let safe = apply(&dir, vec![del.clone()], FixOptions::default()).unwrap();
+        assert_eq!(safe.fixed.len(), 0);
+        assert_eq!(safe.remaining.len(), 1);
+        assert!(dir.join("dead.ts").exists());
+
+        // --fix-dangerously: deletes dead.ts.
+        let dang = apply(
+            &dir,
+            vec![del],
+            FixOptions {
+                dry_run: false,
+                dangerous: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dang.fixed.len(), 1);
+        assert!(!dir.join("dead.ts").exists());
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

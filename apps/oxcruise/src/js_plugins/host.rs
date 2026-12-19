@@ -333,14 +333,13 @@ fn parse_violations(
         };
         let fix = v.fix.and_then(|rf| {
             let file = rf.file.or(default_file)?;
-            Some(Fix {
+            Some(Fix::safe(
                 file,
-                edits: rf
-                    .edits
+                rf.edits
                     .into_iter()
                     .map(|e| (e.start, e.end, e.text))
                     .collect(),
-            })
+            ))
         });
         let path = v
             .hops

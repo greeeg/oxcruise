@@ -28,12 +28,49 @@ pub struct CycleStep {
     pub edge: Option<EdgeId>,
 }
 
-/// An automatic repair: replace byte ranges of `file` (relative to the cruise root).
+/// Whether an automatic fix is safe for `--fix` or requires `--fix-dangerously`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FixKind {
+    /// Safe text edit applied by `--fix`.
+    #[default]
+    Safe,
+    /// Destructive repair (such as deleting an unused file); only applied with `--fix-dangerously`.
+    Dangerous,
+}
+
+/// An automatic repair: replace byte ranges of `file` (relative to the cruise root),
+/// or delete `file` when `delete_file` is true.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fix {
     pub file: String,
     /// `(start, end, replacement)`
+    #[serde(default)]
     pub edits: Vec<(u32, u32, String)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_file: bool,
+    #[serde(default)]
+    pub kind: FixKind,
+}
+
+impl Fix {
+    pub fn safe(file: String, edits: Vec<(u32, u32, String)>) -> Self {
+        Self {
+            file,
+            edits,
+            delete_file: false,
+            kind: FixKind::Safe,
+        }
+    }
+
+    pub fn delete_file(file: String) -> Self {
+        Self {
+            file,
+            edits: vec![],
+            delete_file: true,
+            kind: FixKind::Dangerous,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
