@@ -86,6 +86,17 @@ fn formats() {
     for f in ["github", "text"] {
         snap(&["packages", "-f", f]);
     }
+    let gl = run(&["packages", "-f", "gitlab"]);
+    assert_eq!(gl.result.code(), 1, "{}", gl.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&gl.stdout).expect("valid gitlab JSON");
+    let issues = parsed.as_array().unwrap();
+    assert!(!issues.is_empty());
+    assert!(issues[0]["fingerprint"].as_str().unwrap().len() == 16);
+
+    let md = run(&["packages", "-f", "markdown"]);
+    assert_eq!(md.result.code(), 1, "{}", md.stderr);
+    assert!(md.stdout.contains("### Oxcruise:"), "{}", md.stdout);
+    assert!(md.stdout.contains("| Level | Rule | Location | Message |"));
 }
 
 #[test]

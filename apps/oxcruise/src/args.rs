@@ -187,7 +187,7 @@ pub struct Cli {
     #[arg(long, value_name = "GLOB", help_heading = "Input Options")]
     pub workspace: Vec<String>,
 
-    /// The output format: default, long, json, github, sarif, text, or plugin/reporter
+    /// The output format: default, long, json, github, gitlab, markdown, sarif, text, or plugin/reporter
     #[arg(
         short,
         long,
