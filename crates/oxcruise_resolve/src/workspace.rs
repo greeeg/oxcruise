@@ -88,7 +88,8 @@ impl Workspace {
 
         let mut packages = if let (Some(dirs), None) = (pkg_json_dirs, overlay) {
             discover_from_pkg_json_dirs(root, dirs, max_depth, &include, &exclude, cache)
-        } else if let Some(candidate_dirs) = try_expand_simple_patterns(root, &patterns) {
+        } else if let Some(candidate_dirs) = try_expand_simple_patterns(root, &patterns, max_depth)
+        {
             discover_from_candidate_dirs(root, &candidate_dirs, &include, &exclude, overlay, cache)
         } else {
             discover_with_walk_builder(root, max_depth, threads, &include, &exclude, overlay, cache)
@@ -200,8 +201,13 @@ fn discover_from_pkg_json_dirs(
 }
 
 /// Fast segment-by-segment `std::fs::read_dir` expansion for simple workspace patterns (no `**`,
-/// no brace expansion, no `.git` ancestor). Returns `None` to fall back to `WalkBuilder`.
-fn try_expand_simple_patterns(root: &Path, patterns: &[String]) -> Option<Vec<PathBuf>> {
+/// no brace expansion, no `.git` ancestor, and no wildcard pattern shallower than `max_depth`).
+/// Returns `None` to fall back to `WalkBuilder`.
+fn try_expand_simple_patterns(
+    root: &Path,
+    patterns: &[String],
+    max_depth: usize,
+) -> Option<Vec<PathBuf>> {
     if has_git_ancestor(root) {
         return None;
     }
@@ -212,6 +218,9 @@ fn try_expand_simple_patterns(root: &Path, patterns: &[String]) -> Option<Vec<Pa
         }
         let p = p.trim_start_matches("./").trim_end_matches('/');
         if p.is_empty() || p.contains("**") || p.contains('\\') || p.contains('{') {
+            return None;
+        }
+        if p.contains(['*', '?', '[']) && p.split('/').count() < max_depth {
             return None;
         }
         for seg in p.split('/') {
@@ -632,6 +641,51 @@ mod tests {
             .map(|p| (p.name.as_str(), p.rel_dir.as_str()))
             .collect();
         assert_eq!(seeded_names, expected_names);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_depth_workspace_patterns_match_walk_builder() {
+        let root = std::env::temp_dir().join(format!(
+            "oxcruise_ws_mixed_depth_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"workspaces": ["packages/*", "apps/*/*"]}"#,
+        )
+        .unwrap();
+        for (rel, name) in [
+            ("packages/a", "@acme/a"),
+            ("packages/a/nested", "@acme/a-nested"),
+            ("apps/web/client", "@acme/web-client"),
+        ] {
+            let dir = root.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), format!(r#"{{"name": "{name}"}}"#)).unwrap();
+        }
+
+        let patterns = vec!["packages/*".to_string(), "apps/*/*".to_string()];
+        let (inc, exc) = build_sets(&patterns);
+        let mut expected = discover_with_walk_builder(&root, 3, Some(2), &inc, &exc, None, None);
+        expected.sort_by(|a, b| a.rel_dir.cmp(&b.rel_dir));
+        let expected_names: Vec<(&str, &str)> = expected
+            .iter()
+            .map(|p| (p.name.as_str(), p.rel_dir.as_str()))
+            .collect();
+
+        let ws = Workspace::discover(&root);
+        let actual_names: Vec<(&str, &str)> = ws
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.rel_dir.as_str()))
+            .collect();
+        assert_eq!(actual_names, expected_names);
+        assert!(actual_names.contains(&("@acme/a-nested", "packages/a/nested")));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -197,14 +197,15 @@ impl NameTable {
     }
 }
 
-/// Find the contiguous index range `start..end` of named exports matching `name` in a sorted
-/// `Module::exports` slice (excluding `ExportKind::Star`).
+/// Find the contiguous index range `start..end` of exports matching `name` in a sorted
+/// `Module::exports` slice, trimming any `ExportKind::Star` entries at the ends and returning
+/// `None` if no non-star export matches.
 #[inline]
 fn find_export_range(exports: &[Export], name: &str) -> Option<(usize, usize)> {
-    if name == "*" || exports.is_empty() {
+    if exports.is_empty() {
         return None;
     }
-    let start = if exports.len() <= 12 {
+    let mut start = if exports.len() <= 12 {
         exports.iter().position(|e| e.name.as_str() >= name)?
     } else {
         exports.partition_point(|e| e.name.as_str() < name)
@@ -215,6 +216,17 @@ fn find_export_range(exports: &[Export], name: &str) -> Option<(usize, usize)> {
     let mut end = start + 1;
     while end < exports.len() && exports[end].name.as_str() == name {
         end += 1;
+    }
+    if name == "*" {
+        while start < end && exports[start].kind == ExportKind::Star {
+            start += 1;
+        }
+        while end > start && exports[end - 1].kind == ExportKind::Star {
+            end -= 1;
+        }
+        if start == end {
+            return None;
+        }
     }
     Some((start, end))
 }
@@ -391,6 +403,9 @@ impl Walk<'_> {
             let base = self.out.export_offsets[m.idx()] as usize;
             let is_reexport = (flags & FLAG_REEXPORT) != 0;
             for (offset, x) in module.exports[start..end].iter().enumerate() {
+                if x.kind == ExportKind::Star {
+                    continue;
+                }
                 let ei = start + offset;
                 let e_idx = base + ei;
                 if self.out.used_whole.insert(e_idx) {
@@ -428,6 +443,9 @@ impl Walk<'_> {
             let mut any_reexport = false;
             let mut member_id: Option<u32> = None;
             for (offset, x) in module.exports[start..end].iter().enumerate() {
+                if x.kind == ExportKind::Star {
+                    continue;
+                }
                 let ei = start + offset;
                 let e_idx = base + ei;
                 if self.out.used_whole.contains(e_idx) {
@@ -506,7 +524,9 @@ impl Walk<'_> {
                 scratch.clear();
                 scratch.push_str(self.forward_names.resolve(id));
                 for star in g.module(m).exports_named("*") {
-                    if let Some(t) = star.from {
+                    if star.kind == ExportKind::Star
+                        && let Some(t) = star.from
+                    {
                         self.mark_simple(t, &scratch);
                     }
                 }
@@ -522,7 +542,9 @@ impl Walk<'_> {
                     // not declared here: `export *` may supply it, except `default`
                     if head != "default" {
                         for star in module.exports_named("*") {
-                            if let Some(t) = star.from {
+                            if star.kind == ExportKind::Star
+                                && let Some(t) = star.from
+                            {
                                 self.mark_name(t, &scratch);
                             }
                         }
@@ -696,6 +718,9 @@ fn export_usage_with_threshold(
                                             for (offset, x) in
                                                 module.exports[start..end].iter().enumerate()
                                             {
+                                                if x.kind == ExportKind::Star {
+                                                    continue;
+                                                }
                                                 let ei = start + offset;
                                                 if atomic_bit_set(&used_whole_atomic, base + ei)
                                                     && is_reexport
@@ -728,6 +753,11 @@ fn export_usage_with_threshold(
                                                                             .iter()
                                                                             .enumerate()
                                                                         {
+                                                                            if tx.kind
+                                                                                == ExportKind::Star
+                                                                            {
+                                                                                continue;
+                                                                            }
                                                                             let tei = ts + toff;
                                                                             if atomic_bit_set(
                                                                                 &used_whole_atomic,
@@ -1390,5 +1420,50 @@ mod tests {
         assert!(par.is_member_used(&g, ModuleId(21), "E", "Used"));
         assert!(!par.is_member_used(&g, ModuleId(21), "E", "Other"));
         assert!(!par.is_used(&g, ModuleId(21), "unused"));
+    }
+
+    #[test]
+    fn literal_star_named_export_is_marked_used_in_seq_and_par() {
+        // 0: entry imports `named` from 1 (barrel)
+        // 1: barrel re-exports `"*" as named` from 2 (leaf)
+        // 2: leaf exports local `"*"` (ES2022 string export name) and also `export * from "./3"`
+        // 3: other exports `otherUnused`
+        let f = Fixture::new(&["0.js", "1.js", "2.js", "3.js"])
+            .import(0, 1, &["named"])
+            .import(1, 2, &[])
+            .exports(
+                1,
+                vec![export("named", ExportKind::Reexport, Some(2), Some("*"))],
+            )
+            .exports(
+                2,
+                vec![
+                    export("*", ExportKind::Star, Some(3), None),
+                    export("*", ExportKind::Local, None, None),
+                ],
+            )
+            .exports(
+                3,
+                vec![export("otherUnused", ExportKind::Local, None, None)],
+            );
+        let g = Graph::build(f.modules, f.edges);
+
+        let entries = BitSet::new(g.module_count());
+        let ignore = |_: ModuleId| false;
+        let seq = export_usage_with_threshold(&g, &entries, &ignore, usize::MAX);
+        let par = export_usage_with_threshold(&g, &entries, &ignore, 0);
+
+        for usage in [&seq, &par] {
+            assert!(usage.is_used(&g, ModuleId(1), "named"));
+            assert!(usage.is_used(&g, ModuleId(2), "*"));
+            let local_star_idx = g
+                .module(ModuleId(2))
+                .exports
+                .iter()
+                .position(|e| e.name == "*" && e.kind == ExportKind::Local)
+                .expect("local * export");
+            assert!(usage.is_export_used(ModuleId(2), local_star_idx));
+            assert!(!usage.is_used(&g, ModuleId(3), "otherUnused"));
+        }
     }
 }

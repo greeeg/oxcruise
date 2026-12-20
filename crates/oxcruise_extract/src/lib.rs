@@ -152,7 +152,8 @@ pub(crate) fn collect_parsed(
     let skipped_ast = if base_can_skip {
         if ret.module_record.dynamic_imports.is_empty() {
             true
-        } else if ret.program.comments.is_empty()
+        } else if !ret.program.source_type.is_typescript()
+            && ret.program.comments.is_empty()
             && builder.suppressions.is_empty()
             && ret
                 .module_record
@@ -304,5 +305,20 @@ mod tests {
             let ast = extract(Path::new("mod.js"), src, &ast_opts, &alloc);
             assert_eq!(fast, ast, "mismatch for source:\n{src}");
         }
+
+        // TypeScript `import ('./types')` with whitespace alongside a whitespace dynamic import
+        // must still traverse the AST so `visit_ts_import_type` records the type-only dependency.
+        let ts_src = "export type T = import ('./types').T;\nexport const load = () => import ('./runtime');\n";
+        let ts_fast = extract(Path::new("mod.ts"), ts_src, &fast_opts, &alloc);
+        let ts_ast = extract(Path::new("mod.ts"), ts_src, &ast_opts, &alloc);
+        assert_eq!(ts_fast, ts_ast, "TS whitespace import-type mismatch");
+        assert!(
+            ts_fast.deps.iter().any(|d| d.specifier == "./types"),
+            "expected ./types import-type dependency to be recorded"
+        );
+        assert!(
+            ts_fast.deps.iter().any(|d| d.specifier == "./runtime"),
+            "expected ./runtime dynamic import dependency to be recorded"
+        );
     }
 }

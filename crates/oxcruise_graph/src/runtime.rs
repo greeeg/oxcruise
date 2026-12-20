@@ -216,6 +216,7 @@ fn cruise_inner(
     }
     let prewalked_pkgs = (opts.ignore.is_empty()
         && !walk_meta.has_symlinks
+        && !walk_meta.has_gitignore
         && walk_meta.walked_dirs.iter().any(|d| d == &opts.root))
     .then_some(walk_meta.pkg_json_dirs.as_slice());
     let resolver = Resolver::new_with_pkg_json_dirs(resolve_cfg, prewalked_pkgs);
@@ -4118,5 +4119,43 @@ mod local_index_tests {
         assert!(t1.1.iter().any(|(f, t, s, _)| {
             f == "src/f00/m00.ts" && t == "node_modules/dualpkg/cjs.js" && s == "dualpkg"
         }));
+    }
+
+    #[test]
+    fn workspace_discovery_survives_gitignored_package_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "packages/*/package.json\n").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name": "root", "workspaces": ["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name": "@acme/a"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "export const a = 1;\n").unwrap();
+
+        let opts = CruiseOptions::new(&root, vec![".".to_string()]);
+        let out = cruise(&opts).unwrap();
+        assert!(
+            out.workspace.iter().any(|p| p.name == "@acme/a"),
+            "expected @acme/a in workspace even when packages/*/package.json is gitignored: {:?}",
+            out.workspace
+        );
+        let mod_a = out
+            .graph
+            .modules()
+            .iter()
+            .find(|m| m.path == "packages/a/index.js")
+            .expect("packages/a/index.js in graph");
+        let owner = mod_a
+            .package
+            .map(|i| out.workspace[i as usize].name.as_str());
+        assert_eq!(owner, Some("@acme/a"));
     }
 }
