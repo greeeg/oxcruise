@@ -182,18 +182,33 @@ impl OverlayFs {
     /// sorted for determinism.
     pub fn read_dir_names(&self, dir: &Path) -> Vec<String> {
         let plain_dir = crate::plain(dir);
-        let mut names: FxHashSet<String> = FxHashSet::default();
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if let Ok(name) = entry.file_name().into_string() {
-                    let child = plain_dir.join(&name);
-                    if !self.absent.contains(&child) {
-                        names.insert(name);
+        let extra = self.deleted_dir_entries.get(plain_dir.as_ref());
+        let check_absent = !self.absent.is_empty();
+        if extra.is_none() {
+            let mut out: Vec<String> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    if let Ok(name) = entry.file_name().into_string()
+                        && (!check_absent || !self.absent.contains(&plain_dir.join(&name)))
+                    {
+                        out.push(name);
                     }
                 }
             }
+            out.sort();
+            return out;
         }
-        if let Some(extra) = self.deleted_dir_entries.get(plain_dir.as_ref()) {
+        let mut names: FxHashSet<String> = FxHashSet::default();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Ok(name) = entry.file_name().into_string()
+                    && (!check_absent || !self.absent.contains(&plain_dir.join(&name)))
+                {
+                    names.insert(name);
+                }
+            }
+        }
+        if let Some(extra) = extra {
             for name in extra {
                 names.insert(name.clone());
             }

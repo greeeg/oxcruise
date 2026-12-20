@@ -1018,7 +1018,7 @@ fn workspace_flag_scopes_violations_and_fixes_while_preserving_cross_package_res
 }
 
 #[test]
-fn no_barrel_files_flags_pure_reexport_barrels_and_respects_entries() {
+fn barrel_files_flags_pure_reexport_barrels_and_respects_entries() {
     let d = project(&[
         (
             "package.json",
@@ -1042,7 +1042,7 @@ fn no_barrel_files_flags_pure_reexport_barrels_and_respects_entries() {
               "entries": ["src"],
               "categories": { "correctness": "off", "suspicious": "off" },
               "rules": {
-                "no-barrel-files": { "level": "error", "minReexports": 2 }
+                "barrel-files": { "level": "error", "minReexports": 2 }
               }
             }"#,
         ),
@@ -2763,7 +2763,7 @@ fn review_fixes_workspace_hoisting_barrels_dry_run_and_prod_tool_configs() {
     );
     assert_eq!(scoped.result, CliRunResult::Success, "{}", scoped.stderr);
 
-    // 5. `no-barrel-files` rejects `minReexports: 0` with exit 2 and ignores `unused-modules` file suppressions.
+    // 5. `barrel-files` rejects `minReexports: 0` with exit 2 and ignores `unused-modules` file suppressions.
     let barrel = project(&[
         ("package.json", r#"{ "name": "demo" }"#),
         (
@@ -2776,12 +2776,12 @@ fn review_fixes_workspace_hoisting_barrels_dry_run_and_prod_tool_configs() {
             r#"{
               "entries": ["src"],
               "categories": { "correctness": "off", "suspicious": "off" },
-              "rules": { "no-barrel-files": "error" }
+              "rules": { "barrel-files": "error" }
             }"#,
         ),
     ]);
     assert_eq!(
-        run_in(barrel.path(), &["--rule", "no-barrel-files:minReexports=0"]).result,
+        run_in(barrel.path(), &["--rule", "barrel-files:minReexports=0"]).result,
         CliRunResult::InvalidOptions
     );
     let barrel_out = run_in(barrel.path(), &["-f", "json"]);
@@ -3197,4 +3197,190 @@ fn fix_dangerously_prunes_deleted_explicit_entries_on_reanalysis() {
     assert!(d.path().join("src/index.ts").exists());
     let json: serde_json::Value = serde_json::from_str(&multi.stdout).unwrap();
     assert_eq!(json["summary"]["error"], 0, "{json}");
+}
+
+#[test]
+fn review_batch2_barrel_ignore_type_only_type_only_prod_workspace_cycles_and_json_metrics() {
+    // 1. `barrel-files` with `ignoreTypeOnly: true` skips pure type-only barrels.
+    let barrel = project(&[
+        ("package.json", r#"{ "name": "demo" }"#),
+        ("src/a.ts", "export type A = string;\nexport const a = 1;\n"),
+        ("src/b.ts", "export type B = number;\nexport const b = 2;\n"),
+        (
+            "src/types-barrel.ts",
+            "export type { A } from './a';\nexport type { B } from './b';\n",
+        ),
+        (
+            "src/runtime-barrel.ts",
+            "export { a } from './a';\nexport { b } from './b';\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "barrel-files": { "level": "error", "ignoreTypeOnly": true }
+              }
+            }"#,
+        ),
+    ]);
+    let bo = run_in(barrel.path(), &["-f", "json"]);
+    assert_eq!(bo.result.code(), 1, "{}\n{}", bo.stdout, bo.stderr);
+    let bv: serde_json::Value = serde_json::from_str(&bo.stdout).unwrap();
+    let b_froms: Vec<&str> = bv["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["from"].as_str().unwrap())
+        .collect();
+    assert_eq!(b_froms, vec!["src/runtime-barrel.ts"]);
+
+    // 2. `type-only-dependencies` treats `/// <reference types>` as type-only and honors `--production`.
+    let tod = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "demo",
+              "main": "src/index.ts",
+              "dependencies": {
+                "ref-pkg": "1.0.0",
+                "test-only-rt": "1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "node_modules/ref-pkg/package.json",
+            r#"{ "name": "ref-pkg", "main": "index.js" }"#,
+        ),
+        ("node_modules/ref-pkg/index.js", "module.exports = {};\n"),
+        (
+            "node_modules/test-only-rt/package.json",
+            r#"{ "name": "test-only-rt", "main": "index.js" }"#,
+        ),
+        (
+            "node_modules/test-only-rt/index.js",
+            "module.exports = { x: 1 };\n",
+        ),
+        (
+            "src/index.ts",
+            "/// <reference types=\"ref-pkg\" />\nimport type { X } from 'test-only-rt';\nexport type Out = X;\n",
+        ),
+        (
+            "src/index.test.ts",
+            "import { x } from 'test-only-rt';\nconsole.log(x);\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "type-only-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+    let tod_dev = run_in(tod.path(), &["-f", "json"]);
+    assert_eq!(
+        tod_dev.result.code(),
+        1,
+        "{}\n{}",
+        tod_dev.stdout,
+        tod_dev.stderr
+    );
+    let tod_dev_v: serde_json::Value = serde_json::from_str(&tod_dev.stdout).unwrap();
+    let dev_msgs: Vec<&str> = tod_dev_v["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(dev_msgs.len(), 1, "{dev_msgs:?}");
+    assert!(dev_msgs[0].contains("`ref-pkg`"), "{dev_msgs:?}");
+
+    let tod_prod = run_in(tod.path(), &["--production", "-f", "json"]);
+    assert_eq!(
+        tod_prod.result.code(),
+        1,
+        "{}\n{}",
+        tod_prod.stdout,
+        tod_prod.stderr
+    );
+    let tod_prod_v: serde_json::Value = serde_json::from_str(&tod_prod.stdout).unwrap();
+    let prod_msgs: Vec<&str> = tod_prod_v["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(prod_msgs.len(), 2, "{prod_msgs:?}");
+    assert!(prod_msgs.iter().any(|m| m.contains("`ref-pkg`")));
+    assert!(prod_msgs.iter().any(|m| m.contains("`test-only-rt`")));
+
+    // 3. `--workspace` reports cross-workspace cycles even when scoping to the second participant.
+    let ws = project(&[
+        (
+            "package.json",
+            r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@acme/a": ["./packages/a/src/index.ts"], "@acme/b": ["./packages/b/src/index.ts"] } } }"#,
+        ),
+        (
+            "packages/a/package.json",
+            r#"{ "name": "@acme/a", "main": "src/index.ts" }"#,
+        ),
+        (
+            "packages/b/package.json",
+            r#"{ "name": "@acme/b", "main": "src/index.ts" }"#,
+        ),
+        (
+            "packages/a/src/index.ts",
+            "import { b } from '@acme/b';\nexport const a = b;\n",
+        ),
+        (
+            "packages/b/src/index.ts",
+            "import { a } from '@acme/a';\nexport const b = a;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["packages"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "circular-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+    let ws_b = run_in(ws.path(), &["--workspace", "@acme/b", "-f", "json"]);
+    assert_eq!(ws_b.result.code(), 1, "{}\n{}", ws_b.stdout, ws_b.stderr);
+    let ws_b_v: serde_json::Value = serde_json::from_str(&ws_b.stdout).unwrap();
+    assert_eq!(ws_b_v["violations"].as_array().unwrap().len(), 1);
+    assert_eq!(ws_b_v["violations"][0]["rule"], "circular-dependencies");
+
+    // 4. `-f json` emits `metrics` on modules when `coupling` (`Analyses::METRICS`) is enabled.
+    let met = project(&[
+        ("package.json", r#"{ "name": "demo" }"#),
+        ("src/a.ts", "import './b';\n"),
+        ("src/b.ts", "export const b = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "coupling": { "level": "warn", "maxFanOut": 10 } }
+            }"#,
+        ),
+    ]);
+    let mo = run_in(met.path(), &["-f", "json"]);
+    assert_eq!(mo.result.code(), 0, "{}\n{}", mo.stdout, mo.stderr);
+    let mv: serde_json::Value = serde_json::from_str(&mo.stdout).unwrap();
+    let mod_a = mv["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["path"] == "src/a.ts")
+        .unwrap();
+    assert_eq!(mod_a["metrics"]["ca"], 0);
+    assert_eq!(mod_a["metrics"]["ce"], 1);
+    assert_eq!(mod_a["metrics"]["instability"], 1.0);
 }

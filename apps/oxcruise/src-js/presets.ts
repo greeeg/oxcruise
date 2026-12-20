@@ -14,7 +14,7 @@ export interface LayeredPresetOptions {
   level?: "error" | "warn";
   /** Default policy for unlisted layers and unmatched local modules (`"allow"`, `"disallow"`, or `"strict"`). */
   default?: LayerDefault;
-  /** Globs of local modules excluded from `default: "strict"` coverage checks. */
+  /** Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks. */
   ignore?: string | readonly string[];
 }
 
@@ -40,7 +40,7 @@ export interface FeatureSlicedPresetOptions {
   level?: "error" | "warn";
   /** Default policy for unlisted layers and unmatched local modules (`"allow"`, `"disallow"`, or `"strict"`). */
   default?: LayerDefault;
-  /** Globs of local modules excluded from `default: "strict"` coverage checks. */
+  /** Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks. */
   ignore?: string | readonly string[];
 }
 
@@ -98,7 +98,7 @@ export interface HexagonalPresetOptions {
   level?: "error" | "warn";
   /** Default policy for unlisted layers and unmatched local modules (`"allow"`, `"disallow"`, or `"strict"`). */
   default?: LayerDefault;
-  /** Globs of local modules excluded from `default: "strict"` coverage checks. */
+  /** Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks. */
   ignore?: string | readonly string[];
 }
 
@@ -147,6 +147,7 @@ export function monorepoStrictPreset(
       "undeclared-packages": level,
       "dev-dependencies-in-production": level,
       "dependencies-on-tests": level,
+      "package-exports": level,
     },
   };
 }
@@ -158,7 +159,7 @@ export interface BulletproofPresetOptions {
   level?: "error" | "warn";
   /** Default policy for unlisted layers and unmatched local modules (`"allow"`, `"disallow"`, or `"strict"`). */
   default?: LayerDefault;
-  /** Globs of local modules excluded from `default: "strict"` coverage checks. */
+  /** Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks. */
   ignore?: string | readonly string[];
 }
 
@@ -210,7 +211,7 @@ export function deepModulesPreset(options: DeepModulesPresetOptions = {}): Oxcru
   return {
     rules: {
       "circular-dependencies": level,
-      "no-barrel-files": level,
+      "barrel-files": level,
       coupling: {
         level,
         maxFanOut: options.maxFanOut ?? 12,

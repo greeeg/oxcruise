@@ -425,6 +425,38 @@ export interface Override {
  */
 export interface Rules {
   /**
+   * Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules.
+   */
+  "barrel-files"?:
+    | Level
+    | {
+        /**
+         * Flag any pure re-export module containing `export * from "..."` even if it re-exports from
+         * a single source (default: `true`).
+         */
+        forbidStar?: boolean;
+        /**
+         * Globs of modules to skip.
+         */
+        ignore?: string | readonly string[];
+        /**
+         * Skip package entry points declared in `package.json` (`main`, `module`, `types`, `exports`, `bin`)
+         * (default: `true`).
+         */
+        ignoreEntries?: boolean;
+        /**
+         * Ignore type-only re-exports (`export type { ... } from "..."`) so pure type barrels are not
+         * reported (default: `false`).
+         */
+        ignoreTypeOnly?: boolean;
+        level?: Level;
+        /**
+         * Minimum number of distinct re-exported source modules before a pure re-export module is
+         * flagged as a barrel file (default: `1`, minimum: `1`).
+         */
+        minReexports?: number;
+      };
+  /**
    * Reports dependencies that are part of a circular chain of imports.
    */
   "circular-dependencies"?:
@@ -596,33 +628,6 @@ export interface Rules {
         level?: Level;
       };
   /**
-   * Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules.
-   */
-  "no-barrel-files"?:
-    | Level
-    | {
-        /**
-         * Flag any pure re-export module containing `export * from "..."` even if it re-exports from
-         * a single source (default: `true`).
-         */
-        forbidStar?: boolean;
-        /**
-         * Globs of modules to skip.
-         */
-        ignore?: string | readonly string[];
-        /**
-         * Skip package entry points declared in `package.json` (`main`, `module`, `types`, `exports`, `bin`)
-         * (default: `true`).
-         */
-        ignoreEntries?: boolean;
-        level?: Level;
-        /**
-         * Minimum number of distinct re-exported source modules before a pure re-export module is
-         * flagged as a barrel file (default: `1`, minimum: `1`).
-         */
-        minReexports?: number;
-      };
-  /**
    * Reports use of optional dependencies.
    */
   "optional-dependencies"?:
@@ -668,7 +673,7 @@ export interface Rules {
         level?: Level;
       };
   /**
-   * Reports packages in `package.json` `dependencies` that code imports only for types (`import type` or `export type`) and never at runtime.
+   * Reports packages in `package.json` `dependencies` that code imports only for types (`import type`, `export type`, or `/// <reference types>`) and never at runtime.
    */
   "type-only-dependencies"?:
     | Level
@@ -679,10 +684,24 @@ export interface Rules {
          */
         conventions?: boolean | string | readonly string[];
         /**
+         * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
+         * mode, the rule ignores their dependencies.
+         */
+        devEntries?: string | readonly string[];
+        /**
          * Globs of package names to skip.
          */
         ignore?: string | readonly string[];
         level?: Level;
+        /**
+         * Production mode: tests, dev entries, and tool configuration files do not count as runtime
+         * usage.
+         */
+        production?: boolean;
+        /**
+         * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+         */
+        test?: string | readonly string[];
       };
   /**
    * Reports imports of installed npm packages that no `package.json` section declares.
@@ -986,12 +1005,13 @@ export interface Settings {
    */
   conventions?: ConventionFilter | null;
   /**
-   * Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules).
+   * Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules and `type-only-dependencies`).
    */
   devEntries?: OneOrMany | null;
   /**
    * Globs of test files (inherited by `dependencies-on-tests`,
-   * `dev-dependencies-in-production`, `unused-exports`, `unused-modules`, `unused-packages`).
+   * `dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`,
+   * `unused-modules`, `unused-packages`).
    */
   test?: OneOrMany | null;
 }

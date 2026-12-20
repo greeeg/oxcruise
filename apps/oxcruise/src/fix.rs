@@ -21,6 +21,8 @@ pub struct FixOptions {
 pub struct Applied {
     pub remaining: Vec<Violation>,
     pub fixed: Vec<Violation>,
+    /// Normalized relative paths of files modified (or planned for editing in dry-run mode).
+    pub modified_files: FxHashSet<String>,
     /// Normalized relative paths of files deleted (or planned for deletion in dry-run mode).
     pub deleted_files: FxHashSet<String>,
 }
@@ -98,6 +100,16 @@ fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result
     let mut cursor = 0usize;
     for (s, e, replacement) in edits {
         let (s, e) = (*s as usize, *e as usize);
+        if s > e {
+            return Err(format!(
+                "invalid fix edit on {file}: start offset {s} exceeds end offset {e}"
+            ));
+        }
+        if s < cursor {
+            return Err(format!(
+                "invalid fix edit on {file}: overlapping or out-of-order range {s}..{e}"
+            ));
+        }
         if e > bytes.len() {
             return Err(format!("{file} changed since it was read; run again"));
         }
@@ -201,6 +213,7 @@ pub fn apply_where(
 
     let mut files: Vec<_> = accepted.into_iter().collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut modified_files: FxHashSet<String> = FxHashSet::default();
     let mut skipped_files: FxHashSet<String> = FxHashSet::default();
     for (file, edits) in files {
         let path = root.join(&file);
@@ -240,6 +253,7 @@ pub fn apply_where(
         if !opts.dry_run {
             std::fs::write(&path, out).map_err(|e| format!("cannot write {file}: {e}"))?;
         }
+        modified_files.insert(file);
     }
     if !opts.dry_run {
         let mut to_delete: Vec<&String> = deleted.iter().collect();
@@ -270,6 +284,7 @@ pub fn apply_where(
     Ok(Applied {
         remaining: remaining.into_iter().map(|(_, v)| v).collect(),
         fixed: fixed.into_iter().map(|(_, v)| v).collect(),
+        modified_files,
         deleted_files: deleted,
     })
 }
@@ -466,6 +481,16 @@ mod tests {
         assert_eq!(applied.fixed.len(), 1);
         assert_eq!(applied.fixed[0].rule, "unused-modules");
         assert!(applied.deleted_files.contains("dead.ts"));
+
+        // Inverted edit ranges (`start > end`) return an error instead of panicking.
+        let inv = apply(
+            &dir,
+            vec![violation("dead.ts", &[(5, 2)])],
+            FixOptions::default(),
+        )
+        .err()
+        .expect("must reject inverted edit");
+        assert!(inv.contains("start offset 5 exceeds end offset 2"), "{inv}");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

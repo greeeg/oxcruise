@@ -127,7 +127,7 @@ export default defineConfig({
 | `hexagonalPreset` | `domain` ← `application` ← `adapters` / `infrastructure` | `root`, `level`, `default`, `ignore` |
 | `featureSlicedPreset` | FSD layers (`app` through `shared`) with slice isolation | `root`, `level`, `default`, `ignore` |
 | `bulletproofPreset` | `app` → `features` (isolated) → `shared` | `root`, `level`, `default`, `ignore` |
-| `deepModulesPreset` | `circular-dependencies`, `no-barrel-files`, `coupling` | `level`, `maxFanOut` |
+| `deepModulesPreset` | `circular-dependencies`, `barrel-files`, `coupling` | `level`, `maxFanOut` |
 | `monorepoStrictPreset` | Strict correctness and workspace hygiene categories and rules | `level` |
 
 ## Check the result

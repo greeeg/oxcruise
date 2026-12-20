@@ -225,7 +225,7 @@ pub struct Cli {
     #[arg(long, help_heading = "Output Options")]
     pub fix_dangerously: bool,
 
-    /// Production mode for `unused-exports`, `unused-packages` and `unused-modules`.
+    /// Production mode for `unused-exports`, `unused-packages`, `unused-modules` and `type-only-dependencies`.
     /// The rules ignore tests and dev entries, and they do not check `devDependencies`
     #[arg(long, help_heading = "Input Options")]
     pub production: bool,

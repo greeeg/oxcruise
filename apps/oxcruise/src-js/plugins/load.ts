@@ -76,6 +76,8 @@ export function resolveSpecifier(specifier: string, cwd: string): string {
 }
 
 const NAME = /^[a-z0-9][a-z0-9._-]*$/;
+const JSDOC_TAG = /^@?[a-zA-Z][a-zA-Z0-9_-]*$/;
+const BUILTIN_JSDOC_TAGS = new Set(["public", "internal", "ignore", "alpha", "beta", "deprecated"]);
 
 /** Throws with a message naming the plugin and exactly what is wrong. */
 export function validatePlugin(value: unknown, source: string): PluginDefinition {
@@ -89,9 +91,11 @@ export function validatePlugin(value: unknown, source: string): PluginDefinition
     throw new Error(`${where}: \`meta.name\` must be a lowercase string like "acme"`);
   }
   for (const key of Object.keys(p)) {
-    if (!["meta", "rules", "reporters", "entries", "devEntries", "needs"].includes(key)) {
+    if (
+      !["meta", "rules", "reporters", "entries", "devEntries", "needs", "jsdocTags"].includes(key)
+    ) {
       throw new Error(
-        `${where}: unknown property \`${key}\` (expected meta, rules, reporters, entries, devEntries, needs)`,
+        `${where}: unknown property \`${key}\` (expected meta, rules, reporters, entries, devEntries, needs, jsdocTags)`,
       );
     }
   }
@@ -106,12 +110,32 @@ export function validatePlugin(value: unknown, source: string): PluginDefinition
   if (p.needs !== undefined && !(Array.isArray(p.needs) && p.needs.every((n) => n === "symbols"))) {
     throw new Error(`${where}: \`needs\` must be an array of "symbols"`);
   }
+  if (p.jsdocTags !== undefined) {
+    if (
+      !Array.isArray(p.jsdocTags) ||
+      !p.jsdocTags.every((t) => typeof t === "string" && JSDOC_TAG.test(t))
+    ) {
+      throw new Error(`${where}: \`jsdocTags\` must be an array of valid JSDoc tag names`);
+    }
+  }
   for (const [name, rule] of Object.entries((p.rules ?? {}) as Record<string, unknown>)) {
     if (!NAME.test(name)) throw new Error(`${where}: invalid rule name \`${name}\``);
     if (typeof (rule as { create?: unknown } | null)?.create !== "function") {
       throw new Error(`${where}: rule \`${name}\` must have a \`create(context)\` function`);
     }
-    const schema = (rule as { meta?: { schema?: Record<string, unknown> } }).meta?.schema;
+    const ruleMeta = (
+      rule as { meta?: { fixable?: unknown; fixKind?: unknown; schema?: Record<string, unknown> } }
+    ).meta;
+    if (
+      ruleMeta?.fixKind !== undefined &&
+      ruleMeta.fixKind !== "safe" &&
+      ruleMeta.fixKind !== "dangerous"
+    ) {
+      throw new Error(
+        `${where}: rule \`${name}\` has invalid \`meta.fixKind\` (expected "safe" or "dangerous")`,
+      );
+    }
+    const schema = ruleMeta?.schema;
     if (schema && "level" in schema) {
       throw new Error(
         `${where}: rule \`${name}\` declares the option \`level\` in \`meta.schema\`; \`level\` is the level of the rule`,
@@ -143,6 +167,10 @@ export interface LoadedMetadata {
   devEntries: string[];
   /** The plugin reads exports and used names (`needs: ["symbols"]`). */
   symbols: boolean;
+  /** Custom JSDoc tag names (without leading `@`) requested by the plugin (`jsdocTags`). */
+  jsdocTags: string[];
+  /** Per-rule fix kind (`"safe"` or `"dangerous"`), populated from `meta.fixable` / `meta.fixKind`. */
+  ruleFixKinds: Record<string, "safe" | "dangerous">;
 }
 
 export async function loadPlugin(
@@ -175,6 +203,18 @@ export async function loadPlugin(
   registry.plugins.set(name, { name, def, source });
   const toList = (v: string | readonly string[] | undefined): string[] =>
     v === undefined ? [] : typeof v === "string" ? [v] : [...v];
+  const jsdocTags = [
+    ...new Set(
+      (def.jsdocTags ?? [])
+        .map((t) => t.replace(/^@+/, ""))
+        .filter((t) => t.length > 0 && !BUILTIN_JSDOC_TAGS.has(t)),
+    ),
+  ].sort();
+  const ruleFixKinds: Record<string, "safe" | "dangerous"> = {};
+  for (const [ruleName, rule] of Object.entries(def.rules ?? {})) {
+    if (rule.meta?.fixKind) ruleFixKinds[ruleName] = rule.meta.fixKind;
+    else if (rule.meta?.fixable) ruleFixKinds[ruleName] = "safe";
+  }
   return {
     name,
     rules: Object.keys(def.rules ?? {}),
@@ -182,5 +222,7 @@ export async function loadPlugin(
     entries: toList(def.entries),
     devEntries: toList(def.devEntries),
     symbols: (def.needs ?? []).includes("symbols"),
+    jsdocTags,
+    ruleFixKinds,
   };
 }

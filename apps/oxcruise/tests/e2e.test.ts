@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { cruise, OxcruiseError, visualize } from "../src-js/cruise.ts";
 import { defineConfig } from "../src-js/package/define.ts";
+import { deepModulesPreset, monorepoStrictPreset } from "../src-js/presets.ts";
 import { fixtures, project, root, runCli } from "./helpers.ts";
 
 const pluginProject = join(fixtures, "plugin-project");
@@ -1075,5 +1076,109 @@ describe("misc", () => {
     const json = JSON.parse(res.stdout) as { violations: { message: string }[] };
     expect(json.violations).toHaveLength(1);
     expect(json.violations[0]!.message).toBe("still at step5");
+  });
+
+  test("plugin jsdocTags, meta.fixKind in --rules -f json, and fix validation", async () => {
+    const dir = project({
+      "package.json": '{ "name": "demo", "main": "src/a.ts" }',
+      "src/a.ts": "/** @api-keep */\nexport const kept = 1;\n",
+      "meta-plugin.mjs": `export default {
+        meta: { name: "meta" },
+        needs: ["symbols"],
+        jsdocTags: ["@api-keep"],
+        rules: {
+          tags: {
+            meta: { fixable: true, fixKind: "dangerous" },
+            create(ctx) {
+              return {
+                export(exp) {
+                  ctx.report({ export: exp, message: "tags=" + exp.tags.join(",") });
+                },
+              };
+            },
+          },
+          badedit: {
+            create(ctx) {
+              return {
+                module(m) {
+                  ctx.report({
+                    module: m,
+                    message: "bad",
+                    fix: { edits: [{ start: 10, end: 2, text: "" }] },
+                  });
+                },
+              };
+            },
+          },
+          baddel: {
+            create(ctx) {
+              return {
+                module(m) {
+                  ctx.report({
+                    module: m,
+                    message: "bad",
+                    fix: { deleteFile: true, kind: "safe" },
+                  });
+                },
+              };
+            },
+          },
+        },
+      };`,
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./meta-plugin.mjs"],
+        rules: { "meta/tags": "error" },
+      }),
+    });
+
+    // 1. Plugin `jsdocTags` populates `Export.tags` even when `unused-exports` is off.
+    const tagRes = await runCli(dir, ["-f", "json"]);
+    expect(tagRes.code).toBe(1);
+    const tagJson = JSON.parse(tagRes.stdout) as { violations: { message: string }[] };
+    expect(tagJson.violations[0]!.message).toBe("tags=api-keep");
+
+    // 2. `--rules -c ... -f json` reports plugin `fixable` and `fixKind`.
+    const rulesRes = await runCli(dir, ["--rules", "-c", ".oxcruiserc.json", "-f", "json"]);
+    expect(rulesRes.code).toBe(0);
+    const rulesList = JSON.parse(rulesRes.stdout) as {
+      name: string;
+      fixable: boolean;
+      fixKind?: string;
+    }[];
+    const metaRule = rulesList.find((r) => r.name === "meta/tags");
+    expect(metaRule).toMatchObject({ name: "meta/tags", fixable: true, fixKind: "dangerous" });
+
+    // 3. Inverted edit range and `{ deleteFile: true, kind: "safe" }` both fail cleanly with exit 2.
+    writeFileSync(
+      join(dir, ".oxcruiserc.json"),
+      JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./meta-plugin.mjs"],
+        rules: { "meta/badedit": "error" },
+      }),
+    );
+    const invRes = await runCli(dir, ["--fix-dry-run"]);
+    expect(invRes.code).toBe(2);
+    expect(invRes.stderr).toContain("start offset 10 greater than end offset 2");
+
+    writeFileSync(
+      join(dir, ".oxcruiserc.json"),
+      JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./meta-plugin.mjs"],
+        rules: { "meta/baddel": "error" },
+      }),
+    );
+    const delRes = await runCli(dir, ["--fix-dry-run", "--fix-dangerously"]);
+    expect(delRes.code).toBe(2);
+    expect(delRes.stderr).toContain("deleteFile");
+
+    // 4. Presets use `barrel-files` and `package-exports`.
+    expect(deepModulesPreset().rules).toHaveProperty("barrel-files");
+    expect(monorepoStrictPreset().rules).toHaveProperty("package-exports", "error");
   });
 });

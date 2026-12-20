@@ -75,16 +75,16 @@ export const rulesSidebar = [
     "collapsed": true,
     "items": [
       {
+        "text": "barrel-files",
+        "link": "/reference/rules/barrel-files"
+      },
+      {
         "text": "coupling",
         "link": "/reference/rules/coupling"
       },
       {
         "text": "layers",
         "link": "/reference/rules/layers"
-      },
-      {
-        "text": "no-barrel-files",
-        "link": "/reference/rules/no-barrel-files"
       },
       {
         "text": "optional-dependencies",

@@ -17,7 +17,7 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
-pub struct NoBarrelFilesConfig {
+pub struct BarrelFilesConfig {
     /// Minimum number of distinct re-exported source modules before a pure re-export module is
     /// flagged as a barrel file (default: `1`, minimum: `1`).
     #[serde(default = "default_min_reexports")]
@@ -31,18 +31,22 @@ pub struct NoBarrelFilesConfig {
     /// (default: `true`).
     #[serde(default = "default_true")]
     pub ignore_entries: bool,
+    /// Ignore type-only re-exports (`export type { ... } from "..."`) so pure type barrels are not
+    /// reported (default: `false`).
+    pub ignore_type_only: bool,
     /// Globs of modules to skip.
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub ignore: Vec<String>,
 }
 
-impl Default for NoBarrelFilesConfig {
+impl Default for BarrelFilesConfig {
     fn default() -> Self {
         Self {
             min_reexports: default_min_reexports(),
             forbid_star: true,
             ignore_entries: true,
+            ignore_type_only: false,
             ignore: vec![],
         }
     }
@@ -68,6 +72,7 @@ declare_rule! {
     ///   `minReexports` (default: `true`).
     /// * `ignoreEntries`: skip package entry points declared in `package.json` (`main`, `module`,
     ///   `types`, `exports`, `bin`) so published package entry points stay allowed (default: `true`).
+    /// * `ignoreTypeOnly`: skip type-only re-exports (`export type`) so type-only barrels stay allowed (default: `false`).
     /// * `ignore`: globs of modules to skip.
     ///
     /// ### Example
@@ -79,22 +84,23 @@ declare_rule! {
     ///   "ignore": ["src/index.ts"]
     /// }
     /// ```
-    NoBarrelFiles, category = restriction, version = "0.9.0", config = NoBarrelFilesConfig
+    BarrelFiles, category = restriction, version = "0.9.0", config = BarrelFilesConfig
 }
 
 #[derive(Debug, Default)]
-pub struct NoBarrelFiles {
+pub struct BarrelFiles {
     min_reexports: usize,
     forbid_star: bool,
     ignore_entries: bool,
+    ignore_type_only: bool,
     ignore: Option<PathPatterns>,
 }
 
-impl Rule for NoBarrelFiles {
+impl Rule for BarrelFiles {
     const HOOKS: Hooks = Hooks::MODULE;
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
-        let c: NoBarrelFilesConfig = parse_options(Self::NAME, value)?;
+        let c: BarrelFilesConfig = parse_options(Self::NAME, value)?;
         if c.min_reexports == 0 {
             return Err(format!(
                 "invalid options for `{}`: `minReexports` must be at least 1",
@@ -110,6 +116,7 @@ impl Rule for NoBarrelFiles {
             min_reexports: c.min_reexports,
             forbid_star: c.forbid_star,
             ignore_entries: c.ignore_entries,
+            ignore_type_only: c.ignore_type_only,
             ignore,
         })
     }
@@ -133,8 +140,30 @@ impl Rule for NoBarrelFiles {
         if module.kind != ModuleKind::Local || module.not_followed || module.exports.is_empty() {
             return;
         }
-        // Fast zero-alloc check: modules with any local export are not pure barrels.
-        if module.exports.iter().any(|e| e.kind == ExportKind::Local) {
+        // Fast zero-alloc check: modules with any local export (or no runtime exports when
+        // `ignoreTypeOnly` is set) are not pure barrels.
+        let mut any_export = false;
+        let mut has_star = false;
+        let mut first_src: Option<Option<ModuleId>> = None;
+        let mut all_same = true;
+        for exp in &module.exports {
+            if self.ignore_type_only && exp.is_type {
+                continue;
+            }
+            if exp.kind == ExportKind::Local {
+                return;
+            }
+            any_export = true;
+            if exp.kind == ExportKind::Star {
+                has_star = true;
+            }
+            match first_src {
+                None => first_src = Some(exp.from),
+                Some(first) if exp.from != first => all_same = false,
+                _ => {}
+            }
+        }
+        if !any_export {
             return;
         }
         if self.ignore_entries
@@ -151,7 +180,7 @@ impl Rule for NoBarrelFiles {
             return;
         }
 
-        if self.forbid_star && module.exports.iter().any(|e| e.kind == ExportKind::Star) {
+        if self.forbid_star && has_star {
             cx.report_module(
                 m,
                 "barrel file uses `export *` re-exports; import directly from source modules",
@@ -160,14 +189,15 @@ impl Rule for NoBarrelFiles {
         }
 
         // Count distinct re-exported sources without allocating in the common single-source case.
-        let first_src = module.exports[0].from;
-        let all_same = module.exports[1..].iter().all(|e| e.from == first_src);
         let distinct_sources = if all_same {
             1
         } else {
             let mut sources: FxHashSet<Option<ModuleId>> =
                 FxHashSet::with_capacity_and_hasher(module.exports.len(), Default::default());
             for exp in &module.exports {
+                if self.ignore_type_only && exp.is_type {
+                    continue;
+                }
                 sources.insert(exp.from);
             }
             sources.len()

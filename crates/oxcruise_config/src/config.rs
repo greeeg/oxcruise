@@ -477,10 +477,11 @@ impl ConventionFilter {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Settings {
     /// Globs of test files (inherited by `dependencies-on-tests`,
-    /// `dev-dependencies-in-production`, `unused-exports`, `unused-modules`, `unused-packages`).
+    /// `dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`,
+    /// `unused-modules`, `unused-packages`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test: Option<Paths>,
-    /// Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules).
+    /// Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules and `type-only-dependencies`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_entries: Option<Paths>,
     /// Active tool conventions filter (inherited by `unused-*` rules and `type-only-dependencies`).

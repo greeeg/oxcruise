@@ -163,7 +163,12 @@ fn only_the_unused_rules_have_a_production_option() {
         .collect();
     assert_eq!(
         with,
-        ["unused-exports", "unused-modules", "unused-packages"]
+        [
+            "type-only-dependencies",
+            "unused-exports",
+            "unused-modules",
+            "unused-packages"
+        ]
     );
     assert!(!oxcruise_rules::RuleEnum::has_production_option("nope"));
 }
@@ -287,15 +292,15 @@ fn settings_conventions_applies_to_type_only_dependencies() {
 }
 
 #[test]
-fn no_barrel_files_does_not_request_entries_or_tool_configs() {
-    let e = engine(json!({ "no-barrel-files": "error" }));
+fn barrel_files_does_not_request_entries_or_tool_configs() {
+    let e = engine(json!({ "barrel-files": "error" }));
     assert!(e.wants_symbols());
     assert!(e.wants_manifests());
     assert!(!e.wants_tool_configs());
     assert!(!e.wants_tool_config_entries());
 
     let no_entries = engine(json!({
-        "no-barrel-files": { "level": "error", "ignoreEntries": false }
+        "barrel-files": { "level": "error", "ignoreEntries": false }
     }));
     assert!(no_entries.wants_symbols());
     assert!(!no_entries.wants_manifests());

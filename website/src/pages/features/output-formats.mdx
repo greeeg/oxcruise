@@ -64,7 +64,7 @@ Each violation has these keys:
 | `kind` | What the violation is about. See below. |
 | `from`, `to` | The path of the module, and the path of the target. `to` is absent when the violation has no target. |
 | `line`, `col` | The start position. Absent when the violation has no position. |
-| `endLine`, `endCol` | The end position. Absent when the violation has no position. |
+| `endLine`, `endCol` | The end position. `endLine` is present whenever `line` is present; `endCol` is present on dependency violations. |
 | `message` | The text of the violation. |
 | `path` | For a `cycle` or `reachability` violation, the list of `module` and `kinds`. |
 

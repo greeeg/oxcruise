@@ -68,6 +68,8 @@ describe("loading", () => {
       entries: [],
       devEntries: [],
       symbols: false,
+      jsdocTags: [],
+      ruleFixKinds: {},
     });
     expect(registry.rule("acme/r").rule.create).toBeTypeOf("function");
     expect(registry.reporter("acme/rep")({} as never)).toBe("x");

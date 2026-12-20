@@ -4,7 +4,7 @@ use oxcruise_core::{
     DepKinds, Export, ExportKind, Graph, ModuleId, ModuleKind, ModuleSystem, Subject, UsedNames,
     Violation, ViolationLevel,
 };
-use oxcruise_graph::analyses::{Scc, strongly_connected_all};
+use oxcruise_graph::analyses::{Metrics, Scc, strongly_connected_all};
 use oxcruise_resolve::WorkspacePackage;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -249,6 +249,7 @@ pub struct GraphReport<'a> {
     pub warnings: &'a [String],
     pub stale_baseline: &'a [String],
     pub scc_all: Option<&'a Scc>,
+    pub metrics: Option<&'a [Metrics]>,
     pub symbols: Option<&'a ExportUsed<'a>>,
 }
 
@@ -517,10 +518,20 @@ impl Serialize for ModuleRef<'_> {
             && g.in_degree(self.m) == 0
             && g.out_degree(self.m) == 0;
         let has_exports = self.report.symbols.is_some() && !module.exports.is_empty();
+        let metrics = self
+            .report
+            .metrics
+            .and_then(|ms| ms.get(self.m.idx()))
+            .map(|m| MetricsOut {
+                ca: m.ca,
+                ce: m.ce,
+                instability: m.instability,
+            });
         let len = 6
             + usize::from(package.is_some())
             + usize::from(module.parse_error.is_some())
-            + usize::from(has_exports);
+            + usize::from(has_exports)
+            + usize::from(metrics.is_some());
         let mut st = s.serialize_struct("ModuleOut", len)?;
         st.serialize_field("path", &module.path)?;
         st.serialize_field("kind", &module.kind)?;
@@ -554,6 +565,9 @@ impl Serialize for ModuleRef<'_> {
                     used,
                 },
             )?;
+        }
+        if let Some(metrics) = metrics {
+            st.serialize_field("metrics", &metrics)?;
         }
         st.end()
     }

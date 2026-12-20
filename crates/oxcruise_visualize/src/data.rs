@@ -1544,6 +1544,7 @@ mod tests {
             warnings: &[],
             stale_baseline: &[],
             scc_all: None,
+            metrics: None,
             symbols: None,
         };
         let result = CruiseResult::build(&graph, &[], "/proj".into(), &[], totals, vec![], None);

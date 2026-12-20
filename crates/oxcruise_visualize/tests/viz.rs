@@ -110,6 +110,7 @@ fn v4_context_populates_entries_layers_diff_workspace_and_symbols() {
         warnings: &warnings,
         stale_baseline: &stale_baseline,
         scc_all: run.scc_all.as_ref(),
+        metrics: run.metrics.as_deref(),
         symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
     };
 

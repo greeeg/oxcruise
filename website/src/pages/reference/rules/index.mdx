@@ -12,6 +12,7 @@ A category switches all its rules on or off together. See [Rules and categories]
 
 | Rule | Category | Default |
 |---|---|---|
+| [`barrel-files`](/reference/rules/barrel-files) | restriction | off |
 | [`circular-dependencies`](/reference/rules/circular-dependencies) | correctness | error |
 | [`coupling`](/reference/rules/coupling) | restriction | off |
 | [`cross-package-relative-dependencies`](/reference/rules/cross-package-relative-dependencies) | correctness | error |
@@ -21,7 +22,6 @@ A category switches all its rules on or off together. See [Rules and categories]
 | [`duplicate-packages`](/reference/rules/duplicate-packages) | suspicious | warn |
 | [`folder-structure`](/reference/rules/folder-structure) | style | off |
 | [`layers`](/reference/rules/layers) | restriction | off |
-| [`no-barrel-files`](/reference/rules/no-barrel-files) | restriction | off |
 | [`optional-dependencies`](/reference/rules/optional-dependencies) | restriction | off |
 | [`orphan-modules`](/reference/rules/orphan-modules) | suspicious | warn |
 | [`package-exports`](/reference/rules/package-exports) | restriction | off |
@@ -66,13 +66,13 @@ Default level: `off`.
 
 Default level: `off`.
 
+* [`barrel-files`](/reference/rules/barrel-files): Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules.
 * [`coupling`](/reference/rules/coupling): Enforces Robert Martin's module coupling thresholds: maximum fan-out (`ce`), maximum fan-in (`ca`), and the Stable Dependencies Principle (`from.instability >= to.instability`).
 * [`layers`](/reference/rules/layers): Enforces a layered architecture: a layer can import only the layers that `allow` lists for it.
-* [`no-barrel-files`](/reference/rules/no-barrel-files): Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules.
 * [`optional-dependencies`](/reference/rules/optional-dependencies): Reports use of optional dependencies.
 * [`package-exports`](/reference/rules/package-exports): Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`).
 * [`peer-dependencies`](/reference/rules/peer-dependencies): Reports use of peer dependencies.
-* [`type-only-dependencies`](/reference/rules/type-only-dependencies): Reports packages in `package.json` `dependencies` that code imports only for types (`import type` or `export type`) and never at runtime.
+* [`type-only-dependencies`](/reference/rules/type-only-dependencies): Reports packages in `package.json` `dependencies` that code imports only for types (`import type`, `export type`, or `/// <reference types>`) and never at runtime.
 * [`visibility`](/reference/rules/visibility): Restricts what a folder shows to the code outside it.
 
 ## Conventions
@@ -227,7 +227,9 @@ Bundler, Next.js and Drizzle entries are production entry points; test runners, 
 | storybook | `.storybook/main.*` | `stories`, relative `addons`, `framework` and `core.builder` paths | `addons`, `framework`, `core.builder` |
 | babel | `babel.config.*`<br />`.babelrc*`<br />`package.json#babel` | Relative `presets`, `plugins` and `extends` paths (including `env` and `overrides`) | `presets`, `plugins` (with Babel shorthand resolution) and `extends` |
 | eslint | `eslint.config.*`<br />`.eslintrc*` | – | `extends`, `plugins`, `parser` (including `overrides` and ESLint shorthand resolution) |
-| tailwindcss / postcss | `tailwind.config.*`<br />`postcss.config.*` | – | `plugins`, `presets` |
-| prettier / stylelint / commitlint | `prettier.config.*` / `.prettierrc*`<br />`stylelint.config.*` / `.stylelintrc*`<br />`commitlint.config.*` / `.commitlintrc*` | – | `extends`, `plugins` |
+| tailwindcss | `tailwind.config.*` | – | `plugins`, `presets` |
+| postcss | `postcss.config.*` | – | `plugins` |
+| prettier | `prettier.config.*`<br />`.prettierrc*` | – | `plugins` |
+| stylelint / commitlint | `stylelint.config.*` / `.stylelintrc*`<br />`commitlint.config.*` / `.commitlintrc*` | – | `extends`, `plugins` |
 | nuxt / astro / sveltekit / rsbuild | `nuxt.config.*`<br />`astro.config.*`<br />`svelte.config.*`<br />`rsbuild.config.*` | – | `modules`, `extends` (Nuxt) and static config imports |
 | typescript | `tsconfig.json`<br />`tsconfig.*.json` | – | `extends`, `types`, `plugins` |

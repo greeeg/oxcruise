@@ -106,8 +106,9 @@ export interface CruiseOptions {
   maxDepth?: number;
   threads?: number;
   /**
-   * Production mode for `unused-exports`, `unused-packages` and `unused-modules`: tests and dev
-   * entries are left out, and `devDependencies` are not checked (the CLI's `--production`).
+   * Production mode for `unused-exports`, `unused-packages`, `unused-modules` and
+   * `type-only-dependencies`: tests and dev entries are left out, and `devDependencies` are not
+   * checked (the CLI's `--production`).
    */
   production?: boolean;
   /**
@@ -398,9 +399,11 @@ export class CruiseResult {
   }
 }
 
-export interface VisualizeOptions extends Omit<CruiseOptions, "affected" | "workspace"> {
+export interface VisualizeOptions extends Omit<CruiseOptions, "affected" | "workspace" | "diff"> {
   /** Output HTML file path (default: `"oxcruise-report.html"` relative to `cwd`). */
   outFile?: string;
+  /** Compare the current git state against a git ref (`true` defaults to `"HEAD"`) and highlight the diff and blast radius. */
+  diff?: string | true;
   /** Open the generated HTML report in the default browser (default: `false`). */
   open?: boolean;
 }

@@ -132,9 +132,9 @@ The context has these members:
 | `detail` | Extra explanation text attached to the violation. |
 | `loc` | Explicit 1-based `{ line, col }` location. |
 | `path` | List of hops (`Module` or `{ module, dependency }`) to show a cycle or reachability chain. |
-| `fix` | Automatic fix (`{ file?, edits?, deleteFile?, kind? }`) applied by `--fix` (or `--fix-dangerously` when `kind: "dangerous"` or `deleteFile: true`). |
+| `fix` | Automatic fix (`{ file?, edits?, deleteFile?, kind? }`) applied by `--fix` (or `--fix-dangerously` when `kind: "dangerous"` or `deleteFile: true`). Do not combine `deleteFile: true` with `edits` or `kind: "safe"`. |
 
-Set `meta: { fixable: true }` on a rule that attaches `fix` objects.
+Set `meta: { fixable: true }` (or `meta: { fixable: true, fixKind: "dangerous" }`) on a rule that attaches `fix` objects.
 
 ### The graph
 
@@ -170,6 +170,7 @@ To read exports, declare that the plugin needs symbols:
 export default definePlugin({
   meta: { name: "acme" },
   needs: ["symbols"],
+  jsdocTags: ["@api-public"], // optional custom JSDoc tags to collect in Export.tags
   rules: { /* … */ },
 });
 ```
@@ -177,6 +178,7 @@ export default definePlugin({
 Then `Module.exports`, `Dependency.names`, `export(exp)` and `graph.importersOf(module, name)` have data.
 Check `graph.symbols` to see whether Oxcruise extracted them.
 An export has `used`, which Oxcruise computes over the shared entry points. It does not depend on the options of a rule.
+Use `jsdocTags` to collect custom JSDoc tags into `Export.tags` without relying on `unused-exports.ignoreTagged`.
 
 ### Entry points
 

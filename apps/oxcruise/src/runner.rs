@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use oxcruise_config::{Category, JsConfigLoader, NodeSubprocessLoader};
 use oxcruise_core::{FixKind, ModuleKind, ViolationLevel};
-use oxcruise_graph::analyses::{ExportUsage, Scc};
+use oxcruise_graph::analyses::{ExportUsage, Metrics, Scc};
 use oxcruise_graph::{
-    CruiseTimings, cruise_base_in_pool, cruise_in_pool, cruise_in_pool_with_cache,
+    CruiseReuseCache, CruiseTimings, cruise_base_in_pool, cruise_in_pool,
+    cruise_in_pool_with_cache, cruise_incremental_in_pool,
 };
 use oxcruise_report::{
     ExternalReporters, GraphReport, OutputFormat, ReporterOptions, Totals, render_graph_in_pool,
@@ -46,6 +47,8 @@ pub struct Analysis {
     pub usage: Option<ExportUsage>,
     /// All-edges strongly connected components, when already computed during the run.
     pub scc_all: Option<Scc>,
+    /// Per-module coupling metrics, when `Analyses::METRICS` ran.
+    pub metrics: Option<Vec<Metrics>>,
     /// Default entry points (only populated for `--visualize`).
     pub entries: Option<EntrySet>,
     /// Active `layers` rule summary (only populated for `--visualize`).
@@ -212,7 +215,25 @@ impl CliRunner {
                 args.disable_nested_config,
                 self.js_loader.as_ref(),
             ) {
-                Ok(l) => Some(l.config),
+                Ok(l) => {
+                    if !l.config.js_plugins.is_empty()
+                        && let Some(ext) = self.external_rules.as_deref()
+                    {
+                        let refs: Vec<PluginRef> = l
+                            .config
+                            .js_plugins
+                            .iter()
+                            .map(|p| PluginRef {
+                                specifier: p.specifier().to_string(),
+                                alias: p.alias().map(str::to_string),
+                            })
+                            .collect();
+                        if let Err(e) = ext.load_plugins(&refs, &cwd) {
+                            return fail(err, e);
+                        }
+                    }
+                    Some(l.config)
+                }
                 Err(e) => return fail(err, e),
             }
         } else {
@@ -220,7 +241,7 @@ impl CliRunner {
         };
         match args.format.as_str() {
             "json" => {
-                rules_list::json(out, config.as_ref());
+                rules_list::json(out, config.as_ref(), self.external_rules.as_deref());
                 CliRunResult::Success
             }
             "default" => {
@@ -293,6 +314,7 @@ impl CliRunner {
             stale_baseline,
             usage,
             scc_all,
+            metrics,
             errors,
             warnings,
             report_warnings,
@@ -337,6 +359,7 @@ impl CliRunner {
             warnings: structured_warnings,
             stale_baseline: &stale_baseline,
             scc_all: scc_all.as_ref(),
+            metrics: metrics.as_deref(),
             symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
         };
 
@@ -472,7 +495,7 @@ impl CliRunner {
     ) -> Result<Analysis, CliRunResult> {
         let mut prep = self.prepare_run(args, need_report_usage, err)?;
         if !args.fix_enabled() {
-            let pass = self.run_prepared(&mut prep, args, true, false, err)?;
+            let pass = self.run_prepared(&mut prep, args, true, false, false, None, err)?;
             return Ok(prep.into_analysis(pass));
         }
 
@@ -481,8 +504,12 @@ impl CliRunner {
             dangerous: args.fix_dangerously,
         };
         if fix_opts.dry_run {
-            let mut pass = self.run_prepared(&mut prep, args, true, false, err)?;
-            let applied = apply_fixes_for_pass(&prep, &pass.workspace, pass.violations, fix_opts)
+            let mut pass = self.run_prepared(&mut prep, args, true, false, false, None, err)?;
+            let ws_scope = prep
+                .workspace_matcher
+                .as_ref()
+                .map(|m| WorkspaceScope::new(&pass.workspace, m));
+            let applied = apply_fixes_for_pass(&prep, ws_scope.as_ref(), pass.violations, fix_opts)
                 .map_err(|e| fail(err, e))?;
             if !applied.fixed.is_empty() {
                 let _ = writeln!(
@@ -533,11 +560,18 @@ impl CliRunner {
             return Ok(prep.into_analysis(pass));
         }
 
-        let mut pass = self.run_prepared(&mut prep, args, false, true, err)?;
+        let mut pass = self.run_prepared(&mut prep, args, false, true, true, None, err)?;
+        let mut total_cruise = pass.cruise_timings;
+        let mut total_run = pass.run_timings;
+        let mut total_diff = pass.diff_timings;
         let mut total_fixed = 0usize;
         let mut converged = false;
         for _ in 0..crate::fix::MAX_FIX_PASSES {
-            let applied = apply_fixes_for_pass(&prep, &pass.workspace, pass.violations, fix_opts)
+            let ws_scope = prep
+                .workspace_matcher
+                .as_ref()
+                .map(|m| WorkspaceScope::new(&pass.workspace, m));
+            let applied = apply_fixes_for_pass(&prep, ws_scope.as_ref(), pass.violations, fix_opts)
                 .map_err(|e| fail(err, e))?;
             if applied.fixed.is_empty() {
                 pass.violations = applied.remaining;
@@ -548,10 +582,28 @@ impl CliRunner {
             if !applied.deleted_files.is_empty() {
                 prune_deleted_entries(&prep.cwd, &mut prep.opts.entries, &applied.deleted_files);
             }
-            pass = self.run_prepared(&mut prep, args, false, true, err)?;
+            let delta = FixDelta::from_applied(&prep.cwd, &applied);
+            pass = self.run_prepared(&mut prep, args, false, true, true, Some(&delta), err)?;
+            total_cruise.walk += pass.cruise_timings.walk;
+            total_cruise.discover += pass.cruise_timings.discover;
+            total_cruise.freeze += pass.cruise_timings.freeze;
+            total_run.analyses += pass.run_timings.analyses;
+            total_run.rules += pass.run_timings.rules;
+            total_run.plugins += pass.run_timings.plugins;
+            total_diff.git_diff += pass.diff_timings.git_diff;
+            total_diff.base_cruise += pass.diff_timings.base_cruise;
+            total_diff.base_rules += pass.diff_timings.base_rules;
+            total_diff.compute_diff += pass.diff_timings.compute_diff;
         }
+        pass.cruise_timings = total_cruise;
+        pass.run_timings = total_run;
+        pass.diff_timings = total_diff;
         if !converged {
-            converged = !has_eligible_fix(&prep, &pass.workspace, &pass.violations, fix_opts);
+            let ws_scope = prep
+                .workspace_matcher
+                .as_ref()
+                .map(|m| WorkspaceScope::new(&pass.workspace, m));
+            converged = !has_eligible_fix(ws_scope.as_ref(), &pass.violations, fix_opts);
         }
         if !args.quiet {
             for w in &pass.pass_warnings {
@@ -648,6 +700,7 @@ impl CliRunner {
             warnings: &analysis.report_warnings,
             stale_baseline: &analysis.stale_baseline,
             scc_all: analysis.scc_all.as_ref(),
+            metrics: analysis.metrics.as_deref(),
             symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
         };
 
@@ -748,7 +801,7 @@ impl CliRunner {
         err: &mut dyn Write,
     ) -> Result<Analysis, CliRunResult> {
         let mut prep = self.prepare_run(args, need_report_usage, err)?;
-        let pass = self.run_prepared(&mut prep, args, true, false, err)?;
+        let pass = self.run_prepared(&mut prep, args, true, false, false, None, err)?;
         Ok(prep.into_analysis(pass))
     }
 
@@ -900,11 +953,33 @@ impl CliRunner {
             }
         };
         // Validate `--diff` up front so invalid git refs or non-git directories fail fast with exit 2.
+        let is_visualize = args.mode() == Mode::Visualize;
+        let plugins_need_symbols = self
+            .external_rules
+            .as_ref()
+            .is_some_and(|x| x.needs_symbols());
+        let need_report_usage = need_report_usage || plugins_need_symbols;
+        let diff_wants_file_tree = engine.as_ref().is_some_and(Engine::wants_file_tree);
+        let diff_wants_tool_config_entries = is_visualize
+            || engine.as_ref().is_some_and(|e| {
+                e.wants_tool_config_entries()
+                    || ((e.wants_symbols()
+                        || config.symbols()
+                        || args.symbols
+                        || plugins_need_symbols)
+                        && need_report_usage)
+            });
         let mut initial_git_diff = None;
         let mut initial_git_diff_elapsed = Duration::ZERO;
         if let (Some(git_ref), Some(o)) = (args.diff.as_deref(), opts.as_ref()) {
             let t = Instant::now();
-            match crate::git_diff::resolve_git_diff(&cwd, git_ref, &o.ignore) {
+            match crate::git_diff::resolve_git_diff(
+                &cwd,
+                git_ref,
+                &o.ignore,
+                diff_wants_file_tree,
+                diff_wants_tool_config_entries,
+            ) {
                 Ok(g) => {
                     initial_git_diff_elapsed = t.elapsed();
                     initial_git_diff = Some(g);
@@ -924,17 +999,20 @@ impl CliRunner {
         let mut opts = opts.expect("no errors implies opts");
         // symbols cost a second walk over every file, so they are extracted only when asked for
         // (`symbols`, `--symbols`), or when a rule or a plugin reads them
-        let is_visualize = args.mode() == Mode::Visualize;
-        let plugins_need_symbols = self
-            .external_rules
-            .as_ref()
-            .is_some_and(|x| x.needs_symbols());
-        let need_report_usage = need_report_usage || plugins_need_symbols;
         opts.extract.symbols =
             engine.wants_symbols() || config.symbols() || args.symbols || plugins_need_symbols;
-        opts.extract.custom_jsdoc_tags = engine.custom_jsdoc_tags();
+        let mut custom_tags = engine.custom_jsdoc_tags();
+        if let Some(ext) = self.external_rules.as_deref() {
+            for tag in ext.custom_jsdoc_tags() {
+                if !custom_tags.contains(&tag) {
+                    custom_tags.push(tag);
+                }
+            }
+            custom_tags.sort();
+        }
+        opts.extract.custom_jsdoc_tags = custom_tags;
         // Only force manifests/tool-configs for symbols when the report/plugins actually compute
-        // `ExportUsage` (e.g. `no-barrel-files` alone only needs `package.json` manifests, not tool configs).
+        // `ExportUsage` (e.g. `barrel-files` alone only needs `package.json` manifests, not tool configs).
         let usage_needs_entries = opts.extract.symbols && need_report_usage;
         opts.manifests = engine.wants_manifests() || usage_needs_entries || is_visualize;
         opts.manifest_peers = engine.wants_peers();
@@ -964,6 +1042,7 @@ impl CliRunner {
             initial_git_diff,
             initial_git_diff_elapsed,
             cached_diff_base: None,
+            fix_reuse_cache: None,
             is_visualize,
             plugins_need_symbols,
             need_report_usage,
@@ -975,12 +1054,15 @@ impl CliRunner {
     }
 
     /// Execute one graph cruise + rule evaluation pass using a [`PreparedRun`].
+    #[allow(clippy::too_many_arguments)]
     fn run_prepared(
         &self,
         prep: &mut PreparedRun,
         args: &Cli,
         emit_warnings: bool,
         cache_diff_base: bool,
+        retain_fix_cache: bool,
+        fix_delta: Option<&FixDelta>,
         err: &mut dyn Write,
     ) -> Result<PassResult, CliRunResult> {
         let mut diff_timings = DiffTimings::default();
@@ -991,7 +1073,13 @@ impl CliRunner {
             Some(initial)
         } else if let Some(git_ref) = args.diff.as_deref() {
             let t = Instant::now();
-            match crate::git_diff::resolve_git_diff(&prep.cwd, git_ref, &prep.opts.ignore) {
+            match crate::git_diff::resolve_git_diff(
+                &prep.cwd,
+                git_ref,
+                &prep.opts.ignore,
+                prep.opts.file_tree,
+                prep.opts.manifest_tool_config_entries,
+            ) {
                 Ok(g) => {
                     diff_timings.git_diff = t.elapsed();
                     Some(g)
@@ -1003,17 +1091,33 @@ impl CliRunner {
         };
 
         let need_base_cruise = git_diff_input.as_ref().is_some_and(|g| !g.is_empty());
-        let (output, reuse_cache) = if need_base_cruise {
-            match cruise_in_pool_with_cache(&prep.opts, &prep.pool, prep.base_needs_symbols) {
-                Ok((o, c)) => (o, Some(c)),
-                Err(e) => return Err(fail(err, e)),
-            }
-        } else {
-            match cruise_in_pool(&prep.opts, &prep.pool) {
-                Ok(o) => (o, None),
-                Err(e) => return Err(fail(err, e)),
-            }
-        };
+        let cache_symbols = prep.base_needs_symbols || (retain_fix_cache && prep.symbols);
+        let (output, reuse_cache) =
+            if let (Some(prev_cache), Some(delta)) = (prep.fix_reuse_cache.take(), fix_delta) {
+                match cruise_incremental_in_pool(
+                    &prep.opts,
+                    &prep.pool,
+                    prev_cache,
+                    &delta.modified,
+                    &delta.deleted,
+                    delta.resolve_config_changed,
+                    delta.tool_config_changed,
+                    cache_symbols,
+                ) {
+                    Ok((o, c)) => (o, Some(c)),
+                    Err(e) => return Err(fail(err, e)),
+                }
+            } else if need_base_cruise || retain_fix_cache {
+                match cruise_in_pool_with_cache(&prep.opts, &prep.pool, cache_symbols) {
+                    Ok((o, c)) => (o, Some(c)),
+                    Err(e) => return Err(fail(err, e)),
+                }
+            } else {
+                match cruise_in_pool(&prep.opts, &prep.pool) {
+                    Ok(o) => (o, None),
+                    Err(e) => return Err(fail(err, e)),
+                }
+            };
         let engine = &prep.engine;
         let cwd = &prep.cwd;
         let is_visualize = prep.is_visualize;
@@ -1067,13 +1171,8 @@ impl CliRunner {
         let mut extra_warnings: Vec<String> = vec![];
         let mut violations = match prep.workspace_matcher.as_ref() {
             Some(matcher) => {
-                let (filtered, matched_any) = filter_violations_by_workspace(
-                    &output.graph,
-                    &output.workspace,
-                    matcher,
-                    baselined_remaining,
-                );
-                if !matched_any {
+                let scope = WorkspaceScope::new(&output.workspace, matcher);
+                if !scope.matched_any {
                     if output.workspace.is_empty() {
                         extra_warnings.push(
                             "`--workspace` matched no workspace packages (no workspaces found)"
@@ -1084,7 +1183,7 @@ impl CliRunner {
                             .push("`--workspace` matched no workspace packages".to_string());
                     }
                 }
-                filtered
+                scope.filter_violations(&output.graph, baselined_remaining)
             }
             None => baselined_remaining,
         };
@@ -1104,7 +1203,10 @@ impl CliRunner {
             }
             None
         } else {
-            match (git_diff_input.as_ref(), reuse_cache.as_ref()) {
+            match (
+                git_diff_input.as_ref(),
+                need_base_cruise.then_some(reuse_cache.as_ref()).flatten(),
+            ) {
                 (Some(git_in), None) => {
                     if prep.is_visualize {
                         Some(git_in.empty_viz_diff(&output.graph))
@@ -1175,15 +1277,8 @@ impl CliRunner {
                             None => base_run.violations,
                         };
                         match prep.workspace_matcher.as_ref() {
-                            Some(matcher) => {
-                                filter_violations_by_workspace(
-                                    &base_out.graph,
-                                    &base_out.workspace,
-                                    matcher,
-                                    base_after_baseline,
-                                )
-                                .0
-                            }
+                            Some(matcher) => WorkspaceScope::new(&base_out.workspace, matcher)
+                                .filter_violations(&base_out.graph, base_after_baseline),
                             None => base_after_baseline,
                         }
                     } else {
@@ -1229,6 +1324,9 @@ impl CliRunner {
                 (None, _) => None,
             }
         };
+        if retain_fix_cache {
+            prep.fix_reuse_cache = reuse_cache;
+        }
         let (errors, warnings) = (
             violations
                 .iter()
@@ -1259,6 +1357,7 @@ impl CliRunner {
             stale_baseline,
             usage,
             scc_all: run.scc_all,
+            metrics: run.metrics,
             entries: run.entries,
             layers: run.layers,
             diff,
@@ -1288,6 +1387,7 @@ struct PreparedRun {
     initial_git_diff: Option<crate::git_diff::GitDiffInput>,
     initial_git_diff_elapsed: Duration,
     cached_diff_base: Option<CachedDiffBase>,
+    fix_reuse_cache: Option<CruiseReuseCache>,
     is_visualize: bool,
     plugins_need_symbols: bool,
     need_report_usage: bool,
@@ -1311,6 +1411,7 @@ impl PreparedRun {
             stale_baseline: pass.stale_baseline,
             usage: pass.usage,
             scc_all: pass.scc_all,
+            metrics: pass.metrics,
             entries: pass.entries,
             layers: pass.layers,
             diff: pass.diff,
@@ -1335,6 +1436,7 @@ struct PassResult {
     stale_baseline: Vec<String>,
     usage: Option<ExportUsage>,
     scc_all: Option<Scc>,
+    metrics: Option<Vec<Metrics>>,
     entries: Option<EntrySet>,
     layers: Option<LayersInfo>,
     diff: Option<oxcruise_visualize::VizDiffInput>,
@@ -1346,65 +1448,147 @@ struct PassResult {
     diff_timings: DiffTimings,
 }
 
-fn workspace_of_path(
-    workspace: &[oxcruise_resolve::WorkspacePackage],
-    path: &str,
-) -> Option<usize> {
-    let mut best: Option<(usize, usize)> = None;
-    for (i, ws) in workspace.iter().enumerate() {
-        let matches = if ws.rel_dir.is_empty() {
-            true
-        } else {
-            path == ws.rel_dir
-                || (path.starts_with(&ws.rel_dir)
-                    && path.as_bytes().get(ws.rel_dir.len()) == Some(&b'/'))
-        };
-        if matches && best.is_none_or(|(_, len)| ws.rel_dir.len() >= len) {
-            best = Some((i, ws.rel_dir.len()));
-        }
-    }
-    best.map(|(i, _)| i)
+struct FixDelta {
+    modified: rustc_hash::FxHashSet<PathBuf>,
+    deleted: rustc_hash::FxHashSet<PathBuf>,
+    resolve_config_changed: bool,
+    tool_config_changed: bool,
 }
 
-fn selected_workspaces(
-    workspace: &[oxcruise_resolve::WorkspacePackage],
-    matcher: &oxcruise_graph::PathMatcher,
-) -> Vec<bool> {
-    workspace
-        .iter()
-        .map(|ws| matcher.is_match_any(&[ws.name.as_str(), ws.rel_dir.as_str()]))
-        .collect()
+impl FixDelta {
+    fn from_applied(cwd: &Path, applied: &crate::fix::Applied) -> Self {
+        let mut resolve_config_changed = false;
+        let mut tool_config_changed = false;
+        let to_abs = |rel: &str, res_cfg: &mut bool, tool_cfg: &mut bool| -> PathBuf {
+            let abs = cwd.join(rel);
+            if crate::git_diff::is_resolve_config_path(&abs) {
+                *res_cfg = true;
+            } else if crate::git_diff::is_tool_config_path(&abs) {
+                *tool_cfg = true;
+            }
+            abs
+        };
+        let modified = applied
+            .modified_files
+            .iter()
+            .map(|f| to_abs(f, &mut resolve_config_changed, &mut tool_config_changed))
+            .collect();
+        let deleted = applied
+            .deleted_files
+            .iter()
+            .map(|f| to_abs(f, &mut resolve_config_changed, &mut tool_config_changed))
+            .collect();
+        Self {
+            modified,
+            deleted,
+            resolve_config_changed,
+            tool_config_changed,
+        }
+    }
+}
+
+struct WorkspaceScope<'a> {
+    selected: Vec<bool>,
+    by_dir: rustc_hash::FxHashMap<&'a str, usize>,
+    root_idx: Option<usize>,
+    matched_any: bool,
+}
+
+impl<'a> WorkspaceScope<'a> {
+    fn new(
+        workspace: &'a [oxcruise_resolve::WorkspacePackage],
+        matcher: &oxcruise_graph::PathMatcher,
+    ) -> Self {
+        let selected: Vec<bool> = workspace
+            .iter()
+            .map(|ws| matcher.is_match_any(&[ws.name.as_str(), ws.rel_dir.as_str()]))
+            .collect();
+        let matched_any = selected.iter().any(|&s| s);
+        let mut by_dir =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(workspace.len(), Default::default());
+        let mut root_idx = None;
+        for (i, ws) in workspace.iter().enumerate() {
+            if ws.rel_dir.is_empty() {
+                root_idx = Some(i);
+            } else {
+                by_dir.insert(ws.rel_dir.as_str(), i);
+            }
+        }
+        Self {
+            selected,
+            by_dir,
+            root_idx,
+            matched_any,
+        }
+    }
+
+    /// Nearest workspace package for a project-relative path in O(directory depth).
+    fn index_of_path(&self, path: &str) -> Option<usize> {
+        let mut cur = path;
+        loop {
+            if let Some(&idx) = self.by_dir.get(cur) {
+                return Some(idx);
+            }
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => return self.root_idx,
+            }
+        }
+    }
+
+    fn contains_path(&self, path: &str) -> bool {
+        self.index_of_path(path)
+            .is_some_and(|idx| self.selected.get(idx).copied().unwrap_or(false))
+    }
+
+    fn contains_module(&self, graph: &oxcruise_core::Graph, m: oxcruise_core::ModuleId) -> bool {
+        graph
+            .module(m)
+            .package
+            .is_some_and(|idx| self.selected.get(idx as usize).copied().unwrap_or(false))
+    }
+
+    fn filter_violations(
+        &self,
+        graph: &oxcruise_core::Graph,
+        violations: Vec<oxcruise_core::Violation>,
+    ) -> Vec<oxcruise_core::Violation> {
+        if !self.matched_any {
+            return vec![];
+        }
+        violations
+            .into_iter()
+            .filter(|v| match &v.subject {
+                oxcruise_core::Subject::File(path) | oxcruise_core::Subject::Path(path) => {
+                    self.contains_path(path)
+                }
+                _ => {
+                    self.contains_module(graph, v.from)
+                        || v.path
+                            .iter()
+                            .any(|step| self.contains_module(graph, step.module))
+                }
+            })
+            .collect()
+    }
 }
 
 fn apply_fixes_for_pass(
     prep: &PreparedRun,
-    workspace: &[oxcruise_resolve::WorkspacePackage],
+    ws_scope: Option<&WorkspaceScope<'_>>,
     violations: Vec<oxcruise_core::Violation>,
     fix_opts: crate::fix::FixOptions,
 ) -> Result<crate::fix::Applied, String> {
-    let selected = prep
-        .workspace_matcher
-        .as_ref()
-        .map(|m| selected_workspaces(workspace, m));
     crate::fix::apply_where(&prep.cwd, violations, fix_opts, |file| {
-        let Some(selected) = selected.as_deref() else {
-            return true;
-        };
-        workspace_of_path(workspace, file)
-            .is_some_and(|idx| selected.get(idx).copied().unwrap_or(false))
+        ws_scope.is_none_or(|scope| scope.contains_path(file))
     })
 }
 
 fn has_eligible_fix(
-    prep: &PreparedRun,
-    workspace: &[oxcruise_resolve::WorkspacePackage],
+    ws_scope: Option<&WorkspaceScope<'_>>,
     violations: &[oxcruise_core::Violation],
     fix_opts: crate::fix::FixOptions,
 ) -> bool {
-    let selected = prep
-        .workspace_matcher
-        .as_ref()
-        .map(|m| selected_workspaces(workspace, m));
     violations.iter().any(|v| {
         let Some(fix) = &v.fix else {
             return false;
@@ -1415,11 +1599,10 @@ fn has_eligible_fix(
         if !fix.delete_file && fix.edits.is_empty() {
             return false;
         }
-        match selected.as_deref() {
+        match ws_scope {
             None => true,
-            Some(sel) => crate::fix::normalize_rel_target(&fix.file)
-                .and_then(|norm| workspace_of_path(workspace, &norm))
-                .is_some_and(|idx| sel.get(idx).copied().unwrap_or(false)),
+            Some(scope) => crate::fix::normalize_rel_target(&fix.file)
+                .is_some_and(|norm| scope.contains_path(&norm)),
         }
     })
 }
@@ -1447,33 +1630,6 @@ fn prune_deleted_entries(
         let rel = oxcruise_resolve::relative_to(root, &cleaned);
         !crate::fix::normalize_rel_target(&rel).is_some_and(|norm| deleted.contains(&norm))
     });
-}
-
-fn filter_violations_by_workspace(
-    graph: &oxcruise_core::Graph,
-    workspace: &[oxcruise_resolve::WorkspacePackage],
-    matcher: &oxcruise_graph::PathMatcher,
-    violations: Vec<oxcruise_core::Violation>,
-) -> (Vec<oxcruise_core::Violation>, bool) {
-    let selected = selected_workspaces(workspace, matcher);
-    let matched_any = selected.iter().any(|&s| s);
-    if !matched_any {
-        return (vec![], false);
-    }
-    let filtered = violations
-        .into_iter()
-        .filter(|v| match &v.subject {
-            oxcruise_core::Subject::File(path) | oxcruise_core::Subject::Path(path) => {
-                workspace_of_path(workspace, path)
-                    .is_some_and(|idx| selected.get(idx).copied().unwrap_or(false))
-            }
-            _ => graph
-                .module(v.from)
-                .package
-                .is_some_and(|idx| selected.get(idx as usize).copied().unwrap_or(false)),
-        })
-        .collect();
-    (filtered, true)
 }
 
 fn threads(n: Option<usize>) -> usize {

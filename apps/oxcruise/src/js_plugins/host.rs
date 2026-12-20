@@ -74,6 +74,12 @@ struct LoadedPlugin {
     /// The plugin reads exports and used names (`needs: ["symbols"]`).
     #[serde(default)]
     symbols: bool,
+    /// Custom JSDoc tag names (without leading `@`) requested by the plugin (`jsdocTags`).
+    #[serde(default)]
+    jsdoc_tags: Vec<String>,
+    /// Per-rule fix kind (`"safe"` or `"dangerous"`), populated from `meta.fixable` / `meta.fixKind`.
+    #[serde(default)]
+    rule_fix_kinds: rustc_hash::FxHashMap<String, oxcruise_core::FixKind>,
 }
 
 /// A graph buffer with the `(modules, edges)` of the graph it encodes.
@@ -193,6 +199,33 @@ impl ExternalRules for Host {
             .expect("poisoned")
             .iter()
             .any(|p| p.rules.iter().any(|r| is_qualified(name, &p.name, r)))
+    }
+
+    fn custom_jsdoc_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self
+            .plugins
+            .lock()
+            .expect("poisoned")
+            .iter()
+            .flat_map(|p| p.jsdoc_tags.iter().cloned())
+            .collect();
+        tags.sort();
+        tags.dedup();
+        tags
+    }
+
+    fn rule_fix_kind(&self, name: &str) -> Option<oxcruise_core::FixKind> {
+        let plugins = self.plugins.lock().expect("poisoned");
+        for p in plugins.iter() {
+            if let Some(local) = name
+                .strip_prefix(&p.name)
+                .and_then(|rest| rest.strip_prefix('/'))
+                && let Some(&kind) = p.rule_fix_kinds.get(local)
+            {
+                return Some(kind);
+            }
+        }
+        None
     }
 
     fn swap_retain_encoded(&self, retain: bool) -> bool {
@@ -343,11 +376,31 @@ fn parse_violations(
         };
         let fix = match v.fix {
             Some(rf) => {
-                if !rf.delete_file && rf.edits.is_empty() {
-                    return Err(
-                        "plugin fix must contain at least one edit or set `deleteFile: true`"
-                            .into(),
-                    );
+                if rf.delete_file {
+                    if !rf.edits.is_empty() {
+                        return Err(
+                            "plugin fix cannot combine `deleteFile: true` with `edits`".into()
+                        );
+                    }
+                    if rf.kind == Some(oxcruise_core::FixKind::Safe) {
+                        return Err(
+                            "plugin fix with `deleteFile: true` must not set `kind: \"safe\"`"
+                                .into(),
+                        );
+                    }
+                } else {
+                    if rf.edits.is_empty() {
+                        return Err(
+                            "plugin fix must contain at least one edit or set `deleteFile: true`"
+                                .into(),
+                        );
+                    }
+                    if let Some(bad) = rf.edits.iter().find(|e| e.start > e.end) {
+                        return Err(format!(
+                            "plugin fix edit has start offset {} greater than end offset {}",
+                            bad.start, bad.end
+                        ));
+                    }
                 }
                 match rf.file.or(default_file) {
                     Some(file) if rf.delete_file => Some(Fix::delete_file(file)),

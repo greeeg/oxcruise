@@ -1,5 +1,6 @@
 //! Built-in rules.
 
+mod barrel_files;
 mod circular_dependencies;
 mod coupling;
 mod cross_package_relative_dependencies;
@@ -8,7 +9,6 @@ mod dependency_types;
 mod dev_dependencies_in_production;
 mod folder_structure;
 mod layers;
-mod no_barrel_files;
 mod orphan_modules;
 mod package_exports;
 mod type_only_dependencies;
@@ -17,6 +17,7 @@ mod unused_modules;
 mod unused_packages;
 mod visibility;
 
+pub use barrel_files::{BarrelFiles, BarrelFilesConfig};
 pub use circular_dependencies::{CircularDependencies, CircularDependenciesConfig};
 pub use coupling::{Coupling, CouplingConfig};
 pub use cross_package_relative_dependencies::CrossPackageRelativeDependencies;
@@ -27,7 +28,6 @@ pub use dev_dependencies_in_production::{
 };
 pub use folder_structure::{FolderStructure, FolderStructureConfig};
 pub use layers::{Layers, LayersConfig, LayersInfo};
-pub use no_barrel_files::{NoBarrelFiles, NoBarrelFilesConfig};
 pub use orphan_modules::{OrphanModules, OrphanModulesConfig};
 pub use package_exports::{PackageExports, PackageExportsConfig};
 pub use type_only_dependencies::{TypeOnlyDependencies, TypeOnlyDependenciesConfig};

@@ -111,8 +111,8 @@ export interface Export {
   /**
    * JSDoc tags attached to this export (without leading `@`). Built-in tags (`"public"`,
    * `"internal"`, `"ignore"`, `"alpha"`, `"beta"`, `"deprecated"`) are always extracted when
-   * `symbols` is enabled; custom tags are populated only when configured in an active
-   * `unused-exports.ignoreTagged` rule. (Not serialized in `ExportJson`.)
+   * `symbols` is enabled; custom tags are populated when declared in a plugin's `jsdocTags` or
+   * configured in an active `unused-exports.ignoreTagged` rule. (Not serialized in `ExportJson`.)
    */
   readonly tags: readonly string[];
 }
@@ -196,9 +196,9 @@ export type FixKind = "safe" | "dangerous";
 export interface PluginFix {
   /** File path relative to `cwd` (defaults to the reported module/file). */
   readonly file?: string;
-  /** Byte-range text edits to apply; optional when `deleteFile` is `true`. */
+  /** Byte-range text edits to apply; required unless `deleteFile` is `true`, and cannot be combined with `deleteFile: true`. */
   readonly edits?: readonly TextEdit[];
-  /** Delete `file` from disk instead of editing it (requires `--fix-dangerously`). */
+  /** Delete `file` from disk instead of editing it (always treated as `"dangerous"` and requires `--fix-dangerously`; cannot be combined with `edits` or `kind: "safe"`). */
   readonly deleteFile?: boolean;
   /** Whether `--fix` (`"safe"`, default) or `--fix-dangerously` (`"dangerous"`) applies this fix. */
   readonly kind?: FixKind;
@@ -286,7 +286,7 @@ export type InferOptions<S extends OptionsSchema> = {
 };
 
 export interface RuleDefinition<Options = Record<string, unknown>> {
-  meta?: { docs?: string; fixable?: boolean; schema?: OptionsSchema };
+  meta?: { docs?: string; fixable?: boolean; fixKind?: FixKind; schema?: OptionsSchema };
   create(context: RuleContext<Options>): RuleVisitors;
 }
 
@@ -423,4 +423,9 @@ export interface PluginDefinition {
    * which costs an extra walk over every file.
    */
   needs?: "symbols"[];
+  /**
+   * Custom JSDoc tag names (with or without leading `@`, e.g. `["@api-public"]`) to collect on
+   * exports into `Export.tags` when symbols are extracted.
+   */
+  jsdocTags?: readonly string[];
 }

@@ -12,7 +12,7 @@ This page compares Oxcruise with [dependency-cruiser](https://github.com/sverwei
 
 | Area | Oxcruise | dependency-cruiser |
 | --- | --- | --- |
-| Language parsing | Built-in oxc parser for JS, TS, JSX, TSX, Vue, Svelte, Astro, and MDX with no peer dependencies | Acorn by default; needs `typescript`, `svelte`, or `vue-template-compiler` for extra languages |
+| Language parsing | Built-in oxc parser for JS, TS, JSX, TSX, Vue, Svelte, Astro, MDX, and CSS/SCSS/Less with no peer dependencies | Acorn by default; needs `typescript`, `svelte`, or `vue-template-compiler` for extra languages |
 | Pattern syntax | Globs with `!` negation and `{name}` captures | Regular expressions with numbered `$1` backreferences |
 | Rule configuration | Built-in rules in four categories (`correctness`, `suspicious`, `style`, `restriction`), plus `forbid` | Custom rule objects (`forbidden`, `allowed`, `required`) |
 | Dead-code rules | Built-in `unused-exports`, `unused-modules`, `unused-packages`, and `type-only-dependencies` with `--fix`, `--fix-dry-run`, `--fix-dangerously`, and `--production` | Orphan modules and reachability only |

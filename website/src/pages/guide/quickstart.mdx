@@ -68,6 +68,9 @@ The JSON file accepts comments and has a `$schema` key for editors.
 ## Try other outputs
 
 ```sh
+npx oxcruise --diff=origin/main                   # fail only on newly introduced violations
+npx oxcruise --diff=origin/main -f markdown       # concise Markdown table for PR comments
+npx oxcruise --workspace "@acme/web"              # scope checks and fixes to matching workspaces
 npx oxcruise --visualize                          # a self-contained HTML report of the graph
 npx oxcruise --visualize --diff=origin/main       # git diff and blast-radius HTML report
 npx oxcruise -f github                            # annotations in GitHub Actions
@@ -180,7 +183,7 @@ The `json` format has these top-level keys:
 | `modules`    | Each module, with its dependencies and dependents.                                       |
 | `violations` | Each violation, with `rule`, `level`, `kind`, `from`, `to`, `line`, `col` and `message`. |
 | `summary` | The counts of errors, warnings, suppressed violations, baselined violations, modules and dependencies. |
-| `warnings` | An empty list. Warnings about the config go to stderr. |
+| `warnings` | Config and engine warnings, such as dead `forbid` rules. Empty when `--quiet` is active. |
 | `staleBaseline` | Sorted `--baseline` entries that no longer match a violation. Absent when empty. |
 
 The `long` format adds the documentation of each rule to the default output.

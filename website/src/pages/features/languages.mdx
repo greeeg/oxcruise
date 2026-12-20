@@ -13,12 +13,15 @@ Oxcruise parses files with the oxc parser. You do not install `typescript` or a 
 * TypeScript: `.ts`, `.mts`, `.cts`, `.tsx`
 * Vue, Svelte and Astro single-file components
 * MDX: `.mdx`
+* Stylesheets: `.css`, `.scss`, `.sass`, `.less`
 
 For `.vue`, `.svelte` and `.astro` files, Oxcruise reads each `<script>` block and the Astro frontmatter.
 It parses each block alone and maps the positions back to the file.
 
 For `.mdx` files, Oxcruise reads column-0 `import` and `export` statements outside YAML (`---`) or TOML (`+++`) frontmatter and backtick or tilde fenced code blocks.
 It parses them as TSX and maps the positions back to the file.
+
+For `.css`, `.scss`, `.sass`, and `.less` files, Oxcruise scans `@import`, `@use`, `@forward`, `@plugin`, `@config`, and `url(...)` references outside comments.
 
 Templates and MDX bodies can reference bindings outside script blocks.
 For `.vue`, `.svelte`, `.astro`, and `.mdx` files, Oxcruise does not narrow namespace or enum imports, and it marks local exports as used in the file.
@@ -71,7 +74,3 @@ The `amd-require` kind is in the format, but Oxcruise never emits it.
 
 Oxcruise merges imports that have the same specifier, the same module system and the same type-only state.
 The merged dependency has the kinds of all of them, and the position of the first one.
-
-## Not supported
-
-Oxcruise does not read CSS `@import`.

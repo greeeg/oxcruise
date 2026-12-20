@@ -111,7 +111,7 @@ See [Configuration](https://github.com/greeeg/oxcruise/blob/master/website/src/p
 | `correctness` | error   | `circular-dependencies`, `unresolved-dependencies`, `undeclared-packages`, `dev-dependencies-in-production`, `dependencies-on-tests`, `cross-package-relative-dependencies` |
 | `suspicious`  | warn    | `orphan-modules`, `duplicate-packages`, `deprecated-dependencies`, `unused-exports`, `unused-packages`, `unused-modules`                                                    |
 | `style`       | off     | `folder-structure`                                                                                                                                                          |
-| `restriction` | off     | `layers`, `visibility`, `coupling`, `package-exports`, `no-barrel-files`, `type-only-dependencies`, `optional-dependencies`, `peer-dependencies` |
+| `restriction` | off     | `layers`, `visibility`, `coupling`, `package-exports`, `barrel-files`, `type-only-dependencies`, `optional-dependencies`, `peer-dependencies` |
 
 Disable `unused-exports` to skip symbol extraction, or pass `--production` to exclude tests and dev entries. See the [rules reference](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/rules/index.mdx).
 

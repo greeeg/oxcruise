@@ -6,7 +6,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::unused_packages::{ancestor_manifests, mark_package_in_ancestors, package_name};
+use super::is_test_module;
+use super::unused_packages::{all_ancestor_manifests, mark_package_in_ancestors, package_name};
 use crate::conventions::{self, ConventionFilter};
 use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
@@ -21,13 +22,25 @@ pub struct TypeOnlyDependenciesConfig {
     /// Which tool conventions and tool configuration files count as runtime usage: `true` (all,
     /// the default), `false`, or names.
     pub conventions: ConventionFilter,
+    /// Production mode: tests, dev entries, and tool configuration files do not count as runtime
+    /// usage.
+    pub production: bool,
+    /// Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
+    pub test: Vec<String>,
+    /// Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
+    /// mode, the rule ignores their dependencies.
+    #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
+    #[schemars(with = "oxcruise_config::Paths")]
+    pub dev_entries: Vec<String>,
 }
 
 declare_rule! {
     /// ### What it does
     ///
     /// Reports packages in `package.json` `dependencies` that code imports only for types
-    /// (`import type` or `export type`) and never at runtime.
+    /// (`import type`, `export type`, or `/// <reference types>`) and never at runtime.
     ///
     /// ### Why is this bad?
     ///
@@ -39,6 +52,9 @@ declare_rule! {
     ///
     /// * `ignore`: globs of package names to skip.
     /// * `conventions`: `false`, or a list of names, to control which tool [conventions](/reference/rules#conventions) and [tool configuration files](/reference/rules#tool-configuration-files) count as runtime usage.
+    /// * `production`: ignore tests, dev entries, and tool configuration files so only production runtime imports count. `oxcruise --production` enables it.
+    /// * `test`: globs of test modules. These globs add to `*.test.*`, `*.spec.*` and test directories.
+    /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files. In `production` mode, the rule ignores their dependencies.
     ///
     /// ### Example
     ///
@@ -54,6 +70,9 @@ declare_rule! {
 pub struct TypeOnlyDependencies {
     ignore: Option<PathPatterns>,
     conventions: ConventionFilter,
+    production: bool,
+    test: Option<PathPatterns>,
+    dev_entries: Option<PathPatterns>,
 }
 
 impl Rule for TypeOnlyDependencies {
@@ -67,14 +86,26 @@ impl Rule for TypeOnlyDependencies {
         } else {
             Some(PathPatterns::new(&c.ignore, Role::Referencing)?)
         };
+        let test_compiled = PathPatterns::new(&c.test, Role::Referencing)?;
+        let dev_compiled = PathPatterns::new(&c.dev_entries, Role::Referencing)?;
         Ok(Self {
             ignore,
             conventions: c.conventions,
+            production: c.production,
+            test: c.production.then_some(test_compiled),
+            dev_entries: Some(dev_compiled),
         })
+    }
+
+    fn has_production_option() -> bool {
+        true
     }
 
     fn requirements(&self) -> Analyses {
         let mut req = Analyses::MANIFESTS | Analyses::DEP_PEERS;
+        if self.production {
+            req |= Analyses::ENTRIES;
+        }
         if self.conventions.is_enabled() {
             req |= Analyses::TOOL_CONFIGS;
         }
@@ -96,9 +127,12 @@ impl Rule for TypeOnlyDependencies {
             .iter()
             .map(|m| m.declared.iter().map(String::as_str).collect())
             .collect();
-        let ancestors_by_manifest: Vec<Vec<usize>> = (0..manifests.len())
-            .map(|i| ancestor_manifests(manifests, i))
-            .collect();
+        let ancestors_by_manifest = all_ancestor_manifests(manifests);
+        let none = Captures::default();
+        let dev_entries = self.dev_entries.as_ref().filter(|p| !p.is_empty());
+        let dev_declared = self
+            .production
+            .then(|| &cx.entries_for(&self.conventions).dev_declared);
 
         for m in g.module_ids() {
             let module = g.module(m);
@@ -108,10 +142,18 @@ impl Rule for TypeOnlyDependencies {
             let Some(i) = module.manifest else {
                 continue;
             };
-            let ancestors = &ancestors_by_manifest[i as usize];
-            for &anc in ancestors {
-                owner[anc].get_or_insert(m);
+            owner[i as usize].get_or_insert(m);
+            if self.production
+                && (dev_declared.is_some_and(|d| d.contains(m.idx()))
+                    || self
+                        .test
+                        .as_ref()
+                        .is_some_and(|t| is_test_module(&module.path, t))
+                    || dev_entries.is_some_and(|p| p.is_match(&module.path, &none)))
+            {
+                continue;
             }
+            let ancestors = &ancestors_by_manifest[i as usize];
             for id in g.out_edge_ids(m) {
                 let e = g.edge(id);
                 let bare = !e.specifier.starts_with(['.', '/']);
@@ -123,9 +165,11 @@ impl Rule for TypeOnlyDependencies {
                     || (e.kinds.contains(DepKinds::UNKNOWN) && bare)
                 {
                     let pkg = package_name(&e.specifier);
-                    if e.kinds
-                        .intersects(DepKinds::TYPE_ONLY | DepKinds::TYPE_IMPORT)
-                    {
+                    if e.kinds.intersects(
+                        DepKinds::TYPE_ONLY
+                            | DepKinds::TYPE_IMPORT
+                            | DepKinds::TRIPLE_SLASH_TYPE_REFERENCE,
+                    ) {
                         mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut type_used);
                     } else {
                         mark_package_in_ancestors(
@@ -135,6 +179,16 @@ impl Rule for TypeOnlyDependencies {
                             &mut runtime_used,
                         );
                     }
+                }
+            }
+        }
+
+        // Propagate owner once per manifest upward to ancestor manifests so root manifests with
+        // only workspace child modules still get a reporting module without per-module loops.
+        for i in 0..manifests.len() {
+            if let Some(m) = owner[i] {
+                for &anc in &ancestors_by_manifest[i][1..] {
+                    owner[anc].get_or_insert(m);
                 }
             }
         }
@@ -166,7 +220,7 @@ impl Rule for TypeOnlyDependencies {
         for (i, manifest) in manifests.iter().enumerate() {
             if manifest.script_bins.is_empty()
                 && manifest.script_packages.is_empty()
-                && manifest.tool_configs.is_empty()
+                && (self.production || manifest.tool_configs.is_empty())
             {
                 continue;
             }
@@ -184,12 +238,19 @@ impl Rule for TypeOnlyDependencies {
             for pkg in &manifest.script_packages {
                 mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut runtime_used);
             }
-            for tc in &manifest.tool_configs {
-                if !self.conventions.allows(&tc.convention) {
-                    continue;
-                }
-                for pkg in &tc.packages {
-                    mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut runtime_used);
+            if !self.production {
+                for tc in &manifest.tool_configs {
+                    if !self.conventions.allows(&tc.convention) {
+                        continue;
+                    }
+                    for pkg in &tc.packages {
+                        mark_package_in_ancestors(
+                            &declared_sets,
+                            ancestors,
+                            pkg,
+                            &mut runtime_used,
+                        );
+                    }
                 }
             }
         }
@@ -257,7 +318,6 @@ impl Rule for TypeOnlyDependencies {
             }
         }
 
-        let none = Captures::default();
         for (i, manifest) in manifests.iter().enumerate() {
             let Some(first_module) = owner[i] else {
                 continue;

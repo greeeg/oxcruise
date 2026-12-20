@@ -64,6 +64,8 @@ pub fn resolve_git_diff(
     cwd: &Path,
     git_ref: &str,
     ignore: &PathMatcher,
+    wants_file_tree: bool,
+    wants_tool_config_entries: bool,
 ) -> Result<GitDiffInput, String> {
     let target_ref = if let Some((left, right)) = git_ref.split_once("...") {
         let left = if left.is_empty() { "HEAD" } else { left };
@@ -163,12 +165,21 @@ pub fn resolve_git_diff(
             continue;
         };
         let abs = repo_root.join(git_rel);
-        if is_resolve_config_path(&abs) {
+        let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
+        let is_res_cfg = is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs);
+        let is_tool_cfg = !is_res_cfg
+            && is_tool_config_for_cwd(&abs, &plain_cwd, ignore, in_cwd, wants_tool_config_entries);
+        if is_res_cfg {
             overlay.resolve_config_changed = true;
-        } else if is_tool_config_path(&abs) {
+        } else if is_tool_cfg {
             overlay.tool_config_changed = true;
         }
-        overlay.absent.insert(abs);
+        if is_res_cfg
+            || is_tool_cfg
+            || (in_cwd && (wants_file_tree || oxcruise_graph::is_parseable_path(&abs)))
+        {
+            overlay.absent.insert(abs);
+        }
     }
 
     let mut has_base_diff = false;
@@ -188,8 +199,10 @@ pub fn resolve_git_diff(
             continue;
         };
         let abs = repo_root.join(git_rel);
-        let is_res_cfg = is_resolve_config_path(&abs);
-        let is_tool_cfg = !is_res_cfg && is_tool_config_path(&abs);
+        let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
+        let is_res_cfg = is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs);
+        let is_tool_cfg = !is_res_cfg
+            && is_tool_config_for_cwd(&abs, &plain_cwd, ignore, in_cwd, wants_tool_config_entries);
         if is_res_cfg {
             overlay.resolve_config_changed = true;
         } else if is_tool_cfg {
@@ -200,10 +213,14 @@ pub fn resolve_git_diff(
         let code = status.as_bytes().first().copied().unwrap_or(0);
         match code {
             b'A' => {
-                overlay.absent.insert(abs);
+                if is_cfg
+                    || (in_cwd && (wants_file_tree || oxcruise_graph::is_parseable_path(&abs)))
+                {
+                    overlay.absent.insert(abs);
+                }
             }
             b'D' => {
-                if is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore) {
+                if wants_file_tree && in_cwd {
                     overlay.deleted_paths.insert(abs.clone());
                 }
                 if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
@@ -212,7 +229,9 @@ pub fn resolve_git_diff(
                 }
             }
             b'M' | b'T' | b'U' | b'C' => {
-                if let Ok(rel) = abs.strip_prefix(&plain_cwd) {
+                if let Ok(rel) = abs.strip_prefix(&plain_cwd)
+                    && (is_cfg || (in_cwd && oxcruise_graph::is_parseable_path(&abs)))
+                {
                     git_modified_rel.insert(rel.to_string_lossy().replace('\\', "/"));
                 }
                 if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
@@ -278,8 +297,45 @@ fn should_load_blob(abs: &Path, cwd: &Path, ignore: &PathMatcher, is_cfg: bool) 
     is_in_cwd_and_not_ignored(abs, cwd, ignore)
 }
 
+fn is_in_cwd_or_ancestor(abs: &Path, cwd: &Path) -> bool {
+    abs.starts_with(cwd) || abs.parent().is_some_and(|p| cwd.starts_with(p))
+}
+
+fn is_tool_config_for_cwd(
+    abs: &Path,
+    cwd: &Path,
+    ignore: &PathMatcher,
+    in_cwd: bool,
+    wants_tool_config_entries: bool,
+) -> bool {
+    let Some(name) = abs.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name.ends_with(".html") {
+        // HTML files are only read by Vite entry discovery inside the project (never as
+        // `oxcruise-report.html` visualizer output, and never outside `cwd` or when ignored).
+        return wants_tool_config_entries && in_cwd && name != "oxcruise-report.html";
+    }
+    if abs.starts_with(cwd) {
+        if !ignore.is_empty() {
+            let rel = oxcruise_resolve::relative_to(cwd, abs);
+            if ignore.is_match(&rel) {
+                return false;
+            }
+        }
+    } else if !abs.parent().is_some_and(|p| cwd.starts_with(p))
+        && !abs
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|gp| cwd.starts_with(gp))
+    {
+        return false;
+    }
+    is_tool_config_path(abs)
+}
+
 /// Files that affect module resolution, workspace discovery, or declared `package.json` manifests.
-fn is_resolve_config_path(path: &Path) -> bool {
+pub(crate) fn is_resolve_config_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -290,8 +346,8 @@ fn is_resolve_config_path(path: &Path) -> bool {
             && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
 }
 
-/// Static tool configs that can affect entry-point or package discovery without affecting module resolution.
-fn is_tool_config_path(path: &Path) -> bool {
+/// Static tool configs read by `oxcruise_graph::tool_configs::discover`.
+pub(crate) fn is_tool_config_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -306,48 +362,41 @@ fn is_tool_config_path(path: &Path) -> bool {
     }
     matches!(
         name,
-        ".oxcruiserc.json"
-            | ".babelrc"
-            | ".eslintrc"
-            | ".prettierrc"
-            | ".stylelintrc"
-            | ".commitlintrc"
-    ) || name.ends_with(".html")
-        || [
-            "oxcruise.config.",
-            "vite.config.",
-            "vitest.config.",
-            "vitest.workspace.",
-            "jest.config.",
-            "playwright.config.",
-            "cypress.config.",
-            "babel.config.",
-            ".babelrc.",
-            "eslint.config.",
-            ".eslintrc.",
-            "next.config.",
-            "nuxt.config.",
-            "astro.config.",
-            "svelte.config.",
-            "webpack.config.",
-            "rspack.config.",
-            "rsbuild.config.",
-            "rollup.config.",
-            "rolldown.config.",
-            "tsup.config.",
-            "tsdown.config.",
-            "postcss.config.",
-            "tailwind.config.",
-            "prettier.config.",
-            ".prettierrc.",
-            "stylelint.config.",
-            ".stylelintrc.",
-            "commitlint.config.",
-            ".commitlintrc.",
-            "drizzle.config.",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+        ".babelrc" | ".eslintrc" | ".prettierrc" | ".stylelintrc" | ".commitlintrc"
+    ) || [
+        "vite.config.",
+        "vitest.config.",
+        "vitest.workspace.",
+        "jest.config.",
+        "playwright.config.",
+        "cypress.config.",
+        "babel.config.",
+        ".babelrc.",
+        "eslint.config.",
+        ".eslintrc.",
+        "next.config.",
+        "nuxt.config.",
+        "astro.config.",
+        "svelte.config.",
+        "webpack.config.",
+        "rspack.config.",
+        "rsbuild.config.",
+        "rollup.config.",
+        "rolldown.config.",
+        "tsup.config.",
+        "tsdown.config.",
+        "postcss.config.",
+        "tailwind.config.",
+        "prettier.config.",
+        ".prettierrc.",
+        "stylelint.config.",
+        ".stylelintrc.",
+        "commitlint.config.",
+        ".commitlintrc.",
+        "drizzle.config.",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 fn load_blobs_batch(
@@ -1141,5 +1190,39 @@ mod tests {
             vec![mk(Some("Status.New"))],
         );
         assert_eq!(added_detail.len(), 1);
+    }
+
+    #[test]
+    fn tool_config_classifier_ignores_oxcruise_configs_and_report_html() {
+        use super::{is_tool_config_for_cwd, is_tool_config_path};
+        use oxcruise_graph::PathMatcher;
+        use std::path::Path;
+
+        let cwd = Path::new("/repo");
+        let empty = PathMatcher::default();
+        assert!(!is_tool_config_path(Path::new("/repo/oxcruise.config.ts")));
+        assert!(!is_tool_config_path(Path::new("/repo/.oxcruiserc.json")));
+        assert!(!is_tool_config_for_cwd(
+            Path::new("/repo/oxcruise-report.html"),
+            cwd,
+            &empty,
+            true,
+            true
+        ));
+        assert!(!is_tool_config_for_cwd(
+            Path::new("/repo/index.html"),
+            cwd,
+            &empty,
+            true,
+            false
+        ));
+        assert!(is_tool_config_for_cwd(
+            Path::new("/repo/index.html"),
+            cwd,
+            &empty,
+            true,
+            true
+        ));
+        assert!(is_tool_config_path(Path::new("/repo/vite.config.ts")));
     }
 }

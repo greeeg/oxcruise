@@ -104,6 +104,8 @@ pub struct RunResult {
     pub usage: Option<ExportUsage>,
     /// All-edges strongly connected components, when already computed during the run.
     pub scc_all: Option<Scc>,
+    /// Per-module coupling metrics, when `Analyses::METRICS` ran (e.g. `coupling` enabled).
+    pub metrics: Option<Vec<oxcruise_graph::analyses::Metrics>>,
     /// Default entry points, populated only when requested (e.g. `--visualize`).
     pub entries: Option<EntrySet>,
     /// Active `layers` rule summary, populated only when requested (e.g. `--visualize`).
@@ -162,18 +164,18 @@ fn apply_settings(
         rule,
         "dependencies-on-tests"
             | "dev-dependencies-in-production"
+            | "type-only-dependencies"
             | "unused-exports"
             | "unused-modules"
             | "unused-packages"
     );
     let needs_unused = matches!(
         rule,
-        "unused-exports" | "unused-modules" | "unused-packages"
+        "type-only-dependencies" | "unused-exports" | "unused-modules" | "unused-packages"
     );
     let inject_test = needs_test && settings.test.is_some();
     let inject_dev = needs_unused && settings.dev_entries.is_some();
-    let inject_conv =
-        (needs_unused || rule == "type-only-dependencies") && settings.conventions.is_some();
+    let inject_conv = needs_unused && settings.conventions.is_some();
     if !inject_test && !inject_dev && !inject_conv {
         return options;
     }
@@ -1144,6 +1146,7 @@ impl Engine {
 
         let plugins_elapsed = t_plugins.elapsed();
         let scc_all = analyses.scc_all.take();
+        let metrics = analyses.metrics.take();
         let entries = if needs.entries {
             let mut set = analyses.default_entries.take();
             let dev_pat = self.dev_entries_pat.get_or_init(|| {
@@ -1213,6 +1216,7 @@ impl Engine {
             fatal,
             usage,
             scc_all,
+            metrics,
             entries,
             layers,
             timings: RunTimings {

@@ -147,8 +147,10 @@ Bundler, Next.js and Drizzle entries are production entry points; test runners, 
 | storybook | \`.storybook/main.*\` | \`stories\`, relative \`addons\`, \`framework\` and \`core.builder\` paths | \`addons\`, \`framework\`, \`core.builder\` |
 | babel | \`babel.config.*\`<br />\`.babelrc*\`<br />\`package.json#babel\` | Relative \`presets\`, \`plugins\` and \`extends\` paths (including \`env\` and \`overrides\`) | \`presets\`, \`plugins\` (with Babel shorthand resolution) and \`extends\` |
 | eslint | \`eslint.config.*\`<br />\`.eslintrc*\` | – | \`extends\`, \`plugins\`, \`parser\` (including \`overrides\` and ESLint shorthand resolution) |
-| tailwindcss / postcss | \`tailwind.config.*\`<br />\`postcss.config.*\` | – | \`plugins\`, \`presets\` |
-| prettier / stylelint / commitlint | \`prettier.config.*\` / \`.prettierrc*\`<br />\`stylelint.config.*\` / \`.stylelintrc*\`<br />\`commitlint.config.*\` / \`.commitlintrc*\` | – | \`extends\`, \`plugins\` |
+| tailwindcss | \`tailwind.config.*\` | – | \`plugins\`, \`presets\` |
+| postcss | \`postcss.config.*\` | – | \`plugins\` |
+| prettier | \`prettier.config.*\`<br />\`.prettierrc*\` | – | \`plugins\` |
+| stylelint / commitlint | \`stylelint.config.*\` / \`.stylelintrc*\`<br />\`commitlint.config.*\` / \`.commitlintrc*\` | – | \`extends\`, \`plugins\` |
 | nuxt / astro / sveltekit / rsbuild | \`nuxt.config.*\`<br />\`astro.config.*\`<br />\`svelte.config.*\`<br />\`rsbuild.config.*\` | – | \`modules\`, \`extends\` (Nuxt) and static config imports |
 | typescript | \`tsconfig.json\`<br />\`tsconfig.*.json\` | – | \`extends\`, \`types\`, \`plugins\` |
 `;

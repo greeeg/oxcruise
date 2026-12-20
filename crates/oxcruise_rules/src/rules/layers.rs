@@ -137,7 +137,12 @@ declare_rule! {
     Layers, category = restriction, version = "0.1.0", config = LayersConfig
 }
 
-type ModuleLayer = Option<(u16, Option<Captures>)>;
+#[derive(Debug)]
+enum ModuleLayer {
+    InLayer(u16, Option<Captures>),
+    Ignored,
+    Unlayered,
+}
 
 /// Summary of an active `layers` rule for visualization and reporting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,11 +166,11 @@ pub struct Layers {
     allow_external: Arc<[Option<PathPatterns>]>,
     /// Per layer index: whether `{capture}` slice isolation is enabled.
     isolate: Arc<[bool]>,
-    /// Globs excluded from `default: "strict"` coverage checks.
+    /// Globs excluded from `default: "disallow"` and `"strict"` checks.
     ignore: Option<Arc<PathPatterns>>,
     default: LayerDefault,
     ignore_type_only: bool,
-    /// Precomputed `(layer_idx, captures)` per module (`None` if not in any layer), built once per run.
+    /// Precomputed layer classification per module, built once per run.
     module_layers: OnceLock<Vec<ModuleLayer>>,
 }
 
@@ -183,18 +188,23 @@ impl Layers {
         }
     }
 
-    fn layer_of_path(&self, path: &str) -> Option<(u16, Option<Captures>)> {
+    fn classify_path(&self, path: &str) -> ModuleLayer {
         let none = Captures::default();
         for (i, (_, p)) in self.layers.iter().enumerate() {
             if self.isolate[i] {
                 if let Some(caps) = p.capture(path) {
-                    return Some((i as u16, Some(caps)));
+                    return ModuleLayer::InLayer(i as u16, Some(caps));
                 }
             } else if p.is_match(path, &none) {
-                return Some((i as u16, None));
+                return ModuleLayer::InLayer(i as u16, None);
             }
         }
-        None
+        if let Some(ignore) = &self.ignore
+            && ignore.is_match(path, &none)
+        {
+            return ModuleLayer::Ignored;
+        }
+        ModuleLayer::Unlayered
     }
 
     fn module_layers(&self, g: &Graph) -> &[ModuleLayer] {
@@ -202,9 +212,11 @@ impl Layers {
             g.modules()
                 .iter()
                 .map(|m| {
-                    (m.kind == ModuleKind::Local)
-                        .then(|| self.layer_of_path(&m.path))
-                        .flatten()
+                    if m.kind == ModuleKind::Local {
+                        self.classify_path(&m.path)
+                    } else {
+                        ModuleLayer::Unlayered
+                    }
                 })
                 .collect()
         })
@@ -230,7 +242,10 @@ impl Layers {
             .collect();
         let module_layer = ml
             .iter()
-            .map(|entry| entry.as_ref().map_or(-1, |(idx, _)| i32::from(*idx)))
+            .map(|entry| match entry {
+                ModuleLayer::InLayer(idx, _) => i32::from(*idx),
+                ModuleLayer::Ignored | ModuleLayer::Unlayered => -1,
+            })
             .collect();
         Some(LayersInfo {
             names,
@@ -353,12 +368,10 @@ impl Rule for Layers {
         if module.kind != ModuleKind::Local || module.not_followed {
             return;
         }
-        if self.module_layers(cx.graph())[m.idx()].is_some() {
-            return;
-        }
-        if let Some(ignore) = &self.ignore
-            && ignore.is_match(&module.path, &Captures::default())
-        {
+        if matches!(
+            self.module_layers(cx.graph())[m.idx()],
+            ModuleLayer::InLayer(..) | ModuleLayer::Ignored
+        ) {
             return;
         }
         cx.report_module(m, "module does not belong to any declared layer");
@@ -373,7 +386,7 @@ impl Rule for Layers {
             return;
         }
         let layers = self.module_layers(cx.graph());
-        let Some((a, ref a_caps)) = layers[edge.from.idx()] else {
+        let ModuleLayer::InLayer(a, ref a_caps) = layers[edge.from.idx()] else {
             return;
         };
         let to = cx.module(edge.to);
@@ -393,22 +406,21 @@ impl Rule for Layers {
             }
             return;
         }
-        let Some((b, ref b_caps)) = layers[edge.to.idx()] else {
-            if self.default != LayerDefault::Allow {
-                if let Some(ignore) = &self.ignore
-                    && ignore.is_match(&to.path, &Captures::default())
-                {
-                    return;
+        let (b, b_caps) = match &layers[edge.to.idx()] {
+            ModuleLayer::InLayer(b, b_caps) => (*b, b_caps),
+            ModuleLayer::Ignored => return,
+            ModuleLayer::Unlayered => {
+                if self.default != LayerDefault::Allow {
+                    cx.report_edge(
+                        e,
+                        format!(
+                            "layer `{}` must not import unlayered module `{}`",
+                            self.layers[a as usize].0, to.path
+                        ),
+                    );
                 }
-                cx.report_edge(
-                    e,
-                    format!(
-                        "layer `{}` must not import unlayered module `{}`",
-                        self.layers[a as usize].0, to.path
-                    ),
-                );
+                return;
             }
-            return;
         };
         if a == b {
             if self.isolate[a as usize]
