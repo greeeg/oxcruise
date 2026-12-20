@@ -685,7 +685,7 @@ export interface Rules {
         conventions?: boolean | string | readonly string[];
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
-         * mode, the rule ignores their dependencies.
+         * mode, the rule ignores their direct dependencies (not helpers they import).
          */
         devEntries?: string | readonly string[];
         /**
@@ -695,7 +695,7 @@ export interface Rules {
         level?: Level;
         /**
          * Production mode: tests, dev entries, and tool configuration files do not count as runtime
-         * usage.
+         * usage. `package.json` scripts still count as runtime usage.
          */
         production?: boolean;
         /**

@@ -1249,3 +1249,21 @@ fn layers_strict_flags_unlayered_modules_and_respects_ignore() {
         |v| g.module(v.from).path == "src/ui/app.ts" && v.message.contains("unlayered module")
     ));
 }
+
+#[test]
+fn layers_strict_rejects_empty_layer_map() {
+    let cfg: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "rules": {
+            "layers": { "level": "error", "default": "strict", "layers": {} }
+        }
+    }))
+    .unwrap();
+    let errs = oxcruise_rules::Engine::new(&cfg, None)
+        .err()
+        .expect("strict layers with empty map must fail validation");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("at least one declared layer")),
+        "{errs:?}"
+    );
+}

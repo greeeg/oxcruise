@@ -1461,9 +1461,12 @@ impl FixDelta {
         let mut tool_config_changed = false;
         let to_abs = |rel: &str, res_cfg: &mut bool, tool_cfg: &mut bool| -> PathBuf {
             let abs = cwd.join(rel);
+            let name = abs.file_name().and_then(|s| s.to_str());
             if crate::git_diff::is_resolve_config_path(&abs) {
                 *res_cfg = true;
-            } else if crate::git_diff::is_tool_config_path(&abs) {
+            } else if crate::git_diff::is_tool_config_path(&abs)
+                || name.is_some_and(|n| n.ends_with(".html") && n != "oxcruise-report.html")
+            {
                 *tool_cfg = true;
             }
             abs
@@ -1524,7 +1527,8 @@ impl<'a> WorkspaceScope<'a> {
 
     /// Nearest workspace package for a project-relative path in O(directory depth).
     fn index_of_path(&self, path: &str) -> Option<usize> {
-        let mut cur = path;
+        let normalized = crate::fix::normalize_rel_target(path);
+        let mut cur = normalized.as_deref().unwrap_or(path);
         loop {
             if let Some(&idx) = self.by_dir.get(cur) {
                 return Some(idx);
@@ -1686,5 +1690,47 @@ mod tests {
         let deleted = rustc_hash::FxHashSet::from_iter(["src/dead.ts".to_string()]);
         prune_deleted_entries(&root, &mut entries, &deleted);
         assert_eq!(entries, vec!["src/keep.ts", "src/**/*.ts", "src"]);
+    }
+
+    #[test]
+    fn fix_delta_marks_html_entries_as_tool_config_changes() {
+        let cwd = Path::new("/repo");
+        let applied_html = crate::fix::Applied {
+            remaining: vec![],
+            fixed: vec![],
+            modified_files: rustc_hash::FxHashSet::from_iter(["index.html".to_string()]),
+            deleted_files: rustc_hash::FxHashSet::default(),
+        };
+        assert!(FixDelta::from_applied(cwd, &applied_html).tool_config_changed);
+
+        let applied_report = crate::fix::Applied {
+            remaining: vec![],
+            fixed: vec![],
+            modified_files: rustc_hash::FxHashSet::from_iter(["oxcruise-report.html".to_string()]),
+            deleted_files: rustc_hash::FxHashSet::default(),
+        };
+        assert!(!FixDelta::from_applied(cwd, &applied_report).tool_config_changed);
+    }
+
+    #[test]
+    fn workspace_scope_normalizes_plugin_file_paths() {
+        let ws = vec![
+            oxcruise_resolve::WorkspacePackage {
+                name: "@acme/a".into(),
+                rel_dir: "packages/a".into(),
+                dir: PathBuf::from("/repo/packages/a"),
+            },
+            oxcruise_resolve::WorkspacePackage {
+                name: "@acme/b".into(),
+                rel_dir: "packages/b".into(),
+                dir: PathBuf::from("/repo/packages/b"),
+            },
+        ];
+        let matcher = oxcruise_graph::PathMatcher::new(&["@acme/a".to_string()]).unwrap();
+        let scope = WorkspaceScope::new(&ws, &matcher);
+        assert!(scope.contains_path("packages/a/package.json"));
+        assert!(scope.contains_path("./packages/a/package.json"));
+        assert!(scope.contains_path("packages\\a\\package.json"));
+        assert!(!scope.contains_path("./packages/b/package.json"));
     }
 }

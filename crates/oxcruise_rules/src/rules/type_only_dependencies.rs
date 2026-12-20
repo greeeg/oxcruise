@@ -23,14 +23,14 @@ pub struct TypeOnlyDependenciesConfig {
     /// the default), `false`, or names.
     pub conventions: ConventionFilter,
     /// Production mode: tests, dev entries, and tool configuration files do not count as runtime
-    /// usage.
+    /// usage. `package.json` scripts still count as runtime usage.
     pub production: bool,
     /// Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub test: Vec<String>,
     /// Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
-    /// mode, the rule ignores their dependencies.
+    /// mode, the rule ignores their direct dependencies (not helpers they import).
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub dev_entries: Vec<String>,
@@ -52,9 +52,9 @@ declare_rule! {
     ///
     /// * `ignore`: globs of package names to skip.
     /// * `conventions`: `false`, or a list of names, to control which tool [conventions](/reference/rules#conventions) and [tool configuration files](/reference/rules#tool-configuration-files) count as runtime usage.
-    /// * `production`: ignore tests, dev entries, and tool configuration files so only production runtime imports count. `oxcruise --production` enables it.
+    /// * `production`: ignore tests, dev entries, and tool configuration files so only production runtime imports count. `oxcruise --production` enables it. `package.json` scripts still count as runtime usage.
     /// * `test`: globs of test modules. These globs add to `*.test.*`, `*.spec.*` and test directories.
-    /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files. In `production` mode, the rule ignores their dependencies.
+    /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files. In `production` mode, the rule ignores their direct dependencies, not helpers they import.
     ///
     /// ### Example
     ///

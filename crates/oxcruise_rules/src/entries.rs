@@ -118,7 +118,6 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
             graph,
             manifest,
             owned,
-            &none,
             &mut package_entries,
             Some(&mut declared),
         );
@@ -270,7 +269,6 @@ pub fn package_entries(graph: &Graph, manifests: &[DeclaredManifest]) -> BitSet 
     if manifests.is_empty() {
         return out;
     }
-    let none = Captures::default();
     let any_wildcard = manifests
         .iter()
         .any(|m| m.entry_files.iter().any(|e| e.contains('*')));
@@ -295,16 +293,34 @@ pub fn package_entries(graph: &Graph, manifests: &[DeclaredManifest]) -> BitSet 
         } else {
             &[]
         };
-        insert_manifest_package_entries(graph, manifest, owned, &none, &mut out, None);
+        insert_manifest_package_entries(graph, manifest, owned, &mut out, None);
     }
     out
+}
+
+fn compile_export_wildcards(patterns: &[String]) -> Option<regex::RegexSet> {
+    let regexes: Vec<String> = patterns
+        .iter()
+        .map(|pat| {
+            let mut out = String::with_capacity(pat.len() + 4);
+            out.push('^');
+            for (i, part) in pat.split('*').enumerate() {
+                if i > 0 {
+                    out.push_str(".*");
+                }
+                out.push_str(&regex::escape(part));
+            }
+            out.push('$');
+            out
+        })
+        .collect();
+    regex::RegexSet::new(regexes).ok()
 }
 
 fn insert_manifest_package_entries(
     graph: &Graph,
     manifest: &DeclaredManifest,
     owned: &[ModuleId],
-    none: &Captures,
     package_entries: &mut BitSet,
     mut declared: Option<&mut BitSet>,
 ) {
@@ -322,7 +338,7 @@ fn insert_manifest_package_entries(
             }
         }
     }
-    // wildcard `exports`: every module that one of the patterns can name
+    // wildcard `exports`: Node subpath `*` spans nested directories including `/`
     let wildcards: Vec<String> = manifest
         .entry_files
         .iter()
@@ -330,10 +346,10 @@ fn insert_manifest_package_entries(
         .flat_map(|e| source_candidates(manifest, e))
         .collect();
     if !wildcards.is_empty()
-        && let Ok(p) = PathPatterns::new(&wildcards, Role::Referencing)
+        && let Some(p) = compile_export_wildcards(&wildcards)
     {
         for &m in owned {
-            if p.is_match(&graph.module(m).path, none) {
+            if p.is_match(&graph.module(m).path) {
                 if let Some(d) = declared.as_deref_mut() {
                     d.insert(m.idx());
                 }
@@ -625,5 +641,18 @@ mod tests {
         m.rel_dir = "packages/a".into();
         let c = source_candidates(&m, "dist/index.js");
         assert!(c.contains(&"packages/a/src/index.ts".to_string()), "{c:?}");
+    }
+
+    #[test]
+    fn export_wildcards_span_nested_directories() {
+        let p = compile_export_wildcards(&["src/*.ts".to_string()]).unwrap();
+        assert!(p.is_match("src/index.ts"));
+        assert!(p.is_match("src/nested/index.ts"));
+        assert!(!p.is_match("src/nested/index.js"));
+
+        let q = compile_export_wildcards(&["src/*/index.ts".to_string()]).unwrap();
+        assert!(q.is_match("src/a/index.ts"));
+        assert!(q.is_match("src/a/b/index.ts"));
+        assert!(!q.is_match("src/index.ts"));
     }
 }

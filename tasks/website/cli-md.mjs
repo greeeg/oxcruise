@@ -61,7 +61,7 @@ Most mode flags refuse check flags such as \`--fix\`, \`--quiet\` and \`--thread
 The \`--rules\` flag accepts \`-f\`, \`-c\`/\`--config\` and \`--cwd\`.
 The \`--visualize\` flag accepts input flags (except \`--affected\`, \`--affected-files\` and \`--workspace\`), config flags, \`--diff\`, \`--baseline\`, \`--open\`, \`--cwd\` and \`--threads\`.
 The \`--write-baseline\` flag accepts input flags (except \`--diff\`), \`--rule\`, \`--fix\`, \`--fix-dangerously\` and \`--threads\`, and refuses \`--fix-dry-run\`.
-The \`--prune-baseline\` flag operates on the full graph and refuses \`--diff\`, \`--workspace\`, \`--fix\`, \`--fix-dry-run\` and \`--fix-dangerously\`.
+The \`--prune-baseline\` flag removes stale entries and refuses \`--diff\`, \`--workspace\`, \`--fix\`, \`--fix-dry-run\` and \`--fix-dangerously\`. Remove \`--affected\` and \`--affected-files\` before you run it, or it can delete live baseline entries outside the affected set.
 
 The exit code is:
 

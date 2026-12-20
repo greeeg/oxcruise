@@ -270,6 +270,9 @@ impl Rule for Layers {
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: LayersConfig = parse_options(Self::NAME, value)?;
         let mut errors = vec![];
+        if c.default == LayerDefault::Strict && c.layers.0.is_empty() {
+            errors.push("`default: \"strict\"` requires at least one declared layer".to_string());
+        }
         for (from, tos) in &c.allow {
             let tos = tos.to_vec();
             for name in std::iter::once(from.as_str()).chain(tos.iter().map(String::as_str)) {

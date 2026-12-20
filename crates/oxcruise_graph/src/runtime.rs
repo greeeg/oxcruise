@@ -410,7 +410,13 @@ pub fn cruise_incremental_in_pool(
     for p in modified.iter().chain(deleted.iter()) {
         cache.files.remove(p);
     }
-    if !deleted.is_empty() {
+    let gitignore_changed = modified
+        .iter()
+        .chain(deleted.iter())
+        .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(".gitignore"));
+    if gitignore_changed {
+        cache.expanded = crate::walk::expand_entries(opts)?;
+    } else if !deleted.is_empty() {
         cache.expanded.sources.retain(|p| !deleted.contains(p));
         cache.expanded.files.retain(|p| !deleted.contains(p));
         cache.expanded.unlisted.retain(|p| !deleted.contains(p));
@@ -2434,6 +2440,56 @@ mod overlay_cache_tests {
             .map(|e| e.name.as_str())
             .collect();
         assert_eq!(inc_exports, vec!["a"]);
+    }
+
+    #[test]
+    fn incremental_cruise_refreshes_entries_when_gitignore_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/index.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("src/dead.ts"), "export const d = 1;\n").unwrap();
+
+        let opts = CruiseOptions::new(&root, vec!["src".to_string()]);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let (first, cache) = cruise_in_pool_with_cache(&opts, &pool, false).unwrap();
+        assert!(first.graph.find("src/dead.ts").is_some());
+
+        // Adding `src/dead.ts` to `.gitignore` excludes it on the next incremental pass.
+        std::fs::write(root.join(".gitignore"), "src/dead.ts\n").unwrap();
+        let modified = FxHashSet::from_iter([root.join(".gitignore")]);
+        let (ignored, cache) = cruise_incremental_in_pool(
+            &opts,
+            &pool,
+            cache,
+            &modified,
+            &FxHashSet::default(),
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(ignored.graph.find("src/dead.ts").is_none());
+
+        // Removing the `.gitignore` entry brings `src/dead.ts` back.
+        std::fs::write(root.join(".gitignore"), "").unwrap();
+        let (restored, _cache) = cruise_incremental_in_pool(
+            &opts,
+            &pool,
+            cache,
+            &modified,
+            &FxHashSet::default(),
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(restored.graph.find("src/dead.ts").is_some());
     }
 }
 

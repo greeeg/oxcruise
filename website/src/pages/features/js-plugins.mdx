@@ -135,6 +135,8 @@ The context has these members:
 | `fix` | Automatic fix (`{ file?, edits?, deleteFile?, kind? }`) applied by `--fix` (or `--fix-dangerously` when `kind: "dangerous"` or `deleteFile: true`). Do not combine `deleteFile: true` with `edits` or `kind: "safe"`. |
 
 Set `meta: { fixable: true }` (or `meta: { fixable: true, fixKind: "dangerous" }`) on a rule that attaches `fix` objects.
+`fix.kind` controls whether `--fix` or `--fix-dangerously` applies a fix.
+`meta.fixKind` only describes the rule in `--rules` output.
 
 ### The graph
 

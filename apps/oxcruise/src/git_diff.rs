@@ -168,16 +168,19 @@ pub fn resolve_git_diff(
         let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
         let is_res_cfg = is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs);
         let is_tool_cfg = !is_res_cfg
-            && is_tool_config_for_cwd(&abs, &plain_cwd, ignore, in_cwd, wants_tool_config_entries);
+            && is_tool_config_for_cwd(&abs, &plain_cwd, in_cwd, wants_tool_config_entries);
         if is_res_cfg {
             overlay.resolve_config_changed = true;
         } else if is_tool_cfg {
             overlay.tool_config_changed = true;
         }
-        if is_res_cfg
-            || is_tool_cfg
-            || (in_cwd && (wants_file_tree || oxcruise_graph::is_parseable_path(&abs)))
-        {
+        if should_mark_absent(
+            &abs,
+            &plain_cwd,
+            in_cwd,
+            is_res_cfg || is_tool_cfg,
+            wants_file_tree,
+        ) {
             overlay.absent.insert(abs);
         }
     }
@@ -202,7 +205,7 @@ pub fn resolve_git_diff(
         let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
         let is_res_cfg = is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs);
         let is_tool_cfg = !is_res_cfg
-            && is_tool_config_for_cwd(&abs, &plain_cwd, ignore, in_cwd, wants_tool_config_entries);
+            && is_tool_config_for_cwd(&abs, &plain_cwd, in_cwd, wants_tool_config_entries);
         if is_res_cfg {
             overlay.resolve_config_changed = true;
         } else if is_tool_cfg {
@@ -213,9 +216,7 @@ pub fn resolve_git_diff(
         let code = status.as_bytes().first().copied().unwrap_or(0);
         match code {
             b'A' => {
-                if is_cfg
-                    || (in_cwd && (wants_file_tree || oxcruise_graph::is_parseable_path(&abs)))
-                {
+                if should_mark_absent(&abs, &plain_cwd, in_cwd, is_cfg, wants_file_tree) {
                     overlay.absent.insert(abs);
                 }
             }
@@ -287,6 +288,18 @@ fn is_in_cwd_and_not_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bo
     true
 }
 
+fn should_mark_absent(
+    abs: &Path,
+    cwd: &Path,
+    in_cwd: bool,
+    is_cfg: bool,
+    wants_file_tree: bool,
+) -> bool {
+    is_cfg
+        || (in_cwd && wants_file_tree)
+        || ((in_cwd || !abs.starts_with(cwd)) && oxcruise_graph::is_parseable_path(abs))
+}
+
 fn should_load_blob(abs: &Path, cwd: &Path, ignore: &PathMatcher, is_cfg: bool) -> bool {
     if is_cfg {
         return true;
@@ -304,7 +317,6 @@ fn is_in_cwd_or_ancestor(abs: &Path, cwd: &Path) -> bool {
 fn is_tool_config_for_cwd(
     abs: &Path,
     cwd: &Path,
-    ignore: &PathMatcher,
     in_cwd: bool,
     wants_tool_config_entries: bool,
 ) -> bool {
@@ -316,14 +328,10 @@ fn is_tool_config_for_cwd(
         // `oxcruise-report.html` visualizer output, and never outside `cwd` or when ignored).
         return wants_tool_config_entries && in_cwd && name != "oxcruise-report.html";
     }
-    if abs.starts_with(cwd) {
-        if !ignore.is_empty() {
-            let rel = oxcruise_resolve::relative_to(cwd, abs);
-            if ignore.is_match(&rel) {
-                return false;
-            }
-        }
-    } else if !abs.parent().is_some_and(|p| cwd.starts_with(p))
+    // Tool discovery does not apply graph ignore patterns, so keep non-HTML tool configs tracked
+    // even when excluded by `ignorePatterns`.
+    if !abs.starts_with(cwd)
+        && !abs.parent().is_some_and(|p| cwd.starts_with(p))
         && !abs
             .parent()
             .and_then(Path::parent)
@@ -1194,35 +1202,53 @@ mod tests {
 
     #[test]
     fn tool_config_classifier_ignores_oxcruise_configs_and_report_html() {
-        use super::{is_tool_config_for_cwd, is_tool_config_path};
-        use oxcruise_graph::PathMatcher;
+        use super::{is_tool_config_for_cwd, is_tool_config_path, should_mark_absent};
         use std::path::Path;
 
-        let cwd = Path::new("/repo");
-        let empty = PathMatcher::default();
+        let cwd = Path::new("/repo/packages/app");
         assert!(!is_tool_config_path(Path::new("/repo/oxcruise.config.ts")));
         assert!(!is_tool_config_path(Path::new("/repo/.oxcruiserc.json")));
         assert!(!is_tool_config_for_cwd(
-            Path::new("/repo/oxcruise-report.html"),
+            Path::new("/repo/packages/app/oxcruise-report.html"),
             cwd,
-            &empty,
             true,
             true
         ));
         assert!(!is_tool_config_for_cwd(
-            Path::new("/repo/index.html"),
+            Path::new("/repo/packages/app/index.html"),
             cwd,
-            &empty,
             true,
             false
         ));
         assert!(is_tool_config_for_cwd(
-            Path::new("/repo/index.html"),
+            Path::new("/repo/packages/app/index.html"),
             cwd,
-            &empty,
             true,
             true
         ));
         assert!(is_tool_config_path(Path::new("/repo/vite.config.ts")));
+        // Non-HTML tool configs stay tracked even when `in_cwd` is false due to graph ignore.
+        assert!(is_tool_config_for_cwd(
+            Path::new("/repo/packages/app/.prettierrc"),
+            cwd,
+            false,
+            false
+        ));
+        // Added parseable files outside `cwd` must stay in `overlay.absent` so local imports
+        // outside `cwd` cannot hide newly introduced violations; ignored files inside `cwd` skip.
+        assert!(should_mark_absent(
+            Path::new("/repo/packages/lib/new.ts"),
+            cwd,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_mark_absent(
+            Path::new("/repo/packages/app/ignored.ts"),
+            cwd,
+            false,
+            false,
+            false
+        ));
     }
 }

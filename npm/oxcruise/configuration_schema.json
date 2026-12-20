@@ -986,7 +986,7 @@
                 "devEntries": {
                   "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their dependencies."
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their direct dependencies (not helpers they import)."
                 },
                 "ignore": {
                   "$ref": "#/$defs/OneOrMany",
@@ -998,7 +998,7 @@
                 },
                 "production": {
                   "default": false,
-                  "description": "Production mode: tests, dev entries, and tool configuration files do not count as runtime\nusage.",
+                  "description": "Production mode: tests, dev entries, and tool configuration files do not count as runtime\nusage. `package.json` scripts still count as runtime usage.",
                   "type": "boolean"
                 },
                 "test": {
