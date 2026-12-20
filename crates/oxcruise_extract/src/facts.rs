@@ -418,8 +418,18 @@ impl<'s> FactsBuilder<'s> {
                     }
                 }
                 if !jsdoc_tag_lines.is_empty() || !jsdoc_custom_lines.is_empty() {
-                    let stmt_line = li.loc(stmt).line;
-                    let spec_line = li.loc(spec).line;
+                    let stmt_line = if stmt == at {
+                        loc.line
+                    } else {
+                        li.loc(stmt).line
+                    };
+                    let spec_line = if spec == at {
+                        loc.line
+                    } else if spec == stmt {
+                        stmt_line
+                    } else {
+                        li.loc(spec).line
+                    };
                     let lo_line = stmt_line.min(spec_line).min(loc.line).saturating_sub(1);
                     let hi_line = stmt_line.max(spec_line).max(loc.line);
                     if !jsdoc_tag_lines.is_empty() {
@@ -672,17 +682,35 @@ fn jsdoc_attaches_to_export(
     }
 }
 
+fn skip_line_comment(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return i + 1;
+        }
+        if b >= 0x80
+            && let Some(c) = s[i..].chars().next()
+        {
+            i += c.len_utf8();
+            if matches!(c, '\u{2028}' | '\u{2029}') {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
 fn only_whitespace_or_comments(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => i += 1,
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = skip_line_comment(s, i + 2);
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
                 i += 2;
@@ -699,6 +727,17 @@ fn only_whitespace_or_comments(s: &str) -> bool {
                     return false;
                 }
             }
+            b if b >= 0x80 => {
+                let Some(c) = s[i..].chars().next() else {
+                    return false;
+                };
+                if !oxc_syntax::identifier::is_white_space_single_line(c)
+                    && !matches!(c, '\u{2028}' | '\u{2029}')
+                {
+                    return false;
+                }
+                i += c.len_utf8();
+            }
             _ => return false,
         }
     }
@@ -712,10 +751,7 @@ fn no_specifier_separator(s: &str) -> bool {
         match bytes[i] {
             b',' | b';' => return false,
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = skip_line_comment(s, i + 2);
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
                 i += 2;
@@ -827,5 +863,47 @@ export { /** @public */ aliasSrc
         // Multiline aliased specifier retains its JSDoc without bleeding to adjacent specifiers.
         assert!(by_name("aliasDst").flags.contains(ExportFlags::PUBLIC));
         assert!(by_name("aliasOther").flags.is_empty());
+    }
+
+    #[test]
+    fn jsdoc_recognizes_javascript_whitespace_between_comment_and_export() {
+        use std::path::Path;
+
+        use oxcruise_core::ExportFlags;
+
+        use crate::{ExtractOptions, extract};
+
+        let opts = ExtractOptions {
+            symbols: true,
+            ..Default::default()
+        };
+        let src = concat!(
+            "/** @public */\u{00a0}export const nbsp = 1;\n",
+            "/** @public */\x0bexport const vt = 2;\n",
+            "/** @public */\x0cexport const ff = 3;\n",
+            "/** @public */\u{feff}export const bom = 4;\n",
+            "/** @public */ const gap = 0; export const afterGap = 5;\n",
+            "/** @public */ // note\r const afterCr = 0; export const blockedAfterCr = 6;\n",
+        );
+        let allocator = oxc_allocator::Allocator::default();
+        let facts = extract(Path::new("ws.ts"), src, &opts, &allocator);
+        let by_name = |name: &str| {
+            facts
+                .exports
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("missing export {name}"))
+        };
+
+        assert!(by_name("nbsp").flags.contains(ExportFlags::PUBLIC));
+        assert!(by_name("vt").flags.contains(ExportFlags::PUBLIC));
+        assert!(by_name("ff").flags.contains(ExportFlags::PUBLIC));
+        assert!(by_name("bom").flags.contains(ExportFlags::PUBLIC));
+        assert!(!by_name("afterGap").flags.contains(ExportFlags::PUBLIC));
+        assert!(
+            !by_name("blockedAfterCr")
+                .flags
+                .contains(ExportFlags::PUBLIC)
+        );
     }
 }

@@ -27,7 +27,7 @@ pub struct NoBarrelFilesConfig {
     /// a single source (default: `true`).
     #[serde(default = "default_true")]
     pub forbid_star: bool,
-    /// Skip package entry points declared in `package.json` (`main`, `module`, `exports`, `bin`)
+    /// Skip package entry points declared in `package.json` (`main`, `module`, `types`, `exports`, `bin`)
     /// (default: `true`).
     #[serde(default = "default_true")]
     pub ignore_entries: bool,
@@ -117,9 +117,15 @@ impl Rule for NoBarrelFiles {
     fn requirements(&self) -> Analyses {
         let mut req = Analyses::SYMBOLS;
         if self.ignore_entries {
-            req |= Analyses::ENTRIES | Analyses::MANIFESTS;
+            req |= Analyses::MANIFESTS;
         }
         req
+    }
+
+    fn prepare(&self, cx: &RuleCtx<'_>) {
+        if self.ignore_entries {
+            let _ = cx.analyses().package_entries(cx.graph(), cx.manifests());
+        }
     }
 
     fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {
@@ -131,7 +137,12 @@ impl Rule for NoBarrelFiles {
         if module.exports.iter().any(|e| e.kind == ExportKind::Local) {
             return;
         }
-        if self.ignore_entries && cx.entries().package_entries.contains(m.idx()) {
+        if self.ignore_entries
+            && cx
+                .analyses()
+                .package_entries(cx.graph(), cx.manifests())
+                .contains(m.idx())
+        {
             return;
         }
         if let Some(ignore) = &self.ignore

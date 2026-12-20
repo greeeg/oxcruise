@@ -490,6 +490,10 @@ impl Rule for UnusedExports {
         true
     }
 
+    fn fix_kind() -> Option<oxcruise_core::FixKind> {
+        Some(oxcruise_core::FixKind::Safe)
+    }
+
     fn requirements(&self) -> Analyses {
         let mut req = Analyses::ENTRIES | Analyses::SYMBOLS | Analyses::MANIFESTS;
         if self.config.conventions.is_enabled() {

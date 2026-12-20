@@ -1229,6 +1229,7 @@ fn layers_strict_flags_unlayered_modules_and_respects_ignore() {
     );
     let g = t.graph(&[
         "src/main.ts -> src/ui/app.ts",
+        "src/ui/app.ts -> src/main.ts",
         "src/ui/app.ts -> src/domain/user.ts",
         "src/ui/app.ts -> src/stray/helper.ts",
         "src/stray/helper.ts -> src/domain/user.ts",
@@ -1236,7 +1237,7 @@ fn layers_strict_flags_unlayered_modules_and_respects_ignore() {
     let res = t.run_graph(&g);
     // 1. Edge violation: ui -> unlayered src/stray/helper.ts
     // 2. Module violation: src/stray/helper.ts does not belong to any declared layer
-    // (src/main.ts is ignored)
+    // (`src/main.ts` is ignored for both unlayered coverage and unlayered target checks)
     assert_eq!(res.violations.len(), 2, "{:#?}", res.violations);
     assert!(
         res.violations

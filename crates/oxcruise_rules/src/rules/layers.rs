@@ -89,7 +89,8 @@ pub struct LayersConfig {
     /// `"disallow"` denies unlisted layers and imports into unmatched local modules;
     /// `"strict"` enforces `"disallow"` and also reports unlayered local modules.
     pub default: LayerDefault,
-    /// Globs of local modules excluded from `default: "strict"` coverage checks.
+    /// Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks
+    /// (neither flagged as unlayered nor rejected as import targets).
     #[serde(default, deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "Paths")]
     pub ignore: Vec<String>,
@@ -120,7 +121,7 @@ declare_rule! {
     /// * `default`: `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted.
     ///   `"disallow"` denies unlisted layers and imports into unmatched local modules.
     ///   `"strict"` enforces `"disallow"` and also reports local modules that do not match any layer.
-    /// * `ignore`: globs of local modules skipped by `default: "strict"` coverage checks.
+    /// * `ignore`: globs of unlayered local modules skipped by `default: "disallow"` and `"strict"` checks.
     /// * `allowExternal`: maps a layer name to package/builtin globs it may import (supports `!` negations).
     /// * `ignoreTypeOnly`: ignore `import type` and `export type` edges (default: `false`).
     /// * `isolate`: layer names whose `{capture}` slices cannot import across different captured values.
@@ -394,6 +395,11 @@ impl Rule for Layers {
         }
         let Some((b, ref b_caps)) = layers[edge.to.idx()] else {
             if self.default != LayerDefault::Allow {
+                if let Some(ignore) = &self.ignore
+                    && ignore.is_match(&to.path, &Captures::default())
+                {
+                    return;
+                }
                 cx.report_edge(
                     e,
                     format!(

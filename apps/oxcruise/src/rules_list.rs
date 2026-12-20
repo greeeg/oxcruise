@@ -41,15 +41,21 @@ pub fn json(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
         .into_iter()
         .map(|r| {
             let default_level = level_str(r.category.default_level());
+            let fix_kind = RuleEnum::fix_kind(r.name);
             let mut obj = serde_json::json!({
                 "name": r.name,
                 "category": r.category.as_str(),
                 "version": r.version,
                 "defaultLevel": default_level,
-                "fixable": r.docs.lines().any(|l| l.trim() == "### Fix"),
+                "fixable": fix_kind.is_some(),
                 "hasProductionOption": RuleEnum::has_production_option(r.name),
                 "docs": r.docs,
             });
+            if let Some(kind) = fix_kind
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("fixKind".into(), serde_json::json!(kind));
+            }
             if config.is_some()
                 && let Some(map) = obj.as_object_mut()
             {

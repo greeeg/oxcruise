@@ -105,6 +105,9 @@ pub struct AnalysisCache {
     /// options (`entries`/`devEntries`/`test` empty, default conventions), computed lazily once
     /// and shared between `unused-modules` and `unused-exports`.
     pub default_prod_reached: OnceLock<Option<BitSet>>,
+    /// Published `package.json` entry points (`main`, `module`, `types`, `bin`, `exports`),
+    /// computed lazily when `ENTRIES` did not run.
+    pub package_entries: OnceLock<BitSet>,
 }
 
 impl AnalysisCache {
@@ -221,7 +224,23 @@ impl AnalysisCache {
             default_test_modules: OnceLock::new(),
             default_prod_non_prod: OnceLock::new(),
             default_prod_reached: OnceLock::new(),
+            package_entries: OnceLock::new(),
         }
+    }
+
+    /// Published `package.json` entry points (`main`, `module`, `types`, `bin`, `exports`).
+    /// Reuses an existing [`EntrySet`] when `Analyses::ENTRIES` ran; otherwise computes only
+    /// manifest entry points without running convention or tool-config globs.
+    pub fn package_entries(&self, graph: &Graph, manifests: &[DeclaredManifest]) -> &BitSet {
+        if let Some(e) = self
+            .default_entries
+            .as_ref()
+            .or_else(|| self.entries.values().next())
+        {
+            return &e.package_entries;
+        }
+        self.package_entries
+            .get_or_init(|| entries::package_entries(graph, manifests))
     }
 
     /// Modules matching the default test heuristic (`*.test.*`, `*.spec.*`, test dirs).
@@ -530,6 +549,12 @@ pub trait Rule: RuleMeta + Sized + Default + std::fmt::Debug + Send + Sync {
     /// Whether the rule has a `production` option, which `--production` turns on.
     fn has_production_option() -> bool {
         false
+    }
+
+    /// Whether the rule attaches automatic fixes, and whether they are safe (`--fix`) or
+    /// dangerous (`--fix-dangerously`).
+    fn fix_kind() -> Option<oxcruise_core::FixKind> {
+        None
     }
 
     /// Which tool conventions this rule counts as entry points (rules that need `ENTRIES`).

@@ -818,7 +818,7 @@
                 "ignore": {
                   "$ref": "#/$defs/OneOrMany",
                   "default": [],
-                  "description": "Globs of local modules excluded from `default: \"strict\"` coverage checks."
+                  "description": "Globs of unlayered local modules excluded from `default: \"disallow\"` and `\"strict\"` checks\n(neither flagged as unlayered nor rejected as import targets)."
                 },
                 "ignoreTypeOnly": {
                   "default": false,
@@ -863,7 +863,7 @@
                 },
                 "ignoreEntries": {
                   "default": true,
-                  "description": "Skip package entry points declared in `package.json` (`main`, `module`, `exports`, `bin`)\n(default: `true`).",
+                  "description": "Skip package entry points declared in `package.json` (`main`, `module`, `types`, `exports`, `bin`)\n(default: `true`).",
                   "type": "boolean"
                 },
                 "level": {
@@ -1250,7 +1250,7 @@
               "type": "null"
             }
           ],
-          "description": "Active tool conventions filter (inherited by `unused-*` rules)."
+          "description": "Active tool conventions filter (inherited by `unused-*` rules and `type-only-dependencies`)."
         },
         "devEntries": {
           "anyOf": [

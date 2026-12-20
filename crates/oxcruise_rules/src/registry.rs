@@ -42,6 +42,14 @@ macro_rules! register_rules {
                 false
             }
 
+            /// Whether the built-in rule `name` provides automatic fixes and their safety kind.
+            pub fn fix_kind(name: &str) -> Option<oxcruise_core::FixKind> {
+                $(if name == <$ty as RuleMeta>::NAME {
+                    return <$ty as Rule>::fix_kind();
+                })*
+                None
+            }
+
             pub fn requirements(&self) -> Analyses {
                 match self {
                     $(RuleEnum::$ty(r) => r.requirements(),)*

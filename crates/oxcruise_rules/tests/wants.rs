@@ -262,3 +262,59 @@ fn custom_jsdoc_tags_include_off_slots_reactivated_by_level_only_override() {
     }));
     assert!(e_dead.custom_jsdoc_tags().is_empty());
 }
+
+#[test]
+fn settings_conventions_applies_to_type_only_dependencies() {
+    let from_cfg = |val: Value| {
+        let config: OxcruiseConfig = serde_json::from_value(val).unwrap();
+        Engine::new(&config, None).unwrap()
+    };
+
+    let disabled = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "settings": { "conventions": false },
+        "rules": { "type-only-dependencies": "error" }
+    }));
+    assert!(!disabled.wants_tool_configs());
+
+    // Explicit per-rule `conventions: true` still overrides `settings.conventions: false`.
+    let overridden = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "settings": { "conventions": false },
+        "rules": { "type-only-dependencies": { "level": "error", "conventions": true } }
+    }));
+    assert!(overridden.wants_tool_configs());
+}
+
+#[test]
+fn no_barrel_files_does_not_request_entries_or_tool_configs() {
+    let e = engine(json!({ "no-barrel-files": "error" }));
+    assert!(e.wants_symbols());
+    assert!(e.wants_manifests());
+    assert!(!e.wants_tool_configs());
+    assert!(!e.wants_tool_config_entries());
+
+    let no_entries = engine(json!({
+        "no-barrel-files": { "level": "error", "ignoreEntries": false }
+    }));
+    assert!(no_entries.wants_symbols());
+    assert!(!no_entries.wants_manifests());
+}
+
+#[test]
+fn rule_fix_kind_distinguishes_safe_and_dangerous() {
+    use oxcruise_core::FixKind;
+    assert_eq!(
+        oxcruise_rules::RuleEnum::fix_kind("unused-exports"),
+        Some(FixKind::Safe)
+    );
+    assert_eq!(
+        oxcruise_rules::RuleEnum::fix_kind("unused-packages"),
+        Some(FixKind::Safe)
+    );
+    assert_eq!(
+        oxcruise_rules::RuleEnum::fix_kind("unused-modules"),
+        Some(FixKind::Dangerous)
+    );
+    assert_eq!(oxcruise_rules::RuleEnum::fix_kind("layers"), None);
+}

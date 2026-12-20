@@ -11,7 +11,7 @@
 // absolute links to the repository on GitHub. The part of the README between
 // `<!-- repo-only:start -->` and `<!-- repo-only:end -->` (contributor notes) is left out.
 
-import { copyFileSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -58,4 +58,6 @@ function toNpmReadme(source) {
 const readme = toNpmReadme(readFileSync(join(repo, "README.md"), "utf8"));
 writeFileSync(join(pkgDir, "README.md"), readme);
 copyFileSync(join(repo, "LICENSE"), join(pkgDir, "LICENSE"));
-console.log("sync-readme: wrote npm/oxcruise/README.md and LICENSE");
+mkdirSync(join(pkgDir, "skills/oxcruise"), { recursive: true });
+copyFileSync(join(repo, "skills/oxcruise/SKILL.md"), join(pkgDir, "skills/oxcruise/SKILL.md"));
+console.log("sync-readme: wrote npm/oxcruise/README.md, LICENSE and skills/oxcruise/SKILL.md");

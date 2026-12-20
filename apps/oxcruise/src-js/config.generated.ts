@@ -579,7 +579,8 @@ export interface Rules {
          */
         default?: "allow" | "disallow" | "strict";
         /**
-         * Globs of local modules excluded from `default: "strict"` coverage checks.
+         * Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks
+         * (neither flagged as unlayered nor rejected as import targets).
          */
         ignore?: string | readonly string[];
         /**
@@ -610,7 +611,7 @@ export interface Rules {
          */
         ignore?: string | readonly string[];
         /**
-         * Skip package entry points declared in `package.json` (`main`, `module`, `exports`, `bin`)
+         * Skip package entry points declared in `package.json` (`main`, `module`, `types`, `exports`, `bin`)
          * (default: `true`).
          */
         ignoreEntries?: boolean;
@@ -981,7 +982,7 @@ export interface ResolveSection {
  */
 export interface Settings {
   /**
-   * Active tool conventions filter (inherited by `unused-*` rules).
+   * Active tool conventions filter (inherited by `unused-*` rules and `type-only-dependencies`).
    */
   conventions?: ConventionFilter | null;
   /**

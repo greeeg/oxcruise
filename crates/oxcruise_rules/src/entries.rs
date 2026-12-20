@@ -114,35 +114,14 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
 
     for (i, manifest) in inputs.manifests.iter().enumerate() {
         let owned = &owned_by[i];
-        // the files the package publishes
-        for entry in &manifest.entry_files {
-            for path in source_candidates(manifest, entry) {
-                if let Some(m) = graph.find(&path)
-                    && graph.module(m).kind == ModuleKind::Local
-                {
-                    declared.insert(m.idx());
-                    package_entries.insert(m.idx());
-                    break;
-                }
-            }
-        }
-        // wildcard `exports`: every module that one of the patterns can name
-        let wildcards: Vec<String> = manifest
-            .entry_files
-            .iter()
-            .filter(|e| e.contains('*'))
-            .flat_map(|e| source_candidates(manifest, e))
-            .collect();
-        if !wildcards.is_empty()
-            && let Ok(p) = PathPatterns::new(&wildcards, Role::Referencing)
-        {
-            for &m in owned {
-                if p.is_match(&graph.module(m).path, &none) {
-                    declared.insert(m.idx());
-                    package_entries.insert(m.idx());
-                }
-            }
-        }
+        insert_manifest_package_entries(
+            graph,
+            manifest,
+            owned,
+            &none,
+            &mut package_entries,
+            Some(&mut declared),
+        );
         // what the tools of the package load (pre-compiled patterns), and files named like programs
         let active: Vec<_> = conventions::active(manifest, inputs.conventions).collect();
         let prod_convs: Vec<_> = active
@@ -281,6 +260,86 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
         declared,
         package_entries,
         dev_declared,
+    }
+}
+
+/// Compute only the `package.json` published entry points (`main`, `module`, `types`, `bin`,
+/// `exports`) without running convention or tool-config entry matching.
+pub fn package_entries(graph: &Graph, manifests: &[DeclaredManifest]) -> BitSet {
+    let mut out = BitSet::new(graph.module_count());
+    if manifests.is_empty() {
+        return out;
+    }
+    let none = Captures::default();
+    let any_wildcard = manifests
+        .iter()
+        .any(|m| m.entry_files.iter().any(|e| e.contains('*')));
+    let mut owned_by: Vec<Vec<ModuleId>> = if any_wildcard {
+        vec![vec![]; manifests.len()]
+    } else {
+        vec![]
+    };
+    if any_wildcard {
+        for m in graph.module_ids() {
+            let module = graph.module(m);
+            if module.kind == ModuleKind::Local
+                && let Some(i) = module.manifest
+            {
+                owned_by[i as usize].push(m);
+            }
+        }
+    }
+    for (i, manifest) in manifests.iter().enumerate() {
+        let owned = if any_wildcard {
+            owned_by[i].as_slice()
+        } else {
+            &[]
+        };
+        insert_manifest_package_entries(graph, manifest, owned, &none, &mut out, None);
+    }
+    out
+}
+
+fn insert_manifest_package_entries(
+    graph: &Graph,
+    manifest: &DeclaredManifest,
+    owned: &[ModuleId],
+    none: &Captures,
+    package_entries: &mut BitSet,
+    mut declared: Option<&mut BitSet>,
+) {
+    // the files the package publishes
+    for entry in &manifest.entry_files {
+        for path in source_candidates(manifest, entry) {
+            if let Some(m) = graph.find(&path)
+                && graph.module(m).kind == ModuleKind::Local
+            {
+                if let Some(d) = declared.as_deref_mut() {
+                    d.insert(m.idx());
+                }
+                package_entries.insert(m.idx());
+                break;
+            }
+        }
+    }
+    // wildcard `exports`: every module that one of the patterns can name
+    let wildcards: Vec<String> = manifest
+        .entry_files
+        .iter()
+        .filter(|e| e.contains('*'))
+        .flat_map(|e| source_candidates(manifest, e))
+        .collect();
+    if !wildcards.is_empty()
+        && let Ok(p) = PathPatterns::new(&wildcards, Role::Referencing)
+    {
+        for &m in owned {
+            if p.is_match(&graph.module(m).path, none) {
+                if let Some(d) = declared.as_deref_mut() {
+                    d.insert(m.idx());
+                }
+                package_entries.insert(m.idx());
+            }
+        }
     }
 }
 

@@ -102,7 +102,7 @@ Silence a single violation inline:
 import { plugins } from "./plugins";
 ```
 
-See [Configuration](website/src/pages/guide/configuration.mdx) and the [config reference](website/src/pages/reference/config.mdx).
+See [Configuration](website/src/pages/guide/configuration.mdx) (including composable `oxcruise/presets` helpers like `hexagonalPreset`, `featureSlicedPreset`, `bulletproofPreset`, and `deepModulesPreset`), the [config reference](website/src/pages/reference/config.mdx), and the bundled AI Agent Skill ([`skills/oxcruise/SKILL.md`](skills/oxcruise/SKILL.md)).
 
 ## Built-in rules
 

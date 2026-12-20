@@ -172,7 +172,8 @@ fn apply_settings(
     );
     let inject_test = needs_test && settings.test.is_some();
     let inject_dev = needs_unused && settings.dev_entries.is_some();
-    let inject_conv = needs_unused && settings.conventions.is_some();
+    let inject_conv =
+        (needs_unused || rule == "type-only-dependencies") && settings.conventions.is_some();
     if !inject_test && !inject_dev && !inject_conv {
         return options;
     }

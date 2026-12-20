@@ -47,7 +47,7 @@ The `json` format is the complete result of a run. Its keys are in camelCase.
 
 | Key | Content |
 |---|---|
-| `version` | The version of the format. The current version is `5`. |
+| `version` | The version of the format. The current version is `6`. |
 | `modules` | Each module with its `path`, `kind`, `dependencies` and `dependents`. |
 | `violations` | Each violation. See below. |
 | `summary` | `error`, `warn`, `suppressed`, `baselined`, `totalModules` and `totalDependencies`. |
@@ -63,10 +63,10 @@ Each violation has these keys:
 | `rule`, `level` | The name of the rule and the level `error` or `warn`. |
 | `kind` | What the violation is about. See below. |
 | `from`, `to` | The path of the module, and the path of the target. `to` is absent when the violation has no target. |
-| `line`, `col` | The position. Absent when the violation has no position. |
+| `line`, `col` | The start position. Absent when the violation has no position. |
+| `endLine`, `endCol` | The end position. Absent when the violation has no position. |
 | `message` | The text of the violation. |
 | `path` | For a `cycle` or `reachability` violation, the list of `module` and `kinds`. |
-| `specifierLen` | The length of the specifier as written, with its quotes. Reporters use it to underline the specifier. |
 
 A violation `kind` is `dependency`, `module`, `cycle`, `reachability`, `export` or `file`.
 For an `export` violation, `from` is the module. For a `file` violation, `from` is the path of a `package.json`, or the path of a file or folder that the `folder-structure` rule checks. That path can be one that does not exist, such as a required file.
@@ -82,6 +82,7 @@ Each module in `modules` has these keys:
 | `parseError` | The error message, when Oxcruise could not parse the module. |
 | `dependencies`, `dependents` | The dependencies of the module, and the paths of the modules that import it. |
 | `exports` | The exports of the module. Present with `--symbols` when the module has at least one export. Each export has `name`, `kind`, `isType`, `line`, `col`, `from`, `imported` and `used`. |
+| `metrics` | Coupling metrics (`ca`, `ce`, `instability`), when computed. |
 
 Each dependency has these keys:
 

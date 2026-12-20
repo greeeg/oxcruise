@@ -2962,3 +2962,239 @@ fn type_only_dependencies_attributes_child_runtime_peers_to_root_manifest() {
         "{viols:#?}"
     );
 }
+
+#[test]
+fn settings_conventions_false_applies_to_type_only_dependencies() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "main": "src/index.ts",
+              "dependencies": {
+                "next": "^15.0.0",
+                "eslint-config-next": "^15.0.0"
+              }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import type { Config } from 'eslint-config-next';\nexport type C = Config;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "settings": { "conventions": false },
+              "rules": { "type-only-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+
+    let out = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(out.result.code(), 1, "{}\n{}", out.stdout, out.stderr);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let viols = json["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("eslint-config-next"),
+        "{viols:#?}"
+    );
+}
+
+#[test]
+fn diff_with_multipass_fix_converges_and_keeps_preexisting_untouched() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { keep } from './pre';\nexport const main = keep;\n",
+        ),
+        (
+            "src/pre.ts",
+            "export const keep = 1;\nexport const legacyDead = 2;\n",
+        ),
+    ]);
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Add a new chain of unused exports (`outer` uses `inner` from another module).
+    // Pass 1 strips `export` from `outer` (not `legacyDead`), unlocking `inner` for pass 2?
+    // Even simpler: `outer` is unused export in `src/new_a.ts` which only exists to re-export
+    // `inner` from `src/new_b.ts`. Pass 1 removes `export { inner } from './new_b'` -> pass 2
+    // removes `export` on `inner` in `src/new_b.ts`!
+    std::fs::write(
+        d.path().join("src/index.ts"),
+        "import { keep } from './pre';\nimport './new_a';\nexport const main = keep;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("src/new_a.ts"),
+        "export { inner } from './new_b';\n",
+    )
+    .unwrap();
+    std::fs::write(d.path().join("src/new_b.ts"), "export const inner = 42;\n").unwrap();
+
+    let fixed = run_in(d.path(), &["--diff=HEAD", "--fix", "-f", "json"]);
+    assert_eq!(fixed.result.code(), 0, "{}\n{}", fixed.stdout, fixed.stderr);
+    assert!(
+        fixed.stderr.contains("fixed 2 problem(s)"),
+        "expected 2-pass convergence: {}",
+        fixed.stderr
+    );
+    // Pre-existing unused export in `src/pre.ts` must remain untouched.
+    assert!(
+        std::fs::read_to_string(d.path().join("src/pre.ts"))
+            .unwrap()
+            .contains("export const legacyDead = 2;"),
+        "pre-existing violation must not be modified"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("src/new_b.ts")).unwrap(),
+        "const inner = 42;\n"
+    );
+}
+
+#[test]
+fn fix_dry_run_dangerously_omits_violations_inside_deleted_files() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-modules": "error",
+                "unused-exports": "error"
+              }
+            }"#,
+        ),
+        ("src/index.ts", "export const alive = 1;\n"),
+        ("src/dead.ts", "export const deadExport = 2;\n"),
+    ]);
+
+    let dry = run_in(
+        d.path(),
+        &["--fix-dry-run", "--fix-dangerously", "-f", "json"],
+    );
+    assert_eq!(dry.result.code(), 0, "{}\n{}", dry.stdout, dry.stderr);
+    assert!(
+        dry.stderr.contains("delete src/dead.ts (unused-modules)"),
+        "{}",
+        dry.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&dry.stdout).unwrap();
+    assert_eq!(json["violations"].as_array().unwrap().len(), 0, "{json}");
+    assert_eq!(json["summary"]["error"], 0);
+    // Dry run must leave disk untouched.
+    assert!(d.path().join("src/dead.ts").exists());
+}
+
+#[test]
+fn rules_json_reports_fix_kind() {
+    let out = run(&["--rules", "-f", "json"]);
+    assert_eq!(out.result.code(), 0, "{}", out.stderr);
+    let list: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let arr = list.as_array().unwrap();
+    let find = |name: &str| arr.iter().find(|r| r["name"] == name).unwrap();
+    assert_eq!(find("unused-exports")["fixable"], true);
+    assert_eq!(find("unused-exports")["fixKind"], "safe");
+    assert_eq!(find("unused-packages")["fixable"], true);
+    assert_eq!(find("unused-packages")["fixKind"], "safe");
+    assert_eq!(find("unused-modules")["fixable"], true);
+    assert_eq!(find("unused-modules")["fixKind"], "dangerous");
+    assert_eq!(find("layers")["fixable"], false);
+    assert!(find("layers").get("fixKind").is_none());
+}
+
+#[test]
+fn fix_dangerously_prunes_deleted_explicit_entries_on_reanalysis() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-modules": "error" }
+            }"#,
+        ),
+        ("src/index.ts", "export const alive = 1;\n"),
+        ("src/dead.ts", "import './dead2';\nexport const dead = 2;\n"),
+        ("src/dead2.ts", "export const dead2 = 3;\n"),
+    ]);
+
+    // Missing explicit input still fails initial validation.
+    let missing = run_in(d.path(), &["--fix-dangerously", "src/does-not-exist.ts"]);
+    assert_eq!(missing.result, CliRunResult::InvalidOptions);
+    assert!(
+        missing.stderr.contains("does not exist"),
+        "{}",
+        missing.stderr
+    );
+
+    // Explicit inputs deleted across cascading passes (`./` relative and absolute paths) do not
+    // fail re-analysis with `entry ... does not exist`.
+    let abs_dead2 = std::fs::canonicalize(d.path())
+        .unwrap()
+        .join("src/dead2.ts")
+        .to_string_lossy()
+        .into_owned();
+    let multi = run_in(
+        d.path(),
+        &[
+            "--fix-dangerously",
+            "-f",
+            "json",
+            "src/index.ts",
+            "./src/dead.ts",
+            &abs_dead2,
+        ],
+    );
+    assert_eq!(multi.result.code(), 0, "{}\n{}", multi.stdout, multi.stderr);
+    assert!(
+        multi.stderr.contains("fixed 2 problem(s)"),
+        "{}",
+        multi.stderr
+    );
+    assert!(!d.path().join("src/dead.ts").exists());
+    assert!(!d.path().join("src/dead2.ts").exists());
+    assert!(d.path().join("src/index.ts").exists());
+    let json: serde_json::Value = serde_json::from_str(&multi.stdout).unwrap();
+    assert_eq!(json["summary"]["error"], 0, "{json}");
+}

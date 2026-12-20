@@ -260,6 +260,10 @@ impl Rule for UnusedPackages {
         true
     }
 
+    fn fix_kind() -> Option<oxcruise_core::FixKind> {
+        Some(oxcruise_core::FixKind::Safe)
+    }
+
     fn requirements(&self) -> Analyses {
         let mut req = Analyses::MANIFESTS | Analyses::DEP_PEERS;
         if self.production {

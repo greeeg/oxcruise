@@ -102,7 +102,7 @@ Silence a single violation inline:
 import { plugins } from "./plugins";
 ```
 
-See [Configuration](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/configuration.mdx) and the [config reference](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/config.mdx).
+See [Configuration](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/guide/configuration.mdx) (including composable `oxcruise/presets` helpers like `hexagonalPreset`, `featureSlicedPreset`, `bulletproofPreset`, and `deepModulesPreset`), the [config reference](https://github.com/greeeg/oxcruise/blob/master/website/src/pages/reference/config.mdx), and the bundled AI Agent Skill ([`skills/oxcruise/SKILL.md`](https://github.com/greeeg/oxcruise/blob/master/skills/oxcruise/SKILL.md)).
 
 ## Built-in rules
 

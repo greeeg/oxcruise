@@ -293,6 +293,10 @@ impl Rule for UnusedModules {
         true
     }
 
+    fn fix_kind() -> Option<oxcruise_core::FixKind> {
+        Some(oxcruise_core::FixKind::Dangerous)
+    }
+
     fn requirements(&self) -> Analyses {
         let mut req = Analyses::ENTRIES | Analyses::MANIFESTS;
         if self.conventions.is_enabled() {

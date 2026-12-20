@@ -21,6 +21,31 @@ pub struct FixOptions {
 pub struct Applied {
     pub remaining: Vec<Violation>,
     pub fixed: Vec<Violation>,
+    /// Normalized relative paths of files deleted (or planned for deletion in dry-run mode).
+    pub deleted_files: FxHashSet<String>,
+}
+
+/// Normalize a project-relative fix target path, rejecting absolute paths, drive prefixes, and
+/// `..` segments that escape the project root.
+pub(crate) fn normalize_rel_target(file: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in file.split(['/', '\\']) {
+        match seg {
+            "" | "." => {
+                if parts.is_empty() && (file.starts_with('/') || file.starts_with('\\')) {
+                    return None;
+                }
+            }
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() || parts[0].ends_with(':') {
+        return None;
+    }
+    Some(parts.join("/"))
 }
 
 type Edits = Vec<(u32, u32, String)>;
@@ -99,9 +124,10 @@ pub fn apply_where(
     opts: FixOptions,
     mut allow_file: impl FnMut(&str) -> bool,
 ) -> Result<Applied, String> {
-    // Accepted edits per file, kept sorted by start offset and non-overlapping.
+    // Accepted edits per normalized file path, kept sorted by start offset and non-overlapping.
     let mut accepted: FxHashMap<String, Edits> = FxHashMap::default();
-    let mut deleted: FxHashSet<String> = FxHashSet::default();
+    let mut planned_deletes: FxHashSet<String> = FxHashSet::default();
+    let mut eligible: Vec<(usize, Violation, String)> = Vec::new();
     let (mut remaining, mut fixed) = (vec![], vec![]);
     for (idx, v) in violations.into_iter().enumerate() {
         let Some(fix) = &v.fix else {
@@ -116,24 +142,39 @@ pub fn apply_where(
             remaining.push((idx, v));
             continue;
         }
-        if !allow_file(&fix.file) {
+        let Some(norm) = normalize_rel_target(&fix.file) else {
+            return Err(format!(
+                "refusing to fix path outside project root: {}",
+                fix.file
+            ));
+        };
+        if !allow_file(&norm) {
             remaining.push((idx, v));
             continue;
         }
         if fix.delete_file {
-            if deleted.contains(&fix.file) || accepted.contains_key(&fix.file) {
-                remaining.push((idx, v));
-            } else {
-                deleted.insert(fix.file.clone());
+            planned_deletes.insert(norm.clone());
+        }
+        eligible.push((idx, v, norm));
+    }
+
+    let mut deleted: FxHashSet<String> = FxHashSet::default();
+    for (idx, v, norm) in eligible {
+        let fix = v.fix.as_ref().expect("eligible violation has a fix");
+        if fix.delete_file {
+            if deleted.insert(norm) {
                 fixed.push((idx, v));
+            } else {
+                remaining.push((idx, v));
             }
             continue;
         }
-        if deleted.contains(&fix.file) {
+        // Skip text edits to files scheduled for deletion in this pass.
+        if planned_deletes.contains(&norm) {
             remaining.push((idx, v));
             continue;
         }
-        let taken = accepted.get(&fix.file);
+        let taken = accepted.get(&norm);
         let clashes = fix.edits.iter().enumerate().any(|(i, &(s, e, _))| {
             let overlaps_taken = taken.is_some_and(|t| {
                 let pos = t.partition_point(|&(s2, _, _)| s2 < e);
@@ -149,7 +190,7 @@ pub fn apply_where(
         if clashes {
             remaining.push((idx, v));
         } else {
-            let entry = accepted.entry(fix.file.clone()).or_default();
+            let entry = accepted.entry(norm).or_default();
             for edit in &fix.edits {
                 let pos = entry.partition_point(|&(s2, _, _)| s2 < edit.0);
                 entry.insert(pos, edit.clone());
@@ -176,7 +217,11 @@ pub fn apply_where(
             let pkg_details: Vec<&str> = fixed
                 .iter()
                 .filter(|(_, v)| {
-                    v.rule == "unused-packages" && v.fix.as_ref().is_some_and(|f| f.file == file)
+                    v.rule == "unused-packages"
+                        && v.fix
+                            .as_ref()
+                            .and_then(|f| normalize_rel_target(&f.file))
+                            .is_some_and(|n| n == file)
                 })
                 .filter_map(|(_, v)| v.detail.as_deref())
                 .collect();
@@ -197,10 +242,10 @@ pub fn apply_where(
         }
     }
     if !opts.dry_run {
-        let mut to_delete: Vec<String> = deleted.into_iter().collect();
+        let mut to_delete: Vec<&String> = deleted.iter().collect();
         to_delete.sort();
         for file in to_delete {
-            let path = root.join(&file);
+            let path = root.join(file);
             if path.exists() {
                 std::fs::remove_file(&path).map_err(|e| format!("cannot remove {file}: {e}"))?;
             }
@@ -211,19 +256,21 @@ pub fn apply_where(
         for (idx, v) in fixed {
             if v.fix
                 .as_ref()
-                .is_some_and(|f| skipped_files.contains(&f.file))
+                .and_then(|f| normalize_rel_target(&f.file))
+                .is_some_and(|n| skipped_files.contains(&n))
             {
                 remaining.push((idx, v));
             } else {
                 kept_fixed.push((idx, v));
             }
         }
-        remaining.sort_unstable_by_key(|(idx, _)| *idx);
         fixed = kept_fixed;
     }
+    remaining.sort_unstable_by_key(|(idx, _)| *idx);
     Ok(Applied {
         remaining: remaining.into_iter().map(|(_, v)| v).collect(),
         fixed: fixed.into_iter().map(|(_, v)| v).collect(),
+        deleted_files: deleted,
     })
 }
 
@@ -367,6 +414,59 @@ mod tests {
             std::fs::read_to_string(dir.join("b.ts")).unwrap(),
             "export const y = 2;\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_paths_outside_project_root_and_prioritizes_deletes() {
+        let dir = std::env::temp_dir().join(format!("oxcruise-fix-safety-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dead.ts"), "export const y = 2;\n").unwrap();
+
+        // Traversal and absolute paths are rejected for both edits and deletions.
+        for bad in ["../escape.ts", "/tmp/abs-escape.ts"] {
+            let err_edit = apply(&dir, vec![violation(bad, &[(0, 1)])], FixOptions::default())
+                .err()
+                .expect("must reject edit outside root");
+            assert!(err_edit.contains("outside project root"), "{err_edit}");
+
+            let mut bad_del =
+                Violation::module("acme/del", ViolationLevel::Error, ModuleId(0), "bad".into());
+            bad_del.fix = Some(Fix::delete_file(bad.into()));
+            let err_del = apply(
+                &dir,
+                vec![bad_del],
+                FixOptions {
+                    dry_run: true,
+                    dangerous: true,
+                },
+            )
+            .err()
+            .expect("must reject delete outside root");
+            assert!(err_del.contains("outside project root"), "{err_del}");
+        }
+
+        // Delete takes priority even when an edit on the same file appears earlier.
+        let mut del = Violation::module(
+            "unused-modules",
+            ViolationLevel::Warn,
+            ModuleId(0),
+            "unused".into(),
+        );
+        del.fix = Some(Fix::delete_file("dead.ts".into()));
+        let applied = apply(
+            &dir,
+            vec![violation("./dead.ts", &[(0, 7)]), del],
+            FixOptions {
+                dry_run: true,
+                dangerous: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(applied.fixed.len(), 1);
+        assert_eq!(applied.fixed[0].rule, "unused-modules");
+        assert!(applied.deleted_files.contains("dead.ts"));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

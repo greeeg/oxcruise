@@ -21,6 +21,9 @@ pub struct OverlayFs {
     pub deleted_paths: FxHashSet<PathBuf>,
     /// Ancestor directories of deleted files that may no longer exist on disk.
     pub dirs: FxHashSet<PathBuf>,
+    /// Direct child names of deleted files and `dirs`, indexed by parent directory for O(1)
+    /// lookups in [`Self::read_dir_names`].
+    deleted_dir_entries: FxHashMap<PathBuf, Vec<String>>,
     /// Precomputed directory-scoped stems (and `(grandparent, dir_name)` for `index.*`) of
     /// `deleted` files for O(1), zero-allocation resolution-reuse checks.
     pub deleted_stems: FxHashMap<PathBuf, FxHashSet<String>>,
@@ -38,8 +41,17 @@ impl OverlayFs {
     pub fn finalize_deleted(&mut self, root: &Path) {
         let root = crate::plain(root);
         self.dirs.clear();
+        self.deleted_dir_entries.clear();
         self.deleted_stems.clear();
         for path in &self.deleted {
+            if let (Some(parent), Some(name)) =
+                (path.parent(), path.file_name().and_then(|s| s.to_str()))
+            {
+                self.deleted_dir_entries
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(name.to_string());
+            }
             if let (Some(parent), Some(stem)) = (path.parent(), bare_stem(path)) {
                 self.deleted_stems
                     .entry(parent.to_path_buf())
@@ -63,8 +75,20 @@ impl OverlayFs {
                 if !self.dirs.insert(dir.to_path_buf()) {
                     break;
                 }
+                if let (Some(parent), Some(name)) =
+                    (dir.parent(), dir.file_name().and_then(|s| s.to_str()))
+                {
+                    self.deleted_dir_entries
+                        .entry(parent.to_path_buf())
+                        .or_default()
+                        .push(name.to_string());
+                }
                 cur = dir.parent();
             }
+        }
+        for names in self.deleted_dir_entries.values_mut() {
+            names.sort();
+            names.dedup();
         }
     }
 
@@ -169,11 +193,9 @@ impl OverlayFs {
                 }
             }
         }
-        for path in self.deleted.iter().chain(self.dirs.iter()) {
-            if path.parent() == Some(plain_dir.as_ref())
-                && let Some(name) = path.file_name().and_then(|s| s.to_str())
-            {
-                names.insert(name.to_string());
+        if let Some(extra) = self.deleted_dir_entries.get(plain_dir.as_ref()) {
+            for name in extra {
+                names.insert(name.clone());
             }
         }
         let mut out: Vec<String> = names.into_iter().collect();
@@ -351,6 +373,30 @@ mod tests {
         // Deleted file exists in base -> Local
         let r_del = resolver.resolve(&root.join("src/a.ts"), "./deleted/b", ResolveMode::Esm);
         assert_eq!(r_del.target, Target::Local(root.join("src/deleted/b.ts")));
+    }
+
+    #[test]
+    fn read_dir_names_indexes_deleted_files_and_dirs_and_excludes_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/keep.ts"), "").unwrap();
+        std::fs::write(root.join("src/added.ts"), "").unwrap();
+
+        let mut overlay = OverlayFs::default();
+        overlay.absent.insert(root.join("src/added.ts"));
+        overlay.deleted.insert(root.join("src/removed.ts"));
+        overlay.deleted.insert(root.join("src/old-dir/nested.ts"));
+        overlay.finalize_deleted(&root);
+
+        assert_eq!(
+            overlay.read_dir_names(&root.join("src")),
+            vec!["keep.ts", "old-dir", "removed.ts"]
+        );
+        assert_eq!(
+            overlay.read_dir_names(&root.join("src/old-dir")),
+            vec!["nested.ts"]
+        );
     }
 
     #[test]

@@ -108,7 +108,12 @@ export interface Export {
   readonly from: Module | undefined;
   /** Name read from `from`: `a` in `export { a as b } from "x"`. */
   readonly imported: string | undefined;
-  /** JSDoc tags attached to this export (without leading `@`), such as `"public"`, `"deprecated"`, or configured custom tags. */
+  /**
+   * JSDoc tags attached to this export (without leading `@`). Built-in tags (`"public"`,
+   * `"internal"`, `"ignore"`, `"alpha"`, `"beta"`, `"deprecated"`) are always extracted when
+   * `symbols` is enabled; custom tags are populated only when configured in an active
+   * `unused-exports.ignoreTagged` rule. (Not serialized in `ExportJson`.)
+   */
   readonly tags: readonly string[];
 }
 

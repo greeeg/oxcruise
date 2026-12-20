@@ -483,7 +483,7 @@ pub struct Settings {
     /// Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_entries: Option<Paths>,
-    /// Active tool conventions filter (inherited by `unused-*` rules).
+    /// Active tool conventions filter (inherited by `unused-*` rules and `type-only-dependencies`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conventions: Option<ConventionFilter>,
 }

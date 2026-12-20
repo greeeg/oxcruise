@@ -215,10 +215,10 @@ pub struct Cli {
     #[arg(long, help_heading = "Input Options")]
     pub symbols: bool,
 
-    /// Apply automatic fixes (`unused-exports` and `unused-packages`), repeating until convergence
+    /// Apply safe automatic fixes (`unused-exports`, `unused-packages`, and plugin rules), repeating until convergence
     #[arg(long, help_heading = "Output Options")]
     pub fix: bool,
-    /// Compute automatic fixes without modifying any files on disk and report what would be fixed
+    /// Preview first-pass automatic fixes without modifying files on disk and report what would be fixed
     #[arg(long, help_heading = "Output Options")]
     pub fix_dry_run: bool,
     /// Also apply destructive fixes, such as deleting files reported by `unused-modules`. Implies `--fix` unless `--fix-dry-run` is passed

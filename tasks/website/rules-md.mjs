@@ -67,7 +67,11 @@ const optionsText = (docs) =>
     : /^### Options$/m.test(docs)
       ? "To set options, use an object: the `level`, then the options of the rule."
       : "";
-const isFixable = (docs) => /^### Fix$/m.test(docs);
+const fixableLabel = (r) => {
+  if (r.fixKind === "dangerous") return "yes (`--fix-dangerously`)";
+  if (r.fixKind === "safe" || r.fixable) return "yes";
+  return "no";
+};
 
 let index = `---
 title: "Rules"
@@ -162,7 +166,7 @@ description: ${yaml(firstSentence(r.docs))}
 ${GENERATED("rule-docs", source)}
 # ${r.name}
 
-Category: [${r.category}](/reference/rules#${r.category}). Default: ${default_ === "off" ? "off" : `\`${default_}\``}. Fixable: ${isFixable(r.docs) ? "yes" : "no"}. Since: ${r.version}.
+Category: [${r.category}](/reference/rules#${r.category}). Default: ${default_ === "off" ? "off" : `\`${default_}\``}. Fixable: ${fixableLabel(r)}. Since: ${r.version}.
 
 ${body(r.docs)}
 

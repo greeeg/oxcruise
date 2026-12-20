@@ -26,7 +26,9 @@ npx oxcruise --fix-dry-run
 npx oxcruise --fix-dry-run --fix-dangerously
 ```
 
-Oxcruise prints the list of planned edits and deletions to stderr, and reports the remaining unfixable violations.
+Oxcruise prints the first-pass list of planned edits and deletions to stderr, and reports the remaining unfixable violations.
+Fixes unlocked by earlier edits appear only after you apply the first pass.
+When `--fix-dry-run --fix-dangerously` plans to delete a file, Oxcruise omits violations inside that deleted file from the remaining list.
 
 ## Apply safe fixes with `--fix`
 
