@@ -29,10 +29,16 @@ pub(crate) fn render_graph_pretty(
 ) -> io::Result<()> {
     let graph = report.graph;
     let ann = edge_annotations(graph, report.violations);
-    let module_ids: Vec<ModuleId> = graph
-        .module_ids()
-        .filter(|&m| graph.module(m).kind != ModuleKind::Unresolved)
-        .collect();
+    let mut module_ids: Vec<ModuleId> = Vec::with_capacity(graph.module_count());
+    let mut any_path_needs_escape = false;
+    for (i, m) in graph.modules().iter().enumerate() {
+        if !any_path_needs_escape && needs_json_escape(m.path.as_bytes()) {
+            any_path_needs_escape = true;
+        }
+        if m.kind != ModuleKind::Unresolved {
+            module_ids.push(ModuleId(i as u32));
+        }
+    }
     let num_threads = pool.map_or_else(
         rayon::current_num_threads,
         rayon::ThreadPool::current_num_threads,
@@ -52,7 +58,7 @@ pub(crate) fn render_graph_pretty(
                 if i > 0 {
                     buf.extend_from_slice(b",\n");
                 }
-                write_module(&mut buf, m, report, scc, &ann);
+                write_module(&mut buf, m, report, scc, &ann, any_path_needs_escape);
                 if buf.len() >= FLUSH_AT {
                     out.write_all(&buf)?;
                     buf.clear();
@@ -61,35 +67,19 @@ pub(crate) fn render_graph_pretty(
         } else {
             out.write_all(&buf)?;
             buf.clear();
-            let chunks_per_window = (num_threads * 2).max(4);
-            let window_len = chunks_per_window * CHUNK_SIZE;
-            for (win_idx, window) in module_ids.chunks(window_len).enumerate() {
-                let win_start = win_idx * window_len;
-                let run_window = || {
-                    window
-                        .par_chunks(CHUNK_SIZE)
-                        .enumerate()
-                        .map(|(chunk_idx, chunk)| {
-                            let base = win_start + chunk_idx * CHUNK_SIZE;
-                            let mut cbuf = Vec::with_capacity(chunk.len() * 512);
-                            for (j, &m) in chunk.iter().enumerate() {
-                                if base + j > 0 {
-                                    cbuf.extend_from_slice(b",\n");
-                                }
-                                write_module(&mut cbuf, m, report, scc, &ann);
-                            }
-                            cbuf
-                        })
-                        .collect::<Vec<Vec<u8>>>()
-                };
-                let chunk_bufs = match pool {
-                    Some(p) => p.install(run_window),
-                    None => run_window(),
-                };
-                for cbuf in &chunk_bufs {
-                    out.write_all(cbuf)?;
+            write_parallel_windows(&module_ids, num_threads, pool, out, |base, chunk, cbuf| {
+                let chunk_edges: usize = chunk.iter().map(|&m| graph.out_degree(m)).sum();
+                let est = chunk.len() * 200 + chunk_edges * 280;
+                if cbuf.capacity() < est {
+                    cbuf.reserve(est);
                 }
-            }
+                for (j, &m) in chunk.iter().enumerate() {
+                    if base + j > 0 {
+                        cbuf.extend_from_slice(b",\n");
+                    }
+                    write_module(cbuf, m, report, scc, &ann, any_path_needs_escape);
+                }
+            })?;
         }
         buf.extend_from_slice(b"\n  ]");
     }
@@ -104,7 +94,7 @@ pub(crate) fn render_graph_pretty(
                 if i > 0 {
                     buf.extend_from_slice(b",\n");
                 }
-                write_violation(&mut buf, graph, v);
+                write_violation(&mut buf, graph, v, any_path_needs_escape);
                 if buf.len() >= FLUSH_AT {
                     out.write_all(&buf)?;
                     buf.clear();
@@ -113,35 +103,24 @@ pub(crate) fn render_graph_pretty(
         } else {
             out.write_all(&buf)?;
             buf.clear();
-            let chunks_per_window = (num_threads * 2).max(4);
-            let window_len = chunks_per_window * CHUNK_SIZE;
-            for (win_idx, window) in report.violations.chunks(window_len).enumerate() {
-                let win_start = win_idx * window_len;
-                let run_window = || {
-                    window
-                        .par_chunks(CHUNK_SIZE)
-                        .enumerate()
-                        .map(|(chunk_idx, chunk)| {
-                            let base = win_start + chunk_idx * CHUNK_SIZE;
-                            let mut cbuf = Vec::with_capacity(chunk.len() * 256);
-                            for (j, v) in chunk.iter().enumerate() {
-                                if base + j > 0 {
-                                    cbuf.extend_from_slice(b",\n");
-                                }
-                                write_violation(&mut cbuf, graph, v);
-                            }
-                            cbuf
-                        })
-                        .collect::<Vec<Vec<u8>>>()
-                };
-                let chunk_bufs = match pool {
-                    Some(p) => p.install(run_window),
-                    None => run_window(),
-                };
-                for cbuf in &chunk_bufs {
-                    out.write_all(cbuf)?;
-                }
-            }
+            write_parallel_windows(
+                report.violations,
+                num_threads,
+                pool,
+                out,
+                |base, chunk, cbuf| {
+                    let est = chunk.len() * 256;
+                    if cbuf.capacity() < est {
+                        cbuf.reserve(est);
+                    }
+                    for (j, v) in chunk.iter().enumerate() {
+                        if base + j > 0 {
+                            cbuf.extend_from_slice(b",\n");
+                        }
+                        write_violation(cbuf, graph, v, any_path_needs_escape);
+                    }
+                },
+            )?;
         }
         buf.extend_from_slice(b"\n  ]");
     }
@@ -170,12 +149,92 @@ pub(crate) fn render_graph_pretty(
     out.write_all(&buf)
 }
 
+/// Format `items` in bounded-memory parallel windows while overlapping window `k + 1` formatting
+/// on `pool` with window `k` writing on the calling thread, reusing two buffer banks to avoid
+/// per-window allocation and drop churn.
+fn write_parallel_windows<T: Sync>(
+    items: &[T],
+    num_threads: usize,
+    pool: Option<&rayon::ThreadPool>,
+    out: &mut dyn Write,
+    format_chunk: impl Fn(usize, &[T], &mut Vec<u8>) + Sync,
+) -> io::Result<()> {
+    let chunks_per_window = (num_threads * 2).max(4);
+    let window_len = chunks_per_window * CHUNK_SIZE;
+    let mut windows = items.chunks(window_len).enumerate();
+    let Some((first_idx, first_window)) = windows.next() else {
+        return Ok(());
+    };
+
+    let mut front_bufs: Vec<Vec<u8>> = (0..chunks_per_window).map(|_| Vec::new()).collect();
+    let mut back_bufs: Vec<Vec<u8>> = (0..chunks_per_window).map(|_| Vec::new()).collect();
+
+    let format_window = |win_start: usize, window: &[T], bufs: &mut [Vec<u8>]| {
+        let num_chunks = window.len().div_ceil(CHUNK_SIZE);
+        bufs[..num_chunks]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(chunk_idx, cbuf)| {
+                let start = chunk_idx * CHUNK_SIZE;
+                let end = (start + CHUNK_SIZE).min(window.len());
+                cbuf.clear();
+                format_chunk(win_start + start, &window[start..end], cbuf);
+            });
+    };
+
+    let mut front_count = first_window.len().div_ceil(CHUNK_SIZE);
+    let first_start = first_idx * window_len;
+    match pool {
+        Some(p) => p.install(|| format_window(first_start, first_window, &mut front_bufs)),
+        None => format_window(first_start, first_window, &mut front_bufs),
+    }
+
+    for (win_idx, next_window) in windows {
+        let next_start = win_idx * window_len;
+        let next_count = next_window.len().div_ceil(CHUNK_SIZE);
+        let mut write_res: io::Result<()> = Ok(());
+        let front_slice = &front_bufs[..front_count];
+        let back_slice = &mut back_bufs[..next_count];
+        let format_ref = &format_window;
+        if let Some(p) = pool {
+            p.in_place_scope(|s| {
+                s.spawn(move |_| format_ref(next_start, next_window, back_slice));
+                for cbuf in front_slice {
+                    if let Err(e) = out.write_all(cbuf) {
+                        write_res = Err(e);
+                        break;
+                    }
+                }
+            });
+        } else {
+            rayon::in_place_scope(|s| {
+                s.spawn(move |_| format_ref(next_start, next_window, back_slice));
+                for cbuf in front_slice {
+                    if let Err(e) = out.write_all(cbuf) {
+                        write_res = Err(e);
+                        break;
+                    }
+                }
+            });
+        }
+        write_res?;
+        std::mem::swap(&mut front_bufs, &mut back_bufs);
+        front_count = next_count;
+    }
+
+    for cbuf in &front_bufs[..front_count] {
+        out.write_all(cbuf)?;
+    }
+    Ok(())
+}
+
 fn write_module(
     buf: &mut Vec<u8>,
     m: ModuleId,
     report: &GraphReport<'_>,
     scc: &Scc,
     ann: &EdgeAnnotations,
+    any_path_needs_escape: bool,
 ) {
     let g = report.graph;
     let module = g.module(m);
@@ -186,19 +245,31 @@ fn write_module(
     let orphan = module.kind == ModuleKind::Local && g.in_degree(m) == 0 && g.out_degree(m) == 0;
 
     buf.extend_from_slice(b"    {\n      \"path\": ");
-    write_json_str(buf, &module.path);
-    buf.extend_from_slice(b",\n      \"kind\": ");
-    buf.extend_from_slice(module_kind_json(module.kind));
+    write_path_str(buf, &module.path, any_path_needs_escape);
+    buf.extend_from_slice(match module.kind {
+        ModuleKind::Local => b",\n      \"kind\": \"local\"",
+        ModuleKind::Package => b",\n      \"kind\": \"package\"",
+        ModuleKind::Builtin => b",\n      \"kind\": \"builtin\"",
+        ModuleKind::Unresolved => b",\n      \"kind\": \"unresolved\"",
+    });
     if let Some(pkg) = package {
         buf.extend_from_slice(b",\n      \"package\": ");
         write_json_str(buf, pkg);
     }
-    buf.extend_from_slice(b",\n      \"notFollowed\": ");
-    write_bool(buf, module.not_followed);
-    buf.extend_from_slice(b",\n      \"orphan\": ");
-    write_bool(buf, orphan);
-
-    buf.extend_from_slice(b",\n      \"dependencies\": ");
+    buf.extend_from_slice(match (module.not_followed, orphan) {
+        (false, false) => {
+            b",\n      \"notFollowed\": false,\n      \"orphan\": false,\n      \"dependencies\": "
+        }
+        (false, true) => {
+            b",\n      \"notFollowed\": false,\n      \"orphan\": true,\n      \"dependencies\": "
+        }
+        (true, false) => {
+            b",\n      \"notFollowed\": true,\n      \"orphan\": false,\n      \"dependencies\": "
+        }
+        (true, true) => {
+            b",\n      \"notFollowed\": true,\n      \"orphan\": true,\n      \"dependencies\": "
+        }
+    });
     let out_ids = g.out_edge_ids(m);
     if out_ids.len() == 0 {
         buf.extend_from_slice(b"[]");
@@ -208,7 +279,7 @@ fn write_module(
             if i > 0 {
                 buf.extend_from_slice(b",\n");
             }
-            write_dep(buf, id, report, scc, ann);
+            write_dep(buf, id, report, scc, ann, any_path_needs_escape);
         }
         buf.extend_from_slice(b"\n      ]");
     }
@@ -225,7 +296,7 @@ fn write_module(
             } else {
                 buf.extend_from_slice(b",\n        ");
             }
-            write_json_str(buf, &g.module(from).path);
+            write_path_str(buf, &g.module(from).path, any_path_needs_escape);
         }
     }
     if any_dep {
@@ -247,7 +318,7 @@ fn write_module(
             if i > 0 {
                 buf.extend_from_slice(b",\n");
             }
-            write_export(buf, g, m, x, used);
+            write_export(buf, g, m, i, x, used, any_path_needs_escape);
         }
         buf.extend_from_slice(b"\n      ]");
     }
@@ -272,29 +343,42 @@ fn write_dep(
     report: &GraphReport<'_>,
     scc: &Scc,
     ann: &EdgeAnnotations,
+    any_path_needs_escape: bool,
 ) {
     let g = report.graph;
     let e = g.edge(id);
     let to = g.module(e.to);
 
     buf.extend_from_slice(b"        {\n          \"to\": ");
-    write_json_str(buf, &to.path);
-    buf.extend_from_slice(b",\n          \"toKind\": ");
-    buf.extend_from_slice(module_kind_json(to.kind));
-    buf.extend_from_slice(b",\n          \"specifier\": ");
+    write_path_str(buf, &to.path, any_path_needs_escape);
+    buf.extend_from_slice(match to.kind {
+        ModuleKind::Local => b",\n          \"toKind\": \"local\",\n          \"specifier\": ",
+        ModuleKind::Package => b",\n          \"toKind\": \"package\",\n          \"specifier\": ",
+        ModuleKind::Builtin => b",\n          \"toKind\": \"builtin\",\n          \"specifier\": ",
+        ModuleKind::Unresolved => {
+            b",\n          \"toKind\": \"unresolved\",\n          \"specifier\": "
+        }
+    });
     write_json_str(buf, &e.specifier);
     buf.extend_from_slice(b",\n          \"kinds\": ");
-    write_dep_kinds(buf, e.kinds, b"            ", b"          ");
-    buf.extend_from_slice(b",\n          \"moduleSystem\": ");
-    buf.extend_from_slice(module_system_json(e.module_system));
+    write_dep_kinds_10(buf, e.kinds);
+    buf.extend_from_slice(match e.module_system {
+        ModuleSystem::Esm => b",\n          \"moduleSystem\": \"esm\"",
+        ModuleSystem::Cjs => b",\n          \"moduleSystem\": \"cjs\"",
+        ModuleSystem::Amd => b",\n          \"moduleSystem\": \"amd\"",
+        ModuleSystem::Tsd => b",\n          \"moduleSystem\": \"tsd\"",
+    });
     if let Some(l) = e.loc {
         buf.extend_from_slice(b",\n          \"line\": ");
         write_u32(buf, l.line);
         buf.extend_from_slice(b",\n          \"col\": ");
         write_u32(buf, l.col);
     }
-    buf.extend_from_slice(b",\n          \"circular\": ");
-    write_bool(buf, scc.is_cyclic_pair(e.from, e.to));
+    buf.extend_from_slice(if scc.is_cyclic_pair(e.from, e.to) {
+        b",\n          \"circular\": true"
+    } else {
+        b",\n          \"circular\": false"
+    });
 
     if !ann.cycles.is_empty()
         && let Some(cycle) = ann.cycles.get(&id.0)
@@ -360,11 +444,23 @@ fn write_dep(
     buf.extend_from_slice(b"\n        }");
 }
 
-fn write_export(buf: &mut Vec<u8>, g: &Graph, m: ModuleId, x: &Export, used: &ExportUsed<'_>) {
+fn write_export(
+    buf: &mut Vec<u8>,
+    g: &Graph,
+    m: ModuleId,
+    export_idx: usize,
+    x: &Export,
+    used: &ExportUsed<'_>,
+    any_path_needs_escape: bool,
+) {
     buf.extend_from_slice(b"        {\n          \"name\": ");
     write_json_str(buf, &x.name);
-    buf.extend_from_slice(b",\n          \"kind\": ");
-    buf.extend_from_slice(export_kind_json(x.kind));
+    buf.extend_from_slice(match x.kind {
+        ExportKind::Local => b",\n          \"kind\": \"local\"",
+        ExportKind::Reexport => b",\n          \"kind\": \"reexport\"",
+        ExportKind::Star => b",\n          \"kind\": \"star\"",
+        ExportKind::Namespace => b",\n          \"kind\": \"namespace\"",
+    });
     if x.is_type {
         buf.extend_from_slice(b",\n          \"isType\": true");
     }
@@ -376,18 +472,20 @@ fn write_export(buf: &mut Vec<u8>, g: &Graph, m: ModuleId, x: &Export, used: &Ex
     }
     if let Some(from) = x.from {
         buf.extend_from_slice(b",\n          \"from\": ");
-        write_json_str(buf, &g.module(from).path);
+        write_path_str(buf, &g.module(from).path, any_path_needs_escape);
     }
     if let Some(imp) = &x.imported {
         buf.extend_from_slice(b",\n          \"imported\": ");
         write_json_str(buf, imp);
     }
-    buf.extend_from_slice(b",\n          \"used\": ");
-    write_bool(buf, used(m, &x.name));
-    buf.extend_from_slice(b"\n        }");
+    buf.extend_from_slice(if used(m, export_idx) {
+        b",\n          \"used\": true\n        }"
+    } else {
+        b",\n          \"used\": false\n        }"
+    });
 }
 
-fn write_violation(buf: &mut Vec<u8>, graph: &Graph, v: &Violation) {
+fn write_violation(buf: &mut Vec<u8>, graph: &Graph, v: &Violation, any_path_needs_escape: bool) {
     let kind = match (&v.subject, v.edge, v.path.len()) {
         (Subject::Export(_), ..) => ViolationKind::Export,
         (Subject::File(_) | Subject::Path(_), ..) => ViolationKind::File,
@@ -396,22 +494,22 @@ fn write_violation(buf: &mut Vec<u8>, graph: &Graph, v: &Violation) {
         (_, None, n) if n > 0 => ViolationKind::Reachability,
         (_, None, _) => ViolationKind::Module,
     };
-    let from = match &v.subject {
-        Subject::File(f) | Subject::Path(f) => f.as_str(),
-        _ => graph.module(v.from).path.as_str(),
-    };
 
     buf.extend_from_slice(b"    {\n      \"rule\": ");
     write_json_str(buf, &v.rule);
-    buf.extend_from_slice(b",\n      \"level\": ");
-    buf.extend_from_slice(violation_level_json(v.level));
-    buf.extend_from_slice(b",\n      \"kind\": ");
+    buf.extend_from_slice(match v.level {
+        ViolationLevel::Error => b",\n      \"level\": \"error\",\n      \"kind\": ",
+        ViolationLevel::Warn => b",\n      \"level\": \"warn\",\n      \"kind\": ",
+    });
     buf.extend_from_slice(violation_kind_json(kind));
     buf.extend_from_slice(b",\n      \"from\": ");
-    write_json_str(buf, from);
+    match &v.subject {
+        Subject::File(f) | Subject::Path(f) => write_json_str(buf, f),
+        _ => write_path_str(buf, &graph.module(v.from).path, any_path_needs_escape),
+    }
     if let Some(to) = v.to {
         buf.extend_from_slice(b",\n      \"to\": ");
-        write_json_str(buf, &graph.module(to).path);
+        write_path_str(buf, &graph.module(to).path, any_path_needs_escape);
     }
     if let Some(l) = v.loc {
         buf.extend_from_slice(b",\n      \"line\": ");
@@ -471,6 +569,47 @@ fn write_cycle_hop(
     buf.push(b'}');
 }
 
+const DEP_LOCAL_IMPORT: DepKinds = DepKinds::LOCAL.union(DepKinds::IMPORT);
+const DEP_LOCAL_TYPE_IMPORT: DepKinds = DepKinds::LOCAL
+    .union(DepKinds::TYPE_ONLY)
+    .union(DepKinds::IMPORT);
+const DEP_LOCAL_DYNAMIC_IMPORT: DepKinds = DepKinds::LOCAL.union(DepKinds::DYNAMIC_IMPORT);
+const DEP_LOCAL_EXPORT: DepKinds = DepKinds::LOCAL.union(DepKinds::EXPORT);
+const DEP_LOCAL_TYPE_EXPORT: DepKinds = DepKinds::LOCAL
+    .union(DepKinds::TYPE_ONLY)
+    .union(DepKinds::EXPORT);
+const DEP_LOCAL_REQUIRE: DepKinds = DepKinds::LOCAL.union(DepKinds::REQUIRE);
+const DEP_CORE_IMPORT: DepKinds = DepKinds::CORE.union(DepKinds::IMPORT);
+const DEP_NPM_IMPORT: DepKinds = DepKinds::NPM.union(DepKinds::IMPORT);
+
+#[inline]
+fn write_dep_kinds_10(buf: &mut Vec<u8>, kinds: DepKinds) {
+    let static_bytes: Option<&'static [u8]> = match kinds {
+        DEP_LOCAL_IMPORT => Some(b"[\n            \"local\",\n            \"import\"\n          ]"),
+        DEP_LOCAL_TYPE_IMPORT => Some(
+            b"[\n            \"local\",\n            \"type-only\",\n            \"import\"\n          ]",
+        ),
+        DEP_LOCAL_DYNAMIC_IMPORT => {
+            Some(b"[\n            \"local\",\n            \"dynamic-import\"\n          ]")
+        }
+        DEP_LOCAL_EXPORT => Some(b"[\n            \"local\",\n            \"export\"\n          ]"),
+        DEP_LOCAL_TYPE_EXPORT => Some(
+            b"[\n            \"local\",\n            \"type-only\",\n            \"export\"\n          ]",
+        ),
+        DEP_LOCAL_REQUIRE => {
+            Some(b"[\n            \"local\",\n            \"require\"\n          ]")
+        }
+        DEP_CORE_IMPORT => Some(b"[\n            \"core\",\n            \"import\"\n          ]"),
+        DEP_NPM_IMPORT => Some(b"[\n            \"npm\",\n            \"import\"\n          ]"),
+        _ => None,
+    };
+    if let Some(bytes) = static_bytes {
+        buf.extend_from_slice(bytes);
+    } else {
+        write_dep_kinds(buf, kinds, b"            ", b"          ");
+    }
+}
+
 #[inline]
 fn write_dep_kinds(buf: &mut Vec<u8>, kinds: DepKinds, elem_indent: &[u8], close_indent: &[u8]) {
     if kinds.is_empty() {
@@ -519,9 +658,27 @@ fn write_string_array(
 }
 
 #[inline]
+fn needs_json_escape(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+}
+
+#[inline]
+fn write_path_str(buf: &mut Vec<u8>, s: &str, any_path_needs_escape: bool) {
+    if !any_path_needs_escape {
+        let bytes = s.as_bytes();
+        buf.reserve(bytes.len() + 2);
+        buf.push(b'"');
+        buf.extend_from_slice(bytes);
+        buf.push(b'"');
+    } else {
+        write_json_str(buf, s);
+    }
+}
+
+#[inline]
 fn write_json_str(buf: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
-    if !bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
+    if !needs_json_escape(bytes) {
         buf.reserve(bytes.len() + 2);
         buf.push(b'"');
         buf.extend_from_slice(bytes);
@@ -531,69 +688,75 @@ fn write_json_str(buf: &mut Vec<u8>, s: &str) {
     }
 }
 
-#[inline]
-fn write_bool(buf: &mut Vec<u8>, b: bool) {
-    buf.extend_from_slice(if b { b"true" } else { b"false" });
-}
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
 
 #[inline]
 fn write_u32(buf: &mut Vec<u8>, mut n: u32) {
+    if n < 10 {
+        buf.push(b'0' + n as u8);
+        return;
+    }
+    if n < 100 {
+        let d = (n as usize) * 2;
+        buf.extend_from_slice(&DEC_DIGITS_LUT[d..d + 2]);
+        return;
+    }
     let mut tmp = [0u8; 10];
     let mut i = tmp.len();
-    loop {
+    while n >= 100 {
+        let d = ((n % 100) as usize) * 2;
+        n /= 100;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[d];
+        tmp[i + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n < 10 {
         i -= 1;
-        tmp[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        tmp[i] = b'0' + n as u8;
+    } else {
+        let d = (n as usize) * 2;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[d];
+        tmp[i + 1] = DEC_DIGITS_LUT[d + 1];
     }
     buf.extend_from_slice(&tmp[i..]);
 }
 
 #[inline]
 fn write_usize(buf: &mut Vec<u8>, mut n: usize) {
+    if n < 10 {
+        buf.push(b'0' + n as u8);
+        return;
+    }
+    if n < 100 {
+        let d = n * 2;
+        buf.extend_from_slice(&DEC_DIGITS_LUT[d..d + 2]);
+        return;
+    }
     let mut tmp = [0u8; 20];
     let mut i = tmp.len();
-    loop {
+    while n >= 100 {
+        let d = (n % 100) * 2;
+        n /= 100;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[d];
+        tmp[i + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n < 10 {
         i -= 1;
-        tmp[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        tmp[i] = b'0' + n as u8;
+    } else {
+        let d = n * 2;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[d];
+        tmp[i + 1] = DEC_DIGITS_LUT[d + 1];
     }
     buf.extend_from_slice(&tmp[i..]);
-}
-
-#[inline]
-fn module_kind_json(kind: ModuleKind) -> &'static [u8] {
-    match kind {
-        ModuleKind::Local => b"\"local\"",
-        ModuleKind::Package => b"\"package\"",
-        ModuleKind::Builtin => b"\"builtin\"",
-        ModuleKind::Unresolved => b"\"unresolved\"",
-    }
-}
-
-#[inline]
-fn module_system_json(sys: ModuleSystem) -> &'static [u8] {
-    match sys {
-        ModuleSystem::Esm => b"\"esm\"",
-        ModuleSystem::Cjs => b"\"cjs\"",
-        ModuleSystem::Amd => b"\"amd\"",
-        ModuleSystem::Tsd => b"\"tsd\"",
-    }
-}
-
-#[inline]
-fn export_kind_json(kind: ExportKind) -> &'static [u8] {
-    match kind {
-        ExportKind::Local => b"\"local\"",
-        ExportKind::Reexport => b"\"reexport\"",
-        ExportKind::Star => b"\"star\"",
-        ExportKind::Namespace => b"\"namespace\"",
-    }
 }
 
 #[inline]
@@ -972,7 +1135,7 @@ mod tests {
             "warn \"quoted\" \\ \t\n\r\x0b unicode: 日本語".into(),
         ];
         let stale = vec!["rule:a.ts".into(), "rule:b\"c.ts".into()];
-        let used_fn = |_m: ModuleId, name: &str| name == "default";
+        let used_fn = |m: ModuleId, idx: usize| graph.module(m).exports[idx].name == "default";
 
         // With symbols, metrics & staleBaseline
         let metrics: Vec<_> = graph
@@ -1085,7 +1248,7 @@ mod tests {
             });
         }
 
-        let used_fn = |m: ModuleId, _name: &str| m.0.is_multiple_of(2);
+        let used_fn = |m: ModuleId, _idx: usize| m.0.is_multiple_of(2);
         let report = GraphReport {
             graph: &graph,
             workspace: &[],
@@ -1106,6 +1269,120 @@ mod tests {
                 .build()
                 .unwrap();
             assert_matches_streamed_in_pool(&report, Some(&pool));
+        }
+    }
+
+    #[test]
+    fn multi_window_pipeline_and_static_dep_kinds_match_streamed() {
+        let count = 1200;
+        let kind_variants = [
+            DEP_LOCAL_IMPORT,
+            DEP_LOCAL_TYPE_IMPORT,
+            DEP_LOCAL_DYNAMIC_IMPORT,
+            DEP_LOCAL_EXPORT,
+            DEP_LOCAL_TYPE_EXPORT,
+            DEP_LOCAL_REQUIRE,
+            DEP_CORE_IMPORT,
+            DEP_NPM_IMPORT,
+            DepKinds::LOCAL | DepKinds::IMPORT | DepKinds::ALIASED,
+        ];
+        let mut modules = Vec::with_capacity(count);
+        for i in 0..count {
+            modules.push(Module::new(format!("src/m_{i:04}.ts"), ModuleKind::Local));
+        }
+        let mut edges = Vec::with_capacity(count);
+        for i in 0..count {
+            let to = (i + 1) % count;
+            edges.push(Edge {
+                from: ModuleId(i as u32),
+                to: ModuleId(to as u32),
+                specifier: format!("./m_{to:04}"),
+                kinds: kind_variants[i % kind_variants.len()],
+                module_system: ModuleSystem::Esm,
+                loc: Some(Loc {
+                    line: (i as u32) + 1,
+                    col: (i % 120) as u32,
+                }),
+                suppressed: vec![],
+                used: UsedNames::All,
+            });
+        }
+        let graph = Graph::build(modules, edges);
+        let violations: Vec<Violation> = (0..count)
+            .map(|i| Violation {
+                rule: "test-rule".into(),
+                level: ViolationLevel::Error,
+                from: ModuleId(i as u32),
+                to: Some(ModuleId(((i + 1) % count) as u32)),
+                edge: Some(EdgeId(i as u32)),
+                message: format!("violation {i}"),
+                loc: Some(Loc {
+                    line: (i as u32) + 1,
+                    col: 0,
+                }),
+                path: vec![],
+                subject: Subject::Module,
+                detail: None,
+                fix: None,
+            })
+            .collect();
+        let report = GraphReport {
+            graph: &graph,
+            workspace: &[],
+            root: Path::new("/tmp"),
+            violations: &violations,
+            totals: Totals::of(&violations, 0),
+            warnings: &[],
+            stale_baseline: &[],
+            scc_all: None,
+            metrics: None,
+            symbols: None,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        assert_matches_streamed_in_pool(&report, Some(&pool));
+    }
+
+    #[test]
+    fn write_u32_and_write_usize_match_display() {
+        for n in [
+            0u32,
+            1,
+            9,
+            10,
+            42,
+            99,
+            100,
+            101,
+            999,
+            1000,
+            12345,
+            999_999,
+            u32::MAX,
+        ] {
+            let mut buf = Vec::new();
+            write_u32(&mut buf, n);
+            assert_eq!(String::from_utf8(buf).unwrap(), n.to_string());
+        }
+        for n in [
+            0usize,
+            1,
+            9,
+            10,
+            42,
+            99,
+            100,
+            999,
+            1000,
+            12345,
+            999_999,
+            usize::MAX,
+        ] {
+            let mut buf = Vec::new();
+            write_usize(&mut buf, n);
+            assert_eq!(String::from_utf8(buf).unwrap(), n.to_string());
         }
     }
 }

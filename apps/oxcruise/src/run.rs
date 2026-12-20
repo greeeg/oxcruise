@@ -138,11 +138,9 @@ pub async fn run_cruise(
                 stderr,
                 graph: Some(Buffer::from(host.take_encoded(&a.graph).unwrap_or_else(
                     || {
-                        let analyses = oxcruise_rules::AnalysisCache {
-                            scc_all: a.scc_all,
-                            default_entries: a.entries,
-                            ..Default::default()
-                        };
+                        let mut analyses = oxcruise_rules::AnalysisCache::default();
+                        analyses.scc_all = a.scc_all;
+                        analyses.default_entries = a.entries;
                         let cwd_str = a.cwd.to_string_lossy();
                         graph_buffer::encode_with_cwd(
                             &a.graph,

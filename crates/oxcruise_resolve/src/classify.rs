@@ -40,13 +40,13 @@ const DEPRECATED_CORE: &[&str] = &[
     "sys",
 ];
 
-pub(crate) fn is_skipped_specifier(spec: &str) -> bool {
+pub fn is_skipped_specifier(spec: &str) -> bool {
     ["http:", "https:", "data:", "//", "blob:"]
         .iter()
         .any(|p| spec.starts_with(p))
 }
 
-pub(crate) fn core(resolved: &str) -> Resolved {
+pub fn core(resolved: &str) -> Resolved {
     let name = resolved.strip_prefix("node:").unwrap_or(resolved);
     let mut kinds = DepKinds::CORE;
     if DEPRECATED_CORE.contains(&name) {
@@ -65,10 +65,17 @@ pub(crate) fn unresolved(err: &ResolveError) -> Resolved {
     }
 }
 
+pub(crate) enum ManifestLookup<'a> {
+    Uncached,
+    Known(Option<&'a Manifest>),
+    Lazy(&'a mut Option<Option<std::sync::Arc<Manifest>>>),
+}
+
 pub(crate) fn resolved(
     r: &Resolver,
     from_file: &Path,
-    from_manifest: Option<Option<&Manifest>>,
+    from_manifest: ManifestLookup<'_>,
+    from_tsconfig: Option<Option<&TsConfig>>,
     spec: &str,
     path: PathBuf,
 ) -> Resolved {
@@ -79,7 +86,7 @@ pub(crate) fn resolved(
 
     let mut kinds = DepKinds::LOCAL;
     if !is_relative_or_absolute(spec) {
-        kinds |= aliased_kind(r, from_file, spec);
+        kinds |= aliased_kind(r, from_file, from_tsconfig, spec);
     }
     Resolved {
         target: Target::Local(path),
@@ -90,7 +97,7 @@ pub(crate) fn resolved(
 fn npm(
     r: &Resolver,
     from_dir: &Path,
-    from_manifest: Option<Option<&Manifest>>,
+    from_manifest: ManifestLookup<'_>,
     spec: &str,
     path: PathBuf,
     package: String,
@@ -102,24 +109,27 @@ fn npm(
     let mut kinds = DepKinds::empty();
     let owned_manifest;
     let manifest = match from_manifest {
-        Some(m) => m,
-        None => {
+        ManifestLookup::Known(m) => m,
+        ManifestLookup::Uncached => {
             owned_manifest = r.manifest_for(from_dir);
             owned_manifest.as_deref()
         }
+        ManifestLookup::Lazy(slot) => slot
+            .get_or_insert_with(|| r.manifest_for(from_dir))
+            .as_deref(),
     };
     if let Some(m) = manifest {
-        if let Some(w) = written.as_deref() {
+        if let Some(w) = written {
             kinds |= m.sections_for(w);
         }
         if kinds.is_empty() {
             kinds |= m.sections_for(&package);
         }
         if kinds.is_empty() {
-            if let Some(w) = written.as_deref() {
+            if let Some(w) = written {
                 kinds |= m.sections_for(&types_counterpart(w));
             }
-            if written.as_deref() != Some(package.as_str()) {
+            if written != Some(package.as_str()) {
                 kinds |= m.sections_for(&types_counterpart(&package));
             }
         }
@@ -180,16 +190,22 @@ pub(crate) fn package_from_path(path: &Path) -> Option<String> {
 }
 
 /// `lodash/fp` -> `lodash`, `@a/b/c` -> `@a/b`; `None` for relative or `#` specifiers.
-pub(crate) fn bare_package_name(spec: &str) -> Option<String> {
-    if is_relative_or_absolute(spec) || spec.starts_with('#') {
+pub fn bare_package_name(spec: &str) -> Option<&str> {
+    if is_relative_or_absolute(spec) || spec.starts_with('#') || spec.is_empty() {
         return None;
     }
-    let mut parts = spec.split('/');
-    let first = parts.next()?;
-    if first.starts_with('@') {
-        Some(format!("{first}/{}", parts.next()?))
+    if spec.starts_with('@') {
+        let first_slash = spec.find('/')?;
+        let rest = &spec[first_slash + 1..];
+        match rest.find('/') {
+            Some(second_slash) => Some(&spec[..first_slash + 1 + second_slash]),
+            None => Some(spec),
+        }
     } else {
-        Some(first.to_string())
+        match spec.find('/') {
+            Some(slash) => Some(&spec[..slash]),
+            None => Some(spec),
+        }
     }
 }
 
@@ -202,7 +218,12 @@ fn is_relative_or_absolute(spec: &str) -> bool {
 }
 
 /// Which mechanism turned a bare specifier into a project file.
-fn aliased_kind(r: &Resolver, from_file: &Path, spec: &str) -> DepKinds {
+fn aliased_kind(
+    r: &Resolver,
+    from_file: &Path,
+    from_tsconfig: Option<Option<&TsConfig>>,
+    spec: &str,
+) -> DepKinds {
     let base = DepKinds::ALIASED;
     if spec.starts_with('#') {
         return base | DepKinds::ALIASED_SUBPATH_IMPORT;
@@ -211,18 +232,30 @@ fn aliased_kind(r: &Resolver, from_file: &Path, spec: &str) -> DepKinds {
         return base | DepKinds::ALIASED_CONFIG;
     }
     if let Some(name) = bare_package_name(spec)
-        && r.workspace().by_name(&name).is_some()
+        && r.workspace().by_name(name).is_some()
     {
         return base | DepKinds::ALIASED_WORKSPACE;
     }
-    if !matches!(r.config().tsconfig, crate::TsconfigMode::None)
-        && let Ok(Some(ts)) = r.oxc(crate::ResolveMode::Esm).find_tsconfig(from_file)
-    {
-        if paths_match(&ts, spec) {
-            return base | DepKinds::ALIASED_TSCONFIG | DepKinds::ALIASED_TSCONFIG_PATHS;
-        }
-        if ts.compiler_options.base_url.is_some() {
-            return base | DepKinds::ALIASED_TSCONFIG | DepKinds::ALIASED_TSCONFIG_BASE_URL;
+    if !matches!(r.config().tsconfig, crate::TsconfigMode::None) {
+        let owned_ts;
+        let ts = match from_tsconfig {
+            Some(ts) => ts,
+            None => {
+                owned_ts = r
+                    .oxc(crate::ResolveMode::Esm)
+                    .find_tsconfig(from_file)
+                    .ok()
+                    .flatten();
+                owned_ts.as_deref()
+            }
+        };
+        if let Some(ts) = ts {
+            if tsconfig_paths_match(ts, spec) {
+                return base | DepKinds::ALIASED_TSCONFIG | DepKinds::ALIASED_TSCONFIG_PATHS;
+            }
+            if ts.compiler_options.base_url.is_some() {
+                return base | DepKinds::ALIASED_TSCONFIG | DepKinds::ALIASED_TSCONFIG_BASE_URL;
+            }
         }
     }
     base
@@ -236,7 +269,7 @@ fn alias_matches(key: &str, spec: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn paths_match(ts: &TsConfig, spec: &str) -> bool {
+pub fn tsconfig_paths_match(ts: &TsConfig, spec: &str) -> bool {
     let Some(paths) = &ts.compiler_options.paths else {
         return false;
     };
@@ -265,8 +298,8 @@ mod tests {
         let p = Path::new("/r/node_modules/.pnpm/a@1/node_modules/@s/pkg/x.js");
         assert_eq!(package_from_path(p).as_deref(), Some("@s/pkg"));
         assert_eq!(package_from_path(Path::new("/r/src/x.js")), None);
-        assert_eq!(bare_package_name("lodash/fp").as_deref(), Some("lodash"));
-        assert_eq!(bare_package_name("@a/b/c").as_deref(), Some("@a/b"));
+        assert_eq!(bare_package_name("lodash/fp"), Some("lodash"));
+        assert_eq!(bare_package_name("@a/b/c"), Some("@a/b"));
         assert_eq!(bare_package_name("./x"), None);
         assert_eq!(bare_package_name("#int"), None);
     }

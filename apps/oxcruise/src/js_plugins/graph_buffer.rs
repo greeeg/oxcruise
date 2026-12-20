@@ -121,6 +121,7 @@ pub fn encode_with_cwd(
     let own_scc_rt;
     let scc_rt = match &analyses.scc_runtime {
         Some(scc) => scc,
+        None if !graph.has_type_only_edges() => scc,
         None => {
             own_scc_rt = strongly_connected_runtime(graph);
             &own_scc_rt
@@ -202,19 +203,18 @@ pub fn encode_with_cwd(
     let mut tags: Vec<u32> = vec![];
     for id in graph.module_ids() {
         exp_off.push((exports.len() / 6) as u32);
-        for x in &graph.module(id).exports {
+        for (ei, x) in graph.module(id).exports.iter().enumerate() {
             let kind = match x.kind {
                 ExportKind::Local => 0,
                 ExportKind::Reexport => 1,
                 ExportKind::Star => 2,
                 ExportKind::Namespace => 3,
             };
-            let (used, all_members, member_ids) =
-                match usage.and_then(|u| u.used_state(id, &x.name)) {
-                    None => (false, false, None),
-                    Some(Use::Whole) => (true, true, None),
-                    Some(Use::Members(ids)) => (true, false, Some(ids)),
-                };
+            let (used, all_members, member_ids) = match usage.and_then(|u| u.export_use(id, ei)) {
+                None => (false, false, None),
+                Some(Use::Whole) => (true, true, None),
+                Some(Use::Members(ids)) => (true, false, Some(ids)),
+            };
             mem_off.push(members.len() as u32);
             if let (Some(u), Some(ids)) = (usage, member_ids) {
                 let mut sorted: Vec<&str> = ids.iter().map(|&mid| u.member_name(mid)).collect();
@@ -760,8 +760,8 @@ mod fixtures {
     }
 
     /// `"*"` when any member may be read, else the members that are, sorted.
-    fn used_members(usage: &ExportUsage, m: ModuleId, name: &str) -> serde_json::Value {
-        match usage.used_state(m, name) {
+    fn used_members(usage: &ExportUsage, m: ModuleId, ei: usize) -> serde_json::Value {
+        match usage.export_use(m, ei) {
             Some(Use::Whole) => serde_json::json!("*"),
             Some(Use::Members(ids)) => {
                 let mut sorted: Vec<&str> = ids.iter().map(|&id| usage.member_name(id)).collect();
@@ -791,7 +791,7 @@ mod fixtures {
                     && g.out_degree(oxcruise_core::ModuleId(i as u32)) == 0,
                 "parseError": m.parse_error,
                 "dependents": distinct_dependents(g, oxcruise_core::ModuleId(i as u32)),
-                "exports": m.exports.iter().map(|x| serde_json::json!({
+                "exports": m.exports.iter().enumerate().map(|(ei, x)| serde_json::json!({
                     "name": x.name,
                     "kind": match x.kind {
                         ExportKind::Local => "local",
@@ -804,8 +804,8 @@ mod fixtures {
                     "col": x.loc.col,
                     "from": x.from.map(|f| g.module(f).path.clone()),
                     "imported": x.imported,
-                    "used": usage.is_used(oxcruise_core::ModuleId(i as u32), &x.name),
-                    "usedMembers": used_members(usage, oxcruise_core::ModuleId(i as u32), &x.name),
+                    "used": usage.is_export_used(oxcruise_core::ModuleId(i as u32), ei),
+                    "usedMembers": used_members(usage, oxcruise_core::ModuleId(i as u32), ei),
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "edges": g.edges().iter().enumerate().map(|(i, e)| serde_json::json!({

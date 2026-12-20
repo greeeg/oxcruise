@@ -123,6 +123,12 @@ macro_rules! register_rules {
                 matches!(self, RuleEnum::UnusedExports(r) if r.is_plain())
             }
 
+            /// Whether this is an `unused-exports` rule with default `--production` usage options
+            /// that will reuse the run's shared `AnalysisCache::prod_usage`.
+            pub(crate) fn is_plain_prod_unused_exports(&self) -> bool {
+                matches!(self, RuleEnum::UnusedExports(r) if r.is_plain_prod())
+            }
+
             pub(crate) fn custom_jsdoc_tags(&self) -> &[String] {
                 match self {
                     RuleEnum::UnusedExports(r) => r.custom_jsdoc_tags(),

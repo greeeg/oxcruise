@@ -362,6 +362,10 @@ impl UnusedExports {
         self.config.production && self.config.entries.is_empty() && self.has_default_non_prod()
     }
 
+    pub(crate) fn is_plain_prod(&self) -> bool {
+        self.is_plain_prod_reach() && !self.config.include_entry_exports
+    }
+
     fn usage<'a>(&'a self, cx: &RuleCtx<'a>) -> (&'a ExportUsage, Option<&'a BitSet>) {
         if self.is_plain()
             && let Some(shared) = &cx.analyses().usage
@@ -371,6 +375,11 @@ impl UnusedExports {
         if self.is_plain_prod_reach() {
             let g = cx.graph();
             let shared_reached = cx.analyses().default_prod_reached(g, cx.entries());
+            if !self.config.include_entry_exports
+                && let Some(shared) = cx.analyses().prod_usage()
+            {
+                return (shared, shared_reached);
+            }
             let (usage, _) = self.usage.get_or_init(|| {
                 let non_prod = self.non_prod(cx);
                 entries::compute_usage_with_reached(
@@ -511,7 +520,9 @@ impl Rule for UnusedExports {
             let _ = self.non_prod(cx);
         }
         let _ = self.usage(cx);
-        let _ = self.framework_convs_by_manifest(cx);
+        if self.config.include_entry_exports {
+            let _ = self.framework_convs_by_manifest(cx);
+        }
     }
 
     fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {
@@ -533,11 +544,16 @@ impl Rule for UnusedExports {
         {
             return;
         }
-        let convs_by_manifest = self.framework_convs_by_manifest(cx);
-        let candidate_convs: &[&crate::conventions::Convention] = module
-            .manifest
-            .and_then(|idx| convs_by_manifest.get(idx as usize))
-            .map_or(&[], Vec::as_slice);
+        let candidate_convs: &[&crate::conventions::Convention] =
+            if self.config.include_entry_exports {
+                let convs_by_manifest = self.framework_convs_by_manifest(cx);
+                module
+                    .manifest
+                    .and_then(|idx| convs_by_manifest.get(idx as usize))
+                    .map_or(&[], Vec::as_slice)
+            } else {
+                &[]
+            };
         let matching_conv_mask: u64 = if candidate_convs.is_empty() {
             0
         } else {
@@ -587,7 +603,7 @@ impl Rule for UnusedExports {
                     false,
                 );
             }
-            match usage.used_state(m, &x.name) {
+            match usage.export_use(m, i) {
                 None => {
                     if (x.is_type && !self.config.types)
                         || (x.used_in_file && self.config.ignore_exports_used_in_file)
@@ -612,9 +628,18 @@ impl Rule for UnusedExports {
                         _ => "export",
                     };
                     let message = if x.name == "default" {
-                        format!("unused {what}")
+                        let mut s = String::with_capacity(7 + what.len());
+                        s.push_str("unused ");
+                        s.push_str(what);
+                        s
                     } else {
-                        format!("unused {what} `{}`", x.name)
+                        let mut s = String::with_capacity(10 + what.len() + x.name.len());
+                        s.push_str("unused ");
+                        s.push_str(what);
+                        s.push_str(" `");
+                        s.push_str(&x.name);
+                        s.push('`');
+                        s
                     };
                     cx.report_export(m, i, None, message, None, true);
                 }

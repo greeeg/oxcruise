@@ -21,14 +21,22 @@ pub(crate) fn collect_module_record(
     // statement start -> (entries, type-only entries). A statement whose every
     // specifier is `type` (`import { type A, type B } from "x"`) is type-only
     // even though the statement itself has no `type` keyword.
-    let any_type = record.import_entries.iter().any(|e| e.is_type)
-        || record
-            .indirect_export_entries
-            .iter()
-            .chain(record.star_export_entries.iter())
-            .any(|e| e.is_type && e.module_request.is_some());
+    let has_non_type_occ = record
+        .requested_modules
+        .values()
+        .any(|occs| occs.iter().any(|occ| !occ.is_type));
+    let any_type = has_non_type_occ
+        && (record.import_entries.iter().any(|e| e.is_type)
+            || record
+                .indirect_export_entries
+                .iter()
+                .chain(record.star_export_entries.iter())
+                .any(|e| e.is_type && e.module_request.is_some()));
+    let total_entries = record.import_entries.len()
+        + record.indirect_export_entries.len()
+        + record.star_export_entries.len();
     let mut stmt_entries: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
-    if any_type {
+    if any_type && total_entries > 16 {
         for e in &record.import_entries {
             let c = stmt_entries.entry(e.statement_span.start).or_default();
             c.0 += 1;
@@ -49,10 +57,15 @@ pub(crate) fn collect_module_record(
 
     for (specifier, occurrences) in &record.requested_modules {
         for occ in occurrences.iter() {
-            let all_specifiers_type = any_type
-                && stmt_entries
-                    .get(&occ.statement_span.start)
-                    .is_some_and(|&(n, t)| n > 0 && n == t);
+            let all_specifiers_type = !occ.is_type
+                && any_type
+                && if total_entries > 16 {
+                    stmt_entries
+                        .get(&occ.statement_span.start)
+                        .is_some_and(|&(n, t)| n > 0 && n == t)
+                } else {
+                    all_stmt_entries_type(record, occ.statement_span.start)
+                };
             let mut kinds = if occ.is_import {
                 DepKinds::IMPORT
             } else {
@@ -171,19 +184,46 @@ pub(crate) fn collect_module_record(
     }
 }
 
+fn all_stmt_entries_type(record: &ModuleRecord<'_>, stmt_start: u32) -> bool {
+    let mut count = 0u32;
+    for e in &record.import_entries {
+        if e.statement_span.start == stmt_start {
+            if !e.is_type {
+                return false;
+            }
+            count += 1;
+        }
+    }
+    for e in record
+        .indirect_export_entries
+        .iter()
+        .chain(record.star_export_entries.iter())
+    {
+        if e.module_request.is_some() && e.statement_span.start == stmt_start {
+            if !e.is_type {
+                return false;
+            }
+            count += 1;
+        }
+    }
+    count > 0
+}
+
 /// Everything that is not a static import/export: dynamic `import()`,
 /// `require`, `import x = require()`, `import("x")` types, AMD, URLs, configured calls.
-pub(crate) fn collect_ast(
-    program: &Program<'_>,
+pub(crate) fn collect_ast<'a>(
+    program: &Program<'a>,
+    record: &'a ModuleRecord<'a>,
     offset: u32,
     first: BlockStart,
     b: &mut FactsBuilder<'_>,
 ) {
-    collect_ast_stmts(&program.body, offset, first, b);
+    collect_ast_stmts(&program.body, record, offset, first, b);
 }
 
-pub(crate) fn collect_ast_stmts(
-    stmts: &[Statement<'_>],
+pub(crate) fn collect_ast_stmts<'a>(
+    stmts: &[Statement<'a>],
+    record: &'a ModuleRecord<'a>,
     offset: u32,
     first: BlockStart,
     b: &mut FactsBuilder<'_>,
@@ -199,7 +239,7 @@ pub(crate) fn collect_ast_stmts(
         }
         return;
     }
-    let symbols = Symbols::new(first, b);
+    let symbols = Symbols::new(first, record);
     let mut v = AstVisitor {
         b,
         offset,
@@ -264,60 +304,66 @@ struct SymbolSlot {
 
 /// What the AST walk learns about bindings, for `ExtractOptions::symbols`. There is no scope
 /// analysis: a shadowing local can only make a binding look more used, never less.
-struct Symbols {
+struct Symbols<'a> {
     first: BlockStart,
     /// Single table mapping binding name -> import and/or export-local slot indices.
-    slots: FxHashMap<String, SymbolSlot>,
+    slots: FxHashMap<&'a str, SymbolSlot>,
     /// Imports read as `binding.member` only: the members seen (keyed by relative import index).
-    members: FxHashMap<u32, Vec<String>>,
+    members: FxHashMap<u32, Vec<&'a str>>,
     /// Imports used in any other way (indexed by relative import index).
     opaque: SmallBitSet,
     /// `(exported_name, abs_import_idx)` for `export { local [as exported] }` where `local` is an import.
-    reexported_imports: Vec<(String, usize)>,
+    reexported_imports: Vec<(&'a str, usize)>,
     /// Exported local names referenced somewhere in the file (indexed by `export_local` slot).
     referenced: SmallBitSet,
-    /// `export ` keyword of `export <declaration>`, by statement start.
-    keyword_fixes: FxHashMap<u32, (u32, u32)>,
+    /// `export ` keyword of `export <declaration>`, sorted by statement start.
+    keyword_fixes: Vec<(u32, (u32, u32))>,
     /// Specifier or statement of a listed export, by exported name; `None` when two exports
     /// of the file share the name, which makes the match unsafe.
-    listed_fixes: FxHashMap<String, Option<(u32, u32)>>,
+    listed_fixes: FxHashMap<&'a str, Option<(u32, u32)>>,
 }
 
-impl Symbols {
-    fn new(first: BlockStart, b: &FactsBuilder<'_>) -> Self {
-        let imp_len = b.imports.len() - first.imports;
-        let exp_len = b.exports.len() - first.exports;
-        let mut slots: FxHashMap<String, SymbolSlot> =
-            FxHashMap::with_capacity_and_hasher(imp_len + exp_len, Default::default());
-        for (rel, f) in b.imports[first.imports..].iter().enumerate() {
+impl<'a> Symbols<'a> {
+    fn new(first: BlockStart, record: &'a ModuleRecord<'a>) -> Self {
+        let cap = record.import_entries.len() + record.local_export_entries.len();
+        let mut slots: FxHashMap<&'a str, SymbolSlot> =
+            FxHashMap::with_capacity_and_hasher(cap, Default::default());
+        let mut rel = 0u32;
+        for e in &record.import_entries {
+            if matches!(e.import_name, ImportImportName::Source(_)) {
+                continue;
+            }
             slots.insert(
-                f.local.clone(),
+                e.local_name.name.as_str(),
                 SymbolSlot {
-                    import: rel as u32,
+                    import: rel,
                     export_local: u32::MAX,
                 },
             );
+            rel += 1;
         }
         let mut next_exp = 0u32;
-        for e in &b.exports[first.exports..] {
-            if let Some(local) = &e.local {
-                slots
-                    .entry(local.clone())
-                    .and_modify(|s| {
-                        if s.export_local == u32::MAX {
-                            s.export_local = next_exp;
-                            next_exp += 1;
-                        }
-                    })
-                    .or_insert_with(|| {
-                        let slot = SymbolSlot {
-                            import: u32::MAX,
-                            export_local: next_exp,
-                        };
+        for e in &record.local_export_entries {
+            let local = match &e.local_name {
+                ExportLocalName::Name(n) | ExportLocalName::Default(n) => n.name.as_str(),
+                ExportLocalName::Null => continue,
+            };
+            slots
+                .entry(local)
+                .and_modify(|s| {
+                    if s.export_local == u32::MAX {
+                        s.export_local = next_exp;
                         next_exp += 1;
-                        slot
-                    });
-            }
+                    }
+                })
+                .or_insert_with(|| {
+                    let slot = SymbolSlot {
+                        import: u32::MAX,
+                        export_local: next_exp,
+                    };
+                    next_exp += 1;
+                    slot
+                });
         }
         Self {
             first,
@@ -326,7 +372,7 @@ impl Symbols {
             opaque: SmallBitSet::default(),
             reexported_imports: vec![],
             referenced: SmallBitSet::default(),
-            keyword_fixes: FxHashMap::default(),
+            keyword_fixes: vec![],
             listed_fixes: FxHashMap::default(),
         }
     }
@@ -358,30 +404,50 @@ impl Symbols {
         for (rel, f) in b.imports[imports..].iter_mut().enumerate() {
             if self.opaque.contains(rel) {
                 f.refs = UsedRefs::Opaque;
-            } else if let Some(m) = self.members.get(&(rel as u32))
+            } else if let Some(m) = self.members.get_mut(&(rel as u32))
                 && let UsedRefs::Members(list) = &mut f.refs
             {
-                list.extend(m.iter().cloned());
-                list.sort();
-                list.dedup();
+                m.sort_unstable();
+                m.dedup();
+                list.extend(m.iter().map(|s| (*s).to_string()));
             }
         }
-        let mut per_statement: FxHashMap<u32, usize> = FxHashMap::default();
-        for &(_, _, stmt) in &b.export_pos[exports..] {
-            *per_statement.entry(stmt).or_default() += 1;
-        }
-        for (e, &(_, _, stmt)) in b.exports[exports..]
-            .iter_mut()
-            .zip(&b.export_pos[exports..])
-        {
-            // removing `export` from a statement that exports several names would hide the others
-            e.fix = match self.keyword_fixes.get(&(stmt - offset)) {
-                Some(&(s, end)) if per_statement[&stmt] == 1 && e.kind == ExportKind::Local => {
-                    Some((s + offset, end + offset))
+        let export_pos = &b.export_pos[exports..];
+        let per_statement: Option<FxHashMap<u32, usize>> =
+            if export_pos.len() > 32 && !self.keyword_fixes.is_empty() {
+                let mut map: FxHashMap<u32, usize> =
+                    FxHashMap::with_capacity_and_hasher(export_pos.len(), Default::default());
+                for &(_, _, stmt) in export_pos {
+                    *map.entry(stmt).or_default() += 1;
                 }
+                Some(map)
+            } else {
+                None
+            };
+        for (idx, (e, &(_, _, stmt))) in b.exports[exports..].iter_mut().zip(export_pos).enumerate()
+        {
+            let kw = (e.kind == ExportKind::Local && !self.keyword_fixes.is_empty())
+                .then(|| {
+                    self.keyword_fixes
+                        .binary_search_by_key(&(stmt - offset), |&(k, _)| k)
+                        .ok()
+                        .map(|i| self.keyword_fixes[i].1)
+                })
+                .flatten();
+            // removing `export` from a statement that exports several names would hide the others
+            let single_export_stmt = kw.is_some()
+                && match &per_statement {
+                    Some(map) => map[&stmt] == 1,
+                    None => !export_pos
+                        .iter()
+                        .enumerate()
+                        .any(|(j, &(_, _, s))| j != idx && s == stmt),
+                };
+            e.fix = match kw {
+                Some((s, end)) if single_export_stmt => Some((s + offset, end + offset)),
                 _ => self
                     .listed_fixes
-                    .get(&e.name)
+                    .get(e.name.as_str())
                     .copied()
                     .flatten()
                     .map(|(s, end)| (s + offset, end + offset)),
@@ -400,7 +466,9 @@ impl Symbols {
                 {
                     e.used_in_file = true;
                 }
-                if let Some(m) = members.remove(local) {
+                if !members.is_empty()
+                    && let Some(m) = members.remove(local.as_str())
+                {
                     e.members = m;
                 }
             }
@@ -412,7 +480,7 @@ impl Symbols {
 fn declared_members(
     stmts: &[Statement<'_>],
     offset: u32,
-    slots: &FxHashMap<String, SymbolSlot>,
+    slots: &FxHashMap<&str, SymbolSlot>,
     b: &FactsBuilder<'_>,
 ) -> FxHashMap<String, Vec<ExportMember>> {
     let is_export_local = |name: &str| slots.get(name).is_some_and(|s| s.export_local != u32::MAX);
@@ -703,15 +771,15 @@ fn visit_ts_import_equals_deps(
     }
 }
 
-struct AstVisitor<'b, 's> {
+struct AstVisitor<'a, 'b, 's> {
     b: &'b mut FactsBuilder<'s>,
     offset: u32,
     /// Start of the innermost enclosing statement, if any.
     stmt_start: Option<u32>,
-    symbols: Symbols,
+    symbols: Symbols<'a>,
 }
 
-impl AstVisitor<'_, '_> {
+impl AstVisitor<'_, '_, '_> {
     fn push(&mut self, spec: &str, kinds: DepKinds, ms: ModuleSystem, span: oxc_span::Span) {
         let stmt = self.stmt_start.unwrap_or(span.start);
         self.b.push_dep(
@@ -780,18 +848,18 @@ fn relative(spec: &str) -> String {
     }
 }
 
-fn export_name_of(n: &ModuleExportName<'_>) -> String {
+fn export_name_of<'a>(n: &ModuleExportName<'a>) -> &'a str {
     match n {
-        ModuleExportName::IdentifierName(i) => i.name.to_string(),
-        ModuleExportName::IdentifierReference(i) => i.name.to_string(),
-        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or_default().to_string(),
+        ModuleExportName::IdentifierName(i) => i.name.as_str(),
+        ModuleExportName::IdentifierReference(i) => i.name.as_str(),
+        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or_default(),
     }
 }
 
-impl Symbols {
+impl<'a> Symbols<'a> {
     /// Record how to delete each specifier of `export { a, b }`: with the comma that separates
     /// it from a neighbour, or the whole statement when it is the only one.
-    fn fix_specifiers(&mut self, specs: &[ExportSpecifier<'_>], statement: oxc_span::Span) {
+    fn fix_specifiers(&mut self, specs: &[ExportSpecifier<'a>], statement: oxc_span::Span) {
         for (i, s) in specs.iter().enumerate() {
             let range = match (specs.len(), i) {
                 (1, _) => (statement.start, statement.end),
@@ -802,7 +870,7 @@ impl Symbols {
         }
     }
 
-    fn list_fix(&mut self, name: String, range: (u32, u32)) {
+    fn list_fix(&mut self, name: &'a str, range: (u32, u32)) {
         self.listed_fixes
             .entry(name)
             .and_modify(|r| *r = None)
@@ -818,7 +886,10 @@ impl Symbols {
     }
 }
 
-impl<'a> Visit<'a> for AstVisitor<'_, '_> {
+impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
+    // Static ESM imports are already collected from `module_record` and contain no value/type references.
+    fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
+
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
         if let Some(&slot) = self.symbols.slots.get(it.name.as_str()) {
             if slot.import != u32::MAX {
@@ -839,7 +910,7 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
                     .members
                     .entry(rel)
                     .or_default()
-                    .push(it.property.name.to_string());
+                    .push(it.property.name.as_str());
             }
             return;
         }
@@ -856,7 +927,7 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
                     .members
                     .entry(rel)
                     .or_default()
-                    .push(it.right.name.to_string());
+                    .push(it.right.name.as_str());
             }
             return;
         }
@@ -895,7 +966,7 @@ impl<'a> Visit<'a> for AstVisitor<'_, '_> {
     fn visit_export_declaration(&mut self, it: &ExportDeclaration<'a>) {
         self.symbols
             .keyword_fixes
-            .insert(it.span.start, (it.span.start, it.declaration.span().start));
+            .push((it.span.start, (it.span.start, it.declaration.span().start)));
         walk::walk_export_declaration(self, it);
     }
 
