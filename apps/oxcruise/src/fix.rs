@@ -87,7 +87,18 @@ fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result
 /// Apply the eligible fixes of `violations`, in order. A fix is applied whole or not at all: when
 /// one of its edits overlaps an edit already accepted, its violation stays and the next pass
 /// repairs it. Each file is written (or deleted) at most once.
+#[cfg(test)]
 pub fn apply(root: &Path, violations: Vec<Violation>, opts: FixOptions) -> Result<Applied, String> {
+    apply_where(root, violations, opts, |_| true)
+}
+
+/// Like [`apply`], but only applies fixes whose target file satisfies `allow_file`.
+pub fn apply_where(
+    root: &Path,
+    violations: Vec<Violation>,
+    opts: FixOptions,
+    mut allow_file: impl FnMut(&str) -> bool,
+) -> Result<Applied, String> {
     // Accepted edits per file, kept sorted by start offset and non-overlapping.
     let mut accepted: FxHashMap<String, Edits> = FxHashMap::default();
     let mut deleted: FxHashSet<String> = FxHashSet::default();
@@ -98,6 +109,14 @@ pub fn apply(root: &Path, violations: Vec<Violation>, opts: FixOptions) -> Resul
             continue;
         };
         if fix.kind == FixKind::Dangerous && !opts.dangerous {
+            remaining.push((idx, v));
+            continue;
+        }
+        if !fix.delete_file && fix.edits.is_empty() {
+            remaining.push((idx, v));
+            continue;
+        }
+        if !allow_file(&fix.file) {
             remaining.push((idx, v));
             continue;
         }
@@ -303,6 +322,51 @@ mod tests {
         assert_eq!(dang.fixed.len(), 1);
         assert!(!dir.join("dead.ts").exists());
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_non_deletion_fixes_and_disallowed_targets_stay_remaining() {
+        let dir = std::env::temp_dir().join(format!("oxcruise-fix-filter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(dir.join("b.ts"), "export const y = 2;\n").unwrap();
+
+        let empty_fix = violation("a.ts", &[]);
+        let mut disallowed_del = Violation::module(
+            "unused-modules",
+            ViolationLevel::Warn,
+            ModuleId(1),
+            "unused".into(),
+        );
+        disallowed_del.fix = Some(Fix::delete_file("b.ts".into()));
+
+        let applied = apply_where(
+            &dir,
+            vec![
+                empty_fix,
+                violation("b.ts", &[(0, 7)]),
+                disallowed_del,
+                violation("a.ts", &[(0, 7)]),
+            ],
+            FixOptions {
+                dry_run: false,
+                dangerous: true,
+            },
+            |file| file == "a.ts",
+        )
+        .unwrap();
+
+        assert_eq!(applied.fixed.len(), 1);
+        assert_eq!(applied.remaining.len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.ts")).unwrap(),
+            "const x = 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.ts")).unwrap(),
+            "export const y = 2;\n"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

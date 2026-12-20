@@ -77,6 +77,13 @@ pub trait ExternalRules: Send + Sync {
     /// Is there a plugin rule with this fully qualified name (`acme/max-fan-out`)?
     fn rule_exists(&self, name: &str) -> bool;
 
+    /// Set whether the host retains its last encoded graph buffer, returning the previous value.
+    /// Secondary runs such as `--diff` base evaluation temporarily disable retention so the head
+    /// graph buffer is preserved for `cruise()`.
+    fn swap_retain_encoded(&self, _retain: bool) -> bool {
+        false
+    }
+
     /// Run every given rule over the finished graph in **one** call.
     fn run(
         &self,

@@ -321,7 +321,7 @@ fn cruise_inner(
     });
 
     let t_freeze = Instant::now();
-    let mut output = freeze(opts, &resolver, pool, discovered, None);
+    let mut output = freeze(opts, &resolver, pool, discovered, None, None);
     let freeze_elapsed = t_freeze.elapsed();
     output.file_tree = file_tree;
     output.timings = CruiseTimings {
@@ -418,7 +418,14 @@ pub fn cruise_base_in_pool(
         && (!opts.manifest_peers || cache.manifest_peers)
         && (!opts.manifest_tool_configs || cache.manifest_tool_configs))
         .then_some(cache);
-    let mut output = freeze(opts, &resolver, pool, discovered, reusable_manifests);
+    let mut output = freeze(
+        opts,
+        &resolver,
+        pool,
+        discovered,
+        reusable_manifests,
+        Some(overlay.as_ref()),
+    );
     let freeze_elapsed = t_freeze.elapsed();
     output.file_tree = file_tree;
     output.timings = CruiseTimings {
@@ -1604,6 +1611,7 @@ fn freeze(
     pool: &rayon::ThreadPool,
     mut d: Discovered,
     reusable_manifests: Option<&CruiseReuseCache>,
+    overlay: Option<&OverlayFs>,
 ) -> CruiseOutput {
     let ws = resolver.workspace();
     let mut modules: Vec<Module> = Vec::with_capacity(d.nodes.len());
@@ -1645,7 +1653,7 @@ fn freeze(
         {
             reused
         } else {
-            attach_manifests(opts, resolver, pool, &d, &mut modules)
+            attach_manifests(opts, resolver, pool, &d, &mut modules, overlay)
         }
     } else {
         vec![]
@@ -1909,6 +1917,7 @@ fn attach_manifests(
     pool: &rayon::ThreadPool,
     d: &Discovered,
     modules: &mut [Module],
+    overlay: Option<&OverlayFs>,
 ) -> Vec<DeclaredManifest> {
     let mut manifests_found: Vec<Arc<Manifest>> = vec![];
     let mut dir_to_slot: FxHashMap<PathBuf, usize> = FxHashMap::default();
@@ -1985,6 +1994,7 @@ fn attach_manifests(
                             &decl,
                             pkg_json.as_ref(),
                             opts.manifest_tool_config_entries,
+                            overlay,
                             &mut alloc,
                         )
                     });
@@ -2250,7 +2260,7 @@ mod local_index_tests {
             .build()
             .unwrap();
         let discovered = discover(opts, &resolver, &pool, expanded.sources, None, None, None);
-        freeze(opts, &resolver, &pool, discovered, None).graph
+        freeze(opts, &resolver, &pool, discovered, None, None).graph
     }
 
     #[test]

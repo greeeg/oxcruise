@@ -153,6 +153,33 @@ impl OverlayFs {
         }
         path.is_file()
     }
+
+    /// List file and subdirectory names directly inside `dir` as they existed in the base commit,
+    /// sorted for determinism.
+    pub fn read_dir_names(&self, dir: &Path) -> Vec<String> {
+        let plain_dir = crate::plain(dir);
+        let mut names: FxHashSet<String> = FxHashSet::default();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Ok(name) = entry.file_name().into_string() {
+                    let child = plain_dir.join(&name);
+                    if !self.absent.contains(&child) {
+                        names.insert(name);
+                    }
+                }
+            }
+        }
+        for path in self.deleted.iter().chain(self.dirs.iter()) {
+            if path.parent() == Some(plain_dir.as_ref())
+                && let Some(name) = path.file_name().and_then(|s| s.to_str())
+            {
+                names.insert(name.to_string());
+            }
+        }
+        let mut out: Vec<String> = names.into_iter().collect();
+        out.sort();
+        out
+    }
 }
 
 fn bare_stem(path: &Path) -> Option<&str> {

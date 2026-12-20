@@ -179,8 +179,8 @@ pub(crate) struct FactsBuilder<'s> {
     /// Custom JSDoc export tags: `(comment_end_offset, tags)`; empty when no custom tags are requested.
     pub jsdoc_custom_tags: Vec<(u32, Vec<String>)>,
     pub exports: Vec<ExportFact>,
-    /// `(name start, statement start)` of each export, in step with `exports`.
-    pub export_pos: Vec<(u32, u32)>,
+    /// `(name start, specifier start, statement start)` of each export, in step with `exports`.
+    pub export_pos: Vec<(u32, u32, u32)>,
     pub imports: Vec<ImportFact>,
     pub has_module_syntax: bool,
     pub parse_error: Option<String>,
@@ -407,7 +407,7 @@ impl<'s> FactsBuilder<'s> {
                 .iter()
                 .map(|(end, _)| li.loc(*end).line)
                 .collect();
-            for (e, &(at, stmt)) in exports.iter_mut().zip(&self.export_pos) {
+            for (e, &(at, spec, stmt)) in exports.iter_mut().zip(&self.export_pos) {
                 let loc = li.loc(at);
                 e.loc = Some(loc);
                 if has_suppressions {
@@ -419,8 +419,9 @@ impl<'s> FactsBuilder<'s> {
                 }
                 if !jsdoc_tag_lines.is_empty() || !jsdoc_custom_lines.is_empty() {
                     let stmt_line = li.loc(stmt).line;
-                    let lo_line = stmt_line.min(loc.line).saturating_sub(1);
-                    let hi_line = stmt_line.max(loc.line);
+                    let spec_line = li.loc(spec).line;
+                    let lo_line = stmt_line.min(spec_line).min(loc.line).saturating_sub(1);
+                    let hi_line = stmt_line.max(spec_line).max(loc.line);
                     if !jsdoc_tag_lines.is_empty() {
                         let start = jsdoc_tag_lines.partition_point(|&l| l < lo_line);
                         for (&(end, flags), &end_line) in self.jsdoc_tags[start..]
@@ -434,6 +435,8 @@ impl<'s> FactsBuilder<'s> {
                                 self.source,
                                 end,
                                 end_line,
+                                spec,
+                                spec_line,
                                 at,
                                 loc.line,
                                 stmt,
@@ -456,6 +459,8 @@ impl<'s> FactsBuilder<'s> {
                                 self.source,
                                 *end,
                                 end_line,
+                                spec,
+                                spec_line,
                                 at,
                                 loc.line,
                                 stmt,
@@ -635,10 +640,13 @@ impl<'a> LineCursor<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn jsdoc_attaches_to_export(
     source: &str,
     end: u32,
     end_line: u32,
+    spec: u32,
+    spec_line: u32,
     at: u32,
     loc_line: u32,
     stmt: u32,
@@ -649,6 +657,11 @@ fn jsdoc_attaches_to_export(
             && source
                 .get(end as usize..stmt as usize)
                 .is_some_and(only_whitespace_or_comments)
+    } else if end <= spec {
+        (end_line == spec_line || end_line + 1 == spec_line)
+            && source
+                .get(end as usize..spec as usize)
+                .is_some_and(no_specifier_separator)
     } else if end <= at {
         (end_line == loc_line || end_line + 1 == loc_line)
             && source
@@ -772,8 +785,13 @@ export const nextLineB = 4;
 export const aboveA = 5;
 export const aboveB = 6;
 
-const x = 1, y = 2;
+const x = 1, y = 2, aliasSrc = 3, aliasOther = 4;
 export { /** @keep */ x, y };
+export { /** @public */ aliasSrc
+  as
+  aliasDst,
+  aliasOther
+};
 "#;
         let allocator = oxc_allocator::Allocator::default();
         let facts = extract(Path::new("a.ts"), src, &opts, &allocator);
@@ -805,5 +823,9 @@ export { /** @keep */ x, y };
         // Specifier-level JSDoc attaches only to `x`, not `y`.
         assert_eq!(by_name("x").tags.as_deref(), Some(&v(&["keep"])));
         assert!(by_name("y").tags.is_none());
+
+        // Multiline aliased specifier retains its JSDoc without bleeding to adjacent specifiers.
+        assert!(by_name("aliasDst").flags.contains(ExportFlags::PUBLIC));
+        assert!(by_name("aliasOther").flags.is_empty());
     }
 }

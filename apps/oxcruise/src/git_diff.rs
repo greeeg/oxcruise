@@ -306,47 +306,48 @@ fn is_tool_config_path(path: &Path) -> bool {
     }
     matches!(
         name,
-        "index.html"
-            | ".oxcruiserc.json"
+        ".oxcruiserc.json"
             | ".babelrc"
             | ".eslintrc"
             | ".prettierrc"
             | ".stylelintrc"
-    ) || [
-        "oxcruise.config.",
-        "vite.config.",
-        "vitest.config.",
-        "vitest.workspace.",
-        "jest.config.",
-        "playwright.config.",
-        "cypress.config.",
-        "babel.config.",
-        ".babelrc.",
-        "eslint.config.",
-        ".eslintrc.",
-        "next.config.",
-        "nuxt.config.",
-        "astro.config.",
-        "svelte.config.",
-        "webpack.config.",
-        "rspack.config.",
-        "rsbuild.config.",
-        "rollup.config.",
-        "rolldown.config.",
-        "tsup.config.",
-        "tsdown.config.",
-        "postcss.config.",
-        "tailwind.config.",
-        "prettier.config.",
-        ".prettierrc.",
-        "stylelint.config.",
-        ".stylelintrc.",
-        "commitlint.config.",
-        ".commitlintrc.",
-        "drizzle.config.",
-    ]
-    .iter()
-    .any(|prefix| name.starts_with(prefix))
+            | ".commitlintrc"
+    ) || name.ends_with(".html")
+        || [
+            "oxcruise.config.",
+            "vite.config.",
+            "vitest.config.",
+            "vitest.workspace.",
+            "jest.config.",
+            "playwright.config.",
+            "cypress.config.",
+            "babel.config.",
+            ".babelrc.",
+            "eslint.config.",
+            ".eslintrc.",
+            "next.config.",
+            "nuxt.config.",
+            "astro.config.",
+            "svelte.config.",
+            "webpack.config.",
+            "rspack.config.",
+            "rsbuild.config.",
+            "rollup.config.",
+            "rolldown.config.",
+            "tsup.config.",
+            "tsdown.config.",
+            "postcss.config.",
+            "tailwind.config.",
+            "prettier.config.",
+            ".prettierrc.",
+            "stylelint.config.",
+            ".stylelintrc.",
+            "commitlint.config.",
+            ".commitlintrc.",
+            "drizzle.config.",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 fn load_blobs_batch(

@@ -137,7 +137,7 @@ The `gitlab` format writes a GitLab Code Quality JSON array with `description`, 
 The `markdown` format writes a concise summary heading and table for GitHub and GitLab PR comments, especially with `--diff=origin/main -f markdown`:
 
 ```markdown
-### Oxcruise: 7 errors, 6 warnings
+### Oxcruise: 1 error, 1 warning
 
 | Level | Rule | Location | Message |
 | --- | --- | --- | --- |
@@ -157,18 +157,35 @@ The `sarif` format writes a SARIF 2.1.0 JSON report for GitHub Code Scanning and
     {
       "tool": {
         "driver": {
-          "name": "oxcruise",
-          "version": "0.8.0",
           "informationUri": "https://oxcruise.dev",
+          "name": "oxcruise",
           "rules": [
             {
-              "id": "circular-dependencies",
-              "helpUri": "https://oxcruise.dev/reference/rules/circular-dependencies"
+              "helpUri": "https://oxcruise.dev/reference/rules/orphan-modules",
+              "id": "orphan-modules"
             }
-          ]
+          ],
+          "version": "0.8.0"
         }
       },
-      "results": [ /* … */ ]
+      "results": [
+        {
+          "level": "warning",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "packages/app/src/orphan.ts"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "this module is not imported by any module and imports nothing"
+          },
+          "ruleId": "orphan-modules"
+        }
+      ]
     }
   ]
 }

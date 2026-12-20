@@ -194,8 +194,70 @@ impl Rule for TypeOnlyDependencies {
             }
         }
 
-        let none = Captures::default();
+        // Active conventions mark matching dependencies as runtime-used before peer closure.
         let filters = [self.conventions.clone()];
+        for (i, manifest) in manifests.iter().enumerate() {
+            if owner[i].is_none() {
+                continue;
+            }
+            let active_convs: Vec<_> = conventions::active(manifest, &filters)
+                .filter(|c| !c.uses.is_empty())
+                .collect();
+            if !active_convs.is_empty() {
+                for d in &manifest.deps {
+                    if active_convs.iter().any(|c| c.matches_use(&d.name)) {
+                        runtime_used[i].insert(d.name.as_str());
+                    }
+                }
+            }
+        }
+
+        // Runtime-used packages bring along their peer dependencies as runtime usage, attributed
+        // to the nearest declaring ancestor manifest (preserving same-manifest closure).
+        let any_peers = manifests
+            .iter()
+            .any(|m| m.deps.iter().any(|d| !d.peers.is_empty()));
+        if any_peers {
+            let dep_indices: Vec<FxHashMap<&str, Vec<usize>>> = manifests
+                .iter()
+                .map(|manifest| {
+                    let mut map: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+                    for (idx, d) in manifest.deps.iter().enumerate() {
+                        if !d.peers.is_empty() {
+                            map.entry(d.name.as_str()).or_default().push(idx);
+                        }
+                    }
+                    map
+                })
+                .collect();
+            let mut queue: Vec<(usize, &str)> = Vec::new();
+            for (i, used) in runtime_used.iter().enumerate() {
+                for &pkg in used {
+                    queue.push((i, pkg));
+                }
+            }
+            while let Some((i, name)) = queue.pop() {
+                let Some(indices) = dep_indices[i].get(name) else {
+                    continue;
+                };
+                let ancestors = &ancestors_by_manifest[i];
+                for &idx in indices {
+                    for peer in &manifests[i].deps[idx].peers {
+                        let peer_str = peer.as_str();
+                        let target = ancestors
+                            .iter()
+                            .copied()
+                            .find(|&anc| declared_sets[anc].contains(peer_str))
+                            .unwrap_or(i);
+                        if runtime_used[target].insert(peer_str) {
+                            queue.push((target, peer_str));
+                        }
+                    }
+                }
+            }
+        }
+
+        let none = Captures::default();
         for (i, manifest) in manifests.iter().enumerate() {
             let Some(first_module) = owner[i] else {
                 continue;
@@ -203,37 +265,7 @@ impl Rule for TypeOnlyDependencies {
             if type_used[i].is_empty() {
                 continue;
             }
-            let active_convs: Vec<_> = conventions::active(manifest, &filters)
-                .filter(|c| !c.uses.is_empty())
-                .collect();
-            // Runtime-used packages (including packages exempted by active conventions) bring
-            // along their peer dependencies as runtime usage.
-            let mut dep_index: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-            for (idx, d) in manifest.deps.iter().enumerate() {
-                if !d.peers.is_empty() {
-                    dep_index.entry(d.name.as_str()).or_default().push(idx);
-                }
-            }
-            let mut runtime_live: FxHashSet<&str> = std::mem::take(&mut runtime_used[i]);
-            if !active_convs.is_empty() {
-                for d in &manifest.deps {
-                    if active_convs.iter().any(|c| c.matches_use(&d.name)) {
-                        runtime_live.insert(d.name.as_str());
-                    }
-                }
-            }
-            let mut queue: Vec<&str> = runtime_live.iter().copied().collect();
-            while let Some(name) = queue.pop() {
-                if let Some(indices) = dep_index.get(name) {
-                    for &idx in indices {
-                        for peer in &manifest.deps[idx].peers {
-                            if runtime_live.insert(peer) {
-                                queue.push(peer);
-                            }
-                        }
-                    }
-                }
-            }
+            let runtime_live = &runtime_used[i];
 
             for d in &manifest.deps {
                 if d.section != DepSection::Dependencies {

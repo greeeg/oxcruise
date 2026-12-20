@@ -2825,3 +2825,140 @@ fn review_fixes_workspace_hoisting_barrels_dry_run_and_prod_tool_configs() {
         .unwrap();
     assert_eq!(unused_mods["fixable"], true);
 }
+
+#[test]
+fn diff_reads_tool_configs_from_base_overlay_and_supports_extensionless_commitlintrc() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "tool-diff",
+              "main": "src/index.ts",
+              "dependencies": {
+                "@acme/format-plugin": "^1.0.0",
+                "@acme/commit-config": "^1.0.0"
+              }
+            }"#,
+        ),
+        (".prettierrc", r#"{ "plugins": ["@acme/format-plugin"] }"#),
+        (".commitlintrc", r#"{ "extends": ["@acme/commit-config"] }"#),
+        ("src/index.ts", "export const ok = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-packages": "error" }
+            }"#,
+        ),
+    ]);
+
+    // Both `.prettierrc` and extensionless `.commitlintrc` mark their packages as used.
+    let clean = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(clean.result, CliRunResult::Success, "{}", clean.stdout);
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Removing `@acme/format-plugin` from `.prettierrc` and deleting `.commitlintrc`
+    // must both be detected as newly unused under `--diff=HEAD`.
+    std::fs::write(d.path().join(".prettierrc"), r#"{ "plugins": [] }"#).unwrap();
+    std::fs::remove_file(d.path().join(".commitlintrc")).unwrap();
+    let diff = run_in(d.path(), &["--diff=HEAD", "-f", "json"]);
+    assert_eq!(diff.result.code(), 1, "{}\n{}", diff.stdout, diff.stderr);
+    let diff_json: serde_json::Value = serde_json::from_str(&diff.stdout).unwrap();
+    let viols = diff_json["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 2, "{viols:#?}");
+    let msgs: Vec<&str> = viols
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("@acme/format-plugin"))
+            && msgs.iter().any(|m| m.contains("@acme/commit-config")),
+        "{msgs:#?}"
+    );
+}
+
+#[test]
+fn type_only_dependencies_attributes_child_runtime_peers_to_root_manifest() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "root",
+              "private": true,
+              "workspaces": ["packages/*"],
+              "dependencies": {
+                "peer-host": "^1.0.0",
+                "type-only-pkg": "^1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "src/root.ts",
+            "import type { H } from 'peer-host';\nimport type { T } from 'type-only-pkg';\nexport type Pair = [H, T];\n",
+        ),
+        (
+            "packages/app/package.json",
+            r#"{
+              "name": "@acme/app",
+              "main": "src/index.ts",
+              "dependencies": {
+                "renderer-pkg": "^1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "packages/app/node_modules/renderer-pkg/package.json",
+            r#"{
+              "name": "renderer-pkg",
+              "version": "1.0.0",
+              "main": "index.js",
+              "peerDependencies": { "peer-host": "^1.0.0" }
+            }"#,
+        ),
+        (
+            "packages/app/node_modules/renderer-pkg/index.js",
+            "module.exports = { render() {} };\n",
+        ),
+        (
+            "packages/app/src/index.ts",
+            "import { render } from 'renderer-pkg';\nexport const run = render;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src", "packages"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "type-only-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+
+    let out = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(out.result.code(), 1, "{}\n{}", out.stdout, out.stderr);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let viols = json["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("type-only-pkg"),
+        "{viols:#?}"
+    );
+}

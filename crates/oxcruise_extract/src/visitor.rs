@@ -123,9 +123,13 @@ pub(crate) fn collect_module_record(
                 ExportExportName::Default(span) => *span,
                 ExportExportName::Null => e.span,
             };
+            let spec = e.span.start.min(at.start);
             f.is_type |= e.is_type;
-            b.export_pos
-                .push((at.start + offset, e.statement_span.start + offset));
+            b.export_pos.push((
+                at.start + offset,
+                spec + offset,
+                e.statement_span.start + offset,
+            ));
         }
         b.exports.push(f);
     };
@@ -363,10 +367,10 @@ impl Symbols {
             }
         }
         let mut per_statement: FxHashMap<u32, usize> = FxHashMap::default();
-        for &(_, stmt) in &b.export_pos[exports..] {
+        for &(_, _, stmt) in &b.export_pos[exports..] {
             *per_statement.entry(stmt).or_default() += 1;
         }
-        for (e, &(_, stmt)) in b.exports[exports..]
+        for (e, &(_, _, stmt)) in b.exports[exports..]
             .iter_mut()
             .zip(&b.export_pos[exports..])
         {

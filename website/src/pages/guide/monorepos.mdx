@@ -88,8 +88,9 @@ Oxcruise applies the `extends` files first and then your file. The merge works a
 
 ## Nested configs
 
-Oxcruise automatically discovers nested `oxcruise.config.ts` and `.oxcruiserc.json` files inside sub-folders and merges them as per-folder overrides.
-Pass `--disable-nested-config` to ignore nested config files.
+Oxcruise discovers nested config files (`oxcruise.config.ts` or `.oxcruiserc.json`) at workspace package roots and merges them as per-package overrides.
+Oxcruise does not search arbitrary subfolders.
+Pass `--disable-nested-config` or an explicit `--config` to disable nested discovery.
 To run Oxcruise for one package on its own, pass `--cwd`:
 
 ```sh

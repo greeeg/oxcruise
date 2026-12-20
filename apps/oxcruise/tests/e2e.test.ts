@@ -900,4 +900,180 @@ describe("misc", () => {
     expect(addedDiff.violations.some((v) => v.rule === "circular-dependencies")).toBe(true);
     expect(addedDiff.violations.every((v) => v.from.startsWith("packages/b/"))).toBe(true);
   });
+
+  test("plugin empty fixes are rejected, --workspace scopes fix targets, and cruise({ diff }) keeps Head graph", async () => {
+    const dir = project({
+      "package.json": '{ "name": "root", "private": true, "workspaces": ["packages/*"] }',
+      "packages/a/package.json": '{ "name": "@acme/a", "main": "src/index.ts" }',
+      "packages/a/src/index.ts": "export const oldName = 1;\n",
+      "packages/b/package.json": '{ "name": "@acme/b", "main": "src/index.ts" }',
+      "packages/b/src/index.ts": "export const untouched = 1;\n",
+      "empty-fix-plugin.mjs": `export default {
+        meta: { name: "emptyfix" },
+        rules: {
+          bad: {
+            create(ctx) {
+              return {
+                module(m) {
+                  if (m.path === "packages/a/src/index.ts") {
+                    ctx.report({ module: m, message: "empty fix", fix: {} });
+                  }
+                },
+              };
+            },
+          },
+        },
+      };`,
+      "cross-ws-plugin.mjs": `export default {
+        meta: { name: "crossws" },
+        rules: {
+          editb: {
+            create(ctx) {
+              return {
+                module(m) {
+                  if (m.path === "packages/a/src/index.ts") {
+                    ctx.report({
+                      module: m,
+                      message: "targets b",
+                      fix: { file: "packages/b/src/index.ts", edits: [{ start: 0, end: 6, text: "" }] },
+                    });
+                  }
+                },
+              };
+            },
+          },
+        },
+      };`,
+      "sym-diff-plugin.mjs": `export default {
+        meta: { name: "symdiff" },
+        needs: ["symbols"],
+        rules: {
+          check: {
+            create(ctx) {
+              return {
+                module(m) {
+                  for (const exp of m.exports) {
+                    if (exp.name === "newName") {
+                      ctx.report({ export: exp, message: "new export" });
+                    }
+                  }
+                },
+              };
+            },
+          },
+        },
+      };`,
+    });
+
+    // 1. Empty non-deletion fix is rejected with exit code 2.
+    writeFileSync(
+      join(dir, ".oxcruiserc.json"),
+      JSON.stringify({
+        entries: ["packages"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./empty-fix-plugin.mjs"],
+        rules: { "emptyfix/bad": "error" },
+      }),
+    );
+    const emptyRes = await runCli(dir, ["--fix-dry-run", "-f", "json"]);
+    expect(emptyRes.code).toBe(2);
+    expect(emptyRes.stderr).toContain("deleteFile");
+
+    // 2. `--workspace @acme/a --fix` does not edit `packages/b/src/index.ts` and retains the violation on A.
+    writeFileSync(
+      join(dir, ".oxcruiserc.json"),
+      JSON.stringify({
+        entries: ["packages"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./cross-ws-plugin.mjs"],
+        rules: { "crossws/editb": "error" },
+      }),
+    );
+    const crossRes = await runCli(dir, ["--workspace", "@acme/a", "--fix", "-f", "json"]);
+    expect(crossRes.code).toBe(1);
+    expect(readFileSync(join(dir, "packages/b/src/index.ts"), "utf8")).toBe(
+      "export const untouched = 1;\n",
+    );
+    const crossJson = JSON.parse(crossRes.stdout) as { violations: { from: string }[] };
+    expect(crossJson.violations).toHaveLength(1);
+    expect(crossJson.violations[0]!.from).toBe("packages/a/src/index.ts");
+
+    // 3. `cruise({ diff: "HEAD" })` preserves Head's encoded graph when module/edge counts match Base.
+    writeFileSync(
+      join(dir, ".oxcruiserc.json"),
+      JSON.stringify({
+        entries: ["packages"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./sym-diff-plugin.mjs"],
+        rules: { "symdiff/check": "error" },
+      }),
+    );
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    execFileSync("git", ["init", "-q"], { cwd: dir, env: gitEnv });
+    execFileSync("git", ["add", "."], { cwd: dir, env: gitEnv });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir, env: gitEnv });
+
+    // Rename export without changing module or edge count.
+    writeFileSync(join(dir, "packages/a/src/index.ts"), "export const newName = 1;\n");
+    const diffRes = await cruise({ cwd: dir, diff: "HEAD" });
+    expect(diffRes.violations).toHaveLength(1);
+    expect(diffRes.violations[0]!.message).toBe("new export");
+    const headExports = diffRes.module("packages/a/src/index.ts")!.exports.map((e) => e.name);
+    expect(headExports).toEqual(["newName"]);
+  });
+
+  test("--fix re-analyzes after MAX_FIX_PASSES so newly unlocked errors are reported", async () => {
+    const dir = project({
+      "package.json": '{ "name": "cascade", "main": "src/a.ts" }',
+      "src/a.ts": "export const step0 = 1;\n",
+      "cascade-plugin.mjs": `export default {
+        meta: { name: "cascade" },
+        needs: ["symbols"],
+        rules: {
+          step: {
+            create(ctx) {
+              return {
+                module(m) {
+                  for (const exp of m.exports) {
+                    const match = /^step(\\d+)$/.exec(exp.name);
+                    if (match && Number(match[1]) < 6) {
+                      const next = Number(match[1]) + 1;
+                      ctx.report({
+                        export: exp,
+                        message: \`still at \${exp.name}\`,
+                        fix: {
+                          file: m.path,
+                          edits: [{ start: 13, end: 13 + exp.name.length, text: \`step\${next}\` }],
+                        },
+                      });
+                    }
+                  }
+                },
+              };
+            },
+          },
+        },
+      };`,
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./cascade-plugin.mjs"],
+        rules: { "cascade/step": "error" },
+      }),
+    });
+
+    const res = await runCli(dir, ["--fix", "-f", "json"]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("run again");
+    expect(readFileSync(join(dir, "src/a.ts"), "utf8")).toBe("export const step5 = 1;\n");
+    const json = JSON.parse(res.stdout) as { violations: { message: string }[] };
+    expect(json.violations).toHaveLength(1);
+    expect(json.violations[0]!.message).toBe("still at step5");
+  });
 });

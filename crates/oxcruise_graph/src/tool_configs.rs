@@ -3,7 +3,7 @@
 //! Runs once per manifest directory inside `attach_manifests` (only when
 //! `opts.manifest_tool_configs` is set).
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxcruise_core::{DeclaredManifest, ToolConfigFact, strip_jsonc};
@@ -14,8 +14,49 @@ use oxcruise_extract::tool_config::{
     extract_tsconfig, extract_vite_config, extract_vitest_config, extract_webpack_config,
     vite_root,
 };
+use oxcruise_resolve::OverlayFs;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
+
+fn read_dir_names(dir: &Path, overlay: Option<&OverlayFs>) -> Vec<String> {
+    if let Some(ov) = overlay {
+        return ov.read_dir_names(dir);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
+fn read_file_to_string(path: &Path, overlay: Option<&OverlayFs>) -> std::io::Result<String> {
+    match overlay {
+        Some(ov) => ov.read_to_string(path),
+        None => std::fs::read_to_string(path),
+    }
+}
+
+fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
+    let mut out = dir.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+            Component::RootDir | Component::Prefix(_) => {
+                out = PathBuf::from(rel);
+                break;
+            }
+        }
+    }
+    out
+}
 
 /// Statically discover tool config facts in `dir` (and embedded keys in `pkg_json`).
 /// When `discover_entries` is false, entry-only sources such as Vite HTML `<script src>` files
@@ -25,6 +66,7 @@ pub(crate) fn discover(
     manifest: &DeclaredManifest,
     pkg_json: Option<&Value>,
     discover_entries: bool,
+    overlay: Option<&OverlayFs>,
     alloc: &mut Allocator,
 ) -> Vec<ToolConfigFact> {
     let mut by_conv: FxHashMap<String, (Vec<String>, Vec<String>)> = FxHashMap::default();
@@ -42,14 +84,7 @@ pub(crate) fn discover(
     let mut has_storybook_dir = false;
 
     // Single read_dir, sorted by filename for determinism.
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    names.sort();
+    let names = read_dir_names(dir, overlay);
 
     for name in &names {
         if name == ".storybook" {
@@ -60,7 +95,7 @@ pub(crate) fn discover(
             continue;
         };
         let path = dir.join(name);
-        let Ok(source) = std::fs::read_to_string(&path) else {
+        let Ok(source) = read_file_to_string(&path, overlay) else {
             continue;
         };
         let eval = if is_json_config(name) {
@@ -134,18 +169,11 @@ pub(crate) fn discover(
     // `.storybook/main.*`
     if has_storybook_dir {
         let sb_dir = dir.join(".storybook");
-        let mut sb_names: Vec<String> = std::fs::read_dir(&sb_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        sb_names.sort();
+        let sb_names = read_dir_names(&sb_dir, overlay);
         for name in &sb_names {
             if is_js_config_stem(name, "main") {
                 let path = sb_dir.join(name);
-                if let Ok(source) = std::fs::read_to_string(&path) {
+                if let Ok(source) = read_file_to_string(&path, overlay) {
                     alloc.reset();
                     let eval = eval_js_config(&path, &source, alloc);
                     push_fact(extract_storybook_config(&eval.value, &eval.imports));
@@ -189,8 +217,8 @@ pub(crate) fn discover(
         html_sorted.sort();
         let mut html_entries = vec![];
         for rel_html in html_sorted {
-            let full = dir.join(&rel_html);
-            if let Ok(html) = std::fs::read_to_string(&full) {
+            let full = join_normalized(dir, &rel_html);
+            if let Ok(html) = read_file_to_string(&full, overlay) {
                 let html_rel_dir = rel_html.rsplit_once('/').map_or("", |(parent, _)| parent);
                 html_entries.extend(extract_html_script_entries(
                     &html,
@@ -360,6 +388,7 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
             pkg_keys: &["extends", "plugins"],
         })
     } else if is_js_or_json_config_stem(name, "commitlint.config")
+        || name == ".commitlintrc"
         || is_js_or_json_config_stem(name, ".commitlintrc")
     {
         Some(ConfigKind::Generic {
@@ -395,6 +424,6 @@ fn is_js_or_json_config_stem(name: &str, stem: &str) -> bool {
 fn is_json_config(name: &str) -> bool {
     matches!(
         name,
-        ".babelrc" | ".eslintrc" | ".prettierrc" | ".stylelintrc"
+        ".babelrc" | ".eslintrc" | ".prettierrc" | ".stylelintrc" | ".commitlintrc"
     ) || name.ends_with(".json")
 }

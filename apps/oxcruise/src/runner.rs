@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use oxcruise_config::{Category, JsConfigLoader, NodeSubprocessLoader};
-use oxcruise_core::{ModuleKind, ViolationLevel};
+use oxcruise_core::{FixKind, ModuleKind, ViolationLevel};
 use oxcruise_graph::analyses::{ExportUsage, Scc};
 use oxcruise_graph::{
     CruiseTimings, cruise_base_in_pool, cruise_in_pool, cruise_in_pool_with_cache,
@@ -482,7 +482,7 @@ impl CliRunner {
         };
         if fix_opts.dry_run {
             let mut pass = self.run_prepared(&mut prep, args, true, err)?;
-            let applied = crate::fix::apply(&prep.cwd, pass.violations, fix_opts)
+            let applied = apply_fixes_for_pass(&prep, &pass.workspace, pass.violations, fix_opts)
                 .map_err(|e| fail(err, e))?;
             let count = |s| applied.fixed.iter().filter(|v| v.level == s).count();
             let (fixed_errors, fixed_warnings) =
@@ -513,8 +513,8 @@ impl CliRunner {
         let mut pass = self.run_prepared(&mut prep, args, false, err)?;
         let mut total_fixed = 0usize;
         let mut converged = false;
-        for step in 0..crate::fix::MAX_FIX_PASSES {
-            let applied = crate::fix::apply(&prep.cwd, pass.violations, fix_opts)
+        for _ in 0..crate::fix::MAX_FIX_PASSES {
+            let applied = apply_fixes_for_pass(&prep, &pass.workspace, pass.violations, fix_opts)
                 .map_err(|e| fail(err, e))?;
             if applied.fixed.is_empty() {
                 pass.violations = applied.remaining;
@@ -522,16 +522,10 @@ impl CliRunner {
                 break;
             }
             total_fixed += applied.fixed.len();
-            if step + 1 < crate::fix::MAX_FIX_PASSES {
-                pass = self.run_prepared(&mut prep, args, false, err)?;
-            } else {
-                let count = |s| applied.fixed.iter().filter(|v| v.level == s).count();
-                let (fixed_errors, fixed_warnings) =
-                    (count(ViolationLevel::Error), count(ViolationLevel::Warn));
-                pass.violations = applied.remaining;
-                pass.errors -= fixed_errors;
-                pass.warnings -= fixed_warnings;
-            }
+            pass = self.run_prepared(&mut prep, args, false, err)?;
+        }
+        if !converged {
+            converged = !has_eligible_fix(&prep, &pass.workspace, &pass.violations, fix_opts);
         }
         if !args.quiet {
             for w in &pass.pass_warnings {
@@ -1110,6 +1104,10 @@ impl CliRunner {
                 let t_rules = Instant::now();
                 let plugins_need_symbols = prep.plugins_need_symbols;
                 let base_violations = if engine.has_active_rules() {
+                    let prev_retain = self
+                        .external_rules
+                        .as_deref()
+                        .is_some_and(|r| r.swap_retain_encoded(false));
                     let base_run = prep.pool.install(|| {
                         engine.run_for_report(
                             &base_out.graph,
@@ -1121,6 +1119,9 @@ impl CliRunner {
                             plugins_need_symbols,
                         )
                     });
+                    if prev_retain && let Some(r) = self.external_rules.as_deref() {
+                        r.swap_retain_encoded(true);
+                    }
                     if !base_run.fatal.is_empty() {
                         for f in &base_run.fatal {
                             let _ = writeln!(err, "error: {f}");
@@ -1310,16 +1311,93 @@ fn workspace_of_path(
     best.map(|(i, _)| i)
 }
 
+fn normalize_rel_target(file: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in file.split(['/', '\\']) {
+        match seg {
+            "" | "." => {
+                if parts.is_empty() && (file.starts_with('/') || file.starts_with('\\')) {
+                    return None;
+                }
+            }
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() || parts[0].ends_with(':') {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn selected_workspaces(
+    workspace: &[oxcruise_resolve::WorkspacePackage],
+    matcher: &oxcruise_graph::PathMatcher,
+) -> Vec<bool> {
+    workspace
+        .iter()
+        .map(|ws| matcher.is_match_any(&[ws.name.as_str(), ws.rel_dir.as_str()]))
+        .collect()
+}
+
+fn apply_fixes_for_pass(
+    prep: &PreparedRun,
+    workspace: &[oxcruise_resolve::WorkspacePackage],
+    violations: Vec<oxcruise_core::Violation>,
+    fix_opts: crate::fix::FixOptions,
+) -> Result<crate::fix::Applied, String> {
+    let selected = prep
+        .workspace_matcher
+        .as_ref()
+        .map(|m| selected_workspaces(workspace, m));
+    crate::fix::apply_where(&prep.cwd, violations, fix_opts, |file| {
+        let Some(selected) = selected.as_deref() else {
+            return true;
+        };
+        normalize_rel_target(file)
+            .and_then(|norm| workspace_of_path(workspace, &norm))
+            .is_some_and(|idx| selected.get(idx).copied().unwrap_or(false))
+    })
+}
+
+fn has_eligible_fix(
+    prep: &PreparedRun,
+    workspace: &[oxcruise_resolve::WorkspacePackage],
+    violations: &[oxcruise_core::Violation],
+    fix_opts: crate::fix::FixOptions,
+) -> bool {
+    let selected = prep
+        .workspace_matcher
+        .as_ref()
+        .map(|m| selected_workspaces(workspace, m));
+    violations.iter().any(|v| {
+        let Some(fix) = &v.fix else {
+            return false;
+        };
+        if fix.kind == FixKind::Dangerous && !fix_opts.dangerous {
+            return false;
+        }
+        if !fix.delete_file && fix.edits.is_empty() {
+            return false;
+        }
+        match selected.as_deref() {
+            None => true,
+            Some(sel) => normalize_rel_target(&fix.file)
+                .and_then(|norm| workspace_of_path(workspace, &norm))
+                .is_some_and(|idx| sel.get(idx).copied().unwrap_or(false)),
+        }
+    })
+}
+
 fn filter_violations_by_workspace(
     graph: &oxcruise_core::Graph,
     workspace: &[oxcruise_resolve::WorkspacePackage],
     matcher: &oxcruise_graph::PathMatcher,
     violations: Vec<oxcruise_core::Violation>,
 ) -> (Vec<oxcruise_core::Violation>, bool) {
-    let selected: Vec<bool> = workspace
-        .iter()
-        .map(|ws| matcher.is_match_any(&[ws.name.as_str(), ws.rel_dir.as_str()]))
-        .collect();
+    let selected = selected_workspaces(workspace, matcher);
     let matched_any = selected.iter().any(|&s| s);
     if !matched_any {
         return (vec![], false);

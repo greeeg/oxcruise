@@ -195,6 +195,10 @@ impl ExternalRules for Host {
             .any(|p| p.rules.iter().any(|r| is_qualified(name, &p.name, r)))
     }
 
+    fn swap_retain_encoded(&self, retain: bool) -> bool {
+        self.keep_encoded.swap(retain, Ordering::Relaxed)
+    }
+
     fn run(
         &self,
         graph: &Graph,
@@ -337,23 +341,31 @@ fn parse_violations(
             ExternalTarget::Edge(e) => Some(graph.module(graph.edge(*e).from).path.clone()),
             ExternalTarget::File(f) | ExternalTarget::Path(f) => Some(f.clone()),
         };
-        let fix = v.fix.and_then(|rf| {
-            let file = rf.file.or(default_file)?;
-            if rf.delete_file {
-                Some(Fix::delete_file(file))
-            } else {
-                Some(Fix {
-                    file,
-                    edits: rf
-                        .edits
-                        .into_iter()
-                        .map(|e| (e.start, e.end, e.text))
-                        .collect(),
-                    delete_file: false,
-                    kind: rf.kind.unwrap_or(oxcruise_core::FixKind::Safe),
-                })
+        let fix = match v.fix {
+            Some(rf) => {
+                if !rf.delete_file && rf.edits.is_empty() {
+                    return Err(
+                        "plugin fix must contain at least one edit or set `deleteFile: true`"
+                            .into(),
+                    );
+                }
+                match rf.file.or(default_file) {
+                    Some(file) if rf.delete_file => Some(Fix::delete_file(file)),
+                    Some(file) => Some(Fix {
+                        file,
+                        edits: rf
+                            .edits
+                            .into_iter()
+                            .map(|e| (e.start, e.end, e.text))
+                            .collect(),
+                        delete_file: false,
+                        kind: rf.kind.unwrap_or(oxcruise_core::FixKind::Safe),
+                    }),
+                    None => None,
+                }
             }
-        });
+            None => None,
+        };
         let path = v
             .hops
             .unwrap_or_default()
