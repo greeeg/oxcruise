@@ -332,10 +332,14 @@ impl Rule for UnusedModules {
         {
             return;
         }
-        cx.report_module_fix(
-            m,
-            "this module cannot be reached from any entry point",
-            oxcruise_core::Fix::delete_file(module.path.clone()),
-        );
+        if cx.collect_fixes() {
+            cx.report_module_fix(
+                m,
+                "this module cannot be reached from any entry point",
+                oxcruise_core::Fix::delete_file(module.path.clone()),
+            );
+        } else {
+            cx.report_module(m, "this module cannot be reached from any entry point");
+        }
     }
 }

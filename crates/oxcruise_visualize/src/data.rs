@@ -562,7 +562,8 @@ impl VizData {
                     .module(m)
                     .exports
                     .iter()
-                    .map(|x| export_raw(x, used(m, &x.name)))
+                    .enumerate()
+                    .map(|(ei, x)| export_raw(x, used(m, ei)))
                     .collect();
                 out.push(exps);
             }

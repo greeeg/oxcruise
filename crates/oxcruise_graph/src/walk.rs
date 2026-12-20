@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use ignore::{WalkBuilder, WalkState};
 use rayon::prelude::*;
 
+use crate::PathMatcher;
 use crate::options::CruiseOptions;
 
 /// What the walk of the entries found.
@@ -118,13 +119,7 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
             out.files.extend(w.files);
         }
     }
-    if out.sources.len() >= 1024 && rayon::current_thread_index().is_some() {
-        out.sources
-            .par_sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
-    } else {
-        out.sources
-            .sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
-    }
+    sort_sources(&mut out.sources, &opts.root);
     if source_inputs > 1 {
         out.sources.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
     }
@@ -356,6 +351,71 @@ fn default_walk_threads(explicit: Option<usize>) -> usize {
     }
 }
 
+fn is_path_allowed(path: &Path, is_dir: bool, root: &Path, ignore: &PathMatcher) -> bool {
+    if ignore.is_empty() {
+        return true;
+    }
+    #[cfg(not(windows))]
+    if let Ok(stripped) = path.strip_prefix(root)
+        && let Some(rel) = stripped.to_str()
+    {
+        return if is_dir {
+            !ignore.prunes_dir(rel)
+        } else {
+            !ignore.is_match(rel)
+        };
+    }
+    let rel = oxcruise_resolve::relative_to(root, path);
+    if is_dir {
+        !ignore.prunes_dir(&rel)
+    } else {
+        !ignore.is_match(&rel)
+    }
+}
+
+fn sort_sources(sources: &mut [PathBuf], root: &Path) {
+    #[cfg(unix)]
+    {
+        let prefix = root.as_os_str().as_encoded_bytes();
+        let common_prefix_len = if !prefix.is_empty()
+            && sources
+                .iter()
+                .all(|p| p.as_os_str().as_encoded_bytes().starts_with(prefix))
+        {
+            prefix.len()
+        } else {
+            0
+        };
+        let cmp = |a: &PathBuf, b: &PathBuf| {
+            a.as_os_str().as_encoded_bytes()[common_prefix_len..]
+                .cmp(&b.as_os_str().as_encoded_bytes()[common_prefix_len..])
+        };
+        if sources.len() >= 1024 && rayon::current_thread_index().is_some() {
+            sources.par_sort_unstable_by(cmp);
+        } else {
+            sources.sort_unstable_by(cmp);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        if sources.len() >= 1024 && rayon::current_thread_index().is_some() {
+            sources.par_sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        } else {
+            sources.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        }
+    }
+}
+
+fn fast_walk_threads(explicit: Option<usize>) -> usize {
+    let t = default_walk_threads(explicit);
+    if t == 0 {
+        std::thread::available_parallelism().map_or(4, |n| n.get().min(8))
+    } else {
+        t
+    }
+}
+
 fn walk_builder_with_git(dir: &Path, opts: &CruiseOptions, in_git: bool) -> WalkBuilder {
     let root = opts.root.clone();
     let ignore = opts.ignore.clone();
@@ -372,25 +432,12 @@ fn walk_builder_with_git(dir: &Path, opts: &CruiseOptions, in_git: bool) -> Walk
             if name == "node_modules" || name == ".git" {
                 return false;
             }
-            if ignore.is_empty() {
-                return true;
-            }
-            #[cfg(not(windows))]
-            if let Ok(stripped) = e.path().strip_prefix(&root)
-                && let Some(rel) = stripped.to_str()
-            {
-                return if e.file_type().is_some_and(|t| t.is_dir()) {
-                    !ignore.prunes_dir(rel)
-                } else {
-                    !ignore.is_match(rel)
-                };
-            }
-            let rel = oxcruise_resolve::relative_to(&root, e.path());
-            if e.file_type().is_some_and(|t| t.is_dir()) {
-                !ignore.prunes_dir(&rel)
-            } else {
-                !ignore.is_match(&rel)
-            }
+            is_path_allowed(
+                e.path(),
+                e.file_type().is_some_and(|t| t.is_dir()),
+                &root,
+                &ignore,
+            )
         });
     builder
 }
@@ -406,6 +453,7 @@ fn dir_has_tsconfig(dir: &Path) -> bool {
     dir.join("tsconfig.json").is_file() || dir.join("jsconfig.json").is_file()
 }
 
+#[derive(Default)]
 struct WalkDirResult {
     sources: Vec<PathBuf>,
     files: Vec<PathBuf>,
@@ -426,12 +474,295 @@ struct SharedWalkLists {
 
 /// Walk `dir` in parallel, collecting source files, optional full file list, and resolution metadata.
 fn walk_dir(dir: &Path, opts: &CruiseOptions) -> WalkDirResult {
-    let tree = opts.file_tree;
     let in_git = has_git_ancestor(dir);
+    let has_gi_ancestor = has_gitignore_ancestor(dir);
+    if !in_git
+        && !has_gi_ancestor
+        && let Some(fast) = fast_walk_dir(dir, opts)
+    {
+        return fast;
+    }
+    walk_dir_ignore(dir, opts, in_git, in_git || has_gi_ancestor)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_fast_dir(
+    cur_dir: &Path,
+    opts: &CruiseOptions,
+    sources: &mut Vec<PathBuf>,
+    files: &mut Vec<PathBuf>,
+    non_source_files: &mut Vec<PathBuf>,
+    pkg_json_dirs: &mut Vec<PathBuf>,
+    saw_tsconfig: &mut bool,
+    saw_symlink: &mut bool,
+    subdirs: &mut Vec<PathBuf>,
+) -> bool {
+    let Ok(rd) = std::fs::read_dir(cur_dir) else {
+        return true;
+    };
+    let has_ignore = !opts.ignore.is_empty();
+    let tree = opts.file_tree;
+    for entry in rd {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if name == ".gitignore" {
+            return false;
+        }
+        if name == "node_modules" || name == ".git" {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = ft.is_dir();
+        if has_ignore && !is_path_allowed(&path, is_dir, &opts.root, &opts.ignore) {
+            continue;
+        }
+        if ft.is_symlink() {
+            *saw_symlink = true;
+            continue;
+        }
+        if is_dir {
+            subdirs.push(path);
+        } else if ft.is_file() {
+            if !*saw_tsconfig && is_tsconfig_name(name) {
+                *saw_tsconfig = true;
+            }
+            if name == "package.json" {
+                pkg_json_dirs.push(cur_dir.to_path_buf());
+            }
+            let source = oxcruise_extract::is_source_path(&path);
+            if source && tree {
+                files.push(path.clone());
+                sources.push(path);
+            } else if source {
+                sources.push(path);
+            } else if tree {
+                non_source_files.push(path.clone());
+                files.push(path);
+            } else {
+                non_source_files.push(path);
+            }
+        }
+    }
+    true
+}
+
+/// Fast parallel `std::fs::read_dir` walk when no `.git` or `.gitignore` ancestor exists.
+/// Aborts and returns `None` if any nested `.gitignore` is encountered, falling back to
+/// `ignore::WalkBuilder`.
+fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
+    if let Some(name) = dir.file_name()
+        && (name == "node_modules" || name == ".git")
+    {
+        return Some(WalkDirResult::default());
+    }
+    if !opts.ignore.is_empty() && !is_path_allowed(dir, true, &opts.root, &opts.ignore) {
+        return Some(WalkDirResult::default());
+    }
+
+    let in_rayon = rayon::current_thread_index().is_some();
+    let worker_count = fast_walk_threads(opts.threads);
+    let effective_workers = if in_rayon {
+        worker_count.min(rayon::current_num_threads())
+    } else {
+        worker_count
+    };
+
+    if effective_workers <= 1 {
+        let mut stack = vec![dir.to_path_buf()];
+        let mut out = WalkDirResult::default();
+        let mut subdirs = Vec::new();
+        while let Some(cur_dir) = stack.pop() {
+            subdirs.clear();
+            if !read_fast_dir(
+                &cur_dir,
+                opts,
+                &mut out.sources,
+                &mut out.files,
+                &mut out.non_source_files,
+                &mut out.pkg_json_dirs,
+                &mut out.saw_tsconfig,
+                &mut out.saw_symlink,
+                &mut subdirs,
+            ) {
+                return None;
+            }
+            stack.append(&mut subdirs);
+        }
+        return Some(out);
+    }
+
+    struct FastQueueState {
+        dirs: Vec<PathBuf>,
+        active: usize,
+        done: bool,
+    }
+
+    struct FastQueue {
+        state: Mutex<FastQueueState>,
+        cond: Condvar,
+    }
+
+    let queue = FastQueue {
+        state: Mutex::new(FastQueueState {
+            dirs: vec![dir.to_path_buf()],
+            active: 0,
+            done: false,
+        }),
+        cond: Condvar::new(),
+    };
+    let abort = AtomicBool::new(false);
+    let shared = Mutex::new(WalkDirResult::default());
+
+    let run_worker = || {
+        let mut local_sources = Vec::new();
+        let mut local_files = Vec::new();
+        let mut local_non_source = Vec::new();
+        let mut local_pkg_json_dirs = Vec::new();
+        let mut local_saw_tsconfig = false;
+        let mut local_saw_symlink = false;
+        let mut subdirs = Vec::new();
+        let mut current: Option<PathBuf> = None;
+
+        'outer: loop {
+            if abort.load(Ordering::Relaxed) {
+                break 'outer;
+            }
+            let cur_dir = match current.take() {
+                Some(d) => d,
+                None => {
+                    let mut st = queue.state.lock().expect("poisoned");
+                    loop {
+                        if st.done || abort.load(Ordering::Relaxed) {
+                            break 'outer;
+                        }
+                        if let Some(d) = st.dirs.pop() {
+                            st.active += 1;
+                            break d;
+                        }
+                        if st.active == 0 {
+                            st.done = true;
+                            queue.cond.notify_all();
+                            break 'outer;
+                        }
+                        st = queue.cond.wait(st).expect("poisoned");
+                    }
+                }
+            };
+
+            subdirs.clear();
+            if !read_fast_dir(
+                &cur_dir,
+                opts,
+                &mut local_sources,
+                &mut local_files,
+                &mut local_non_source,
+                &mut local_pkg_json_dirs,
+                &mut local_saw_tsconfig,
+                &mut local_saw_symlink,
+                &mut subdirs,
+            ) {
+                abort.store(true, Ordering::Relaxed);
+                let mut st = queue.state.lock().expect("poisoned");
+                st.done = true;
+                queue.cond.notify_all();
+                return;
+            }
+
+            if let Some(next) = subdirs.pop() {
+                current = Some(next);
+                if !subdirs.is_empty() {
+                    let mut st = queue.state.lock().expect("poisoned");
+                    st.dirs.append(&mut subdirs);
+                    if st.dirs.len() == 1 {
+                        queue.cond.notify_one();
+                    } else {
+                        queue.cond.notify_all();
+                    }
+                }
+            } else {
+                let mut st = queue.state.lock().expect("poisoned");
+                if st.done || abort.load(Ordering::Relaxed) {
+                    st.active -= 1;
+                    if st.active == 0 {
+                        st.done = true;
+                        queue.cond.notify_all();
+                    }
+                    break 'outer;
+                }
+                if let Some(d) = st.dirs.pop() {
+                    current = Some(d);
+                } else {
+                    st.active -= 1;
+                    if st.active == 0 {
+                        st.done = true;
+                        queue.cond.notify_all();
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        if abort.load(Ordering::Relaxed) {
+            return;
+        }
+        if local_sources.is_empty()
+            && local_files.is_empty()
+            && local_non_source.is_empty()
+            && local_pkg_json_dirs.is_empty()
+            && !local_saw_tsconfig
+            && !local_saw_symlink
+        {
+            return;
+        }
+        let mut guard = shared.lock().expect("poisoned");
+        guard.sources.append(&mut local_sources);
+        guard.files.append(&mut local_files);
+        guard.non_source_files.append(&mut local_non_source);
+        guard.pkg_json_dirs.append(&mut local_pkg_json_dirs);
+        guard.saw_tsconfig |= local_saw_tsconfig;
+        guard.saw_symlink |= local_saw_symlink;
+    };
+
+    if in_rayon {
+        rayon::scope(|s| {
+            for _ in 1..effective_workers {
+                s.spawn(|_| run_worker());
+            }
+            run_worker();
+        });
+    } else {
+        std::thread::scope(|s| {
+            for _ in 1..effective_workers {
+                s.spawn(run_worker);
+            }
+            run_worker();
+        });
+    }
+
+    if abort.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(shared.into_inner().expect("poisoned"))
+}
+
+fn walk_dir_ignore(
+    dir: &Path,
+    opts: &CruiseOptions,
+    in_git: bool,
+    initial_gitignore: bool,
+) -> WalkDirResult {
+    let tree = opts.file_tree;
     let walker = walk_builder_with_git(dir, opts, in_git).build_parallel();
     let saw_tsconfig = AtomicBool::new(false);
     let saw_symlink = AtomicBool::new(false);
-    let saw_gitignore = AtomicBool::new(in_git || has_gitignore_ancestor(dir));
+    let saw_gitignore = AtomicBool::new(initial_gitignore);
 
     struct LocalCollector<'a> {
         tree: bool,
@@ -521,5 +852,125 @@ fn walk_dir(dir: &Path, opts: &CruiseOptions) -> WalkDirResult {
         saw_tsconfig: saw_tsconfig.load(Ordering::Relaxed),
         saw_symlink: saw_symlink.load(Ordering::Relaxed),
         saw_gitignore: saw_gitignore.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oxcruise_walk_test_{label}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn normalize_result(
+        mut r: WalkDirResult,
+    ) -> (
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        bool,
+        bool,
+    ) {
+        r.sources.sort();
+        r.files.sort();
+        r.non_source_files.sort();
+        r.pkg_json_dirs.sort();
+        (
+            r.sources,
+            r.files,
+            r.non_source_files,
+            r.pkg_json_dirs,
+            r.saw_tsconfig,
+            r.saw_symlink,
+        )
+    }
+
+    #[test]
+    fn fast_walk_matches_ignore_walk_across_thread_counts() {
+        let root = mk_temp_dir("parity");
+        for pkg in ["a", "b", "c", "d"] {
+            let dir = root.join("packages").join(pkg).join("src");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(root.join("packages").join(pkg).join("package.json"), "{}").unwrap();
+            for i in 0..10 {
+                std::fs::write(dir.join(format!("m{i}.ts")), "export const x = 1;\n").unwrap();
+            }
+            std::fs::write(dir.join("readme.md"), "hi\n").unwrap();
+        }
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/dep")).unwrap();
+        std::fs::write(root.join("node_modules/dep/index.js"), "").unwrap();
+        std::fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        std::fs::write(root.join("ignored_dir/skip.ts"), "").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.join("packages/a/src/m0.ts"),
+                root.join("packages/a/src/link.ts"),
+            )
+            .unwrap();
+        }
+
+        for tree in [false, true] {
+            let mut opts = CruiseOptions::new(root.clone(), vec![".".to_string()]);
+            opts.file_tree = tree;
+            opts.ignore = PathMatcher::new(&["ignored_dir/**".to_string()]).unwrap();
+
+            let expected = normalize_result(walk_dir_ignore(&root, &opts, false, false));
+            for threads in [1usize, 2, 4, 8] {
+                opts.threads = Some(threads);
+                let fast = fast_walk_dir(&root, &opts).expect("no .gitignore present");
+                assert_eq!(
+                    normalize_result(fast),
+                    expected,
+                    "mismatch outside rayon (tree={tree}, threads={threads})"
+                );
+
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let fast_in_pool = pool.install(|| fast_walk_dir(&root, &opts).unwrap());
+                assert_eq!(
+                    normalize_result(fast_in_pool),
+                    expected,
+                    "mismatch inside rayon (tree={tree}, threads={threads})"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_walk_aborts_and_falls_back_on_nested_gitignore() {
+        let root = mk_temp_dir("nested_gitignore");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("keep.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(sub.join(".gitignore"), "secret.ts\n").unwrap();
+        std::fs::write(sub.join("secret.ts"), "export const s = 1;\n").unwrap();
+        std::fs::write(sub.join("public.ts"), "export const p = 1;\n").unwrap();
+
+        let opts = CruiseOptions::new(root.clone(), vec![".".to_string()]);
+        assert!(fast_walk_dir(&root, &opts).is_none());
+
+        let expanded = expand_entries(&opts).unwrap();
+        assert!(expanded.has_gitignore);
+        assert!(expanded.sources.contains(&root.join("keep.ts")));
+        assert!(expanded.sources.contains(&sub.join("public.ts")));
+        assert!(!expanded.sources.contains(&sub.join("secret.ts")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

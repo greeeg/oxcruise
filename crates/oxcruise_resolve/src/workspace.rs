@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Manifest;
 
@@ -47,21 +47,23 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn discover(root: &Path) -> Workspace {
-        Self::discover_inner(root, None, None)
+        Self::discover_inner(root, None, None, None)
     }
 
     pub(crate) fn discover_seeded(
         root: &Path,
         cache: &crate::manifest::ManifestCache,
         threads: Option<usize>,
+        pkg_json_dirs: Option<&[PathBuf]>,
     ) -> Workspace {
-        Self::discover_inner(root, Some(cache), threads)
+        Self::discover_inner(root, Some(cache), threads, pkg_json_dirs)
     }
 
     fn discover_inner(
         root: &Path,
         cache: Option<&crate::manifest::ManifestCache>,
         threads: Option<usize>,
+        pkg_json_dirs: Option<&[PathBuf]>,
     ) -> Workspace {
         let overlay = cache.and_then(|c| c.overlay());
         let (patterns, catalogs) = workspace_patterns_and_catalogs(root, cache, overlay);
@@ -84,51 +86,14 @@ impl Workspace {
             .max()
             .unwrap_or(1);
 
-        let walk_threads = threads.unwrap_or_else(|| {
-            if cfg!(target_os = "macos") {
-                std::thread::available_parallelism().map_or(4, |n| n.get().min(4))
-            } else {
-                0
-            }
-        });
-        let packages = std::sync::Mutex::new(vec![]);
-        WalkBuilder::new(root)
-            .standard_filters(false)
-            .git_ignore(true)
-            .threads(walk_threads)
-            .max_depth(Some(max_depth))
-            .filter_entry(|e| {
-                let n = e.file_name();
-                n != "node_modules" && n != ".git"
-            })
-            .build_parallel()
-            .run(|| {
-                Box::new(|entry| {
-                    let Ok(entry) = entry else {
-                        return ignore::WalkState::Continue;
-                    };
-                    if !entry.file_type().is_some_and(|t| t.is_dir()) || entry.path() == root {
-                        return ignore::WalkState::Continue;
-                    }
-                    let rel = crate::relative_to(root, entry.path());
-                    if !include.is_match(&rel) || exclude.is_match(&rel) {
-                        return ignore::WalkState::Continue;
-                    }
-                    if let Some(m) = Manifest::read_with_overlay(entry.path(), overlay) {
-                        let name = m.name.clone().unwrap_or_else(|| rel.clone());
-                        if let Some(c) = cache {
-                            c.seed(m);
-                        }
-                        packages.lock().expect("poisoned").push(WorkspacePackage {
-                            name,
-                            dir: entry.path().to_path_buf(),
-                            rel_dir: rel,
-                        });
-                    }
-                    ignore::WalkState::Continue
-                })
-            });
-        let mut packages = packages.into_inner().expect("poisoned");
+        let mut packages = if let (Some(dirs), None) = (pkg_json_dirs, overlay) {
+            discover_from_pkg_json_dirs(root, dirs, max_depth, &include, &exclude, cache)
+        } else if let Some(candidate_dirs) = try_expand_simple_patterns(root, &patterns, max_depth)
+        {
+            discover_from_candidate_dirs(root, &candidate_dirs, &include, &exclude, overlay, cache)
+        } else {
+            discover_with_walk_builder(root, max_depth, threads, &include, &exclude, overlay, cache)
+        };
         // Also check deleted `package.json` files in overlay whose directories no longer exist on disk.
         if let Some(ov) = overlay {
             let mut seen: rustc_hash::FxHashSet<PathBuf> =
@@ -193,6 +158,251 @@ impl Workspace {
         }
         None
     }
+}
+
+fn has_git_ancestor(dir: &Path) -> bool {
+    dir.ancestors().any(|a| a.join(".git").exists())
+}
+
+fn discover_from_pkg_json_dirs(
+    root: &Path,
+    pkg_json_dirs: &[PathBuf],
+    max_depth: usize,
+    include: &GlobSet,
+    exclude: &GlobSet,
+    cache: Option<&crate::manifest::ManifestCache>,
+) -> Vec<WorkspacePackage> {
+    let mut seen: FxHashSet<&Path> = FxHashSet::default();
+    let mut packages = Vec::new();
+    for dir in pkg_json_dirs {
+        if dir == root || !seen.insert(dir.as_path()) {
+            continue;
+        }
+        let rel = crate::relative_to(root, dir);
+        if rel.split('/').count() > max_depth {
+            continue;
+        }
+        if !include.is_match(&rel) || exclude.is_match(&rel) {
+            continue;
+        }
+        if let Some(m) = Manifest::read_with_overlay(dir, None) {
+            let name = m.name.clone().unwrap_or_else(|| rel.clone());
+            if let Some(c) = cache {
+                c.seed(m);
+            }
+            packages.push(WorkspacePackage {
+                name,
+                dir: dir.clone(),
+                rel_dir: rel,
+            });
+        }
+    }
+    packages
+}
+
+/// Fast segment-by-segment `std::fs::read_dir` expansion for simple workspace patterns (no `**`,
+/// no brace expansion, no `.git` ancestor, and no wildcard pattern shallower than `max_depth`).
+/// Returns `None` to fall back to `WalkBuilder`.
+fn try_expand_simple_patterns(
+    root: &Path,
+    patterns: &[String],
+    max_depth: usize,
+) -> Option<Vec<PathBuf>> {
+    if has_git_ancestor(root) {
+        return None;
+    }
+    let mut positive: Vec<&str> = Vec::new();
+    for p in patterns {
+        if p.starts_with('!') {
+            continue;
+        }
+        let p = p.trim_start_matches("./").trim_end_matches('/');
+        if p.is_empty() || p.contains("**") || p.contains('\\') || p.contains('{') {
+            return None;
+        }
+        if p.contains(['*', '?', '[']) && p.split('/').count() < max_depth {
+            return None;
+        }
+        for seg in p.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return None;
+            }
+        }
+        positive.push(p);
+    }
+
+    let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut out = Vec::new();
+    for p in positive {
+        let mut current = vec![root.to_path_buf()];
+        for seg in p.split('/') {
+            if seg == "node_modules" || seg == ".git" {
+                current.clear();
+                break;
+            }
+            if !seg.contains(['*', '?', '[']) {
+                let mut next = Vec::with_capacity(current.len());
+                for dir in current {
+                    let child = dir.join(seg);
+                    if std::fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_dir()) {
+                        next.push(child);
+                    }
+                }
+                current = next;
+            } else if seg == "*" {
+                let mut next = Vec::new();
+                for dir in current {
+                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for entry in rd.flatten() {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if !ft.is_dir() {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let Some(name) = path.file_name() else {
+                            continue;
+                        };
+                        if name == "node_modules" || name == ".git" {
+                            continue;
+                        }
+                        next.push(path);
+                    }
+                }
+                current = next;
+            } else {
+                let Ok(matcher) = Glob::new(seg).map(|g| g.compile_matcher()) else {
+                    current.clear();
+                    break;
+                };
+                let mut next = Vec::new();
+                for dir in current {
+                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for entry in rd.flatten() {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if !ft.is_dir() {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let Some(name) = path.file_name() else {
+                            continue;
+                        };
+                        if name == "node_modules" || name == ".git" {
+                            continue;
+                        }
+                        if name.to_str().is_some_and(|s| matcher.is_match(s)) {
+                            next.push(path);
+                        }
+                    }
+                }
+                current = next;
+            }
+            if current.is_empty() {
+                break;
+            }
+        }
+        for dir in current {
+            if seen.insert(dir.clone()) {
+                out.push(dir);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn discover_from_candidate_dirs(
+    root: &Path,
+    candidate_dirs: &[PathBuf],
+    include: &GlobSet,
+    exclude: &GlobSet,
+    overlay: Option<&crate::OverlayFs>,
+    cache: Option<&crate::manifest::ManifestCache>,
+) -> Vec<WorkspacePackage> {
+    let mut packages = Vec::new();
+    for dir in candidate_dirs {
+        if dir == root {
+            continue;
+        }
+        let rel = crate::relative_to(root, dir);
+        if !include.is_match(&rel) || exclude.is_match(&rel) {
+            continue;
+        }
+        if let Some(m) = Manifest::read_with_overlay(dir, overlay) {
+            let name = m.name.clone().unwrap_or_else(|| rel.clone());
+            if let Some(c) = cache {
+                c.seed(m);
+            }
+            packages.push(WorkspacePackage {
+                name,
+                dir: dir.clone(),
+                rel_dir: rel,
+            });
+        }
+    }
+    packages
+}
+
+fn discover_with_walk_builder(
+    root: &Path,
+    max_depth: usize,
+    threads: Option<usize>,
+    include: &GlobSet,
+    exclude: &GlobSet,
+    overlay: Option<&crate::OverlayFs>,
+    cache: Option<&crate::manifest::ManifestCache>,
+) -> Vec<WorkspacePackage> {
+    let walk_threads = threads.unwrap_or_else(|| {
+        if cfg!(target_os = "macos") {
+            std::thread::available_parallelism().map_or(4, |n| n.get().min(4))
+        } else {
+            0
+        }
+    });
+    let packages = std::sync::Mutex::new(vec![]);
+    WalkBuilder::new(root)
+        .standard_filters(false)
+        .git_ignore(true)
+        .threads(walk_threads)
+        .max_depth(Some(max_depth))
+        .filter_entry(|e| {
+            let n = e.file_name();
+            n != "node_modules" && n != ".git"
+        })
+        .build_parallel()
+        .run(|| {
+            Box::new(|entry| {
+                let Ok(entry) = entry else {
+                    return ignore::WalkState::Continue;
+                };
+                if !entry.file_type().is_some_and(|t| t.is_dir()) || entry.path() == root {
+                    return ignore::WalkState::Continue;
+                }
+                let rel = crate::relative_to(root, entry.path());
+                if !include.is_match(&rel) || exclude.is_match(&rel) {
+                    return ignore::WalkState::Continue;
+                }
+                if let Some(m) = Manifest::read_with_overlay(entry.path(), overlay) {
+                    let name = m.name.clone().unwrap_or_else(|| rel.clone());
+                    if let Some(c) = cache {
+                        c.seed(m);
+                    }
+                    packages.lock().expect("poisoned").push(WorkspacePackage {
+                        name,
+                        dir: entry.path().to_path_buf(),
+                        rel_dir: rel,
+                    });
+                }
+                ignore::WalkState::Continue
+            })
+        });
+    packages.into_inner().expect("poisoned")
 }
 
 fn workspace_patterns_and_catalogs(
@@ -348,7 +558,7 @@ fn build_sets(patterns: &[String]) -> (GlobSet, GlobSet) {
 
 #[cfg(test)]
 mod tests {
-    use super::pnpm_packages;
+    use super::*;
 
     #[test]
     fn parses_pnpm_yaml() {
@@ -357,5 +567,126 @@ mod tests {
             pnpm_packages(y),
             vec!["apps/*", "packages/**", "!**/test/**"]
         );
+    }
+
+    #[test]
+    fn workspace_fast_paths_match_walk_builder() {
+        let root = std::env::temp_dir().join(format!(
+            "oxcruise_ws_fast_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"workspaces": ["packages/*", "apps/web", "!packages/ignored"]}"#,
+        )
+        .unwrap();
+        for (rel, name) in [
+            ("packages/a", "@acme/a"),
+            ("packages/b", "@acme/b"),
+            ("packages/ignored", "@acme/ignored"),
+            ("apps/web", "@acme/web"),
+            ("node_modules/fake", "fake"),
+        ] {
+            let dir = root.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), format!(r#"{{"name": "{name}"}}"#)).unwrap();
+        }
+
+        let patterns = vec![
+            "packages/*".to_string(),
+            "apps/web".to_string(),
+            "!packages/ignored".to_string(),
+        ];
+        let (inc, exc) = build_sets(&patterns);
+        let mut expected = discover_with_walk_builder(&root, 2, Some(2), &inc, &exc, None, None);
+        expected.sort_by(|a, b| a.rel_dir.cmp(&b.rel_dir));
+        let expected_names: Vec<(&str, &str)> = expected
+            .iter()
+            .map(|p| (p.name.as_str(), p.rel_dir.as_str()))
+            .collect();
+        assert_eq!(
+            expected_names,
+            vec![
+                ("@acme/web", "apps/web"),
+                ("@acme/a", "packages/a"),
+                ("@acme/b", "packages/b"),
+            ]
+        );
+
+        // Fast path A: direct segment expansion via Workspace::discover
+        let ws_direct = Workspace::discover(&root);
+        let direct_names: Vec<(&str, &str)> = ws_direct
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.rel_dir.as_str()))
+            .collect();
+        assert_eq!(direct_names, expected_names);
+
+        // Fast path B: pre-walked pkg_json_dirs
+        let pkg_dirs = vec![
+            root.clone(),
+            root.join("packages/a"),
+            root.join("packages/b"),
+            root.join("packages/b"), // duplicate should be deduplicated
+            root.join("packages/ignored"),
+            root.join("apps/web"),
+        ];
+        let ws_seeded = Workspace::discover_inner(&root, None, Some(2), Some(&pkg_dirs));
+        let seeded_names: Vec<(&str, &str)> = ws_seeded
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.rel_dir.as_str()))
+            .collect();
+        assert_eq!(seeded_names, expected_names);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_depth_workspace_patterns_match_walk_builder() {
+        let root = std::env::temp_dir().join(format!(
+            "oxcruise_ws_mixed_depth_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"workspaces": ["packages/*", "apps/*/*"]}"#,
+        )
+        .unwrap();
+        for (rel, name) in [
+            ("packages/a", "@acme/a"),
+            ("packages/a/nested", "@acme/a-nested"),
+            ("apps/web/client", "@acme/web-client"),
+        ] {
+            let dir = root.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), format!(r#"{{"name": "{name}"}}"#)).unwrap();
+        }
+
+        let patterns = vec!["packages/*".to_string(), "apps/*/*".to_string()];
+        let (inc, exc) = build_sets(&patterns);
+        let mut expected = discover_with_walk_builder(&root, 3, Some(2), &inc, &exc, None, None);
+        expected.sort_by(|a, b| a.rel_dir.cmp(&b.rel_dir));
+        let expected_names: Vec<(&str, &str)> = expected
+            .iter()
+            .map(|p| (p.name.as_str(), p.rel_dir.as_str()))
+            .collect();
+
+        let ws = Workspace::discover(&root);
+        let actual_names: Vec<(&str, &str)> = ws
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.rel_dir.as_str()))
+            .collect();
+        assert_eq!(actual_names, expected_names);
+        assert!(actual_names.contains(&("@acme/a-nested", "packages/a/nested")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

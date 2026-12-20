@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 /// `ModuleOut.metrics`.
 pub const RESULT_VERSION: u32 = 6;
 
-/// Whether the export `name` of a module is used.
-pub type ExportUsed<'a> = dyn Fn(ModuleId, &str) -> bool + Sync + 'a;
+/// Whether export `export_idx` of a module is used.
+pub type ExportUsed<'a> = dyn Fn(ModuleId, usize) -> bool + Sync + 'a;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -392,7 +392,8 @@ impl CruiseResult {
                     module
                         .exports
                         .iter()
-                        .map(|x| ExportOut {
+                        .enumerate()
+                        .map(|(idx, x)| ExportOut {
                             name: x.name.clone(),
                             kind: x.kind,
                             is_type: x.is_type,
@@ -401,7 +402,7 @@ impl CruiseResult {
                             col: (x.loc.line != 0).then_some(x.loc.col),
                             from: x.from.map(name),
                             imported: x.imported.clone(),
-                            used: used(m, &x.name),
+                            used: used(m, idx),
                         })
                         .collect()
                 }),
@@ -696,10 +697,11 @@ impl Serialize for ExportsSeq<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
         let mut seq = s.serialize_seq(Some(self.exports.len()))?;
-        for x in self.exports {
+        for (idx, x) in self.exports.iter().enumerate() {
             seq.serialize_element(&ExportRef {
                 g: self.g,
                 m: self.m,
+                idx,
                 x,
                 used: self.used,
             })?;
@@ -711,6 +713,7 @@ impl Serialize for ExportsSeq<'_> {
 struct ExportRef<'a> {
     g: &'a Graph,
     m: ModuleId,
+    idx: usize,
     x: &'a Export,
     used: &'a ExportUsed<'a>,
 }
@@ -741,7 +744,7 @@ impl Serialize for ExportRef<'_> {
         if let Some(imp) = &x.imported {
             st.serialize_field("imported", imp)?;
         }
-        let used = (self.used)(self.m, &x.name);
+        let used = (self.used)(self.m, self.idx);
         st.serialize_field("used", &used)?;
         st.end()
     }

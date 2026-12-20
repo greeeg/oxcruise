@@ -121,6 +121,8 @@ pub struct Graph {
     in_from: Vec<ModuleId>,
     /// Hot per-edge flags parallel to `in_edges` (bit 0: `EDGE_FLAG_TYPE_ONLY`).
     in_flags: Vec<u8>,
+    /// True if at least one edge has `EDGE_FLAG_TYPE_ONLY` set.
+    has_type_only_edges: bool,
 }
 
 /// Reorder `data` in place so that the new `data[i]` is the old `data[perm[i]]`.
@@ -137,7 +139,112 @@ fn permute_in_place<T>(data: &mut [T], perm: &mut [u32]) {
     }
 }
 
+fn edge_key(a: &Edge) -> (ModuleId, &str, u8, bool) {
+    (
+        a.to,
+        a.specifier.as_str(),
+        a.module_system as u8,
+        a.is_type_only(),
+    )
+}
+
 impl Graph {
+    /// Sort a single module's outgoing edges in canonical graph order.
+    pub fn sort_out_edges(edges: &mut [Edge]) {
+        if edges.len() > 1 && !edges.windows(2).all(|w| edge_key(&w[0]) <= edge_key(&w[1])) {
+            edges.sort_unstable_by(|a, b| edge_key(a).cmp(&edge_key(b)));
+        }
+    }
+
+    /// Build a graph from already-sorted modules and forward CSR adjacency.
+    ///
+    /// Caller invariants (checked in debug builds):
+    /// - `modules` is sorted by `path`, and each module's `exports` is sorted by `name`.
+    /// - `out_off.len() == modules.len() + 1`, `out_off[0] == 0`, and
+    ///   `out_off[modules.len()] as usize == edges.len()`.
+    /// - `out_to.len() == edges.len()` and `out_flags.len() == edges.len()`.
+    /// - For each module `m`, `edges[out_off[m]..out_off[m + 1]]` all have `from == ModuleId(m)`
+    ///   and are sorted in [`Graph::sort_out_edges`] order, matching `out_to` and `out_flags`.
+    pub fn from_ordered_parts(
+        modules: Vec<Module>,
+        edges: Vec<Edge>,
+        out_off: Vec<u32>,
+        out_to: Vec<ModuleId>,
+        out_flags: Vec<u8>,
+    ) -> Graph {
+        let n = modules.len();
+        let e_len = edges.len();
+        debug_assert!(modules.windows(2).all(|w| w[0].path <= w[1].path));
+        debug_assert!(
+            modules
+                .iter()
+                .all(|m| m.exports.windows(2).all(|w| w[0].name <= w[1].name))
+        );
+        debug_assert_eq!(out_off.len(), n + 1);
+        debug_assert_eq!(out_off[0], 0);
+        debug_assert_eq!(out_off[n] as usize, e_len);
+        debug_assert_eq!(out_to.len(), e_len);
+        debug_assert_eq!(out_flags.len(), e_len);
+        #[cfg(debug_assertions)]
+        for m in 0..n {
+            let s = out_off[m] as usize;
+            let e = out_off[m + 1] as usize;
+            debug_assert!(s <= e);
+            let slice = &edges[s..e];
+            for (offset, edge) in slice.iter().enumerate() {
+                debug_assert_eq!(edge.from, ModuleId(m as u32));
+                debug_assert_eq!(out_to[s + offset], edge.to);
+                debug_assert_eq!(out_flags[s + offset], u8::from(edge.is_type_only()));
+            }
+            debug_assert!(slice.windows(2).all(|w| edge_key(&w[0]) <= edge_key(&w[1])));
+        }
+
+        // Pass 1: count incoming edges per target using hot `out_to` only.
+        let mut in_off = vec![0u32; n + 1];
+        for &to in &out_to {
+            in_off[to.idx() + 1] += 1;
+        }
+        for i in 0..n {
+            in_off[i + 1] += in_off[i];
+        }
+
+        // Pass 2: scatter reverse CSR from hot `out_off` + `out_to` + `out_flags`.
+        let mut cursor = in_off.clone();
+        let mut in_edges = vec![EdgeId(0); e_len];
+        let mut in_from = vec![ModuleId(0); e_len];
+        let mut in_flags = vec![0u8; e_len];
+        let mut flags_or = 0u8;
+        for m in 0..n {
+            let s = out_off[m] as usize;
+            let e = out_off[m + 1] as usize;
+            let from = ModuleId(m as u32);
+            for idx in s..e {
+                let to = out_to[idx];
+                let flag = out_flags[idx];
+                flags_or |= flag;
+                let slot = &mut cursor[to.idx()];
+                let pos = *slot as usize;
+                in_edges[pos] = EdgeId(idx as u32);
+                in_from[pos] = from;
+                in_flags[pos] = flag;
+                *slot += 1;
+            }
+        }
+
+        Graph {
+            modules,
+            edges,
+            out_off,
+            out_to,
+            out_flags,
+            in_off,
+            in_edges,
+            in_from,
+            in_flags,
+            has_type_only_edges: (flags_or & EDGE_FLAG_TYPE_ONLY) != 0,
+        }
+    }
+
     /// Build a graph from unordered parts. `edges` reference `modules` by the
     /// index they have in the input; this function sorts both and remaps.
     pub fn build(mut modules: Vec<Module>, mut edges: Vec<Edge>) -> Graph {
@@ -211,22 +318,9 @@ impl Graph {
             permute_in_place(&mut edges, &mut edge_perm);
         }
 
-        fn edge_key(a: &Edge) -> (ModuleId, &str, u8, bool) {
-            (
-                a.to,
-                a.specifier.as_str(),
-                a.module_system as u8,
-                a.is_type_only(),
-            )
-        }
         for m in 0..n {
             let (s, e) = (out_off[m] as usize, out_off[m + 1] as usize);
-            if e - s > 1 {
-                let slice = &mut edges[s..e];
-                if !slice.windows(2).all(|w| edge_key(&w[0]) <= edge_key(&w[1])) {
-                    slice.sort_unstable_by(|a, b| edge_key(a).cmp(&edge_key(b)));
-                }
-            }
+            Self::sort_out_edges(&mut edges[s..e]);
         }
 
         let in_off = in_count.clone();
@@ -236,8 +330,10 @@ impl Graph {
         let mut in_flags = vec![0u8; edges.len()];
         let mut out_to = Vec::with_capacity(edges.len());
         let mut out_flags = Vec::with_capacity(edges.len());
+        let mut flags_or = 0u8;
         for (i, e) in edges.iter().enumerate() {
             let flag = u8::from(e.is_type_only());
+            flags_or |= flag;
             out_to.push(e.to);
             out_flags.push(flag);
             let slot = &mut cursor[e.to.idx()];
@@ -257,6 +353,7 @@ impl Graph {
             in_edges,
             in_from,
             in_flags,
+            has_type_only_edges: (flags_or & EDGE_FLAG_TYPE_ONLY) != 0,
         }
     }
 
@@ -265,6 +362,10 @@ impl Graph {
     }
     pub fn edge_count(&self) -> usize {
         self.edges.len()
+    }
+    /// Whether the graph contains at least one type-only edge.
+    pub fn has_type_only_edges(&self) -> bool {
+        self.has_type_only_edges
     }
     pub fn modules(&self) -> &[Module] {
         &self.modules
@@ -490,5 +591,56 @@ mod tests {
         assert_csr_eq(&g_sorted_grouped, &g_sorted_ungrouped);
         assert_csr_eq(&g_sorted_grouped, &g_unsorted_grouped);
         assert_csr_eq(&g_sorted_grouped, &g_unsorted_ungrouped);
+    }
+
+    #[test]
+    fn from_ordered_parts_matches_build() {
+        let modules = vec![
+            Module::new("a.ts", ModuleKind::Local),
+            Module::new("b.ts", ModuleKind::Local),
+            Module::new("c.ts", ModuleKind::Local),
+            Module::new("d.ts", ModuleKind::Local),
+        ];
+        let mut type_edge = edge(1, 2, "./c");
+        type_edge.kinds |= DepKinds::TYPE_ONLY;
+        let mut edges = vec![
+            edge(0, 2, "./c"),
+            edge(0, 1, "./b"),
+            type_edge,
+            edge(1, 3, "./d"),
+            edge(3, 0, "./a"),
+        ];
+        let expected = Graph::build(modules.clone(), edges.clone());
+
+        let out_off = vec![0, 2, 4, 4, 5];
+        for m in 0..modules.len() {
+            Graph::sort_out_edges(&mut edges[out_off[m] as usize..out_off[m + 1] as usize]);
+        }
+        let out_to: Vec<ModuleId> = edges.iter().map(|e| e.to).collect();
+        let out_flags: Vec<u8> = edges.iter().map(|e| u8::from(e.is_type_only())).collect();
+        let actual = Graph::from_ordered_parts(modules, edges, out_off, out_to, out_flags);
+
+        assert_eq!(actual.modules(), expected.modules());
+        assert_eq!(actual.edges(), expected.edges());
+        assert_eq!(actual.out_offsets(), expected.out_offsets());
+        assert_eq!(actual.in_offsets(), expected.in_offsets());
+        assert_eq!(actual.in_edge_table(), expected.in_edge_table());
+        assert!(actual.has_type_only_edges());
+        assert!(expected.has_type_only_edges());
+        for id in actual.module_ids() {
+            assert_eq!(actual.out_targets(id), expected.out_targets(id));
+            assert_eq!(actual.out_flags(id), expected.out_flags(id));
+            assert_eq!(actual.in_sources(id), expected.in_sources(id));
+            assert_eq!(actual.in_flags(id), expected.in_flags(id));
+        }
+
+        let no_type_graph = Graph::build(
+            vec![
+                Module::new("a.ts", ModuleKind::Local),
+                Module::new("b.ts", ModuleKind::Local),
+            ],
+            vec![edge(0, 1, "./b")],
+        );
+        assert!(!no_type_graph.has_type_only_edges());
     }
 }

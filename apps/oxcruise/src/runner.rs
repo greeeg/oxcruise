@@ -15,7 +15,7 @@ use oxcruise_report::{
     ExternalReporters, GraphReport, OutputFormat, ReporterOptions, Totals, render_graph_in_pool,
 };
 use oxcruise_rules::{
-    Engine, EntrySet, ExternalRules, LayersInfo, PluginRef, RunTimings, builtin_rules,
+    Engine, EntrySet, ExternalRules, LayersInfo, PluginRef, ReportNeeds, RunTimings, builtin_rules,
 };
 
 use crate::args::{Cli, Mode};
@@ -74,6 +74,7 @@ pub struct CliRunner {
     external_reporters: Option<Arc<dyn ExternalReporters>>,
     cwd: Option<PathBuf>,
     stdout_is_tty: bool,
+    fast_exit: bool,
 }
 
 impl CliRunner {
@@ -85,6 +86,7 @@ impl CliRunner {
             external_reporters: None,
             cwd: None,
             stdout_is_tty: false,
+            fast_exit: false,
         }
     }
 
@@ -113,12 +115,22 @@ impl CliRunner {
         self
     }
 
+    /// Skip dropping large pure-memory structures (graph, violations, worker pool) after
+    /// flushing output. Only for the standalone CLI binary, which exits immediately after.
+    #[must_use]
+    pub fn with_fast_exit(mut self, enabled: bool) -> Self {
+        self.fast_exit = enabled;
+        self
+    }
+
     pub fn run_stdio(mut self) -> CliRunResult {
         self.stdout_is_tty = std::io::stdout().is_terminal();
         let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
-        let mut out = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
-        let result = self.run(&mut out, &mut stderr.lock());
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+        let mut err = stderr.lock();
+        let result = self.run(&mut out, &mut err);
         let _ = out.flush();
+        let _ = err.flush();
         result
     }
 
@@ -172,7 +184,7 @@ impl CliRunner {
     pub fn analyze_only(self, err: &mut dyn Write) -> Result<Analysis, CliRunResult> {
         let cli = self.parse(&mut std::io::sink(), err)?;
         let not_a_cruise = match cli.mode() {
-            Mode::Check => return self.analyze(&cli, true, err),
+            Mode::Check => return self.analyze(&cli, true, true, true, err),
             Mode::Init => "--init",
             Mode::Migrate => "--migrate",
             Mode::Rules => "--rules",
@@ -299,8 +311,14 @@ impl CliRunner {
             Err(e) => return fail(err, e),
         };
         let started = Instant::now();
-        let need_report_usage = matches!(format, OutputFormat::Json | OutputFormat::External(_));
-        let analysis = match self.analyze_for_check(args, need_report_usage, err) {
+        let is_structured = matches!(format, OutputFormat::Json | OutputFormat::External(_));
+        let analysis = match self.analyze_for_check(
+            args,
+            is_structured,
+            is_structured,
+            args.fix_enabled(),
+            err,
+        ) {
             Ok(a) => a,
             Err(result) => return result,
         };
@@ -337,7 +355,7 @@ impl CliRunner {
         };
         let used = usage
             .as_ref()
-            .map(|u| move |m, name: &str| u.is_used(m, name));
+            .map(|u| move |m, idx: usize| u.is_export_used(m, idx));
         // Human/Long already printed config/engine warnings to stderr; pass them into structured formats.
         let structured_warnings: &[String] =
             if !args.quiet && matches!(format, OutputFormat::Json | OutputFormat::External(_)) {
@@ -464,24 +482,40 @@ impl CliRunner {
             }
         }
 
-        if errors > 0 {
-            return CliRunResult::FoundErrors { errors };
-        }
-        if let Some(max) = args.max_warnings
+        let result = if errors > 0 {
+            CliRunResult::FoundErrors { errors }
+        } else if let Some(max) = args.max_warnings
             && warnings > max as usize
         {
             let _ = writeln!(
                 err,
                 "error: found {warnings} warning(s), which exceeds the maximum of {max}"
             );
-            return CliRunResult::MaxWarningsExceeded { warnings, max };
-        }
-        if args.fail_on_stale_baseline && !stale_baseline.is_empty() {
-            return CliRunResult::StaleBaseline {
+            CliRunResult::MaxWarningsExceeded { warnings, max }
+        } else if args.fail_on_stale_baseline && !stale_baseline.is_empty() {
+            CliRunResult::StaleBaseline {
                 stale: stale_baseline.len(),
-            };
+            }
+        } else {
+            CliRunResult::Success
+        };
+
+        let _ = out.flush();
+        let _ = err.flush();
+        if self.fast_exit {
+            std::mem::forget((
+                graph,
+                workspace,
+                violations,
+                stale_baseline,
+                usage,
+                scc_all,
+                metrics,
+                report_warnings,
+                pool,
+            ));
         }
-        CliRunResult::Success
+        result
     }
 
     /// Run analysis and (when requested) apply `--fix`, `--fix-dry-run`, or `--fix-dangerously`.
@@ -491,9 +525,12 @@ impl CliRunner {
         &self,
         args: &Cli,
         need_report_usage: bool,
+        need_report_scc: bool,
+        collect_fixes: bool,
         err: &mut dyn Write,
     ) -> Result<Analysis, CliRunResult> {
-        let mut prep = self.prepare_run(args, need_report_usage, err)?;
+        let mut prep =
+            self.prepare_run(args, need_report_usage, need_report_scc, collect_fixes, err)?;
         if !args.fix_enabled() {
             let pass = self.run_prepared(&mut prep, args, true, false, false, None, err)?;
             return Ok(prep.into_analysis(pass));
@@ -629,33 +666,32 @@ impl CliRunner {
 
     /// Write all current violations to a baseline file.
     fn write_baseline(&self, args: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> CliRunResult {
-        let analysis = match self.analyze_for_check(args, false, err) {
+        let analysis = match self.analyze_for_check(args, false, false, args.fix_enabled(), err) {
             Ok(a) => a,
             Err(result) => return result,
         };
-        let Analysis {
-            cwd,
-            graph,
-            violations,
-            ..
-        } = analysis;
         let target_arg = args
             .write_baseline
             .as_deref()
             .expect("WriteBaseline requires --write-baseline");
-        let target = baseline::resolve_path(&cwd, target_arg);
-        let count = match Baseline::write(&target, &graph, &violations) {
+        let target = baseline::resolve_path(&analysis.cwd, target_arg);
+        let count = match Baseline::write(&target, &analysis.graph, &analysis.violations) {
             Ok(n) => n,
             Err(e) => return fail(err, e),
         };
         let plural = if count == 1 { "entry" } else { "entries" };
         let _ = writeln!(out, "wrote {} ({count} {plural})", target.display());
+        let _ = out.flush();
+        let _ = err.flush();
+        if self.fast_exit {
+            std::mem::forget(analysis);
+        }
         CliRunResult::Success
     }
 
     /// Remove stale entries from an existing baseline file without adding new violations.
     fn prune_baseline(&self, args: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> CliRunResult {
-        let analysis = match self.analyze(args, false, err) {
+        let analysis = match self.analyze(args, false, false, false, err) {
             Ok(a) => a,
             Err(result) => return result,
         };
@@ -675,69 +711,21 @@ impl CliRunner {
             "pruned {removed} stale baseline {plural} from {} ({kept} remaining)",
             target.display()
         );
+        let _ = out.flush();
+        let _ = err.flush();
+        if self.fast_exit {
+            std::mem::forget(analysis);
+        }
         CliRunResult::Success
     }
 
     /// Write the self-contained HTML architecture report. It shows the graph, so it does not gate: violations do not fail it.
     fn visualize(&self, args: &Cli, err: &mut dyn Write) -> CliRunResult {
         let t_total = Instant::now();
-        let analysis = match self.analyze(args, true, err) {
+        let mut analysis = match self.analyze(args, true, true, true, err) {
             Ok(a) => a,
             Err(result) => return result,
         };
-        let totals = Totals {
-            error: analysis.errors,
-            warn: analysis.warnings,
-            suppressed: analysis.suppressed,
-            baselined: analysis.baselined,
-        };
-        let used = analysis
-            .usage
-            .as_ref()
-            .map(|u| move |m, name: &str| u.is_used(m, name));
-        let report = GraphReport {
-            graph: &analysis.graph,
-            workspace: &analysis.workspace,
-            root: &analysis.cwd,
-            violations: &analysis.violations,
-            totals,
-            warnings: &analysis.report_warnings,
-            stale_baseline: &analysis.stale_baseline,
-            scc_all: analysis.scc_all.as_ref(),
-            metrics: analysis.metrics.as_deref(),
-            symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
-        };
-
-        let workspace: Vec<(String, String)> = analysis
-            .workspace
-            .iter()
-            .map(|p| {
-                let dir = p
-                    .dir
-                    .strip_prefix(&analysis.cwd)
-                    .ok()
-                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|| p.rel_dir.clone());
-                (p.name.clone(), dir)
-            })
-            .collect();
-        let layers = analysis.layers.map(|l| oxcruise_visualize::VizLayersInput {
-            names: l.names,
-            allow: l.allow,
-            default_allow: l.default_allow,
-            module_layer: l.module_layer,
-        });
-        let ctx = oxcruise_visualize::VizContext {
-            graph: Some(&analysis.graph),
-            workspace,
-            raw_violations: &analysis.violations,
-            is_entry: analysis.entries.as_ref().map(|e| &e.declared),
-            is_dev_entry: analysis.entries.as_ref().map(|e| &e.dev_declared),
-            layers,
-            diff: analysis.diff.as_ref(),
-            production: analysis.production,
-        };
-
         let raw_target = match args.visualize.as_ref().and_then(|p| p.as_deref()) {
             Some(p) if p.is_absolute() => p.to_path_buf(),
             Some(p) => analysis.cwd.join(p),
@@ -749,11 +737,69 @@ impl CliRunner {
             raw_target
         };
 
-        let t_html = Instant::now();
-        if let Err(e) = oxcruise_visualize::write_html_from_graph(&out_file, &report, &ctx) {
-            return fail(err, format!("cannot write {}: {e}", out_file.display()));
-        }
-        let html_elapsed = t_html.elapsed();
+        let layers = analysis
+            .layers
+            .take()
+            .map(|l| oxcruise_visualize::VizLayersInput {
+                names: l.names,
+                allow: l.allow,
+                default_allow: l.default_allow,
+                module_layer: l.module_layer,
+            });
+        let html_elapsed = {
+            let totals = Totals {
+                error: analysis.errors,
+                warn: analysis.warnings,
+                suppressed: analysis.suppressed,
+                baselined: analysis.baselined,
+            };
+            let used = analysis
+                .usage
+                .as_ref()
+                .map(|u| move |m, idx: usize| u.is_export_used(m, idx));
+            let report = GraphReport {
+                graph: &analysis.graph,
+                workspace: &analysis.workspace,
+                root: &analysis.cwd,
+                violations: &analysis.violations,
+                totals,
+                warnings: &analysis.report_warnings,
+                stale_baseline: &analysis.stale_baseline,
+                scc_all: analysis.scc_all.as_ref(),
+                metrics: analysis.metrics.as_deref(),
+                symbols: used.as_ref().map(|f| f as &oxcruise_report::ExportUsed<'_>),
+            };
+
+            let workspace: Vec<(String, String)> = analysis
+                .workspace
+                .iter()
+                .map(|p| {
+                    let dir = p
+                        .dir
+                        .strip_prefix(&analysis.cwd)
+                        .ok()
+                        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| p.rel_dir.clone());
+                    (p.name.clone(), dir)
+                })
+                .collect();
+            let ctx = oxcruise_visualize::VizContext {
+                graph: Some(&analysis.graph),
+                workspace,
+                raw_violations: &analysis.violations,
+                is_entry: analysis.entries.as_ref().map(|e| &e.declared),
+                is_dev_entry: analysis.entries.as_ref().map(|e| &e.dev_declared),
+                layers,
+                diff: analysis.diff.as_ref(),
+                production: analysis.production,
+            };
+
+            let t_html = Instant::now();
+            if let Err(e) = oxcruise_visualize::write_html_from_graph(&out_file, &report, &ctx) {
+                return fail(err, format!("cannot write {}: {e}", out_file.display()));
+            }
+            t_html.elapsed()
+        };
 
         let total_modules = analysis
             .graph
@@ -794,6 +840,10 @@ impl CliRunner {
                 out_file.display()
             );
         }
+        let _ = err.flush();
+        if self.fast_exit {
+            std::mem::forget(analysis);
+        }
         CliRunResult::Success
     }
 
@@ -802,9 +852,12 @@ impl CliRunner {
         &self,
         args: &Cli,
         need_report_usage: bool,
+        need_report_scc: bool,
+        collect_fixes: bool,
         err: &mut dyn Write,
     ) -> Result<Analysis, CliRunResult> {
-        let mut prep = self.prepare_run(args, need_report_usage, err)?;
+        let mut prep =
+            self.prepare_run(args, need_report_usage, need_report_scc, collect_fixes, err)?;
         let pass = self.run_prepared(&mut prep, args, true, false, false, None, err)?;
         Ok(prep.into_analysis(pass))
     }
@@ -814,6 +867,8 @@ impl CliRunner {
         &self,
         args: &Cli,
         need_report_usage: bool,
+        need_report_scc: bool,
+        collect_fixes: bool,
         err: &mut dyn Write,
     ) -> Result<PreparedRun, CliRunResult> {
         let cwd = match self.canonical_cwd(args) {
@@ -1050,6 +1105,8 @@ impl CliRunner {
             is_visualize,
             plugins_need_symbols,
             need_report_usage,
+            need_report_scc,
+            collect_fixes,
             symbols,
             base_needs_symbols,
             production: args.production,
@@ -1127,6 +1184,8 @@ impl CliRunner {
         let is_visualize = prep.is_visualize;
         let symbols = prep.symbols;
         let need_report_usage = prep.need_report_usage;
+        let need_report_scc = prep.need_report_scc;
+        let collect_fixes = prep.collect_fixes;
         let run = prep.pool.install(|| {
             if is_visualize {
                 engine.run_for_visualize(
@@ -1138,14 +1197,20 @@ impl CliRunner {
                     symbols,
                 )
             } else {
-                engine.run_for_report(
+                engine.run_with_needs(
                     &output.graph,
                     cwd,
                     &output.workspace,
                     &output.manifests,
                     output.file_tree.as_ref(),
                     symbols,
-                    need_report_usage,
+                    ReportNeeds {
+                        usage: need_report_usage,
+                        entries: false,
+                        layers: false,
+                        scc_all: need_report_scc,
+                        collect_fixes,
+                    },
                 )
             }
         });
@@ -1257,14 +1322,20 @@ impl CliRunner {
                             .as_deref()
                             .is_some_and(|r| r.swap_retain_encoded(false));
                         let base_run = prep.pool.install(|| {
-                            engine.run_for_report(
+                            engine.run_with_needs(
                                 &base_out.graph,
                                 cwd,
                                 &base_out.workspace,
                                 &base_out.manifests,
                                 base_out.file_tree.as_ref(),
                                 base_opts.extract.symbols,
-                                plugins_need_symbols,
+                                ReportNeeds {
+                                    usage: plugins_need_symbols,
+                                    entries: false,
+                                    layers: false,
+                                    scc_all: false,
+                                    collect_fixes: prep.is_visualize,
+                                },
                             )
                         });
                         if prev_retain && let Some(r) = self.external_rules.as_deref() {
@@ -1395,6 +1466,8 @@ struct PreparedRun {
     is_visualize: bool,
     plugins_need_symbols: bool,
     need_report_usage: bool,
+    need_report_scc: bool,
+    collect_fixes: bool,
     symbols: bool,
     base_needs_symbols: bool,
     production: bool,

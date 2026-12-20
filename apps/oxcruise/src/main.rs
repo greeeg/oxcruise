@@ -3,8 +3,15 @@
 //! napi symbols only exist inside a running Node process.
 
 #[cfg(not(feature = "napi"))]
-fn main() -> impl std::process::Termination {
-    oxcruise::CliRunner::new(std::env::args().skip(1).collect()).run_stdio()
+fn main() {
+    use std::io::Write;
+
+    let result = oxcruise::CliRunner::new(std::env::args().skip(1).collect())
+        .with_fast_exit(true)
+        .run_stdio();
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(i32::from(result.code()));
 }
 
 #[cfg(feature = "napi")]

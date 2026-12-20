@@ -1,16 +1,20 @@
-//! Which exports of which modules are used: one forward worklist over `(module, name)` marks.
+//! Which exports of which modules are used: one forward worklist over `(module, export)` marks.
 //!
 //! Knip walks up the importers once per export. Here every importing edge marks the names it
 //! uses once, and a mark travels through re-exports to the module that really defines the
 //! name. Each mark is set once, so the work is linear in marks and re-export cycles end.
 
 use std::hash::Hasher as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxcruise_core::{ExportKind, Graph, ModuleId, ModuleKind, UsedNames};
+use oxcruise_core::{Export, ExportKind, Graph, ModuleId, ModuleKind, UsedNames};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::BitSet;
+
+const FLAG_REEXPORT: u8 = 1;
+const FLAG_STAR: u8 = 2;
 
 /// How the importers use one export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,37 +25,34 @@ pub enum Use<'a> {
     Members(&'a [u32]),
 }
 
-/// Internal per-export usage storage: avoids allocating a `Vec` for single-member reads.
+/// Internal per-export partial member usage storage (only populated when NOT `Whole`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SlotUse {
-    Whole,
+enum SlotMembers {
     Single(u32),
     Many(Vec<u32>),
 }
 
-impl SlotUse {
+impl SlotMembers {
     #[inline]
-    fn as_use(&self) -> Use<'_> {
+    fn as_slice(&self) -> &[u32] {
         match self {
-            SlotUse::Whole => Use::Whole,
-            SlotUse::Single(id) => Use::Members(std::slice::from_ref(id)),
-            SlotUse::Many(ids) => Use::Members(ids.as_slice()),
+            SlotMembers::Single(id) => std::slice::from_ref(id),
+            SlotMembers::Many(ids) => ids.as_slice(),
         }
     }
 
     #[inline]
     fn add_member(&mut self, member_id: u32, has_nested: bool) -> bool {
         match self {
-            SlotUse::Whole => false,
-            SlotUse::Single(existing) => {
+            SlotMembers::Single(existing) => {
                 if *existing == member_id {
                     has_nested
                 } else {
-                    *self = SlotUse::Many(vec![*existing, member_id]);
+                    *self = SlotMembers::Many(vec![*existing, member_id]);
                     true
                 }
             }
-            SlotUse::Many(set) => {
+            SlotMembers::Many(set) => {
                 if !set.contains(&member_id) {
                     set.push(member_id);
                     true
@@ -63,71 +64,7 @@ impl SlotUse {
     }
 }
 
-/// Compact per-module export usage: avoids allocating for modules with 0 or 1 used exports,
-/// and avoids hash map overhead for small modules.
-#[derive(Debug, Clone, Default)]
-enum ModuleUse {
-    #[default]
-    Empty,
-    One(u32, SlotUse),
-    Small(Vec<(u32, SlotUse)>),
-    Large(FxHashMap<u32, SlotUse>),
-}
-
-impl ModuleUse {
-    const PROMOTE_AT: usize = 12;
-
-    #[inline]
-    fn get(&self, id: u32) -> Option<&SlotUse> {
-        match self {
-            ModuleUse::Empty => None,
-            ModuleUse::One(k, v) => (*k == id).then_some(v),
-            ModuleUse::Small(entries) => entries.iter().find(|(k, _)| *k == id).map(|(_, v)| v),
-            ModuleUse::Large(map) => map.get(&id),
-        }
-    }
-
-    #[inline]
-    fn get_mut(&mut self, id: u32) -> Option<&mut SlotUse> {
-        match self {
-            ModuleUse::Empty => None,
-            ModuleUse::One(k, v) => (*k == id).then_some(v),
-            ModuleUse::Small(entries) => entries.iter_mut().find(|(k, _)| *k == id).map(|(_, v)| v),
-            ModuleUse::Large(map) => map.get_mut(&id),
-        }
-    }
-
-    fn insert(&mut self, id: u32, val: SlotUse) {
-        match self {
-            ModuleUse::Empty => *self = ModuleUse::One(id, val),
-            ModuleUse::One(_, _) => {
-                let ModuleUse::One(k, v) = std::mem::take(self) else {
-                    unreachable!();
-                };
-                *self = ModuleUse::Small(vec![(k, v), (id, val)]);
-            }
-            ModuleUse::Small(entries) => {
-                if entries.len() >= Self::PROMOTE_AT {
-                    let mut map: FxHashMap<u32, SlotUse> =
-                        FxHashMap::with_capacity_and_hasher(entries.len() + 4, Default::default());
-                    for (k, v) in entries.drain(..) {
-                        map.insert(k, v);
-                    }
-                    map.insert(id, val);
-                    *self = ModuleUse::Large(map);
-                } else {
-                    entries.push((id, val));
-                }
-            }
-            ModuleUse::Large(map) => {
-                map.insert(id, val);
-            }
-        }
-    }
-}
-
-/// Interned export and member names stored in one contiguous UTF-8 buffer with open-addressed
-/// linear-probing lookup.
+/// Interned names stored in one contiguous UTF-8 buffer with open-addressed linear-probing lookup.
 #[derive(Debug, Clone)]
 struct NameTable {
     data: String,
@@ -148,6 +85,7 @@ impl Default for NameTable {
 }
 
 impl NameTable {
+    #[cfg(test)]
     fn with_capacity(cap: usize) -> Self {
         if cap == 0 {
             return Self::default();
@@ -259,14 +197,64 @@ impl NameTable {
     }
 }
 
+/// Find the contiguous index range `start..end` of exports matching `name` in a sorted
+/// `Module::exports` slice, trimming any `ExportKind::Star` entries at the ends and returning
+/// `None` if no non-star export matches.
+#[inline]
+fn find_export_range(exports: &[Export], name: &str) -> Option<(usize, usize)> {
+    if exports.is_empty() {
+        return None;
+    }
+    let mut start = if exports.len() <= 12 {
+        exports.iter().position(|e| e.name.as_str() >= name)?
+    } else {
+        exports.partition_point(|e| e.name.as_str() < name)
+    };
+    if start >= exports.len() || exports[start].name.as_str() != name {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < exports.len() && exports[end].name.as_str() == name {
+        end += 1;
+    }
+    if name == "*" {
+        while start < end && exports[start].kind == ExportKind::Star {
+            start += 1;
+        }
+        while end > start && exports[end - 1].kind == ExportKind::Star {
+            end -= 1;
+        }
+        if start == end {
+            return None;
+        }
+    }
+    Some((start, end))
+}
+
+#[inline]
+fn atomic_bit_set(words: &[AtomicU64], idx: usize) -> bool {
+    let word = &words[idx / 64];
+    let mask = 1u64 << (idx % 64);
+    if (word.load(Ordering::Relaxed) & mask) != 0 {
+        return false;
+    }
+    (word.fetch_or(mask, Ordering::Relaxed) & mask) == 0
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportUsage {
     /// Modules every export of which is used (entry points and `import *` users).
     pub all: BitSet,
-    /// Interned export/member names shared across all modules.
-    names: NameTable,
-    /// Per module, the exports that are used and how, keyed by interned name id.
-    used: Vec<ModuleUse>,
+    /// CSR offsets into `used_whole`: module `m` owns global export indices
+    /// `export_offsets[m.idx()]..export_offsets[m.idx() + 1]`.
+    export_offsets: Vec<u32>,
+    /// Bit `e_idx` is set if export `e_idx` is used as a whole (`Use::Whole`).
+    used_whole: BitSet,
+    /// Sparse partial member reads (`Use::Members`), keyed by global export index `e_idx`.
+    /// Populated only for exports with partial member reads, never for `Whole`.
+    members: FxHashMap<u32, SlotMembers>,
+    /// Interned member names after `.` (e.g., `"A"` from `E.A`), never top-level export names.
+    member_names: NameTable,
 }
 
 impl ExportUsage {
@@ -274,46 +262,83 @@ impl ExportUsage {
     pub fn empty(modules: usize) -> Self {
         ExportUsage {
             all: BitSet::new(modules),
-            names: NameTable::default(),
-            used: vec![ModuleUse::Empty; modules],
+            export_offsets: vec![0; modules + 1],
+            used_whole: BitSet::new(0),
+            members: FxHashMap::default(),
+            member_names: NameTable::default(),
         }
     }
 
-    pub fn is_used(&self, m: ModuleId, name: &str) -> bool {
-        self.all.contains(m.idx())
-            || self
-                .names
-                .get(name)
-                .is_some_and(|id| self.used[m.idx()].get(id).is_some())
+    /// O(1) check whether export `export_idx` of module `m` is used (whole or any member).
+    #[inline]
+    pub fn is_export_used(&self, m: ModuleId, export_idx: usize) -> bool {
+        if self.all.contains(m.idx()) {
+            return true;
+        }
+        let start = self.export_offsets[m.idx()];
+        let end = self.export_offsets[m.idx() + 1];
+        let Some(e_idx) = start.checked_add(export_idx as u32).filter(|&i| i < end) else {
+            return false;
+        };
+        self.used_whole.contains(e_idx as usize)
+            || (!self.members.is_empty() && self.members.contains_key(&e_idx))
+    }
+
+    /// O(1) lookup of how export `export_idx` of module `m` is used, or `None` if unused.
+    #[inline]
+    pub fn export_use(&self, m: ModuleId, export_idx: usize) -> Option<Use<'_>> {
+        if self.all.contains(m.idx()) {
+            return Some(Use::Whole);
+        }
+        let start = self.export_offsets[m.idx()];
+        let end = self.export_offsets[m.idx() + 1];
+        let e_idx = start.checked_add(export_idx as u32).filter(|&i| i < end)?;
+        if self.used_whole.contains(e_idx as usize) {
+            Some(Use::Whole)
+        } else if !self.members.is_empty() {
+            self.members.get(&e_idx).map(|s| Use::Members(s.as_slice()))
+        } else {
+            None
+        }
+    }
+
+    /// Whether export `name` of module `m` is used (looks up `name` in `g.module(m).exports`).
+    pub fn is_used(&self, g: &Graph, m: ModuleId, name: &str) -> bool {
+        if self.all.contains(m.idx()) {
+            return true;
+        }
+        let Some((start, _end)) = find_export_range(&g.module(m).exports, name) else {
+            return false;
+        };
+        self.is_export_used(m, start)
     }
 
     /// How export `name` of module `m` is used, or `None` if unused.
-    pub fn used_state(&self, m: ModuleId, name: &str) -> Option<Use<'_>> {
+    pub fn used_state(&self, g: &Graph, m: ModuleId, name: &str) -> Option<Use<'_>> {
         if self.all.contains(m.idx()) {
-            Some(Use::Whole)
-        } else {
-            let id = self.names.get(name)?;
-            self.used[m.idx()].get(id).map(SlotUse::as_use)
+            return Some(Use::Whole);
         }
+        let (start, _end) = find_export_range(&g.module(m).exports, name)?;
+        self.export_use(m, start)
     }
 
     /// Resolve an interned member id from [`Use::Members`] back to its string name.
     pub fn member_name(&self, id: u32) -> &str {
-        self.names.resolve(id)
+        self.member_names.resolve(id)
     }
 
     /// Whether `member` is present in an interned [`Use::Members`] slice.
     pub fn contains_member(&self, members: &[u32], member: &str) -> bool {
-        self.names
+        self.member_names
             .get(member)
             .is_some_and(|id| members.contains(&id))
     }
 
     /// Whether member `member` of export `name` is read. Members of an export that is used as a
     /// whole count as read.
-    pub fn is_member_used(&self, m: ModuleId, name: &str, member: &str) -> bool {
+    pub fn is_member_used(&self, g: &Graph, m: ModuleId, name: &str, member: &str) -> bool {
         self.all.contains(m.idx())
-            || match self.used_state(m, name) {
+            || match self.used_state(g, m, name) {
                 Some(Use::Whole) => true,
                 Some(Use::Members(ids)) => self.contains_member(ids, member),
                 None => false,
@@ -323,33 +348,36 @@ impl ExportUsage {
 
 enum Mark {
     All(ModuleId),
-    /// Known non-dotted export name id (no `split_once('.')` needed).
-    SimpleName(ModuleId, u32),
-    /// Dotted export name id (`E.A`, `ns.a`, etc.).
-    DottedName(ModuleId, u32),
+    /// Expand a single declared export `export_idx` of `m` (whose `from.is_some()`).
+    ExpandExport(ModuleId, u32),
+    /// Forward a non-dotted name (interned in `Walk::forward_names`) through `m`'s `export *`.
+    StarSimple(ModuleId, u32),
+    /// Forward a dotted name (interned in `Walk::forward_names`) through `m`'s re-exports / `export *`.
+    Dotted(ModuleId, u32),
 }
 
-enum PendingMark {
-    /// 1st hop already resolved in parallel: mark non-dotted `head_id` of target module `t`.
-    DirectSimple(ModuleId, u32),
-    /// 1st hop already resolved in parallel: mark all exports of target module `t`.
+enum PendingMark<'g> {
+    /// Mark `all(t)` in Pass 2.
     All(ModuleId),
     /// Module `m` is `all` and has re-exports: expand its re-exports in Pass 2.
     ExpandAll(ModuleId),
-    /// Fallback: expand non-dotted `head_id` of re-exporting module `m` in Pass 2.
-    ExpandSimple(ModuleId, u32),
-    /// Dotted name `full_id` of re-exporting module `m`: expand in Pass 2.
-    ExpandDotted(ModuleId, u32),
+    /// Expand declared export `ei` of `m` (whose `from.is_some()`) in Pass 2.
+    ExpandExport(ModuleId, u32),
+    /// Forward non-dotted `head` through `m`'s `export *` in Pass 2.
+    StarSimple(ModuleId, &'g str),
+    /// Process dotted `name` on `m` in Pass 2 (member tracking + optional forwarding).
+    Dotted(ModuleId, &'g str),
 }
 
 struct Walk<'g> {
     g: &'g Graph,
     out: ExportUsage,
-    has_reexports: BitSet,
-    has_star: BitSet,
-    seen: FxHashSet<(u32, u32)>,
+    mod_flags: Vec<u8>,
+    /// Temporary interner for `export *` and dotted re-export cycle tracking (dropped after walk).
+    forward_names: NameTable,
+    seen_forward: FxHashSet<(u32, u32)>,
     queue: Vec<Mark>,
-    /// Reusable buffers for `Mark::DottedName` stepping and `{imported}.{rest}` formatting.
+    /// Reusable buffers for `Mark::StarSimple` / `Mark::Dotted` stepping and `{imported}.{rest}` formatting.
     scratch: String,
     reexport_buf: String,
 }
@@ -358,94 +386,108 @@ impl Walk<'_> {
     fn all(&mut self, m: ModuleId) {
         if self.g.module(m).kind == ModuleKind::Local
             && self.out.all.insert(m.idx())
-            && self.has_reexports.contains(m.idx())
+            && (self.mod_flags[m.idx()] & FLAG_REEXPORT) != 0
         {
             self.queue.push(Mark::All(m));
         }
     }
 
-    /// Mark a known non-dotted export `head_id` of `m` as used.
-    fn mark_simple_id(&mut self, m: ModuleId, head_id: u32) {
+    /// Mark a known non-dotted export `head` of `m` as used.
+    fn mark_simple(&mut self, m: ModuleId, head: &str) {
         let module = self.g.module(m);
         if module.kind != ModuleKind::Local || self.out.all.contains(m.idx()) {
             return;
         }
-        let slot = &mut self.out.used[m.idx()];
-        match slot.get_mut(head_id) {
-            Some(SlotUse::Whole) => return,
-            Some(used) => *used = SlotUse::Whole,
-            None => slot.insert(head_id, SlotUse::Whole),
+        let flags = self.mod_flags[m.idx()];
+        if let Some((start, end)) = find_export_range(&module.exports, head) {
+            let base = self.out.export_offsets[m.idx()] as usize;
+            let is_reexport = (flags & FLAG_REEXPORT) != 0;
+            for (offset, x) in module.exports[start..end].iter().enumerate() {
+                if x.kind == ExportKind::Star {
+                    continue;
+                }
+                let ei = start + offset;
+                let e_idx = base + ei;
+                if self.out.used_whole.insert(e_idx) {
+                    if !self.out.members.is_empty() {
+                        self.out.members.remove(&(e_idx as u32));
+                    }
+                    if is_reexport && x.from.is_some() {
+                        self.queue.push(Mark::ExpandExport(m, ei as u32));
+                    }
+                }
+            }
+        } else if head != "default" && (flags & FLAG_STAR) != 0 {
+            let id = self.forward_names.intern(head);
+            if self.seen_forward.insert((m.0, id)) {
+                self.queue.push(Mark::StarSimple(m, id));
+            }
         }
-        if !self.has_reexports.contains(m.idx()) {
+    }
+
+    /// Mark a dotted name (`export.member...`) of `m` as used.
+    fn mark_dotted(&mut self, m: ModuleId, full: &str, head: &str, rest: &str) {
+        let module = self.g.module(m);
+        if module.kind != ModuleKind::Local || self.out.all.contains(m.idx()) {
             return;
         }
-        let head = self.out.names.resolve(head_id);
-        let declared = module.exports_named(head);
-        let propagates = if declared.is_empty() {
-            head != "default" && self.has_star.contains(m.idx())
-        } else {
-            declared.iter().any(|x| x.from.is_some())
-        };
-        if propagates {
-            self.queue.push(Mark::SimpleName(m, head_id));
+        let flags = self.mod_flags[m.idx()];
+        if let Some((start, end)) = find_export_range(&module.exports, head) {
+            let (member, has_nested) = match rest.split_once('.') {
+                Some((mem, _)) => (mem, true),
+                None => (rest, false),
+            };
+            let base = self.out.export_offsets[m.idx()] as usize;
+            let is_reexport = (flags & FLAG_REEXPORT) != 0;
+            let mut any_changed = false;
+            let mut any_reexport = false;
+            let mut member_id: Option<u32> = None;
+            for (offset, x) in module.exports[start..end].iter().enumerate() {
+                if x.kind == ExportKind::Star {
+                    continue;
+                }
+                let ei = start + offset;
+                let e_idx = base + ei;
+                if self.out.used_whole.contains(e_idx) {
+                    continue;
+                }
+                let mid = *member_id.get_or_insert_with(|| self.out.member_names.intern(member));
+                let changed = match self.out.members.entry(e_idx as u32) {
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        o.get_mut().add_member(mid, has_nested)
+                    }
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(SlotMembers::Single(mid));
+                        true
+                    }
+                };
+                if changed {
+                    any_changed = true;
+                    if is_reexport && x.from.is_some() {
+                        any_reexport = true;
+                    }
+                }
+            }
+            if any_changed && any_reexport {
+                let id = self.forward_names.intern(full);
+                if self.seen_forward.insert((m.0, id)) {
+                    self.queue.push(Mark::Dotted(m, id));
+                }
+            }
+        } else if head != "default" && (flags & FLAG_STAR) != 0 {
+            let id = self.forward_names.intern(full);
+            if self.seen_forward.insert((m.0, id)) {
+                self.queue.push(Mark::Dotted(m, id));
+            }
         }
     }
 
     /// Mark `name` (`export` or `export.member`) of `m` as used.
-    fn name(&mut self, m: ModuleId, name: &str) {
-        let module = self.g.module(m);
-        if module.kind != ModuleKind::Local || self.out.all.contains(m.idx()) {
-            return;
-        }
-        let (head, rest) = name.split_once('.').unwrap_or((name, ""));
-        let head_id = self.out.names.intern(head);
-        if rest.is_empty() {
-            let slot = &mut self.out.used[m.idx()];
-            match slot.get_mut(head_id) {
-                Some(SlotUse::Whole) => return,
-                Some(used) => *used = SlotUse::Whole,
-                None => slot.insert(head_id, SlotUse::Whole),
-            }
-        } else {
-            let (member, has_nested) = match rest.split_once('.') {
-                Some((m, _)) => (m, true),
-                None => (rest, false),
-            };
-            let member_id = self.out.names.intern(member);
-            let slot = &mut self.out.used[m.idx()];
-            match slot.get_mut(head_id) {
-                Some(used) => {
-                    if !used.add_member(member_id, has_nested) {
-                        return;
-                    }
-                }
-                None => {
-                    slot.insert(head_id, SlotUse::Single(member_id));
-                }
-            }
-        }
-        // Only propagate (intern + seen + queue) if `m` can actually forward this name.
-        if !self.has_reexports.contains(m.idx()) {
-            return;
-        }
-        let declared = module.exports_named(head);
-        let propagates = if declared.is_empty() {
-            head != "default" && self.has_star.contains(m.idx())
-        } else {
-            declared.iter().any(|x| x.from.is_some())
-        };
-        if !propagates {
-            return;
-        }
-        if rest.is_empty() {
-            // `self.out.used[m]` already short-circuited duplicate `SlotUse::Whole` marks above,
-            // so `self.seen` is only needed when the same name can arrive again before becoming Whole.
-            self.queue.push(Mark::SimpleName(m, head_id));
-        } else {
-            let id = self.out.names.intern(name);
-            if self.seen.insert((m.0, id)) {
-                self.queue.push(Mark::DottedName(m, id));
-            }
+    #[inline]
+    fn mark_name(&mut self, m: ModuleId, name: &str) {
+        match name.split_once('.') {
+            None => self.mark_simple(m, name),
+            Some((head, rest)) => self.mark_dotted(m, name, head, rest),
         }
     }
 
@@ -458,84 +500,77 @@ impl Walk<'_> {
                     match x.kind {
                         ExportKind::Reexport => {
                             let imported = x.imported.as_deref().unwrap_or(&x.name);
-                            self.name(t, imported);
+                            self.mark_name(t, imported);
                         }
                         ExportKind::Namespace | ExportKind::Star => self.all(t),
                         ExportKind::Local => {}
                     }
                 }
             }
-            Mark::SimpleName(m, head_id) => {
-                let module = g.module(m);
-                let (is_default, declared) = {
-                    let head = self.out.names.resolve(head_id);
-                    (head == "default", module.exports_named(head))
-                };
-                if declared.is_empty() {
-                    // not declared here: `export *` may supply it, except `default`
-                    if !is_default {
-                        for star in module.exports_named("*") {
-                            if let Some(t) = star.from {
-                                self.mark_simple_id(t, head_id);
-                            }
-                        }
+            Mark::ExpandExport(m, ei) => {
+                let x = &g.module(m).exports[ei as usize];
+                let Some(t) = x.from else { return };
+                match x.kind {
+                    ExportKind::Reexport => {
+                        let imported = x.imported.as_deref().unwrap_or(&x.name);
+                        self.mark_name(t, imported);
                     }
-                    return;
-                }
-                for x in declared {
-                    let Some(t) = x.from else { continue };
-                    match x.kind {
-                        ExportKind::Reexport => match x.imported.as_deref() {
-                            None => self.mark_simple_id(t, head_id),
-                            Some(imp) if !imp.contains('.') => {
-                                let tid = self.out.names.intern(imp);
-                                self.mark_simple_id(t, tid);
-                            }
-                            Some(imp) => self.name(t, imp),
-                        },
-                        ExportKind::Namespace => self.all(t),
-                        ExportKind::Local | ExportKind::Star => {}
-                    }
+                    ExportKind::Namespace => self.all(t),
+                    ExportKind::Local | ExportKind::Star => {}
                 }
             }
-            Mark::DottedName(m, id) => {
+            Mark::StarSimple(m, id) => {
                 let mut scratch = std::mem::take(&mut self.scratch);
                 scratch.clear();
-                scratch.push_str(self.out.names.resolve(id));
+                scratch.push_str(self.forward_names.resolve(id));
+                for star in g.module(m).exports_named("*") {
+                    if star.kind == ExportKind::Star
+                        && let Some(t) = star.from
+                    {
+                        self.mark_simple(t, &scratch);
+                    }
+                }
+                self.scratch = scratch;
+            }
+            Mark::Dotted(m, id) => {
+                let mut scratch = std::mem::take(&mut self.scratch);
+                scratch.clear();
+                scratch.push_str(self.forward_names.resolve(id));
                 let (head, rest) = scratch.split_once('.').unwrap_or((&scratch, ""));
                 let module = g.module(m);
-                let declared = module.exports_named(head);
-                if declared.is_empty() {
+                let Some((start, end)) = find_export_range(&module.exports, head) else {
                     // not declared here: `export *` may supply it, except `default`
                     if head != "default" {
                         for star in module.exports_named("*") {
-                            if let Some(t) = star.from {
-                                self.name(t, &scratch);
+                            if star.kind == ExportKind::Star
+                                && let Some(t) = star.from
+                            {
+                                self.mark_name(t, &scratch);
                             }
                         }
                     }
                     self.scratch = scratch;
                     return;
-                }
-                for x in declared {
+                };
+                for x in &module.exports[start..end] {
                     let Some(t) = x.from else { continue };
                     match x.kind {
                         ExportKind::Reexport => {
                             let imported = x.imported.as_deref().unwrap_or(head);
                             if rest.is_empty() {
-                                self.name(t, imported);
+                                self.mark_name(t, imported);
                             } else {
                                 let mut buf = std::mem::take(&mut self.reexport_buf);
                                 buf.clear();
                                 buf.push_str(imported);
                                 buf.push('.');
                                 buf.push_str(rest);
-                                self.name(t, &buf);
+                                self.mark_name(t, &buf);
                                 self.reexport_buf = buf;
                             }
                         }
                         ExportKind::Namespace if rest.is_empty() => self.all(t),
-                        ExportKind::Namespace => self.name(t, rest),
+                        ExportKind::Namespace => self.mark_name(t, rest),
                         ExportKind::Local | ExportKind::Star => {}
                     }
                 }
@@ -563,30 +598,42 @@ fn export_usage_with_threshold(
     parallel_threshold: usize,
 ) -> ExportUsage {
     let n = g.module_count();
-    let mut has_reexports = BitSet::new(n);
-    let mut has_star = BitSet::new(n);
+    let mut export_offsets = Vec::with_capacity(n + 1);
+    let mut mod_flags = vec![0u8; n];
+    let mut total_exports: u32 = 0;
+    export_offsets.push(0);
     for (i, m) in g.modules().iter().enumerate() {
+        total_exports += m.exports.len() as u32;
+        export_offsets.push(total_exports);
         if m.kind != ModuleKind::Local {
             continue;
         }
+        let mut f = 0u8;
         for x in &m.exports {
             if x.from.is_some() {
-                has_reexports.insert(i);
+                f |= FLAG_REEXPORT;
                 if x.kind == ExportKind::Star {
-                    has_star.insert(i);
+                    f |= FLAG_STAR;
                 }
             }
         }
+        mod_flags[i] = f;
     }
 
     // Small graphs run sequentially with zero rayon overhead.
     if n < parallel_threshold {
         let mut w = Walk {
             g,
-            out: ExportUsage::empty(n),
-            has_reexports,
-            has_star,
-            seen: FxHashSet::default(),
+            out: ExportUsage {
+                all: BitSet::new(n),
+                export_offsets,
+                used_whole: BitSet::new(total_exports as usize),
+                members: FxHashMap::default(),
+                member_names: NameTable::default(),
+            },
+            mod_flags,
+            forward_names: NameTable::default(),
+            seen_forward: FxHashSet::default(),
             queue: vec![],
             scratch: String::new(),
             reexport_buf: String::new(),
@@ -602,7 +649,7 @@ fn export_usage_with_threshold(
                 UsedNames::All => w.all(e.to),
                 UsedNames::Names(names) => {
                     for name in names.iter() {
-                        w.name(e.to, name);
+                        w.mark_name(e.to, name);
                     }
                 }
             }
@@ -613,85 +660,34 @@ fn export_usage_with_threshold(
         return w.out;
     }
 
-    // Pass 0 (parallel): collect unique used name parts (heads, members, and dotted re-export
-    // names) across edges so we can build a read-only `NameTable` before Phase 1.
-    let edges = g.edges();
-    let chunk_sets: Vec<FxHashSet<&str>> = edges
-        .par_chunks(4096)
-        .map(|chunk| {
-            let mut set: FxHashSet<&str> = FxHashSet::default();
-            for e in chunk {
-                if let UsedNames::Names(names) = &e.used {
-                    if ignore_importer(e.from) {
-                        continue;
-                    }
-                    let target_reexports = has_reexports.contains(e.to.idx());
-                    for raw in names.iter() {
-                        let s: &str = raw;
-                        match s.split_once('.') {
-                            None => {
-                                set.insert(s);
-                            }
-                            Some((head, rest)) => {
-                                set.insert(head);
-                                let member = rest.split_once('.').map_or(rest, |(m, _)| m);
-                                set.insert(member);
-                                if target_reexports {
-                                    set.insert(s);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            set
-        })
-        .collect();
-    let est_names: usize = chunk_sets.iter().map(FxHashSet::len).max().unwrap_or(64);
-    let mut names = NameTable::with_capacity(est_names.saturating_mul(2));
-    for set in chunk_sets {
-        for s in set {
-            names.intern(s);
-        }
-    }
-    // Also intern 1st-hop re-export target names so Pass 1 can resolve them lock-free in parallel.
-    for idx in has_reexports.iter() {
-        for x in &g.module(ModuleId(idx as u32)).exports {
-            if x.kind == ExportKind::Reexport
-                && let Some(imported) = x.imported.as_deref()
-            {
-                names.intern(imported);
-            }
-        }
-    }
-
-    struct Phase1Chunk {
+    struct Phase1Chunk<'g> {
         all: Vec<u32>,
-        marks: Vec<PendingMark>,
-        seen: Vec<(u32, u32)>,
+        marks: Vec<PendingMark<'g>>,
     }
 
-    // Pass 1 (parallel per target `ModuleId`): scan `g.in_edge_ids(m)` with full L1 cache
-    // locality, building each module's `ModuleUse` and resolving 1st-hop re-exports without
-    // contention.
-    let mut used: Vec<ModuleUse> = vec![ModuleUse::Empty; n];
+    // Pass 1 (parallel per target `ModuleId`): scan `g.in_edge_ids(m)` and set bits directly in
+    // the L1-sized `AtomicU64` bitset, resolving 1st-hop simple re-exports in parallel without
+    // interning or allocating per-module maps.
+    let word_count = (total_exports as usize).div_ceil(64);
+    let used_whole_atomic: Vec<AtomicU64> = (0..word_count).map(|_| AtomicU64::new(0)).collect();
+
     const CHUNK: usize = 512;
-    let phase1_results: Vec<Phase1Chunk> = used
-        .par_chunks_mut(CHUNK)
-        .enumerate()
-        .map(|(chunk_idx, used_slice)| {
-            let base = chunk_idx * CHUNK;
+    let num_chunks = n.div_ceil(CHUNK);
+    let phase1_results: Vec<Phase1Chunk<'_>> = (0..num_chunks)
+        .into_par_iter()
+        .map(|chunk_idx| {
+            let start_m = chunk_idx * CHUNK;
+            let end_m = (start_m + CHUNK).min(n);
             let mut local_all: Vec<u32> = vec![];
-            let mut local_marks: Vec<PendingMark> = vec![];
-            let mut local_seen: Vec<(u32, u32)> = vec![];
-            for (offset, slot) in used_slice.iter_mut().enumerate() {
-                let idx = base + offset;
+            let mut local_marks: Vec<PendingMark<'_>> = vec![];
+            for idx in start_m..end_m {
                 let m = ModuleId(idx as u32);
                 let module = g.module(m);
                 if module.kind != ModuleKind::Local {
                     continue;
                 }
-                let is_reexport = has_reexports.contains(idx);
+                let flags = mod_flags[idx];
+                let is_reexport = (flags & FLAG_REEXPORT) != 0;
                 if entries.contains(idx) {
                     local_all.push(m.0);
                     if is_reexport {
@@ -699,6 +695,7 @@ fn export_usage_with_threshold(
                     }
                     continue;
                 }
+                let base = export_offsets[idx] as usize;
                 let mut is_all = false;
                 for &eid in g.in_edge_ids(m) {
                     let e = g.edge(eid);
@@ -713,92 +710,114 @@ fn export_usage_with_threshold(
                         UsedNames::Names(used_names) => {
                             for raw in used_names.iter() {
                                 let name: &str = raw;
-                                let (head, rest) = name.split_once('.').unwrap_or((name, ""));
-                                let Some(head_id) = names.get(head) else {
-                                    continue;
-                                };
-                                let changed = if rest.is_empty() {
-                                    match slot.get_mut(head_id) {
-                                        Some(SlotUse::Whole) => false,
-                                        Some(u) => {
-                                            *u = SlotUse::Whole;
-                                            true
-                                        }
-                                        None => {
-                                            slot.insert(head_id, SlotUse::Whole);
-                                            true
-                                        }
-                                    }
-                                } else {
-                                    let (member, has_nested) = match rest.split_once('.') {
-                                        Some((mem, _)) => (mem, true),
-                                        None => (rest, false),
-                                    };
-                                    let Some(member_id) = names.get(member) else {
-                                        continue;
-                                    };
-                                    match slot.get_mut(head_id) {
-                                        Some(u) => u.add_member(member_id, has_nested),
-                                        None => {
-                                            slot.insert(head_id, SlotUse::Single(member_id));
-                                            true
-                                        }
-                                    }
-                                };
-                                if changed && is_reexport {
-                                    let declared = module.exports_named(head);
-                                    if rest.is_empty() {
-                                        if declared.is_empty() {
-                                            if head != "default" && has_star.contains(idx) {
-                                                for star in module.exports_named("*") {
-                                                    if let Some(t) = star.from {
-                                                        local_marks.push(
-                                                            PendingMark::DirectSimple(t, head_id),
-                                                        );
-                                                    }
+                                match name.split_once('.') {
+                                    None => {
+                                        if let Some((start, end)) =
+                                            find_export_range(&module.exports, name)
+                                        {
+                                            for (offset, x) in
+                                                module.exports[start..end].iter().enumerate()
+                                            {
+                                                if x.kind == ExportKind::Star {
+                                                    continue;
                                                 }
-                                            }
-                                        } else {
-                                            for x in declared {
-                                                let Some(t) = x.from else { continue };
-                                                match x.kind {
-                                                    ExportKind::Reexport => {
-                                                        let target_id = match x.imported.as_deref()
-                                                        {
-                                                            None => Some(head_id),
-                                                            Some(imp) if !imp.contains('.') => {
-                                                                names.get(imp)
+                                                let ei = start + offset;
+                                                if atomic_bit_set(&used_whole_atomic, base + ei)
+                                                    && is_reexport
+                                                    && let Some(t) = x.from
+                                                {
+                                                    match x.kind {
+                                                        ExportKind::Reexport => {
+                                                            let imp = x
+                                                                .imported
+                                                                .as_deref()
+                                                                .unwrap_or(&x.name);
+                                                            if !imp.contains('.') {
+                                                                let tm = g.module(t);
+                                                                if tm.kind == ModuleKind::Local {
+                                                                    if let Some((ts, te)) =
+                                                                        find_export_range(
+                                                                            &tm.exports,
+                                                                            imp,
+                                                                        )
+                                                                    {
+                                                                        let tbase = export_offsets
+                                                                            [t.idx()]
+                                                                            as usize;
+                                                                        let t_reexport =
+                                                                            (mod_flags[t.idx()]
+                                                                                & FLAG_REEXPORT)
+                                                                                != 0;
+                                                                        for (toff, tx) in tm.exports
+                                                                            [ts..te]
+                                                                            .iter()
+                                                                            .enumerate()
+                                                                        {
+                                                                            if tx.kind
+                                                                                == ExportKind::Star
+                                                                            {
+                                                                                continue;
+                                                                            }
+                                                                            let tei = ts + toff;
+                                                                            if atomic_bit_set(
+                                                                                &used_whole_atomic,
+                                                                                tbase + tei,
+                                                                            ) && t_reexport
+                                                                                && tx
+                                                                                    .from
+                                                                                    .is_some()
+                                                                            {
+                                                                                local_marks.push(
+                                                                                    PendingMark::ExpandExport(
+                                                                                        t,
+                                                                                        tei as u32,
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    } else if imp != "default"
+                                                                        && (mod_flags[t.idx()]
+                                                                            & FLAG_STAR)
+                                                                            != 0
+                                                                    {
+                                                                        local_marks.push(
+                                                                            PendingMark::StarSimple(
+                                                                                t, imp,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                local_marks.push(
+                                                                    PendingMark::Dotted(t, imp),
+                                                                );
                                                             }
-                                                            Some(_) => None,
-                                                        };
-                                                        if let Some(tid) = target_id {
-                                                            local_marks.push(
-                                                                PendingMark::DirectSimple(t, tid),
-                                                            );
-                                                        } else {
-                                                            local_marks.push(
-                                                                PendingMark::ExpandSimple(
-                                                                    m, head_id,
-                                                                ),
-                                                            );
                                                         }
+                                                        ExportKind::Namespace => {
+                                                            local_marks.push(PendingMark::All(t));
+                                                        }
+                                                        ExportKind::Local | ExportKind::Star => {}
                                                     }
-                                                    ExportKind::Namespace => {
-                                                        local_marks.push(PendingMark::All(t));
-                                                    }
-                                                    ExportKind::Local | ExportKind::Star => {}
                                                 }
                                             }
+                                        } else if name != "default" && (flags & FLAG_STAR) != 0 {
+                                            local_marks.push(PendingMark::StarSimple(m, name));
                                         }
-                                    } else {
-                                        let propagates = if declared.is_empty() {
-                                            head != "default" && has_star.contains(idx)
-                                        } else {
-                                            declared.iter().any(|x| x.from.is_some())
-                                        };
-                                        if propagates && let Some(full_id) = names.get(name) {
-                                            local_seen.push((m.0, full_id));
-                                            local_marks.push(PendingMark::ExpandDotted(m, full_id));
+                                    }
+                                    Some((head, _rest)) => {
+                                        if let Some((start, _end)) =
+                                            find_export_range(&module.exports, head)
+                                        {
+                                            let e_idx = base + start;
+                                            if (used_whole_atomic[e_idx / 64]
+                                                .load(Ordering::Relaxed)
+                                                & (1u64 << (e_idx % 64)))
+                                                == 0
+                                            {
+                                                local_marks.push(PendingMark::Dotted(m, name));
+                                            }
+                                        } else if head != "default" && (flags & FLAG_STAR) != 0 {
+                                            local_marks.push(PendingMark::Dotted(m, name));
                                         }
                                     }
                                 }
@@ -807,7 +826,6 @@ fn export_usage_with_threshold(
                     }
                 }
                 if is_all {
-                    *slot = ModuleUse::Empty;
                     local_all.push(m.0);
                     if is_reexport {
                         local_marks.push(PendingMark::ExpandAll(m));
@@ -817,29 +835,35 @@ fn export_usage_with_threshold(
             Phase1Chunk {
                 all: local_all,
                 marks: local_marks,
-                seen: local_seen,
             }
         })
         .collect();
 
+    let used_whole_words: Vec<u64> = used_whole_atomic
+        .into_iter()
+        .map(AtomicU64::into_inner)
+        .collect();
+    let used_whole = BitSet::from_words(total_exports as usize, used_whole_words);
     let mut all = BitSet::new(n);
-    let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
     for chunk in &phase1_results {
         for &m in &chunk.all {
             all.insert(m as usize);
         }
-        for &pair in &chunk.seen {
-            seen.insert(pair);
-        }
     }
 
-    // Pass 2 (sequential worklist over re-exporting modules only).
+    // Pass 2 (sequential worklist over deferred re-exports, `export *`, and sparse member reads).
     let mut w = Walk {
         g,
-        out: ExportUsage { all, names, used },
-        has_reexports,
-        has_star,
-        seen,
+        out: ExportUsage {
+            all,
+            export_offsets,
+            used_whole,
+            members: FxHashMap::default(),
+            member_names: NameTable::default(),
+        },
+        mod_flags,
+        forward_names: NameTable::default(),
+        seen_forward: FxHashSet::default(),
         queue: Vec::new(),
         scratch: String::new(),
         reexport_buf: String::new(),
@@ -847,11 +871,18 @@ fn export_usage_with_threshold(
     for chunk in phase1_results {
         for pending in chunk.marks {
             match pending {
-                PendingMark::DirectSimple(t, tid) => w.mark_simple_id(t, tid),
                 PendingMark::All(t) => w.all(t),
                 PendingMark::ExpandAll(m) => w.queue.push(Mark::All(m)),
-                PendingMark::ExpandSimple(m, head_id) => w.queue.push(Mark::SimpleName(m, head_id)),
-                PendingMark::ExpandDotted(m, full_id) => w.queue.push(Mark::DottedName(m, full_id)),
+                PendingMark::ExpandExport(m, ei) => w.queue.push(Mark::ExpandExport(m, ei)),
+                PendingMark::StarSimple(m, head) => {
+                    if !w.out.all.contains(m.idx()) {
+                        let id = w.forward_names.intern(head);
+                        if w.seen_forward.insert((m.0, id)) {
+                            w.queue.push(Mark::StarSimple(m, id));
+                        }
+                    }
+                }
+                PendingMark::Dotted(m, full) => w.mark_name(m, full),
             }
         }
     }
@@ -935,13 +966,13 @@ mod tests {
         }
     }
 
-    fn used(u: &ExportUsage, m: u32, name: &str) -> bool {
-        u.is_used(ModuleId(m), name)
+    fn used(g: &Graph, u: &ExportUsage, m: u32, name: &str) -> bool {
+        u.is_used(g, ModuleId(m), name)
     }
 
     #[test]
     fn a_direct_import_uses_only_what_it_names() {
-        let (_, u) = Fixture::new(&["0.ts", "1.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts"])
             .exports(
                 1,
                 vec![
@@ -951,14 +982,14 @@ mod tests {
             )
             .import(0, 1, &["a"])
             .usage(&[]);
-        assert!(used(&u, 1, "a"));
-        assert!(!used(&u, 1, "b"));
+        assert!(used(&g, &u, 1, "a"));
+        assert!(!used(&g, &u, 1, "b"));
     }
 
     #[test]
     fn a_barrel_passes_use_to_the_defining_module() {
         // 0 imports `y` from barrel 1, which has `export { x as y } from 2`
-        let (_, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
             .exports(
                 1,
                 vec![export("y", ExportKind::Reexport, Some(2), Some("x"))],
@@ -973,14 +1004,14 @@ mod tests {
             .import(0, 1, &["y"])
             .import(1, 2, &[])
             .usage(&[]);
-        assert!(used(&u, 2, "x"));
-        assert!(!used(&u, 2, "z"));
-        assert!(used(&u, 1, "y"));
+        assert!(used(&g, &u, 2, "x"));
+        assert!(!used(&g, &u, 2, "z"));
+        assert!(used(&g, &u, 1, "y"));
     }
 
     #[test]
     fn star_exports_forward_names_but_not_default() {
-        let (_, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
             .exports(1, vec![export("*", ExportKind::Star, Some(2), None)])
             .exports(
                 2,
@@ -991,13 +1022,13 @@ mod tests {
             )
             .import(0, 1, &["a", "default"])
             .usage(&[]);
-        assert!(used(&u, 2, "a"));
-        assert!(!used(&u, 2, "default"));
+        assert!(used(&g, &u, 2, "a"));
+        assert!(!used(&g, &u, 2, "default"));
     }
 
     #[test]
     fn a_local_export_shadows_a_star() {
-        let (_, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
             .exports(
                 1,
                 vec![
@@ -1008,13 +1039,13 @@ mod tests {
             .exports(2, vec![export("a", ExportKind::Local, None, None)])
             .import(0, 1, &["a"])
             .usage(&[]);
-        assert!(!used(&u, 2, "a"));
+        assert!(!used(&g, &u, 2, "a"));
     }
 
     #[test]
     fn a_namespace_reexport_forwards_member_reads() {
         // 0: `import { ns } from 1; ns.a`   1: `export * as ns from 2`
-        let (_, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
             .exports(1, vec![export("ns", ExportKind::Namespace, Some(2), None)])
             .exports(
                 2,
@@ -1025,41 +1056,41 @@ mod tests {
             )
             .import(0, 1, &["ns.a"])
             .usage(&[]);
-        assert!(used(&u, 2, "a"));
-        assert!(!used(&u, 2, "b"));
+        assert!(used(&g, &u, 2, "a"));
+        assert!(!used(&g, &u, 2, "b"));
     }
 
     #[test]
     fn a_namespace_reexport_used_whole_uses_everything() {
-        let (_, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
             .exports(1, vec![export("ns", ExportKind::Namespace, Some(2), None)])
             .exports(2, vec![export("b", ExportKind::Local, None, None)])
             .import(0, 1, &["ns"])
             .usage(&[]);
-        assert!(used(&u, 2, "b"));
+        assert!(used(&g, &u, 2, "b"));
     }
 
     #[test]
     fn enum_members_are_tracked_apart_from_the_enum() {
-        let (_, u) = Fixture::new(&["0.ts", "1.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts"])
             .exports(1, vec![export("E", ExportKind::Local, None, None)])
             .import(0, 1, &["E.A"])
             .usage(&[]);
         let e = ModuleId(1);
-        assert!(u.is_used(e, "E"));
-        assert!(u.is_member_used(e, "E", "A"));
-        assert!(!u.is_member_used(e, "E", "B"));
+        assert!(u.is_used(&g, e, "E"));
+        assert!(u.is_member_used(&g, e, "E", "A"));
+        assert!(!u.is_member_used(&g, e, "E", "B"));
 
-        let (_, u) = Fixture::new(&["0.ts", "1.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts"])
             .exports(1, vec![export("E", ExportKind::Local, None, None)])
             .import(0, 1, &["E.A", "E"])
             .usage(&[]);
-        assert!(u.is_member_used(e, "E", "B"));
+        assert!(u.is_member_used(&g, e, "E", "B"));
     }
 
     #[test]
     fn entry_modules_are_used_and_pass_it_on() {
-        let (_, u) = Fixture::new(&["0.ts", "1.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts"])
             .exports(
                 0,
                 vec![export("a", ExportKind::Reexport, Some(1), Some("a"))],
@@ -1073,14 +1104,14 @@ mod tests {
             )
             .import(0, 1, &[])
             .usage(&[0]);
-        assert!(used(&u, 0, "anything"));
-        assert!(used(&u, 1, "a"));
-        assert!(!used(&u, 1, "b"));
+        assert!(used(&g, &u, 0, "anything"));
+        assert!(used(&g, &u, 1, "a"));
+        assert!(!used(&g, &u, 1, "b"));
     }
 
     #[test]
     fn reexport_cycles_end() {
-        let (_, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
+        let (g, u) = Fixture::new(&["0.ts", "1.ts", "2.ts"])
             .exports(1, vec![export("*", ExportKind::Star, Some(2), None)])
             .exports(
                 2,
@@ -1089,9 +1120,9 @@ mod tests {
                     export("a", ExportKind::Local, None, None),
                 ],
             )
-            .import(0, 1, &["a", "missing"])
+            .import(0, 1, &["a", "missing", "missing.A"])
             .usage(&[]);
-        assert!(used(&u, 2, "a"));
+        assert!(used(&g, &u, 2, "a"));
     }
 
     #[test]
@@ -1101,7 +1132,20 @@ mod tests {
             .import(0, 1, &["a"]);
         let g = Graph::build(f.modules, f.edges);
         let u = export_usage(&g, &BitSet::new(2), &|m| m == ModuleId(0));
-        assert!(!used(&u, 1, "a"));
+        assert!(!used(&g, &u, 1, "a"));
+    }
+
+    #[test]
+    fn declaration_merging_marks_all_same_named_exports() {
+        let mut type_exp = export("Foo", ExportKind::Local, None, None);
+        type_exp.is_type = true;
+        let val_exp = export("Foo", ExportKind::Local, None, None);
+        let (_g, u) = Fixture::new(&["0.ts", "1.ts"])
+            .exports(1, vec![type_exp, val_exp])
+            .import(0, 1, &["Foo"])
+            .usage(&[]);
+        assert!(u.is_export_used(ModuleId(1), 0));
+        assert!(u.is_export_used(ModuleId(1), 1));
     }
 
     #[test]
@@ -1145,51 +1189,22 @@ mod tests {
     }
 
     #[test]
-    fn slot_use_and_module_use_transitions() {
-        let mut slot = SlotUse::Single(10);
-        assert_eq!(slot.as_use(), Use::Members(&[10]));
+    fn slot_members_transitions() {
+        let mut slot = SlotMembers::Single(10);
+        assert_eq!(slot.as_slice(), &[10]);
         assert!(!slot.add_member(10, false));
         assert!(slot.add_member(10, true));
-        assert_eq!(slot.as_use(), Use::Members(&[10]));
+        assert_eq!(slot.as_slice(), &[10]);
         assert!(slot.add_member(20, false));
-        assert_eq!(slot.as_use(), Use::Members(&[10, 20]));
+        assert_eq!(slot.as_slice(), &[10, 20]);
         assert!(!slot.add_member(20, false));
         assert!(slot.add_member(30, false));
-        assert_eq!(slot.as_use(), Use::Members(&[10, 20, 30]));
-        slot = SlotUse::Whole;
-        assert!(!slot.add_member(40, true));
-        assert_eq!(slot.as_use(), Use::Whole);
-
-        let mut mu = ModuleUse::Empty;
-        assert!(mu.get(0).is_none());
-        mu.insert(0, SlotUse::Single(100));
-        assert!(matches!(mu, ModuleUse::One(0, SlotUse::Single(100))));
-        assert_eq!(mu.get(0), Some(&SlotUse::Single(100)));
-        assert!(mu.get(1).is_none());
-
-        mu.insert(1, SlotUse::Whole);
-        assert!(matches!(mu, ModuleUse::Small(_)));
-        assert_eq!(mu.get(0), Some(&SlotUse::Single(100)));
-        assert_eq!(mu.get(1), Some(&SlotUse::Whole));
-
-        for k in 2..20u32 {
-            mu.insert(k, SlotUse::Single(k + 100));
-        }
-        assert!(matches!(mu, ModuleUse::Large(_)));
-        assert_eq!(mu.get(0), Some(&SlotUse::Single(100)));
-        assert_eq!(mu.get(1), Some(&SlotUse::Whole));
-        for k in 2..20u32 {
-            assert_eq!(mu.get(k), Some(&SlotUse::Single(k + 100)));
-        }
-        if let Some(v) = mu.get_mut(5) {
-            *v = SlotUse::Whole;
-        }
-        assert_eq!(mu.get(5), Some(&SlotUse::Whole));
+        assert_eq!(slot.as_slice(), &[10, 20, 30]);
     }
 
     #[test]
     fn parallel_path_matches_sequential_on_large_graph() {
-        // 640 modules (>= 512) exercising Pass 0, parallel 1st-hop Pass 1, and Pass 2.
+        // 640 modules (>= 512) exercising parallel Pass 1 and Pass 2.
         const N: usize = 640;
         let mut modules: Vec<Module> = (0..N)
             .map(|i| Module::new(format!("m{i:04}.ts"), ModuleKind::Local))
@@ -1278,10 +1293,10 @@ mod tests {
         add_edge(
             12,
             10,
-            UsedNames::Names(["cyclicOk".into(), "nope".into()].into()),
+            UsedNames::Names(["cyclicOk".into(), "nope".into(), "nope.X".into()].into()),
         );
 
-        // 13: module with > 12 used exports (ModuleUse::Large) + enum members (Single & Many & Whole)
+        // 13: module with > 12 used exports + enum members (Single & Many & Whole)
         modules[13].exports = (0..18)
             .map(|k| export(&format!("e{k}"), ExportKind::Local, None, None))
             .chain([
@@ -1335,19 +1350,26 @@ mod tests {
                 "all mismatch for module {}",
                 g.module(m).path
             );
-            for x in &g.module(m).exports {
+            for (ei, x) in g.module(m).exports.iter().enumerate() {
                 if x.kind == ExportKind::Star {
                     continue;
                 }
                 assert_eq!(
-                    seq.is_used(m, &x.name),
-                    par.is_used(m, &x.name),
+                    seq.is_export_used(m, ei),
+                    par.is_export_used(m, ei),
+                    "is_export_used mismatch for {}::{}",
+                    g.module(m).path,
+                    x.name
+                );
+                assert_eq!(
+                    seq.is_used(&g, m, &x.name),
+                    par.is_used(&g, m, &x.name),
                     "is_used mismatch for {}::{}",
                     g.module(m).path,
                     x.name
                 );
                 let norm = |u: &ExportUsage| -> Option<Vec<String>> {
-                    match u.used_state(m, &x.name) {
+                    match u.export_use(m, ei) {
                         None => None,
                         Some(Use::Whole) => Some(vec!["*".into()]),
                         Some(Use::Members(ids)) => {
@@ -1363,7 +1385,7 @@ mod tests {
                 assert_eq!(
                     norm(&seq),
                     norm(&par),
-                    "used_state mismatch for {}::{}",
+                    "export_use mismatch for {}::{}",
                     g.module(m).path,
                     x.name
                 );
@@ -1371,32 +1393,77 @@ mod tests {
         }
 
         // Spot-check key semantics on `par`.
-        assert!(par.is_used(ModuleId(1), "internalFn"));
-        assert!(!par.is_used(ModuleId(1), "unusedFn"));
-        assert!(par.is_used(ModuleId(2), "starFromEntry"));
-        assert!(par.is_used(ModuleId(6), "leafA"));
-        assert!(par.is_used(ModuleId(6), "sameName"));
-        assert!(!par.is_used(ModuleId(6), "deadLeaf"));
-        assert!(par.is_used(ModuleId(7), "nsAll1"));
-        assert!(par.is_used(ModuleId(7), "nsAll2"));
-        assert!(par.is_used(ModuleId(8), "picked"));
-        assert!(!par.is_used(ModuleId(8), "skipped"));
-        assert!(par.is_member_used(ModuleId(8), "E", "One"));
-        assert!(!par.is_member_used(ModuleId(8), "E", "Two"));
-        assert!(par.is_used(ModuleId(9), "viaStar"));
-        assert!(!par.is_used(ModuleId(9), "shadowed"));
-        assert!(!par.is_used(ModuleId(9), "default"));
-        assert!(par.is_used(ModuleId(11), "cyclicOk"));
-        assert!(par.is_member_used(ModuleId(13), "EnumSingle", "A"));
-        assert!(!par.is_member_used(ModuleId(13), "EnumSingle", "B"));
-        assert!(par.is_member_used(ModuleId(13), "EnumMany", "A"));
-        assert!(par.is_member_used(ModuleId(13), "EnumMany", "B"));
-        assert!(!par.is_member_used(ModuleId(13), "EnumMany", "C"));
-        assert!(par.is_member_used(ModuleId(13), "EnumWhole", "Any"));
-        assert!(!par.is_used(ModuleId(16), "onlyTestUses"));
-        assert!(par.is_used(ModuleId(21), "g"));
-        assert!(par.is_member_used(ModuleId(21), "E", "Used"));
-        assert!(!par.is_member_used(ModuleId(21), "E", "Other"));
-        assert!(!par.is_used(ModuleId(21), "unused"));
+        assert!(par.is_used(&g, ModuleId(1), "internalFn"));
+        assert!(!par.is_used(&g, ModuleId(1), "unusedFn"));
+        assert!(par.is_used(&g, ModuleId(2), "starFromEntry"));
+        assert!(par.is_used(&g, ModuleId(6), "leafA"));
+        assert!(par.is_used(&g, ModuleId(6), "sameName"));
+        assert!(!par.is_used(&g, ModuleId(6), "deadLeaf"));
+        assert!(par.is_used(&g, ModuleId(7), "nsAll1"));
+        assert!(par.is_used(&g, ModuleId(7), "nsAll2"));
+        assert!(par.is_used(&g, ModuleId(8), "picked"));
+        assert!(!par.is_used(&g, ModuleId(8), "skipped"));
+        assert!(par.is_member_used(&g, ModuleId(8), "E", "One"));
+        assert!(!par.is_member_used(&g, ModuleId(8), "E", "Two"));
+        assert!(par.is_used(&g, ModuleId(9), "viaStar"));
+        assert!(!par.is_used(&g, ModuleId(9), "shadowed"));
+        assert!(!par.is_used(&g, ModuleId(9), "default"));
+        assert!(par.is_used(&g, ModuleId(11), "cyclicOk"));
+        assert!(par.is_member_used(&g, ModuleId(13), "EnumSingle", "A"));
+        assert!(!par.is_member_used(&g, ModuleId(13), "EnumSingle", "B"));
+        assert!(par.is_member_used(&g, ModuleId(13), "EnumMany", "A"));
+        assert!(par.is_member_used(&g, ModuleId(13), "EnumMany", "B"));
+        assert!(!par.is_member_used(&g, ModuleId(13), "EnumMany", "C"));
+        assert!(par.is_member_used(&g, ModuleId(13), "EnumWhole", "Any"));
+        assert!(!par.is_used(&g, ModuleId(16), "onlyTestUses"));
+        assert!(par.is_used(&g, ModuleId(21), "g"));
+        assert!(par.is_member_used(&g, ModuleId(21), "E", "Used"));
+        assert!(!par.is_member_used(&g, ModuleId(21), "E", "Other"));
+        assert!(!par.is_used(&g, ModuleId(21), "unused"));
+    }
+
+    #[test]
+    fn literal_star_named_export_is_marked_used_in_seq_and_par() {
+        // 0: entry imports `named` from 1 (barrel)
+        // 1: barrel re-exports `"*" as named` from 2 (leaf)
+        // 2: leaf exports local `"*"` (ES2022 string export name) and also `export * from "./3"`
+        // 3: other exports `otherUnused`
+        let f = Fixture::new(&["0.js", "1.js", "2.js", "3.js"])
+            .import(0, 1, &["named"])
+            .import(1, 2, &[])
+            .exports(
+                1,
+                vec![export("named", ExportKind::Reexport, Some(2), Some("*"))],
+            )
+            .exports(
+                2,
+                vec![
+                    export("*", ExportKind::Star, Some(3), None),
+                    export("*", ExportKind::Local, None, None),
+                ],
+            )
+            .exports(
+                3,
+                vec![export("otherUnused", ExportKind::Local, None, None)],
+            );
+        let g = Graph::build(f.modules, f.edges);
+
+        let entries = BitSet::new(g.module_count());
+        let ignore = |_: ModuleId| false;
+        let seq = export_usage_with_threshold(&g, &entries, &ignore, usize::MAX);
+        let par = export_usage_with_threshold(&g, &entries, &ignore, 0);
+
+        for usage in [&seq, &par] {
+            assert!(usage.is_used(&g, ModuleId(1), "named"));
+            assert!(usage.is_used(&g, ModuleId(2), "*"));
+            let local_star_idx = g
+                .module(ModuleId(2))
+                .exports
+                .iter()
+                .position(|e| e.name == "*" && e.kind == ExportKind::Local)
+                .expect("local * export");
+            assert!(usage.is_export_used(ModuleId(2), local_star_idx));
+            assert!(!usage.is_used(&g, ModuleId(3), "otherUnused"));
+        }
     }
 }

@@ -10,10 +10,14 @@ mod overlay;
 mod scripts;
 mod workspace;
 
-pub use classify::{Resolved, Target};
+pub use classify::{
+    Resolved, Target, bare_package_name, core as classify_core, is_skipped_specifier,
+    tsconfig_paths_match,
+};
 pub use manifest::{InstalledMeta, Manifest, PreloadedInstalled, scan_dependency_members};
 pub use options::{ResolveConfig, ResolveMode, TsconfigMode};
 pub use overlay::OverlayFs;
+pub use oxc_resolver::TsConfig;
 pub use scripts::{ScriptUses, extract_script_uses};
 pub use workspace::{Workspace, WorkspacePackage};
 
@@ -50,8 +54,18 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(config: ResolveConfig) -> Self {
+        Self::new_with_pkg_json_dirs(config, None)
+    }
+
+    /// Build a resolver, optionally reusing pre-walked directories containing `package.json`
+    /// from an earlier root walk to avoid a second filesystem traversal for workspace discovery.
+    pub fn new_with_pkg_json_dirs(
+        config: ResolveConfig,
+        pkg_json_dirs: Option<&[PathBuf]>,
+    ) -> Self {
         let manifests = manifest::ManifestCache::new(config.overlay.clone());
-        let workspace = Workspace::discover_seeded(&config.root, &manifests, config.threads);
+        let workspace =
+            Workspace::discover_seeded(&config.root, &manifests, config.threads, pkg_json_dirs);
         Self::with_parts(config, manifests, workspace)
     }
 
@@ -102,6 +116,25 @@ impl Resolver {
         &self.workspace
     }
 
+    /// Whether tsconfig discovery/resolution is enabled for this resolver.
+    #[inline]
+    pub fn uses_tsconfig(&self) -> bool {
+        !matches!(self.config.tsconfig, TsconfigMode::None)
+    }
+
+    /// Find the `tsconfig.json` governing `from_file`, or `None` when tsconfig resolution is
+    /// disabled or no tsconfig applies.
+    pub fn find_tsconfig(&self, from_file: &Path) -> Option<std::sync::Arc<TsConfig>> {
+        if !self.uses_tsconfig() {
+            return None;
+        }
+        let from_file = &*plain(from_file);
+        self.oxc(ResolveMode::Esm)
+            .find_tsconfig(from_file)
+            .ok()
+            .flatten()
+    }
+
     /// Resolve `specifier` as written in `from_file` (an absolute path).
     pub fn resolve(&self, from_file: &Path, specifier: &str, mode: ResolveMode) -> Resolved {
         self.resolve_with_manifest(from_file, specifier, mode, None)
@@ -115,6 +148,41 @@ impl Resolver {
         specifier: &str,
         mode: ResolveMode,
         from_manifest: Option<Option<&Manifest>>,
+    ) -> Resolved {
+        let lookup = match from_manifest {
+            Some(m) => classify::ManifestLookup::Known(m),
+            None => classify::ManifestLookup::Uncached,
+        };
+        self.resolve_inner(from_file, specifier, mode, lookup, None)
+    }
+
+    /// Like [`Resolver::resolve_with_manifest`], lazily populating `from_manifest` only when the
+    /// dependency actually resolves to an npm package, and reusing `from_tsconfig` during alias
+    /// classification.
+    pub fn resolve_with_cached_context(
+        &self,
+        from_file: &Path,
+        specifier: &str,
+        mode: ResolveMode,
+        from_manifest: &mut Option<Option<std::sync::Arc<Manifest>>>,
+        from_tsconfig: Option<Option<&TsConfig>>,
+    ) -> Resolved {
+        self.resolve_inner(
+            from_file,
+            specifier,
+            mode,
+            classify::ManifestLookup::Lazy(from_manifest),
+            from_tsconfig,
+        )
+    }
+
+    fn resolve_inner(
+        &self,
+        from_file: &Path,
+        specifier: &str,
+        mode: ResolveMode,
+        from_manifest: classify::ManifestLookup<'_>,
+        from_tsconfig: Option<Option<&TsConfig>>,
     ) -> Resolved {
         if classify::is_skipped_specifier(specifier) {
             return Resolved {
@@ -132,6 +200,7 @@ impl Resolver {
                 self,
                 from_file,
                 from_manifest,
+                from_tsconfig,
                 specifier,
                 res.into_path_buf(),
             ),

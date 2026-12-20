@@ -114,11 +114,25 @@ pub struct RunResult {
 }
 
 /// Optional extra metadata a caller can ask [`Engine`] to return in [`RunResult`].
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct ReportNeeds {
     pub usage: bool,
     pub entries: bool,
     pub layers: bool,
+    pub scc_all: bool,
+    pub collect_fixes: bool,
+}
+
+impl Default for ReportNeeds {
+    fn default() -> Self {
+        Self {
+            usage: false,
+            entries: false,
+            layers: false,
+            scc_all: false,
+            collect_fixes: true,
+        }
+    }
 }
 
 impl RunResult {
@@ -837,6 +851,8 @@ impl Engine {
                 usage: need_report_usage,
                 entries: false,
                 layers: false,
+                scc_all: false,
+                collect_fixes: true,
             },
         )
     }
@@ -864,12 +880,16 @@ impl Engine {
                 usage: symbols,
                 entries: true,
                 layers: true,
+                scc_all: true,
+                collect_fixes: true,
             },
         )
     }
 
+    /// Like [`Engine::run`], allowing callers to specify exactly which report metadata and
+    /// violation fixes to compute.
     #[allow(clippy::too_many_arguments)]
-    fn run_with_needs(
+    pub fn run_with_needs(
         &self,
         graph: &Graph,
         root: &Path,
@@ -970,6 +990,9 @@ impl Engine {
             // the graph handed to plugins carries both
             wanted |= Analyses::CYCLES | Analyses::DEPENDENTS;
         }
+        if needs.scc_all {
+            wanted |= Analyses::CYCLES;
+        }
         // what each rule that needs entry points takes as one, and what plugins add
         let conventions: Vec<ConventionFilter> = resolved
             .iter()
@@ -980,6 +1003,10 @@ impl Engine {
         let plugin_dev_entries = self.external.as_ref().map_or(vec![], |x| x.dev_entries());
         let need_usage =
             symbols && (needs.usage || resolved.iter().any(|r| r.rule.is_plain_unused_exports()));
+        let need_prod_usage = symbols
+            && resolved
+                .iter()
+                .any(|r| r.rule.is_plain_prod_unused_exports());
         let t_analyses = std::time::Instant::now();
         let mut analyses = AnalysisCache::compute(
             graph,
@@ -991,6 +1018,7 @@ impl Engine {
                 plugin_dev_entries: &plugin_dev_entries,
             },
             need_usage,
+            need_prod_usage,
             needs.entries,
         );
         let analyses_elapsed = t_analyses.elapsed();
@@ -1001,6 +1029,7 @@ impl Engine {
             manifests,
             file_tree,
             analyses: &analyses,
+            collect_fixes: needs.collect_fixes,
             warnings: Mutex::default(),
         };
 
@@ -1181,22 +1210,31 @@ impl Engine {
             None
         };
         // Suppressions, then one violation per cycle, then ordering.
-        let (cycle_violations, mut violations): (Vec<_>, Vec<_>) =
-            violations.into_iter().partition(is_cycle_violation);
         let mut suppressed = 0;
         let mut used_directives = self
             .report_unused_disable_directives
             .to_violation_level()
             .map(|_| UsedDirectives::default());
-        violations.retain(|v| {
-            let hidden = is_suppressed(graph, v, used_directives.as_mut());
-            suppressed += usize::from(hidden);
-            !hidden
-        });
-        let (cycles, suppressed_cycles) =
-            dedupe_cycles(graph, cycle_violations, used_directives.as_mut());
-        suppressed += suppressed_cycles;
-        violations.extend(cycles);
+        if violations.iter().any(is_cycle_violation) {
+            let (cycle_violations, mut non_cycles): (Vec<_>, Vec<_>) =
+                violations.into_iter().partition(is_cycle_violation);
+            non_cycles.retain(|v| {
+                let hidden = is_suppressed(graph, v, used_directives.as_mut());
+                suppressed += usize::from(hidden);
+                !hidden
+            });
+            let (cycles, suppressed_cycles) =
+                dedupe_cycles(graph, cycle_violations, used_directives.as_mut());
+            suppressed += suppressed_cycles;
+            non_cycles.extend(cycles);
+            violations = non_cycles;
+        } else {
+            violations.retain(|v| {
+                let hidden = is_suppressed(graph, v, used_directives.as_mut());
+                suppressed += usize::from(hidden);
+                !hidden
+            });
+        }
         if let (Some(level), Some(used)) = (
             self.report_unused_disable_directives.to_violation_level(),
             used_directives.as_ref(),
@@ -1204,7 +1242,11 @@ impl Engine {
             self.collect_unused_directives(graph, level, used, &mut violations);
         }
         // module ids follow path order (see `Graph::build`), so comparing ids compares paths
-        violations.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+        if violations.len() >= 1024 {
+            violations.par_sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+        } else {
+            violations.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+        }
 
         for run in &resolved_runs {
             warnings.extend(run.dead_reasons(graph));
@@ -1481,6 +1523,7 @@ fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> Vec<Violation> {
     if hooks.contains(Hooks::MODULE) {
         out = (0..g.module_count() as u32)
             .into_par_iter()
+            .with_min_len(256)
             .map(ModuleId)
             .filter(|&m| in_scope(m))
             .fold(new_cx, |cx, m| {
@@ -1494,6 +1537,7 @@ fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> Vec<Violation> {
     if hooks.contains(Hooks::EDGE) {
         let edges: Vec<Violation> = (0..g.edge_count() as u32)
             .into_par_iter()
+            .with_min_len(256)
             .map(oxcruise_core::EdgeId)
             .filter(|&e| in_scope(g.edge(e).from))
             .fold(new_cx, |cx, e| {

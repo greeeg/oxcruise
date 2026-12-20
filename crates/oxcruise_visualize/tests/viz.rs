@@ -97,7 +97,7 @@ fn v4_context_populates_entries_layers_diff_workspace_and_symbols() {
     let used = run
         .usage
         .as_ref()
-        .map(|u| move |m, name: &str| u.is_used(m, name));
+        .map(|u| move |m, idx: usize| u.is_export_used(m, idx));
     let totals = Totals::of(&run.violations, run.suppressed);
     let warnings = vec!["sample warning".to_string()];
     let stale_baseline = vec!["stale-key".to_string()];

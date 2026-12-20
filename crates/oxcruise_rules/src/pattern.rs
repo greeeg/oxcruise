@@ -255,11 +255,11 @@ impl Template {
     /// Lock-free thread-local cache keyed by `(template_id, captured_values)` so rayon workers
     /// never contend on a shared `RwLock`.
     fn regex(&self, caps: &Captures) -> Option<Arc<Regex>> {
-        type TemplateCache = FxHashMap<(u64, String), Option<Arc<Regex>>>;
+        type TemplateCache = (usize, FxHashMap<u64, FxHashMap<String, Option<Arc<Regex>>>>);
         thread_local! {
             static KEY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
             static LOCAL_CACHE: std::cell::RefCell<TemplateCache> =
-                std::cell::RefCell::new(FxHashMap::default());
+                std::cell::RefCell::new((0, FxHashMap::default()));
         }
         const CACHE_LIMIT: usize = 4096;
         KEY.with_borrow_mut(|key| {
@@ -268,20 +268,23 @@ impl Template {
                 return None;
             }
             LOCAL_CACHE.with_borrow_mut(|cache| {
-                // Probe without allocating on hit by constructing a temporary key only on miss
-                // (or using a small lookup).
-                let lookup = (self.id, key.clone());
-                if let Some(hit) = cache.get(&lookup) {
+                if let Some(hit) = cache.1.get(&self.id).and_then(|m| m.get(key.as_str())) {
                     return hit.clone();
                 }
                 let (substituted, _) = substitute(&self.source, caps)?;
                 let compiled = Regex::new(&glob_regex(&substituted, false, self.exact))
                     .ok()
                     .map(Arc::new);
-                if cache.len() >= CACHE_LIMIT {
-                    cache.clear();
+                if cache.0 >= CACHE_LIMIT {
+                    cache.1.clear();
+                    cache.0 = 0;
                 }
-                cache.insert(lookup, compiled.clone());
+                cache.0 += 1;
+                cache
+                    .1
+                    .entry(self.id)
+                    .or_default()
+                    .insert(key.clone(), compiled.clone());
                 compiled
             })
         })

@@ -4,7 +4,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::is_test_module;
 use crate::conventions::{self, ConventionFilter};
 use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
@@ -312,23 +311,34 @@ impl Rule for UnusedPackages {
         }
         let none = Captures::default();
         let dev_entries = self.dev_entries.as_ref().filter(|p| !p.is_empty());
-        let dev_declared = self
-            .production
+        let extra_test = self.test.as_ref().filter(|p| !p.is_empty());
+        let use_default_non_prod = self.production
+            && extra_test.is_none()
+            && dev_entries.is_none()
+            && self.conventions == ConventionFilter::default();
+        let default_non_prod =
+            use_default_non_prod.then(|| cx.analyses().default_prod_non_prod(g, cx.entries()));
+        let default_tests = (self.production && !use_default_non_prod && self.test.is_some())
+            .then(|| cx.analyses().default_test_modules(g));
+        let dev_declared = (self.production && !use_default_non_prod)
             .then(|| &cx.entries_for(&self.conventions).dev_declared);
         for m in g.module_ids() {
             let module = g.module(m);
             let Some(i) = module.manifest else {
                 continue;
             };
-            if self.production
-                && (dev_declared.is_some_and(|d| d.contains(m.idx()))
-                    || self
-                        .test
-                        .as_ref()
-                        .is_some_and(|t| is_test_module(&module.path, t))
-                    || dev_entries.is_some_and(|p| p.is_match(&module.path, &none)))
-            {
-                continue;
+            if self.production {
+                let skip = if let Some(non_prod) = default_non_prod {
+                    non_prod.contains(m.idx())
+                } else {
+                    dev_declared.is_some_and(|d| d.contains(m.idx()))
+                        || default_tests.is_some_and(|t| t.contains(m.idx()))
+                        || extra_test.is_some_and(|t| t.is_match(&module.path, &none))
+                        || dev_entries.is_some_and(|p| p.is_match(&module.path, &none))
+                };
+                if skip {
+                    continue;
+                }
             }
             for id in g.out_edge_ids(m) {
                 let e = g.edge(id);

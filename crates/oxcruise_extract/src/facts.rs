@@ -256,7 +256,7 @@ impl<'s> FactsBuilder<'s> {
             if pending.len() > 1 {
                 pending.sort_by_key(|d| d.span.start);
             }
-            if !has_suppressions && !self.opts.symbols {
+            if !has_suppressions {
                 let mut cursor = LineCursor::new(self.source.as_bytes());
                 if pending.len() <= 12 {
                     for d in pending {
@@ -307,16 +307,25 @@ impl<'s> FactsBuilder<'s> {
                 }
             } else {
                 let li = self.line_index();
-                if !has_suppressions && pending.len() <= 12 {
-                    for d in pending {
-                        let is_type = d.kinds.contains(DepKinds::TYPE_ONLY);
-                        if let Some(existing) = deps.iter_mut().find(|e| {
-                            e.module_system == d.module_system
-                                && e.is_type_only() == is_type
-                                && e.specifier == d.specifier
-                        }) {
-                            existing.kinds |= d.kinds;
-                        } else {
+                let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
+                    FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
+                let mut occurrences: Vec<Vec<Vec<String>>> = Vec::with_capacity(pending.len());
+                for d in pending {
+                    let suppressed =
+                        self.suppressions_at_cached(d.span.start, d.stmt_start, &supp_end_lines);
+                    let key = (
+                        d.specifier.clone(),
+                        d.module_system,
+                        d.kinds.contains(DepKinds::TYPE_ONLY),
+                    );
+                    match index.get(&key) {
+                        Some(&i) => {
+                            deps[i].kinds |= d.kinds;
+                            occurrences[i].push(suppressed);
+                        }
+                        None => {
+                            index.insert(key, deps.len());
+                            occurrences.push(vec![suppressed]);
                             deps.push(RawDependency {
                                 loc: li.loc(d.span.start),
                                 specifier: d.specifier,
@@ -327,159 +336,120 @@ impl<'s> FactsBuilder<'s> {
                             });
                         }
                     }
-                } else if !has_suppressions {
-                    let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
-                        FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
-                    for d in pending {
-                        let key = (
-                            d.specifier.clone(),
-                            d.module_system,
-                            d.kinds.contains(DepKinds::TYPE_ONLY),
-                        );
-                        match index.get(&key) {
-                            Some(&i) => {
-                                deps[i].kinds |= d.kinds;
-                            }
-                            None => {
-                                index.insert(key, deps.len());
-                                deps.push(RawDependency {
-                                    loc: li.loc(d.span.start),
-                                    specifier: d.specifier,
-                                    kinds: d.kinds,
-                                    module_system: d.module_system,
-                                    span: d.span,
-                                    suppressed: vec![],
-                                });
-                            }
-                        }
-                    }
-                } else {
-                    let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
-                        FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
-                    let mut occurrences: Vec<Vec<Vec<String>>> = Vec::with_capacity(pending.len());
-                    for d in pending {
-                        let suppressed = self.suppressions_at_cached(
-                            d.span.start,
-                            d.stmt_start,
-                            &supp_end_lines,
-                        );
-                        let key = (
-                            d.specifier.clone(),
-                            d.module_system,
-                            d.kinds.contains(DepKinds::TYPE_ONLY),
-                        );
-                        match index.get(&key) {
-                            Some(&i) => {
-                                deps[i].kinds |= d.kinds;
-                                occurrences[i].push(suppressed);
-                            }
-                            None => {
-                                index.insert(key, deps.len());
-                                occurrences.push(vec![suppressed]);
-                                deps.push(RawDependency {
-                                    loc: li.loc(d.span.start),
-                                    specifier: d.specifier,
-                                    kinds: d.kinds,
-                                    module_system: d.module_system,
-                                    span: d.span,
-                                    suppressed: vec![],
-                                });
-                            }
-                        }
-                    }
-                    for (dep, occ) in deps.iter_mut().zip(occurrences) {
-                        dep.suppressed = intersect_suppressions(&occ);
-                    }
+                }
+                for (dep, occ) in deps.iter_mut().zip(occurrences) {
+                    dep.suppressed = intersect_suppressions(&occ);
                 }
             }
         }
 
         let mut exports = std::mem::take(&mut self.exports);
         if self.opts.symbols && !exports.is_empty() {
-            let li = self.line_index();
-            let jsdoc_tag_lines: Vec<u32> = self
-                .jsdoc_tags
-                .iter()
-                .map(|&(end, _)| li.loc(end).line)
-                .collect();
-            let jsdoc_custom_lines: Vec<u32> = self
-                .jsdoc_custom_tags
-                .iter()
-                .map(|(end, _)| li.loc(*end).line)
-                .collect();
-            for (e, &(at, spec, stmt)) in exports.iter_mut().zip(&self.export_pos) {
-                let loc = li.loc(at);
-                e.loc = Some(loc);
-                if has_suppressions {
-                    e.suppressed = self.suppressions_at_cached(at, stmt, &supp_end_lines);
-                    for m in &mut e.members {
-                        m.suppressed =
-                            self.suppressions_at_line(m.loc.line, m.loc.line, &supp_end_lines);
+            if !has_suppressions
+                && self.jsdoc_tags.is_empty()
+                && self.jsdoc_custom_tags.is_empty()
+                && self.line_index.get().is_none()
+            {
+                let monotonic = self.export_pos.windows(2).all(|w| w[0].0 <= w[1].0);
+                if monotonic {
+                    let mut cursor = LineCursor::new(self.source.as_bytes());
+                    for (e, &(at, _, _)) in exports.iter_mut().zip(&self.export_pos) {
+                        e.loc = Some(cursor.loc(at));
+                    }
+                } else {
+                    let mut order: Vec<usize> = (0..exports.len()).collect();
+                    order.sort_unstable_by_key(|&i| self.export_pos[i].0);
+                    let mut cursor = LineCursor::new(self.source.as_bytes());
+                    for i in order {
+                        exports[i].loc = Some(cursor.loc(self.export_pos[i].0));
                     }
                 }
-                if !jsdoc_tag_lines.is_empty() || !jsdoc_custom_lines.is_empty() {
-                    let stmt_line = if stmt == at {
-                        loc.line
-                    } else {
-                        li.loc(stmt).line
-                    };
-                    let spec_line = if spec == at {
-                        loc.line
-                    } else if spec == stmt {
-                        stmt_line
-                    } else {
-                        li.loc(spec).line
-                    };
-                    let lo_line = stmt_line.min(spec_line).min(loc.line).saturating_sub(1);
-                    let hi_line = stmt_line.max(spec_line).max(loc.line);
-                    if !jsdoc_tag_lines.is_empty() {
-                        let start = jsdoc_tag_lines.partition_point(|&l| l < lo_line);
-                        for (&(end, flags), &end_line) in self.jsdoc_tags[start..]
-                            .iter()
-                            .zip(&jsdoc_tag_lines[start..])
-                        {
-                            if end_line > hi_line {
-                                break;
-                            }
-                            if jsdoc_attaches_to_export(
-                                self.source,
-                                end,
-                                end_line,
-                                spec,
-                                spec_line,
-                                at,
-                                loc.line,
-                                stmt,
-                                stmt_line,
-                            ) {
-                                e.flags |= flags;
-                            }
+            } else {
+                let li = self.line_index();
+                let jsdoc_tag_lines: Vec<u32> = self
+                    .jsdoc_tags
+                    .iter()
+                    .map(|&(end, _)| li.loc(end).line)
+                    .collect();
+                let jsdoc_custom_lines: Vec<u32> = self
+                    .jsdoc_custom_tags
+                    .iter()
+                    .map(|(end, _)| li.loc(*end).line)
+                    .collect();
+                for (e, &(at, spec, stmt)) in exports.iter_mut().zip(&self.export_pos) {
+                    let loc = li.loc(at);
+                    e.loc = Some(loc);
+                    if has_suppressions {
+                        e.suppressed = self.suppressions_at_cached(at, stmt, &supp_end_lines);
+                        for m in &mut e.members {
+                            m.suppressed =
+                                self.suppressions_at_line(m.loc.line, m.loc.line, &supp_end_lines);
                         }
                     }
-                    if !jsdoc_custom_lines.is_empty() {
-                        let start = jsdoc_custom_lines.partition_point(|&l| l < lo_line);
-                        for ((end, custom), &end_line) in self.jsdoc_custom_tags[start..]
-                            .iter()
-                            .zip(&jsdoc_custom_lines[start..])
-                        {
-                            if end_line > hi_line {
-                                break;
+                    if !jsdoc_tag_lines.is_empty() || !jsdoc_custom_lines.is_empty() {
+                        let stmt_line = if stmt == at {
+                            loc.line
+                        } else {
+                            li.loc(stmt).line
+                        };
+                        let spec_line = if spec == at {
+                            loc.line
+                        } else if spec == stmt {
+                            stmt_line
+                        } else {
+                            li.loc(spec).line
+                        };
+                        let lo_line = stmt_line.min(spec_line).min(loc.line).saturating_sub(1);
+                        let hi_line = stmt_line.max(spec_line).max(loc.line);
+                        if !jsdoc_tag_lines.is_empty() {
+                            let start = jsdoc_tag_lines.partition_point(|&l| l < lo_line);
+                            for (&(end, flags), &end_line) in self.jsdoc_tags[start..]
+                                .iter()
+                                .zip(&jsdoc_tag_lines[start..])
+                            {
+                                if end_line > hi_line {
+                                    break;
+                                }
+                                if jsdoc_attaches_to_export(
+                                    self.source,
+                                    end,
+                                    end_line,
+                                    spec,
+                                    spec_line,
+                                    at,
+                                    loc.line,
+                                    stmt,
+                                    stmt_line,
+                                ) {
+                                    e.flags |= flags;
+                                }
                             }
-                            if jsdoc_attaches_to_export(
-                                self.source,
-                                *end,
-                                end_line,
-                                spec,
-                                spec_line,
-                                at,
-                                loc.line,
-                                stmt,
-                                stmt_line,
-                            ) {
-                                let dst = e.tags.get_or_insert_with(|| Box::new(Vec::new()));
-                                for tag in custom.iter() {
-                                    if !dst.contains(tag) {
-                                        dst.push(tag.clone());
+                        }
+                        if !jsdoc_custom_lines.is_empty() {
+                            let start = jsdoc_custom_lines.partition_point(|&l| l < lo_line);
+                            for ((end, custom), &end_line) in self.jsdoc_custom_tags[start..]
+                                .iter()
+                                .zip(&jsdoc_custom_lines[start..])
+                            {
+                                if end_line > hi_line {
+                                    break;
+                                }
+                                if jsdoc_attaches_to_export(
+                                    self.source,
+                                    *end,
+                                    end_line,
+                                    spec,
+                                    spec_line,
+                                    at,
+                                    loc.line,
+                                    stmt,
+                                    stmt_line,
+                                ) {
+                                    let dst = e.tags.get_or_insert_with(|| Box::new(Vec::new()));
+                                    for tag in custom.iter() {
+                                        if !dst.contains(tag) {
+                                            dst.push(tag.clone());
+                                        }
                                     }
                                 }
                             }
@@ -496,11 +466,8 @@ impl<'s> FactsBuilder<'s> {
                     Namespace(&'a str, bool),
                 }
 
-                let mut first_of: FxHashMap<BindingKey<'_>, (Option<usize>, Option<usize>)> =
-                    FxHashMap::with_capacity_and_hasher(exports.len(), Default::default());
-                let mut duplicates: Vec<(usize, usize)> = vec![];
-                for (idx, e) in exports.iter().enumerate() {
-                    let key = match e.kind {
+                fn binding_key(e: &ExportFact) -> Option<BindingKey<'_>> {
+                    match e.kind {
                         ExportKind::Local => e
                             .local
                             .as_deref()
@@ -516,34 +483,69 @@ impl<'s> FactsBuilder<'s> {
                             .as_deref()
                             .map(|from| BindingKey::Namespace(from, e.is_type)),
                         ExportKind::Star => None,
-                    };
-                    if let Some(key) = key {
-                        let (first_any, first_named) = first_of.entry(key).or_default();
-                        if e.name == "default" {
-                            if let Some(first_idx) = *first_any
-                                && exports[first_idx].name != "default"
-                            {
-                                duplicates.push((idx, first_idx));
-                            }
-                            first_any.get_or_insert(idx);
-                        } else {
-                            if let Some(named_idx) = *first_named {
-                                if exports[named_idx].name != e.name {
-                                    duplicates.push((idx, named_idx));
-                                }
-                            } else if let Some(any_idx) = *first_any
-                                && exports[any_idx].name != e.name
-                            {
-                                duplicates.push((idx, any_idx));
-                            }
-                            first_any.get_or_insert(idx);
-                            first_named.get_or_insert(idx);
-                        }
                     }
                 }
-                for (idx, first_idx) in duplicates {
-                    let first_name = exports[first_idx].name.clone();
-                    exports[idx].duplicate_of = Some(first_name);
+
+                if exports.len() <= 8 {
+                    for idx in 1..exports.len() {
+                        let Some(key) = binding_key(&exports[idx]) else {
+                            continue;
+                        };
+                        let mut first_any = None;
+                        let mut first_named = None;
+                        for (j, prev) in exports[..idx].iter().enumerate() {
+                            if binding_key(prev).as_ref() == Some(&key) {
+                                first_any.get_or_insert(j);
+                                if prev.name != "default" {
+                                    first_named.get_or_insert(j);
+                                    break;
+                                }
+                            }
+                        }
+                        let dup = if exports[idx].name == "default" {
+                            first_any.filter(|&j| exports[j].name != "default")
+                        } else if let Some(named_idx) = first_named {
+                            (exports[named_idx].name != exports[idx].name).then_some(named_idx)
+                        } else {
+                            first_any.filter(|&j| exports[j].name != exports[idx].name)
+                        };
+                        if let Some(first_idx) = dup {
+                            exports[idx].duplicate_of = Some(exports[first_idx].name.clone());
+                        }
+                    }
+                } else {
+                    let mut first_of: FxHashMap<BindingKey<'_>, (Option<usize>, Option<usize>)> =
+                        FxHashMap::with_capacity_and_hasher(exports.len(), Default::default());
+                    let mut duplicates: Vec<(usize, usize)> = vec![];
+                    for (idx, e) in exports.iter().enumerate() {
+                        if let Some(key) = binding_key(e) {
+                            let (first_any, first_named) = first_of.entry(key).or_default();
+                            if e.name == "default" {
+                                if let Some(first_idx) = *first_any
+                                    && exports[first_idx].name != "default"
+                                {
+                                    duplicates.push((idx, first_idx));
+                                }
+                                first_any.get_or_insert(idx);
+                            } else {
+                                if let Some(named_idx) = *first_named {
+                                    if exports[named_idx].name != e.name {
+                                        duplicates.push((idx, named_idx));
+                                    }
+                                } else if let Some(any_idx) = *first_any
+                                    && exports[any_idx].name != e.name
+                                {
+                                    duplicates.push((idx, any_idx));
+                                }
+                                first_any.get_or_insert(idx);
+                                first_named.get_or_insert(idx);
+                            }
+                        }
+                    }
+                    for (idx, first_idx) in duplicates {
+                        let first_name = exports[first_idx].name.clone();
+                        exports[idx].duplicate_of = Some(first_name);
+                    }
                 }
             }
         }
@@ -904,6 +906,104 @@ export { /** @public */ aliasSrc
             !by_name("blockedAfterCr")
                 .flags
                 .contains(ExportFlags::PUBLIC)
+        );
+    }
+
+    #[test]
+    fn line_cursor_symbols_matches_line_index_including_crlf_and_reexports() {
+        use std::path::Path;
+
+        use oxcruise_core::LineIndex;
+
+        use crate::{ExtractOptions, extract};
+
+        // Re-exports (`indirect_export_entries`) and star exports appear *before* local exports
+        // in source order, making `export_pos` non-monotonic. Also includes CRLF and multi-line.
+        let cases = [
+            // Monotonic local exports, multi-line.
+            "import { a } from './a';\n\nexport const x = a;\nexport function y() {\n  return 1;\n}\nexport default y;\n",
+            // CRLF line endings + non-monotonic export_pos (star -> reexport -> local).
+            "export * from './star';\r\nexport { foo as bar } from './reexp';\r\nexport const localA = 1;\r\nexport type LocalT = string;\r\n",
+            // Mixed import/re-export/local with multiple specifiers on separate lines.
+            "import { m } from './m';\nexport {\n  alpha,\n  beta as gamma,\n} from './ab';\nexport const z = m;\n",
+        ];
+
+        let opts = ExtractOptions {
+            symbols: true,
+            ..Default::default()
+        };
+        let alloc = oxc_allocator::Allocator::default();
+
+        for src in cases {
+            let facts = extract(Path::new("file.ts"), src, &opts, &alloc);
+            let li = LineIndex::new(src);
+
+            for dep in &facts.deps {
+                assert_eq!(dep.loc, li.loc(dep.span.start), "dep loc mismatch:\n{src}");
+            }
+
+            // Compare export locs against forcing the LineIndex path via a trailing unrelated
+            // suppression comment (which does not affect any line before it).
+            let with_comment = format!("{src}\n// oxcruise-ignore-line __dummy__\n");
+            let facts_li = extract(Path::new("file.ts"), &with_comment, &opts, &alloc);
+            assert_eq!(facts.exports.len(), facts_li.exports.len());
+            for (a, b) in facts.exports.iter().zip(&facts_li.exports) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.loc, b.loc, "export loc mismatch for {}:\n{src}", a.name);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_export_detection_matches_for_small_and_large_export_lists() {
+        use std::path::Path;
+
+        use crate::{ExtractOptions, extract};
+
+        let base = "\
+const v = 1;
+export default v;
+export { v as named1, v as named2 };
+export { a as r1, a as r2 } from './dep';
+";
+        let opts = ExtractOptions {
+            symbols: true,
+            ..Default::default()
+        };
+        let alloc = oxc_allocator::Allocator::default();
+
+        // <= 8 exports (inline scan path)
+        let small = extract(Path::new("small.ts"), base, &opts, &alloc);
+        // > 8 exports (FxHashMap path)
+        let large_src =
+            format!("{base}\nexport const e1 = 1, e2 = 2, e3 = 3, e4 = 4, e5 = 5, e6 = 6;\n");
+        let large = extract(Path::new("large.ts"), &large_src, &opts, &alloc);
+
+        fn dups(exports: &[super::ExportFact]) -> Vec<(&str, Option<&str>)> {
+            exports
+                .iter()
+                .filter(|e| !e.name.starts_with('e'))
+                .map(|e| (e.name.as_str(), e.duplicate_of.as_deref()))
+                .collect()
+        }
+        assert_eq!(dups(&small.exports), dups(&large.exports));
+        assert!(
+            small
+                .exports
+                .iter()
+                .any(|e| e.name == "named1" && e.duplicate_of.as_deref() == Some("default"))
+        );
+        assert!(
+            small
+                .exports
+                .iter()
+                .any(|e| e.name == "named2" && e.duplicate_of.as_deref() == Some("named1"))
+        );
+        assert!(
+            small
+                .exports
+                .iter()
+                .any(|e| e.name == "r2" && e.duplicate_of.as_deref() == Some("r1"))
         );
     }
 }

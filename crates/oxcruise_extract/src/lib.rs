@@ -12,11 +12,17 @@ pub mod tool_config;
 mod visitor;
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use oxc_allocator::Allocator;
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
-use oxcruise_core::Span;
+use oxcruise_core::{DepKinds, ModuleSystem, Span};
+
+static FIND_REQUIRE: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"require"));
+static FIND_IMPORT_PAREN: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"import("));
 
 pub use facts::{
     ExportFact, ExportKind, ExtractOptions, FileFacts, ImportFact, RawDependency, Suppression,
@@ -136,18 +142,66 @@ pub(crate) fn collect_parsed(
         exports: builder.exports.len(),
     };
     visitor::collect_module_record(&ret.module_record, offset, builder);
-    let can_skip_ast = !builder.opts.symbols
+    let base_can_skip = !builder.opts.symbols
         && builder.opts.calls.is_empty()
         && ret.module_record.has_module_syntax
-        && ret.module_record.dynamic_imports.is_empty()
         && ret.module_record.import_metas.is_empty()
-        && memchr::memmem::find(text.as_bytes(), b"require").is_none()
+        && FIND_REQUIRE.find(text.as_bytes()).is_none()
         && (!ret.program.source_type.is_typescript()
-            || memchr::memmem::find(text.as_bytes(), b"import(").is_none());
-    if !can_skip_ast {
-        visitor::collect_ast(&ret.program, offset, first, builder);
+            || FIND_IMPORT_PAREN.find(text.as_bytes()).is_none());
+    let skipped_ast = if base_can_skip {
+        if ret.module_record.dynamic_imports.is_empty() {
+            true
+        } else if !ret.program.source_type.is_typescript()
+            && ret.program.comments.is_empty()
+            && builder.suppressions.is_empty()
+            && ret
+                .module_record
+                .dynamic_imports
+                .iter()
+                .all(|di| simple_string_literal(text, di.module_request).is_some())
+        {
+            for di in &ret.module_record.dynamic_imports {
+                if let Some(spec) = simple_string_literal(text, di.module_request) {
+                    builder.push_dep(
+                        spec,
+                        DepKinds::DYNAMIC_IMPORT,
+                        ModuleSystem::Esm,
+                        shift(di.module_request, offset),
+                        di.span.start + offset,
+                    );
+                }
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !skipped_ast {
+        visitor::collect_ast(&ret.program, &ret.module_record, offset, first, builder);
     }
     comments::collect(&ret.program, text, offset, builder);
+}
+
+/// If `span` in `text` is a single- or double-quoted string literal with no escape sequences
+/// and no inner matching quote, returns its unquoted contents.
+fn simple_string_literal(text: &str, span: oxc_span::Span) -> Option<&str> {
+    let raw = text.get(span.start as usize..span.end as usize)?;
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let quote = bytes[0];
+    if (quote != b'\'' && quote != b'"') || bytes[bytes.len() - 1] != quote {
+        return None;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    if memchr::memchr2(quote, b'\\', inner.as_bytes()).is_some() {
+        return None;
+    }
+    Some(inner)
 }
 
 pub(crate) fn collect_parsed_prefix(
@@ -163,10 +217,108 @@ pub(crate) fn collect_parsed_prefix(
         exports: builder.exports.len(),
     };
     visitor::collect_module_record(&ret.module_record, offset, builder);
-    visitor::collect_ast_stmts(&ret.program.body[..leading_stmts], offset, first, builder);
+    visitor::collect_ast_stmts(
+        &ret.program.body[..leading_stmts],
+        &ret.module_record,
+        offset,
+        first,
+        builder,
+    );
     comments::collect_within(&ret.program, &text[..cut], cut as u32, offset, builder);
 }
 
 pub(crate) fn shift(span: oxc_span::Span, offset: u32) -> Span {
     Span::new(span.start + offset, span.end + offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use oxc_allocator::Allocator;
+
+    use super::{ExtractOptions, extract, simple_string_literal};
+
+    #[test]
+    fn simple_string_literal_accepts_only_unescaped_quoted_strings() {
+        let span = |s: &str| oxc_span::Span::new(0, s.len() as u32);
+        assert_eq!(simple_string_literal("'./a'", span("'./a'")), Some("./a"));
+        assert_eq!(
+            simple_string_literal("\"./b\"", span("\"./b\"")),
+            Some("./b")
+        );
+        assert_eq!(simple_string_literal("\"\"", span("\"\"")), Some(""));
+        assert_eq!(simple_string_literal("'./é'", span("'./é'")), Some("./é"));
+
+        // Must reject escapes, mismatched quotes, inner quotes (e.g. concat), templates, parens.
+        assert_eq!(simple_string_literal("'./a\\nb'", span("'./a\\nb'")), None);
+        assert_eq!(
+            simple_string_literal("\"./a\\\"b\"", span("\"./a\\\"b\"")),
+            None
+        );
+        assert_eq!(simple_string_literal("'./a\"", span("'./a\"")), None);
+        assert_eq!(
+            simple_string_literal("\"./a\" + \"./b\"", span("\"./a\" + \"./b\"")),
+            None
+        );
+        assert_eq!(simple_string_literal("`./a`", span("`./a`")), None);
+        assert_eq!(simple_string_literal("('./a')", span("('./a')")), None);
+    }
+
+    #[test]
+    fn dynamic_import_fast_path_matches_ast_visitor() {
+        let cases = [
+            // Single and double quotes, mixed with static imports.
+            "import a from './a';\nconst b = () => import('./b');\nconst c = () => import(\"./c\");\nexport { a, b, c };\n",
+            // Empty specifier and duplicate specifiers.
+            "export const f = () => [import(''), import('./dup'), import(\"./dup\")];\n",
+            // Escape sequence forces AST fallback.
+            "export const f = () => import('./a\\u0062');\n",
+            // Template literal forces AST fallback.
+            "export const f = () => import(`./tmpl`);\n",
+            // Concatenation expression forces AST fallback.
+            "export const f = () => import('./a' + './b');\n",
+            // Parenthesized literal forces AST fallback.
+            "export const f = () => import(('./paren'));\n",
+            // Comments / suppressions force AST fallback.
+            "export const f = () => {\n  // oxcruise-ignore-next-line no-foo\n  return import('./suppressed');\n};\n",
+            // Dynamic import with options object.
+            "export const f = () => import('./data.json', { with: { type: 'json' } });\n",
+        ];
+
+        let fast_opts = ExtractOptions {
+            symbols: false,
+            skip_bindings: true,
+            ..Default::default()
+        };
+        // Adding a dummy `calls` entry disables `base_can_skip` so `DepsVisitor` always runs.
+        let ast_opts = ExtractOptions {
+            symbols: false,
+            skip_bindings: true,
+            calls: vec!["__force_ast_visitor__".to_string()],
+            ..Default::default()
+        };
+
+        let alloc = Allocator::default();
+        for src in cases {
+            let fast = extract(Path::new("mod.js"), src, &fast_opts, &alloc);
+            let ast = extract(Path::new("mod.js"), src, &ast_opts, &alloc);
+            assert_eq!(fast, ast, "mismatch for source:\n{src}");
+        }
+
+        // TypeScript `import ('./types')` with whitespace alongside a whitespace dynamic import
+        // must still traverse the AST so `visit_ts_import_type` records the type-only dependency.
+        let ts_src = "export type T = import ('./types').T;\nexport const load = () => import ('./runtime');\n";
+        let ts_fast = extract(Path::new("mod.ts"), ts_src, &fast_opts, &alloc);
+        let ts_ast = extract(Path::new("mod.ts"), ts_src, &ast_opts, &alloc);
+        assert_eq!(ts_fast, ts_ast, "TS whitespace import-type mismatch");
+        assert!(
+            ts_fast.deps.iter().any(|d| d.specifier == "./types"),
+            "expected ./types import-type dependency to be recorded"
+        );
+        assert!(
+            ts_fast.deps.iter().any(|d| d.specifier == "./runtime"),
+            "expected ./runtime dynamic import dependency to be recorded"
+        );
+    }
 }

@@ -83,6 +83,8 @@ bitflags! {
 pub struct AnalysisCache {
     pub scc_all: Option<Scc>,
     pub scc_runtime: Option<Scc>,
+    /// True when the graph has no type-only edges and `scc_all` also serves as `scc_runtime`.
+    scc_runtime_same_as_all: bool,
     pub dependents: Option<Vec<u32>>,
     /// Entry points keyed by each distinct `ConventionFilter` requested by active rules.
     pub entries: FxHashMap<ConventionFilter, EntrySet>,
@@ -93,6 +95,12 @@ pub struct AnalysisCache {
     pub usage: Option<ExportUsage>,
     /// Modules reachable from declared entries when `usage` was computed with declared entries.
     pub usage_reached: Option<BitSet>,
+    /// Shared `--production` export usage (default entries, default test heuristic,
+    /// `!include_entry_exports`), precomputed alongside `usage` when needed.
+    pub prod_usage: Option<ExportUsage>,
+    /// True when `prod_usage` is identical to `usage` (no non-production modules exist), so
+    /// [`Self::prod_usage`] reuses `usage` without cloning.
+    prod_usage_same_as_usage: bool,
     /// Per-module coupling metrics (`ca`, `ce`, `instability`), when `Analyses::METRICS` ran.
     pub metrics: Option<Vec<Metrics>>,
     /// Modules matching the default test heuristic (`*.test.*`, `*.spec.*`, test dirs), computed
@@ -116,6 +124,7 @@ impl AnalysisCache {
         wanted: Analyses,
         entries: &EntryInputs<'_>,
         need_usage: bool,
+        need_prod_usage: bool,
         need_entries: bool,
     ) -> Self {
         // Independent analyses run in parallel: SCC/dependents alongside entries/export_usage.
@@ -133,99 +142,208 @@ impl AnalysisCache {
             }
         }
         let has_default_conv = unique_filters.contains(&default);
-        let ((scc, (rt, dep)), (default_entries, usage, usage_reached, rules_entries)) =
-            rayon::join(
-                || {
-                    rayon::join(
-                        || {
-                            wanted
-                                .contains(Analyses::CYCLES)
-                                .then(|| strongly_connected_all(graph))
-                        },
-                        || {
-                            rayon::join(
-                                || {
-                                    wanted
-                                        .contains(Analyses::CYCLES_RUNTIME)
-                                        .then(|| strongly_connected_runtime(graph))
-                                },
-                                || {
-                                    wanted.contains(Analyses::DEPENDENTS).then(|| {
-                                        (0..graph.module_count() as u32)
-                                            .into_par_iter()
-                                            .map(|m| distinct_dependents(graph, ModuleId(m)))
-                                            .collect::<Vec<_>>()
-                                    })
-                                },
-                            )
-                        },
-                    )
-                },
-                || {
-                    // Only compute `default_entries` when shared `usage` needs it, a rule with
-                    // default conventions will reuse it, or the caller explicitly asked for it.
-                    let default_entries =
-                        (need_usage || has_default_conv || need_entries).then(|| {
-                            entries::compute(
-                                graph,
-                                &EntryInputs {
-                                    manifests: entries.manifests,
-                                    conventions: std::slice::from_ref(&default),
-                                    plugin_entries: entries.plugin_entries,
-                                    plugin_dev_entries: entries.plugin_dev_entries,
-                                },
-                            )
-                        });
-                    let (usage, usage_reached) =
-                        match default_entries.as_ref().filter(|_| need_usage) {
-                            Some(e) => {
-                                let (u, r) = entries::compute_usage(graph, e, None, None, false);
-                                (Some(u), r)
-                            }
-                            None => (None, None),
-                        };
-                    let mut rules_entries = FxHashMap::default();
-                    for filter in unique_filters {
-                        let set = if filter == default {
-                            default_entries
-                                .clone()
-                                .expect("computed for default conventions")
+        let want_scc_all = wanted.contains(Analyses::CYCLES);
+        let want_scc_rt = wanted.contains(Analyses::CYCLES_RUNTIME);
+        let has_type_only = graph.has_type_only_edges();
+        let scc_runtime_same_as_all = !has_type_only && (want_scc_all || want_scc_rt);
+        let (
+            ((scc, rt), dep),
+            (
+                default_entries,
+                usage,
+                usage_reached,
+                prod_usage,
+                prod_usage_same_as_usage,
+                pre_test_modules,
+                pre_non_prod,
+                pre_prod_reached,
+                rules_entries,
+            ),
+        ) = rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        if !has_type_only {
+                            let scc = (want_scc_all || want_scc_rt)
+                                .then(|| strongly_connected_all(graph));
+                            (scc, None)
                         } else {
-                            entries::compute(
-                                graph,
-                                &EntryInputs {
-                                    manifests: entries.manifests,
-                                    conventions: std::slice::from_ref(&filter),
-                                    plugin_entries: entries.plugin_entries,
-                                    plugin_dev_entries: entries.plugin_dev_entries,
-                                },
+                            rayon::join(
+                                || want_scc_all.then(|| strongly_connected_all(graph)),
+                                || want_scc_rt.then(|| strongly_connected_runtime(graph)),
                             )
-                        };
-                        rules_entries.insert(filter, set);
+                        }
+                    },
+                    || {
+                        wanted.contains(Analyses::DEPENDENTS).then(|| {
+                            (0..graph.module_count() as u32)
+                                .into_par_iter()
+                                .map(|m| distinct_dependents(graph, ModuleId(m)))
+                                .collect::<Vec<_>>()
+                        })
+                    },
+                )
+            },
+            || {
+                // Only compute `default_entries` when shared `usage`/`prod_usage` needs it, a rule
+                // with default conventions will reuse it, or the caller explicitly asked for it.
+                let (default_entries, pre_test_modules) = rayon::join(
+                    || {
+                        (need_usage || need_prod_usage || has_default_conv || need_entries).then(
+                            || {
+                                entries::compute(
+                                    graph,
+                                    &EntryInputs {
+                                        manifests: entries.manifests,
+                                        conventions: std::slice::from_ref(&default),
+                                        plugin_entries: entries.plugin_entries,
+                                        plugin_dev_entries: entries.plugin_dev_entries,
+                                    },
+                                )
+                            },
+                        )
+                    },
+                    || need_prod_usage.then(|| compute_default_test_modules(graph)),
+                );
+                let mut pre_non_prod: Option<BitSet> = None;
+                let mut pre_prod_reached: Option<Option<BitSet>> = None;
+                let mut prod_usage: Option<ExportUsage> = None;
+                let mut prod_usage_same_as_usage = false;
+                let (usage, usage_reached) = match default_entries.as_ref() {
+                    Some(e) if need_usage && need_prod_usage => {
+                        let mut np = e.dev_declared.clone();
+                        if let Some(tests) = &pre_test_modules {
+                            np.union_with(tests);
+                        }
+                        if !np.any() {
+                            let (u, r) = entries::compute_usage(graph, e, None, None, false);
+                            pre_non_prod = Some(np);
+                            pre_prod_reached = Some(r.clone());
+                            prod_usage_same_as_usage = true;
+                            (Some(u), r)
+                        } else {
+                            let ((u, ur), (pu, pr)) = rayon::join(
+                                || entries::compute_usage(graph, e, None, None, false),
+                                || {
+                                    let pr = compute_prod_reached(graph, e, &np);
+                                    let (pu, _) = entries::compute_usage_with_reached(
+                                        graph,
+                                        e,
+                                        None,
+                                        Some(&np),
+                                        false,
+                                        pr.as_ref(),
+                                    );
+                                    (pu, pr)
+                                },
+                            );
+                            pre_non_prod = Some(np);
+                            pre_prod_reached = Some(pr);
+                            prod_usage = Some(pu);
+                            (Some(u), ur)
+                        }
                     }
-                    (default_entries, usage, usage_reached, rules_entries)
-                },
-            );
+                    Some(e) if need_usage => {
+                        let (u, r) = entries::compute_usage(graph, e, None, None, false);
+                        (Some(u), r)
+                    }
+                    Some(e) if need_prod_usage => {
+                        let mut np = e.dev_declared.clone();
+                        if let Some(tests) = &pre_test_modules {
+                            np.union_with(tests);
+                        }
+                        let pr = compute_prod_reached(graph, e, &np);
+                        let (pu, _) = entries::compute_usage_with_reached(
+                            graph,
+                            e,
+                            None,
+                            Some(&np),
+                            false,
+                            pr.as_ref(),
+                        );
+                        pre_non_prod = Some(np);
+                        pre_prod_reached = Some(pr);
+                        prod_usage = Some(pu);
+                        (None, None)
+                    }
+                    _ => (None, None),
+                };
+                let mut rules_entries = FxHashMap::default();
+                for filter in unique_filters {
+                    let set = if filter == default {
+                        default_entries
+                            .clone()
+                            .expect("computed for default conventions")
+                    } else {
+                        entries::compute(
+                            graph,
+                            &EntryInputs {
+                                manifests: entries.manifests,
+                                conventions: std::slice::from_ref(&filter),
+                                plugin_entries: entries.plugin_entries,
+                                plugin_dev_entries: entries.plugin_dev_entries,
+                            },
+                        )
+                    };
+                    rules_entries.insert(filter, set);
+                }
+                (
+                    default_entries,
+                    usage,
+                    usage_reached,
+                    prod_usage,
+                    prod_usage_same_as_usage,
+                    pre_test_modules,
+                    pre_non_prod,
+                    pre_prod_reached,
+                    rules_entries,
+                )
+            },
+        );
         let metrics = wanted.contains(Analyses::METRICS).then(|| {
             (0..graph.module_count() as u32)
                 .into_par_iter()
                 .map(|m| module_metrics(graph, ModuleId(m)))
                 .collect::<Vec<_>>()
         });
+        let default_test_modules = OnceLock::new();
+        if let Some(tests) = pre_test_modules {
+            let _ = default_test_modules.set(tests);
+        }
+        let default_prod_non_prod = OnceLock::new();
+        if let Some(np) = pre_non_prod {
+            let _ = default_prod_non_prod.set(np);
+        }
+        let default_prod_reached = OnceLock::new();
+        if let Some(pr) = pre_prod_reached {
+            let _ = default_prod_reached.set(pr);
+        }
         Self {
             scc_all: scc,
             scc_runtime: rt,
+            scc_runtime_same_as_all,
             dependents: dep,
             entries: rules_entries,
             default_entries,
             usage,
             usage_reached,
+            prod_usage,
+            prod_usage_same_as_usage,
             metrics,
-            default_test_modules: OnceLock::new(),
-            default_prod_non_prod: OnceLock::new(),
-            default_prod_reached: OnceLock::new(),
+            default_test_modules,
+            default_prod_non_prod,
+            default_prod_reached,
             package_entries: OnceLock::new(),
         }
+    }
+
+    /// Shared `--production` export usage (when precomputed in [`Self::compute`]).
+    pub fn prod_usage(&self) -> Option<&ExportUsage> {
+        self.prod_usage.as_ref().or_else(|| {
+            self.prod_usage_same_as_usage
+                .then_some(self.usage.as_ref())
+                .flatten()
+        })
     }
 
     /// Published `package.json` entry points (`main`, `module`, `types`, `bin`, `exports`).
@@ -245,15 +363,8 @@ impl AnalysisCache {
 
     /// Modules matching the default test heuristic (`*.test.*`, `*.spec.*`, test dirs).
     pub fn default_test_modules(&self, graph: &Graph) -> &BitSet {
-        self.default_test_modules.get_or_init(|| {
-            let mut set = BitSet::new(graph.module_count());
-            for m in graph.module_ids() {
-                if crate::rules::is_default_test_module(&graph.module(m).path) {
-                    set.insert(m.idx());
-                }
-            }
-            set
-        })
+        self.default_test_modules
+            .get_or_init(|| compute_default_test_modules(graph))
     }
 
     /// Modules excluded in `--production` mode with default options (`dev_declared` + default test
@@ -272,18 +383,7 @@ impl AnalysisCache {
         self.default_prod_reached
             .get_or_init(|| {
                 let non_prod = self.default_prod_non_prod(graph, entries);
-                let starts: Vec<ModuleId> = entries
-                    .declared
-                    .iter()
-                    .filter(|&m| !non_prod.contains(m))
-                    .map(|m| ModuleId(m as u32))
-                    .collect();
-                if starts.is_empty() {
-                    return None;
-                }
-                let mut reach = Reach::new(graph.module_count());
-                reach.run_excluding_targets(graph, &starts, non_prod);
-                Some(reach.reached)
+                compute_prod_reached(graph, entries, non_prod)
             })
             .as_ref()
     }
@@ -291,12 +391,15 @@ impl AnalysisCache {
     /// The SCC to use for cycle questions.
     pub fn scc(&self, ignore_type_only: bool) -> &Scc {
         let s = if ignore_type_only {
-            &self.scc_runtime
+            self.scc_runtime.as_ref().or_else(|| {
+                self.scc_runtime_same_as_all
+                    .then_some(self.scc_all.as_ref())
+                    .flatten()
+            })
         } else {
-            &self.scc_all
+            self.scc_all.as_ref()
         };
-        s.as_ref()
-            .expect("CYCLES analysis was not requested by any rule")
+        s.expect("CYCLES analysis was not requested by any rule")
     }
 
     pub fn dependents_of(&self, m: ModuleId) -> u32 {
@@ -304,6 +407,48 @@ impl AnalysisCache {
             .as_ref()
             .expect("DEPENDENTS analysis was not requested by any rule")[m.idx()]
     }
+}
+
+fn compute_default_test_modules(graph: &Graph) -> BitSet {
+    let n = graph.module_count();
+    if n < 1024 {
+        let mut set = BitSet::new(n);
+        for m in graph.module_ids() {
+            if crate::rules::is_default_test_module(&graph.module(m).path) {
+                set.insert(m.idx());
+            }
+        }
+        return set;
+    }
+    let words: Vec<u64> = graph
+        .modules()
+        .par_chunks(64)
+        .map(|chunk| {
+            let mut word = 0u64;
+            for (bit, m) in chunk.iter().enumerate() {
+                if crate::rules::is_default_test_module(&m.path) {
+                    word |= 1u64 << bit;
+                }
+            }
+            word
+        })
+        .collect();
+    BitSet::from_words(n, words)
+}
+
+fn compute_prod_reached(graph: &Graph, entries: &EntrySet, non_prod: &BitSet) -> Option<BitSet> {
+    let starts: Vec<ModuleId> = entries
+        .declared
+        .iter()
+        .filter(|&m| !non_prod.contains(m))
+        .map(|m| ModuleId(m as u32))
+        .collect();
+    if starts.is_empty() {
+        return None;
+    }
+    let mut reach = Reach::new(graph.module_count());
+    reach.run_excluding_targets(graph, &starts, non_prod);
+    Some(reach.reached)
 }
 
 /// Read-only state shared by every rule and thread of a run.
@@ -315,6 +460,8 @@ pub struct Shared<'a> {
     /// Only with `Analyses::FILE_TREE`.
     pub file_tree: Option<&'a FileTree>,
     pub analyses: &'a AnalysisCache,
+    /// Whether rules should allocate automatic `Fix` payloads on violations.
+    pub collect_fixes: bool,
     /// Notes rules leave for the user (`RuleCtx::warn`), in no particular order.
     pub warnings: Mutex<Vec<String>>,
 }
@@ -346,6 +493,10 @@ impl<'a> RuleCtx<'a> {
     }
     pub fn manifests(&self) -> &'a [DeclaredManifest] {
         self.shared.manifests
+    }
+    /// Whether this run needs automatic `Fix` payloads on reported violations.
+    pub fn collect_fixes(&self) -> bool {
+        self.shared.collect_fixes
     }
     /// Every file of the project. Only available to rules that require `Analyses::FILE_TREE`.
     pub fn file_tree(&self) -> &'a FileTree {
@@ -460,10 +611,11 @@ impl<'a> RuleCtx<'a> {
         });
         v.subject = Subject::Export(export as u32);
         v.detail = detail;
-        v.fix = module.exports[export]
-            .fix
-            .filter(|_| fixable)
-            .map(|(s, e)| Fix::safe(module.path.clone(), vec![(s, e, String::new())]));
+        if self.shared.collect_fixes && fixable {
+            v.fix = module.exports[export]
+                .fix
+                .map(|(s, e)| Fix::safe(module.path.clone(), vec![(s, e, String::new())]));
+        }
         self.out.borrow_mut().push(v);
     }
 

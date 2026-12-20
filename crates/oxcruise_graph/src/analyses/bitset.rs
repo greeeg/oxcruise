@@ -13,12 +13,22 @@ impl BitSet {
         }
     }
 
+    pub fn from_words(len: usize, words: Vec<u64>) -> Self {
+        assert_eq!(words.len(), len.div_ceil(64));
+        Self { words, len }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Whether at least one bit is set.
+    pub fn any(&self) -> bool {
+        self.words.iter().any(|&w| w != 0)
     }
 
     pub fn contains(&self, i: usize) -> bool {

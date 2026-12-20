@@ -1,8 +1,13 @@
+use std::sync::LazyLock;
+
 use oxc_ast::ast::Program;
 use oxc_span::GetSpan;
 use oxcruise_core::{DepKinds, ExportFlags, ModuleSystem, Span};
 
 use crate::facts::{FactsBuilder, PendingSuppression, SuppressionKind};
+
+static FIND_IMPORT: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"import"));
 
 pub(crate) fn collect(program: &Program<'_>, text: &str, offset: u32, b: &mut FactsBuilder<'_>) {
     collect_within(program, text, u32::MAX, offset, b);
@@ -224,11 +229,8 @@ fn jsdoc_export_tags(body: &str, custom_wanted: &[String]) -> (ExportFlags, Vec<
 /// JSDoc `@import {X} from "y"` tags and `import("y")` type expressions.
 fn jsdoc(body: &str, content_start: u32, stmt_start: u32, b: &mut FactsBuilder<'_>) {
     let bytes = body.as_bytes();
-    if memchr::memmem::find(bytes, b"import").is_none() {
-        return;
-    }
     let mut search = 0;
-    while let Some(rel) = memchr::memmem::find(&bytes[search..], b"import") {
+    while let Some(rel) = FIND_IMPORT.find(&bytes[search..]) {
         let start = search + rel;
         let after = start + "import".len();
         search = after;
