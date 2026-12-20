@@ -582,7 +582,11 @@ impl CliRunner {
             if !applied.deleted_files.is_empty() {
                 prune_deleted_entries(&prep.cwd, &mut prep.opts.entries, &applied.deleted_files);
             }
-            let delta = FixDelta::from_applied(&prep.cwd, &applied);
+            let explicit_tsconfig = match &prep.opts.resolve.tsconfig {
+                oxcruise_resolve::TsconfigMode::File(p) => Some(p.as_path()),
+                _ => None,
+            };
+            let delta = FixDelta::from_applied(&prep.cwd, &applied, explicit_tsconfig);
             pass = self.run_prepared(&mut prep, args, false, true, true, Some(&delta), err)?;
             total_cruise.walk += pass.cruise_timings.walk;
             total_cruise.discover += pass.cruise_timings.discover;
@@ -1456,13 +1460,20 @@ struct FixDelta {
 }
 
 impl FixDelta {
-    fn from_applied(cwd: &Path, applied: &crate::fix::Applied) -> Self {
+    fn from_applied(
+        cwd: &Path,
+        applied: &crate::fix::Applied,
+        explicit_tsconfig: Option<&Path>,
+    ) -> Self {
         let mut resolve_config_changed = false;
         let mut tool_config_changed = false;
+        let explicit_tsconfig = explicit_tsconfig.map(clean_path);
         let to_abs = |rel: &str, res_cfg: &mut bool, tool_cfg: &mut bool| -> PathBuf {
             let abs = cwd.join(rel);
             let name = abs.file_name().and_then(|s| s.to_str());
-            if crate::git_diff::is_resolve_config_path(&abs) {
+            if crate::git_diff::is_resolve_config_path(&abs)
+                || explicit_tsconfig.as_deref() == Some(abs.as_path())
+            {
                 *res_cfg = true;
             } else if crate::git_diff::is_tool_config_path(&abs)
                 || name.is_some_and(|n| n.ends_with(".html") && n != "oxcruise-report.html")
@@ -1611,6 +1622,19 @@ fn has_eligible_fix(
     })
 }
 
+fn clean_path(path: &Path) -> PathBuf {
+    path.components().fold(PathBuf::new(), |mut acc, c| {
+        match c {
+            std::path::Component::ParentDir => {
+                acc.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => acc.push(other),
+        }
+        acc
+    })
+}
+
 fn prune_deleted_entries(
     root: &Path,
     entries: &mut Vec<String>,
@@ -1620,17 +1644,7 @@ fn prune_deleted_entries(
         if entry.starts_with('!') || entry.contains(['*', '?', '[', '{']) {
             return true;
         }
-        let joined = root.join(entry);
-        let cleaned = joined.components().fold(PathBuf::new(), |mut acc, c| {
-            match c {
-                std::path::Component::ParentDir => {
-                    acc.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => acc.push(other),
-            }
-            acc
-        });
+        let cleaned = clean_path(&root.join(entry));
         let rel = oxcruise_resolve::relative_to(root, &cleaned);
         !crate::fix::normalize_rel_target(&rel).is_some_and(|norm| deleted.contains(&norm))
     });
@@ -1701,7 +1715,7 @@ mod tests {
             modified_files: rustc_hash::FxHashSet::from_iter(["index.html".to_string()]),
             deleted_files: rustc_hash::FxHashSet::default(),
         };
-        assert!(FixDelta::from_applied(cwd, &applied_html).tool_config_changed);
+        assert!(FixDelta::from_applied(cwd, &applied_html, None).tool_config_changed);
 
         let applied_report = crate::fix::Applied {
             remaining: vec![],
@@ -1709,7 +1723,23 @@ mod tests {
             modified_files: rustc_hash::FxHashSet::from_iter(["oxcruise-report.html".to_string()]),
             deleted_files: rustc_hash::FxHashSet::default(),
         };
-        assert!(!FixDelta::from_applied(cwd, &applied_report).tool_config_changed);
+        assert!(!FixDelta::from_applied(cwd, &applied_report, None).tool_config_changed);
+
+        let applied_custom_ts = crate::fix::Applied {
+            remaining: vec![],
+            fixed: vec![],
+            modified_files: rustc_hash::FxHashSet::from_iter(["config/ts.json".to_string()]),
+            deleted_files: rustc_hash::FxHashSet::default(),
+        };
+        assert!(!FixDelta::from_applied(cwd, &applied_custom_ts, None).resolve_config_changed);
+        assert!(
+            FixDelta::from_applied(
+                cwd,
+                &applied_custom_ts,
+                Some(Path::new("/repo/./config/ts.json"))
+            )
+            .resolve_config_changed
+        );
     }
 
     #[test]

@@ -229,15 +229,9 @@ pub fn resolve_git_diff(
                     blobs_to_read.push((git_rel.to_string(), abs));
                 }
             }
-            b'M' | b'T' | b'U' | b'C' => {
-                if let Ok(rel) = abs.strip_prefix(&plain_cwd)
-                    && (is_cfg || (in_cwd && oxcruise_graph::is_parseable_path(&abs)))
-                {
-                    git_modified_rel.insert(rel.to_string_lossy().replace('\\', "/"));
-                }
-                if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
-                    blobs_to_read.push((git_rel.to_string(), abs));
-                }
+            b'M' | b'T' | b'U' | b'C' if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) => {
+                git_modified_rel.insert(oxcruise_resolve::relative_to(&plain_cwd, &abs));
+                blobs_to_read.push((git_rel.to_string(), abs));
             }
             _ => {}
         }
@@ -275,17 +269,16 @@ pub fn resolve_git_diff(
     })
 }
 
-fn is_in_cwd_and_not_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
-    if !abs.starts_with(cwd) {
+fn is_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
+    if ignore.is_empty() {
         return false;
     }
-    if !ignore.is_empty() {
-        let rel = oxcruise_resolve::relative_to(cwd, abs);
-        if ignore.is_match(&rel) {
-            return false;
-        }
-    }
-    true
+    let rel = oxcruise_resolve::relative_to(cwd, abs);
+    ignore.is_match(&rel)
+}
+
+fn is_in_cwd_and_not_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
+    abs.starts_with(cwd) && !is_ignored(abs, cwd, ignore)
 }
 
 fn should_mark_absent(
@@ -307,7 +300,7 @@ fn should_load_blob(abs: &Path, cwd: &Path, ignore: &PathMatcher, is_cfg: bool) 
     if !oxcruise_graph::is_parseable_path(abs) {
         return false;
     }
-    is_in_cwd_and_not_ignored(abs, cwd, ignore)
+    !is_ignored(abs, cwd, ignore)
 }
 
 fn is_in_cwd_or_ancestor(abs: &Path, cwd: &Path) -> bool {
@@ -1248,6 +1241,35 @@ mod tests {
             cwd,
             false,
             false,
+            false
+        ));
+
+        // Modified/deleted parseable files outside `cwd` must also load their Base blob so
+        // followed sibling dependencies do not leak Head contents into Base.
+        let ignore =
+            oxcruise_graph::PathMatcher::new(&["ignored.ts", "../skip/**"]).expect("valid globs");
+        assert!(super::should_load_blob(
+            Path::new("/repo/packages/lib/b.ts"),
+            cwd,
+            &ignore,
+            false
+        ));
+        assert!(!super::should_load_blob(
+            Path::new("/repo/packages/skip/b.ts"),
+            cwd,
+            &ignore,
+            false
+        ));
+        assert!(!super::should_load_blob(
+            Path::new("/repo/packages/app/ignored.ts"),
+            cwd,
+            &ignore,
+            false
+        ));
+        assert!(!super::should_load_blob(
+            Path::new("/repo/packages/lib/README.md"),
+            cwd,
+            &ignore,
             false
         ));
     }
