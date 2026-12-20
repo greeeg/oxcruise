@@ -15,6 +15,7 @@
       "!/icon.png",
       "!/apple-touch-icon.png",
       "!/logo-*.png",
+      "!/og.jpg",
       "!/llms*.txt",
       "!/robots.txt",
       "!/sitemap.xml",

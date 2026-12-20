@@ -32,6 +32,7 @@ const AI_USER_AGENTS = [
 ];
 
 const PREVIEW_USER_AGENTS = [
+  "Bluesky",
   "Discordbot",
   "Embedly",
   "Facebot",

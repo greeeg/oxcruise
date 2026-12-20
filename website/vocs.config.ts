@@ -2,16 +2,75 @@ import { defineConfig } from "vocs/config";
 import { rulesSidebar } from "./src/rules-sidebar.generated.ts";
 
 const repo = "https://github.com/greeeg/oxcruise";
+const baseUrl = "https://oxcruise.dev";
+const siteDescription =
+  "Fast, zero-config architecture rules, unused code detection, and interactive dependency graph visualization for JavaScript and TypeScript. Built on oxc.";
 
 export default defineConfig({
   title: "Oxcruise",
-  description:
-    "Zero-config architecture rules, unused code detection, and graph visualization. Built on oxc.",
+  description: siteDescription,
   logoUrl: { light: "/logo-light.png", dark: "/logo-dark.png" },
   iconUrl: "/icon.png",
-  head: { link: [{ rel: "apple-touch-icon", href: "/apple-touch-icon.png" }] },
+  ogImageUrl: `${baseUrl}/og.jpg`,
+  head(path, { frontmatter }) {
+    const isHome = path === "/";
+    const description =
+      "Fast, zero-config architecture rules, unused code detection, and interactive dependency graph visualization for JavaScript and TypeScript. Built on oxc.";
+    const ogImageAlt =
+      "Oxcruise – Architecture rules, unused code detection, and graph visualization for JS/TS";
+    const rawTitle = frontmatter?.title;
+    const socialTitle =
+      rawTitle && !rawTitle.includes("Oxcruise")
+        ? `${rawTitle} – Oxcruise`
+        : (rawTitle ?? "Oxcruise");
+
+    return {
+      link: [{ rel: "apple-touch-icon", href: "/apple-touch-icon.png" }],
+      meta: {
+        ogLocale: "en_US",
+        ogTitle: socialTitle,
+        ogImageWidth: 1200,
+        ogImageHeight: 630,
+        ogImageType: "image/jpeg",
+        ogImageAlt,
+        twitterTitle: socialTitle,
+        twitterImageAlt: ogImageAlt,
+        themeColor: "#19478e",
+      },
+      ...(isHome
+        ? {
+            script: [
+              {
+                type: "application/ld+json",
+                innerHTML: JSON.stringify({
+                  "@context": "https://schema.org",
+                  "@type": "SoftwareApplication",
+                  name: "Oxcruise",
+                  applicationCategory: "DeveloperApplication",
+                  operatingSystem: "Linux, macOS, Windows",
+                  url: "https://oxcruise.dev",
+                  image: "https://oxcruise.dev/og.jpg",
+                  description,
+                  softwareRequirements: "Node.js 22.18 or later",
+                  license: "https://opensource.org/licenses/MIT",
+                  sameAs: [
+                    "https://github.com/greeeg/oxcruise",
+                    "https://www.npmjs.com/package/oxcruise",
+                  ],
+                  offers: {
+                    "@type": "Offer",
+                    price: "0",
+                    priceCurrency: "USD",
+                  },
+                }),
+              },
+            ],
+          }
+        : {}),
+    };
+  },
   accentColor: "light-dark(#19478e, #5897e2)",
-  baseUrl: "https://oxcruise.dev",
+  baseUrl,
   renderStrategy: "full-static",
   checkDeadlinks: true,
   socials: [{ icon: "github", link: repo }],
