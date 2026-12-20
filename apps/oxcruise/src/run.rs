@@ -140,6 +140,7 @@ pub async fn run_cruise(
                     || {
                         let analyses = oxcruise_rules::AnalysisCache {
                             scc_all: a.scc_all,
+                            default_entries: a.entries,
                             ..Default::default()
                         };
                         let cwd_str = a.cwd.to_string_lossy();

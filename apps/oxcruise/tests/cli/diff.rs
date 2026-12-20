@@ -1,0 +1,241 @@
+use oxcruise::CliRunResult;
+
+use super::common::*;
+
+#[test]
+fn check_diff_gates_only_newly_introduced_violations() {
+    let d = project(&[
+        (
+            "oxcruise.config.json",
+            r#"{
+              "entries": ["src/index.ts"],
+              "categories": { "correctness": "error", "suspicious": "error" },
+              "rules": {
+                "circular-dependencies": "error",
+                "unused-exports": "warn"
+              }
+            }"#,
+        ),
+        ("src/index.ts", "import './old-a';\n"),
+        (
+            "src/old-a.ts",
+            "import './old-b';\nexport const oldUnused = 1;\n",
+        ),
+        ("src/old-b.ts", "import './old-a';\n"),
+    ]);
+    init_git_repo(d.path());
+
+    // Baseline check (without --diff) fails on the pre-existing cycle.
+    let full = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(full.result.code(), 1, "{}", full.stderr);
+    let full_json: serde_json::Value = serde_json::from_str(&full.stdout).unwrap();
+    assert!(full_json["summary"]["error"].as_u64().unwrap() >= 1);
+
+    // Zero-diff fast path: working tree == HEAD -> 0 newly introduced violations, exits 0.
+    let clean = run_in(d.path(), &["--diff", "-f", "json"]);
+    assert_eq!(clean.result, CliRunResult::Success, "{}", clean.stderr);
+    let clean_json: serde_json::Value = serde_json::from_str(&clean.stdout).unwrap();
+    assert_eq!(clean_json["violations"].as_array().unwrap().len(), 0);
+    assert_eq!(clean_json["summary"]["error"], 0);
+    assert_eq!(clean_json["summary"]["warn"], 0);
+
+    // Invalid ref exits 2.
+    assert_eq!(
+        run_in(d.path(), &["--diff=nonexistent-ref"]).result,
+        CliRunResult::InvalidOptions
+    );
+
+    // Introduce a new cycle and a new unused export in working tree while old ones remain.
+    std::fs::write(
+        d.path().join("src/index.ts"),
+        "import './old-a';\nimport './new-a';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("src/new-a.ts"),
+        "import './new-b';\nexport const newUnused = 2;\n",
+    )
+    .unwrap();
+    std::fs::write(d.path().join("src/new-b.ts"), "import './new-a';\n").unwrap();
+
+    // Check mode `--diff=HEAD` reports ONLY the newly introduced cycle and unused export,
+    // and is deterministic across 1, 2, and 8 threads.
+    let mut first_stdout = String::new();
+    for threads in ["1", "2", "8"] {
+        let o = run_in(
+            d.path(),
+            &["--diff=HEAD", "-f", "json", "--threads", threads],
+        );
+        assert_eq!(o.result.code(), 1, "{}", o.stderr);
+        if first_stdout.is_empty() {
+            first_stdout = o.stdout.clone();
+        } else {
+            assert_eq!(
+                o.stdout, first_stdout,
+                "diff output differed on threads={threads}"
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+        let viols = v["violations"].as_array().unwrap();
+        assert_eq!(viols.len(), 2, "expected only 2 new violations: {viols:#?}");
+        assert!(
+            viols
+                .iter()
+                .all(|x| !x["from"].as_str().unwrap().contains("old-"))
+        );
+        assert!(viols.iter().any(|x| x["rule"] == "circular-dependencies"));
+        assert!(viols.iter().any(|x| x["rule"] == "unused-exports"));
+    }
+
+    // Bare `--diff` with positional path treats `src/index.ts` as path, not GIT_REF.
+    let bare = run_in(d.path(), &["--diff", "src/index.ts", "-f", "json"]);
+    assert_eq!(bare.result.code(), 1, "{}", bare.stderr);
+
+    // `--quiet` hides warnings while still failing on errors; `--max-warnings=0` works.
+    let quiet = run_in(d.path(), &["--diff=HEAD", "--quiet", "-f", "json"]);
+    assert_eq!(quiet.result.code(), 1, "{}", quiet.stderr);
+    let quiet_json: serde_json::Value = serde_json::from_str(&quiet.stdout).unwrap();
+    assert_eq!(quiet_json["violations"].as_array().unwrap().len(), 1);
+    assert_eq!(quiet_json["violations"][0]["rule"], "circular-dependencies");
+
+    // Commit and test merge-base range `--diff=HEAD~1...HEAD`.
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-q", "-m", "add new cycle"]);
+    let range = run_in(d.path(), &["--diff=HEAD~1...HEAD", "-f", "json"]);
+    assert_eq!(range.result.code(), 1, "{}", range.stderr);
+    let range_json: serde_json::Value = serde_json::from_str(&range.stdout).unwrap();
+    assert_eq!(range_json["violations"].as_array().unwrap().len(), 2);
+
+    // Conflicts with incompatible flags.
+    for args in [
+        &["--diff", "--affected"][..],
+        &["--diff", "--affected-files", "src/index.ts"],
+        &["--diff", "--write-baseline", "base.json"],
+        &["--diff", "--prune-baseline", "base.json"],
+        &["--diff", "--init"],
+        &["--diff", "--rules"],
+    ] {
+        assert_eq!(
+            run_in(d.path(), args).result,
+            CliRunResult::InvalidOptions,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn diff_reads_tool_configs_from_base_overlay_and_supports_extensionless_commitlintrc() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "tool-diff",
+              "main": "src/index.ts",
+              "dependencies": {
+                "@acme/format-plugin": "^1.0.0",
+                "@acme/commit-config": "^1.0.0"
+              }
+            }"#,
+        ),
+        (".prettierrc", r#"{ "plugins": ["@acme/format-plugin"] }"#),
+        (".commitlintrc", r#"{ "extends": ["@acme/commit-config"] }"#),
+        ("src/index.ts", "export const ok = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-packages": "error" }
+            }"#,
+        ),
+    ]);
+
+    // Both `.prettierrc` and extensionless `.commitlintrc` mark their packages as used.
+    let clean = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(clean.result, CliRunResult::Success, "{}", clean.stdout);
+
+    init_git_repo(d.path());
+
+    // Removing `@acme/format-plugin` from `.prettierrc` and deleting `.commitlintrc`
+    // must both be detected as newly unused under `--diff=HEAD`.
+    std::fs::write(d.path().join(".prettierrc"), r#"{ "plugins": [] }"#).unwrap();
+    std::fs::remove_file(d.path().join(".commitlintrc")).unwrap();
+    let diff = run_in(d.path(), &["--diff=HEAD", "-f", "json"]);
+    assert_eq!(diff.result.code(), 1, "{}\n{}", diff.stdout, diff.stderr);
+    let diff_json: serde_json::Value = serde_json::from_str(&diff.stdout).unwrap();
+    let viols = diff_json["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 2, "{viols:#?}");
+    let msgs: Vec<&str> = viols
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("@acme/format-plugin"))
+            && msgs.iter().any(|m| m.contains("@acme/commit-config")),
+        "{msgs:#?}"
+    );
+}
+
+#[test]
+fn diff_with_multipass_fix_converges_and_keeps_preexisting_untouched() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { keep } from './pre';\nexport const main = keep;\n",
+        ),
+        (
+            "src/pre.ts",
+            "export const keep = 1;\nexport const legacyDead = 2;\n",
+        ),
+    ]);
+
+    init_git_repo(d.path());
+
+    // Add a new chain of unused exports (`outer` uses `inner` from another module).
+    // Pass 1 strips `export` from `outer` (not `legacyDead`), unlocking `inner` for pass 2?
+    // Even simpler: `outer` is unused export in `src/new_a.ts` which only exists to re-export
+    // `inner` from `src/new_b.ts`. Pass 1 removes `export { inner } from './new_b'` -> pass 2
+    // removes `export` on `inner` in `src/new_b.ts`!
+    std::fs::write(
+        d.path().join("src/index.ts"),
+        "import { keep } from './pre';\nimport './new_a';\nexport const main = keep;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("src/new_a.ts"),
+        "export { inner } from './new_b';\n",
+    )
+    .unwrap();
+    std::fs::write(d.path().join("src/new_b.ts"), "export const inner = 42;\n").unwrap();
+
+    let fixed = run_in(d.path(), &["--diff=HEAD", "--fix", "-f", "json"]);
+    assert_eq!(fixed.result.code(), 0, "{}\n{}", fixed.stdout, fixed.stderr);
+    assert!(
+        fixed.stderr.contains("fixed 2 problem(s)"),
+        "expected 2-pass convergence: {}",
+        fixed.stderr
+    );
+    // Pre-existing unused export in `src/pre.ts` must remain untouched.
+    assert!(
+        std::fs::read_to_string(d.path().join("src/pre.ts"))
+            .unwrap()
+            .contains("export const legacyDead = 2;"),
+        "pre-existing violation must not be modified"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("src/new_b.ts")).unwrap(),
+        "const inner = 42;\n"
+    );
+}

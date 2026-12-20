@@ -1147,7 +1147,7 @@ impl Engine {
         let plugins_elapsed = t_plugins.elapsed();
         let scc_all = analyses.scc_all.take();
         let metrics = analyses.metrics.take();
-        let entries = if needs.entries {
+        let entries = if needs.entries || analyses.default_entries.is_some() {
             let mut set = analyses.default_entries.take();
             let dev_pat = self.dev_entries_pat.get_or_init(|| {
                 self.settings

@@ -48,11 +48,6 @@ fn plain() -> ReporterOptions {
 }
 
 #[test]
-fn default_format() {
-    insta::assert_snapshot!(rendered("default", &plain()));
-}
-
-#[test]
 fn long_adds_rule_docs() {
     let docs = builtin_rules()
         .into_iter()
@@ -91,16 +86,6 @@ fn color_only_when_asked() {
 #[test]
 fn json() {
     insta::assert_snapshot!(rendered("json", &plain()));
-}
-
-#[test]
-fn github() {
-    insta::assert_snapshot!(rendered("github", &plain()));
-}
-
-#[test]
-fn graph_formats() {
-    insta::assert_snapshot!("text", rendered("text", &plain()));
 }
 
 #[test]

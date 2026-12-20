@@ -1,10 +1,21 @@
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { afterEach } from "vitest";
 
 export const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const fixtures = join(root, "tests/fixtures");
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 /** Fails with an actionable message instead of an obscure loader error. */
 export async function loadNative() {
@@ -46,15 +57,31 @@ export async function runCli(cwd: string, args: string[]): Promise<CliOutput> {
   return { code: r.exitCode, stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
 }
 
-/** A throwaway project directory. */
+/** A throwaway project directory, automatically cleaned up after each test. */
 export function project(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), "oxcruise-e2e-"));
+  tempDirs.push(dir);
   for (const [path, content] of Object.entries(files)) {
     const full = join(dir, path);
     mkdirSync(dirname(full), { recursive: true });
     writeFileSync(full, content);
   }
   return dir;
+}
+
+/** Initialize a git repository with an initial commit in `dir`. */
+export function initGitRepo(dir: string): void {
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  execFileSync("git", ["init", "-q"], { cwd: dir, env });
+  execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: dir, env });
+  execFileSync("git", ["add", "."], { cwd: dir, env });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir, env });
 }
 
 export const nativeBuilt = existsSync(

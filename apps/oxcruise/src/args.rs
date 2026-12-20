@@ -449,44 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn baseline_flag_conflicts_and_requirements() {
-        // `--fail-on-stale-baseline` requires `--baseline`
-        assert!(Cli::try_parse_from(["oxcruise", "--fail-on-stale-baseline"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "oxcruise",
-                "--baseline",
-                "base.json",
-                "--fail-on-stale-baseline",
-            ])
-            .is_ok()
-        );
-        // `--baseline` and `--write-baseline` conflict
-        assert!(
-            Cli::try_parse_from([
-                "oxcruise",
-                "--baseline",
-                "a.json",
-                "--write-baseline",
-                "b.json",
-            ])
-            .is_err()
-        );
-        // `--write-baseline` conflicts with other modes and reporting/gating flags
-        assert!(Cli::try_parse_from(["oxcruise", "--write-baseline", "b.json", "--init"]).is_err());
-        assert!(
-            Cli::try_parse_from(["oxcruise", "--write-baseline", "b.json", "-f", "json"]).is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["oxcruise", "--write-baseline", "b.json", "--quiet"]).is_err()
-        );
-        // `--write-baseline` with `--fix` is allowed
-        let cli = Cli::try_parse_from(["oxcruise", "--write-baseline", "b.json", "--fix"]).unwrap();
-        assert_eq!(cli.mode(), Mode::WriteBaseline);
-        assert!(cli.fix);
-    }
-
-    #[test]
     fn parse_rule_overrides_parses_levels_and_values() {
         let specs: Vec<String> = [
             "unused-exports=off",

@@ -1,7 +1,7 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
   loadPlugin,
   packageCandidates,
@@ -16,6 +16,10 @@ let registry: PluginRegistry;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "oxcruise-plugins-"));
   registry = new PluginRegistry();
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
 });
 
 const write = (path: string, content: string) => {

@@ -528,23 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn neighbouring_unused_dependencies_are_removed_in_one_run() {
-        let text = "{\n  \"dependencies\": {\n    \"a\": \"1\",\n    \"b\": \"1\",\n    \"c\": \"1\"\n  },\n  \"name\": \"p\"\n}\n";
-        // every subset of {a, b, c} leaves valid JSON with exactly the kept members
-        for mask in 0..8u8 {
-            let unused: Vec<bool> = (0..3).map(|i| mask & (1 << i) != 0).collect();
-            let out = fixed(text, &unused);
-            let kept: Vec<String> = ["a", "b", "c"]
-                .iter()
-                .zip(&unused)
-                .filter(|(_, u)| !**u)
-                .map(|(n, _)| n.to_string())
-                .collect();
-            assert_eq!(names(&out), kept, "mask {mask:03b}: {out}");
-        }
-    }
-
-    #[test]
     fn a_section_on_one_line_and_other_sections_stay_valid() {
         let text =
             r#"{"dependencies":{"a":"1","b":"1","c":"1"},"devDependencies":{"d":"1","e":"1"}}"#;

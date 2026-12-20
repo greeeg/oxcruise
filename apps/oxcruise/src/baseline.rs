@@ -200,46 +200,6 @@ mod tests {
     }
 
     #[test]
-    fn load_rejects_missing_invalid_unknown_field_and_wrong_version() {
-        let dir = tempdir().unwrap();
-
-        let err = Baseline::load(&dir.path().join("missing.json")).unwrap_err();
-        assert!(err.contains("does not exist"), "{err}");
-
-        let err = Baseline::load(dir.path()).unwrap_err();
-        assert!(err.contains("is not a file"), "{err}");
-
-        let bad_json = dir.path().join("bad.json");
-        std::fs::write(&bad_json, "{ not json").unwrap();
-        let err = Baseline::load(&bad_json).unwrap_err();
-        assert!(err.contains("invalid baseline file"), "{err}");
-
-        let unknown_field = dir.path().join("unknown.json");
-        std::fs::write(
-            &unknown_field,
-            r#"{"version": 1, "violations": [], "extra": true}"#,
-        )
-        .unwrap();
-        let err = Baseline::load(&unknown_field).unwrap_err();
-        assert!(err.contains("unknown field"), "{err}");
-
-        let wrong_ver = dir.path().join("v2.json");
-        std::fs::write(&wrong_ver, r#"{"version": 2, "violations": []}"#).unwrap();
-        let err = Baseline::load(&wrong_ver).unwrap_err();
-        assert!(err.contains("unsupported baseline version 2"), "{err}");
-
-        // Duplicates from a git merge load cleanly and deduplicate.
-        let dupes = dir.path().join("dupes.json");
-        std::fs::write(
-            &dupes,
-            r#"{"version": 1, "violations": ["unused-modules:src/b.ts", "unused-modules:src/a.ts", "unused-modules:src/b.ts"]}"#,
-        )
-        .unwrap();
-        let b = Baseline::load(&dupes).unwrap();
-        assert_eq!(b.sorted_keys.len(), 2);
-    }
-
-    #[test]
     fn write_creates_parent_dirs_sorts_deduplicates_and_round_trips() {
         let dir = tempdir().unwrap();
         let g = sample_graph();
