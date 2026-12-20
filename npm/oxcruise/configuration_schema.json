@@ -304,6 +304,11 @@
           "const": "disallow",
           "description": "Unlisted layers cannot import other layers, and layers cannot import unmatched local modules.",
           "type": "string"
+        },
+        {
+          "const": "strict",
+          "description": "Same edge restrictions as `\"disallow\"`, and also reports every local module that does not\nbelong to any declared layer.",
+          "type": "string"
         }
       ]
     },
@@ -563,6 +568,50 @@
       "default": {},
       "description": "The built-in and plugin rules, by name. A rule listed here wins over its category.",
       "properties": {
+        "barrel-files": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "forbidStar": {
+                  "default": true,
+                  "description": "Flag any pure re-export module containing `export * from \"...\"` even if it re-exports from\na single source (default: `true`).",
+                  "type": "boolean"
+                },
+                "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of modules to skip."
+                },
+                "ignoreEntries": {
+                  "default": true,
+                  "description": "Skip package entry points declared in `package.json` (`main`, `module`, `types`, `exports`, `bin`)\n(default: `true`).",
+                  "type": "boolean"
+                },
+                "ignoreTypeOnly": {
+                  "default": false,
+                  "description": "Ignore type-only re-exports (`export type { ... } from \"...\"`) so pure type barrels are not\nreported (default: `false`).",
+                  "type": "boolean"
+                },
+                "level": {
+                  "$ref": "#/$defs/Level"
+                },
+                "minReexports": {
+                  "default": 1,
+                  "description": "Minimum number of distinct re-exported source modules before a pure re-export module is\nflagged as a barrel file (default: `1`, minimum: `1`).",
+                  "format": "uint",
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules."
+        },
         "circular-dependencies": {
           "anyOf": [
             {
@@ -808,7 +857,12 @@
                 },
                 "default": {
                   "$ref": "#/$defs/LayerDefault",
-                  "description": "`\"allow\"` (default) leaves unlisted layers and unmatched local targets unrestricted;\n`\"disallow\"` denies unlisted layers and imports into unmatched local modules."
+                  "description": "`\"allow\"` (default) leaves unlisted layers and unmatched local targets unrestricted;\n`\"disallow\"` denies unlisted layers and imports into unmatched local modules;\n`\"strict\"` enforces `\"disallow\"` and also reports unlayered local modules."
+                },
+                "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of unlayered local modules excluded from `default: \"disallow\"` and `\"strict\"` checks\n(neither flagged as unlayered nor rejected as import targets)."
                 },
                 "ignoreTypeOnly": {
                   "default": false,
@@ -916,6 +970,48 @@
           ],
           "description": "Reports use of peer dependencies."
         },
+        "type-only-dependencies": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "conventions": {
+                  "$ref": "#/$defs/ConventionFilter",
+                  "default": true,
+                  "description": "Which tool conventions and tool configuration files count as runtime usage: `true` (all,\nthe default), `false`, or names."
+                },
+                "devEntries": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their direct dependencies (not helpers they import)."
+                },
+                "ignore": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of package names to skip."
+                },
+                "level": {
+                  "$ref": "#/$defs/Level"
+                },
+                "production": {
+                  "default": false,
+                  "description": "Production mode: tests, dev entries, and tool configuration files do not count as runtime\nusage. `package.json` scripts still count as runtime usage.",
+                  "type": "boolean"
+                },
+                "test": {
+                  "$ref": "#/$defs/OneOrMany",
+                  "default": [],
+                  "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
+                }
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Reports packages in `package.json` `dependencies` that code imports only for types (`import type`, `export type`, or `/// <reference types>`) and never at runtime."
+        },
         "undeclared-packages": {
           "anyOf": [
             {
@@ -998,7 +1094,7 @@
                     "@public",
                     "@ignore"
                   ],
-                  "description": "JSDoc tags that mark an export as intentionally public or ignored (`@public`, `@internal`, `@ignore`).\nDefaults to `[\"@public\", \"@ignore\"]`."
+                  "description": "JSDoc tags that mark an export as intentionally retained (built-in `@public`, `@internal`,\n`@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).\nDefaults to `[\"@public\", \"@ignore\"]`."
                 },
                 "includeEntryExports": {
                   "default": false,
@@ -1174,7 +1270,7 @@
               "type": "null"
             }
           ],
-          "description": "Active tool conventions filter (inherited by `unused-*` rules)."
+          "description": "Active tool conventions filter (inherited by `unused-*` rules and `type-only-dependencies`)."
         },
         "devEntries": {
           "anyOf": [
@@ -1185,7 +1281,7 @@
               "type": "null"
             }
           ],
-          "description": "Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules)."
+          "description": "Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules and `type-only-dependencies`)."
         },
         "test": {
           "anyOf": [
@@ -1196,7 +1292,7 @@
               "type": "null"
             }
           ],
-          "description": "Globs of test files (inherited by `dependencies-on-tests`,\n`dev-dependencies-in-production`, `unused-exports`, `unused-modules`, `unused-packages`)."
+          "description": "Globs of test files (inherited by `dependencies-on-tests`,\n`dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`,\n`unused-modules`, `unused-packages`)."
         }
       },
       "type": "object"

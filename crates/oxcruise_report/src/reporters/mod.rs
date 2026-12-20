@@ -1,6 +1,8 @@
 mod err;
 mod github;
+mod gitlab;
 mod json;
+mod markdown;
 mod sarif;
 mod text;
 
@@ -104,6 +106,8 @@ pub fn render(
             w.finish()
         }
         OutputFormat::Github => github::render(result, out),
+        OutputFormat::Gitlab => gitlab::render(result, out),
+        OutputFormat::Markdown => markdown::render(result, out),
         OutputFormat::Sarif => sarif::render(result, out),
         OutputFormat::Text => text::render(result, out),
         OutputFormat::External(name) => {
@@ -169,6 +173,15 @@ fn render_graph_with_pool(
         OutputFormat::Github => {
             let violations = violation_outs(report.graph, report.violations);
             github::render_violations(&violations, out)
+        }
+        OutputFormat::Gitlab => {
+            let violations = violation_outs(report.graph, report.violations);
+            gitlab::render_violations(&violations, out)
+        }
+        OutputFormat::Markdown => {
+            let violations = violation_outs(report.graph, report.violations);
+            let summary = Summary::new(report.graph, report.totals);
+            markdown::render_violations(&violations, &summary, out)
         }
         OutputFormat::Sarif => {
             let violations = violation_outs(report.graph, report.violations);

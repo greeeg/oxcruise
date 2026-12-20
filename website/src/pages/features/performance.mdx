@@ -32,11 +32,11 @@ Values show the best wall time of 3 runs (1 run at 50,000 modules and above) and
 
 | Target | Oxcruise (time / peak RSS) | dependency-cruiser 18.9.1 | Speedup |
 | --- | --- | --- | --- |
-| 1,000 modules (JS) | 0.02 s / 21 MB | 0.34 s / 148 MB | 19x |
-| 5,000 modules (JS) | 0.05 s / 43 MB | 1.09 s / 335 MB | 23x |
-| 20,000 modules (JS) | 0.18 s / 91 MB | 3.56 s / 967 MB | 19x |
-| 50,000 modules (JS, 1 run) | 0.55 s / 187 MB | not run | |
-| 100,000 modules (JS, 1 run) | 2.64 s / 336 MB | not run | |
+| 1,000 modules (JS) | 0.02 s / 21 MB | 0.35 s / 147 MB | 20x |
+| 5,000 modules (JS) | 0.05 s / 42 MB | 1.12 s / 334 MB | 23x |
+| 20,000 modules (JS) | 0.18 s / 93 MB | 3.93 s / 967 MB | 21x |
+| 50,000 modules (JS, 1 run) | 0.57 s / 191 MB | not run | |
+| 100,000 modules (JS, 1 run) | 1.99 s / 342 MB | not run | |
 
 See [Compare with dependency-cruiser](/compare/dependency-cruiser) for feature differences.
 
@@ -49,12 +49,12 @@ Values show the best wall time of 3 runs and peak RSS memory.
 
 | Target | Oxcruise (time / peak RSS) | Knip 6.56.2 | Speedup |
 | --- | --- | --- | --- |
-| 1,000 modules (TS) | 0.02 s / 28 MB | 0.26 s / 116 MB | 12x |
-| 1,000 modules (TS, `--production`) | 0.02 s / 29 MB | 0.26 s / 116 MB | 13x |
-| 5,000 modules (TS) | 0.06 s / 64 MB | 0.56 s / 225 MB | 10x |
-| 5,000 modules (TS, `--production`) | 0.06 s / 63 MB | 0.54 s / 223 MB | 9x |
-| 20,000 modules (TS) | 0.21 s / 160 MB | 1.71 s / 547 MB | 8x |
-| 20,000 modules (TS, `--production`) | 0.22 s / 167 MB | 1.66 s / 526 MB | 8x |
+| 1,000 modules (TS) | 0.02 s / 29 MB | 0.28 s / 120 MB | 13x |
+| 1,000 modules (TS, `--production`) | 0.02 s / 29 MB | 0.27 s / 117 MB | 13x |
+| 5,000 modules (TS) | 0.06 s / 62 MB | 0.56 s / 223 MB | 10x |
+| 5,000 modules (TS, `--production`) | 0.07 s / 65 MB | 0.55 s / 224 MB | 8x |
+| 20,000 modules (TS) | 0.21 s / 158 MB | 1.76 s / 544 MB | 8x |
+| 20,000 modules (TS, `--production`) | 0.23 s / 162 MB | 1.73 s / 526 MB | 8x |
 
 See [Compare with Knip](/compare/knip) for design and feature differences.
 
@@ -65,15 +65,15 @@ Values show the best wall time of 3 runs and peak RSS memory.
 
 | Target | Oxcruise (cold) | Fallow 3.59.1 (cold `--no-cache`) | Fallow 3.59.1 (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| 1,000 modules (TS, dead code) | 0.015 s / 28 MB | 0.044 s / 58 MB | 0.057 s / 55 MB | 3.0x |
-| 1,000 modules (TS, `--production`) | 0.016 s / 23 MB | 0.074 s / 71 MB | 0.096 s / 68 MB | 4.5x |
-| 5,000 modules (TS, dead code) | 0.047 s / 60 MB | 0.176 s / 145 MB | 0.238 s / 137 MB | 3.8x |
-| 5,000 modules (TS, `--production`) | 0.048 s / 60 MB | 0.290 s / 194 MB | 0.302 s / 174 MB | 6.0x |
-| 20,000 modules (TS, dead code) | 0.181 s / 153 MB | 0.810 s / 425 MB | 0.866 s / 394 MB | 4.5x |
-| 20,000 modules (TS, `--production`) | 0.183 s / 147 MB | 1.345 s / 574 MB | 1.442 s / 532 MB | 7.3x |
-| 1,000 modules (JS, cycles) | 0.012 s / 20 MB | 0.033 s / 46 MB | 0.045 s / 43 MB | 2.7x |
-| 5,000 modules (JS, cycles) | 0.039 s / 43 MB | 0.112 s / 91 MB | 0.178 s / 87 MB | 2.8x |
-| 20,000 modules (JS, cycles) | 0.151 s / 91 MB | 0.544 s / 237 MB | 0.599 s / 235 MB | 3.6x |
+| 1,000 modules (TS, dead code) | 0.015 s / 27 MB | 0.045 s / 58 MB | 0.056 s / 55 MB | 3.0x |
+| 1,000 modules (TS, `--production`) | 0.016 s / 29 MB | 0.073 s / 69 MB | 0.094 s / 70 MB | 4.7x |
+| 5,000 modules (TS, dead code) | 0.048 s / 62 MB | 0.194 s / 142 MB | 0.245 s / 125 MB | 4.0x |
+| 5,000 modules (TS, `--production`) | 0.049 s / 64 MB | 0.296 s / 183 MB | 0.307 s / 178 MB | 6.0x |
+| 20,000 modules (TS, dead code) | 0.183 s / 151 MB | 0.835 s / 418 MB | 0.886 s / 402 MB | 4.6x |
+| 20,000 modules (TS, `--production`) | 0.187 s / 161 MB | 1.407 s / 560 MB | 1.494 s / 551 MB | 7.5x |
+| 1,000 modules (JS, cycles) | 0.012 s / 20 MB | 0.032 s / 47 MB | 0.045 s / 43 MB | 2.6x |
+| 5,000 modules (JS, cycles) | 0.039 s / 42 MB | 0.113 s / 94 MB | 0.175 s / 91 MB | 2.9x |
+| 20,000 modules (JS, cycles) | 0.153 s / 90 MB | 0.514 s / 234 MB | 0.643 s / 236 MB | 3.4x |
 
 See [Compare with Fallow](/compare/fallow) for design and feature differences.
 
@@ -83,21 +83,21 @@ Criterion measurements on single-file extraction and a 50,000-module, 300,000-de
 
 | Benchmark | Time |
 | --- | --- |
-| Extract one TS module, 10 dependencies (6 KB) | 25.2 µs (~239 MiB/s) |
-| Extract one TS module, 100 dependencies (60 KB) | 260 µs (~235 MiB/s) |
-| Extract one TS module, 400 dependencies (250 KB) | 1.40 ms (~176 MiB/s) |
-| Extract one MDX module, 20 dependencies | 6.10 µs (~435 MiB/s) |
-| Extract one MDX module, prose only | 1.52 µs (~1.49 GiB/s) |
-| Extract one MDX module, mixed prose and ESM | 8.82 µs (~264 MiB/s) |
-| Freeze graph (sort and CSR) | 3.94 ms |
-| Tarjan SCC | 1.74 ms |
-| BFS reachability from one module | 649 µs |
-| `circular-dependencies` (default limit 100 per component) | 3.54 ms |
-| Export usage (`unused-exports` analysis) | 30.6 ms |
-| File tree build | 2.15 ms |
-| `folder-structure` (`require` and `allow` with capture) | 10.3 ms |
-| `visibility` with `folders` | 1.38 ms |
-| `circular-dependencies` with `folders` | 5.88 ms |
+| Extract one TS module, 10 dependencies (6 KB) | 27.0 µs (~222 MiB/s) |
+| Extract one TS module, 100 dependencies (60 KB) | 269 µs (~227 MiB/s) |
+| Extract one TS module, 400 dependencies (250 KB) | 1.44 ms (~171 MiB/s) |
+| Extract one MDX module, 20 dependencies | 6.23 µs (~427 MiB/s) |
+| Extract one MDX module, prose only | 1.62 µs (~1.40 GiB/s) |
+| Extract one MDX module, mixed prose and ESM | 9.60 µs (~243 MiB/s) |
+| Freeze graph (sort and CSR) | 4.04 ms |
+| Tarjan SCC | 1.80 ms |
+| BFS reachability from one module | 654 µs |
+| `circular-dependencies` (default limit 100 per component) | 3.78 ms |
+| Export usage (`unused-exports` analysis) | 29.2 ms |
+| File tree build | 2.36 ms |
+| `folder-structure` (`require` and `allow` with capture) | 10.5 ms |
+| `visibility` with `folders` | 1.36 ms |
+| `circular-dependencies` with `folders` | 6.06 ms |
 
 ## Reproduce locally
 

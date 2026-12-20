@@ -87,6 +87,12 @@ declare_rule! {
     ///   "ignore": ["src/generated/**"]
     /// }
     /// ```
+    ///
+    /// ### Fix
+    ///
+    /// This rule has a destructive automatic fix that deletes each unreachable module from disk.
+    /// Plain `oxcruise --fix` skips it. Run `oxcruise --fix-dry-run --fix-dangerously` to preview
+    /// deletions and `oxcruise --fix-dangerously` to apply them.
     UnusedModules, category = suspicious, version = "0.1.0", config = UnusedModulesConfig
 }
 
@@ -287,6 +293,10 @@ impl Rule for UnusedModules {
         true
     }
 
+    fn fix_kind() -> Option<oxcruise_core::FixKind> {
+        Some(oxcruise_core::FixKind::Dangerous)
+    }
+
     fn requirements(&self) -> Analyses {
         let mut req = Analyses::ENTRIES | Analyses::MANIFESTS;
         if self.conventions.is_enabled() {
@@ -322,6 +332,10 @@ impl Rule for UnusedModules {
         {
             return;
         }
-        cx.report_module(m, "this module cannot be reached from any entry point");
+        cx.report_module_fix(
+            m,
+            "this module cannot be reached from any entry point",
+            oxcruise_core::Fix::delete_file(module.path.clone()),
+        );
     }
 }

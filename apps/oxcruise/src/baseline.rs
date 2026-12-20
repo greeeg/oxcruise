@@ -15,10 +15,11 @@ struct BaselineFile {
     violations: Vec<String>,
 }
 
-/// Loaded baseline keys (mapped to whether each entry matched at least one violation).
+/// Loaded baseline keys, sorted and indexed for zero-clone reuse across passes.
 #[derive(Debug, Clone, Default)]
 pub struct Baseline {
-    keys: FxHashMap<String, bool>,
+    sorted_keys: Vec<String>,
+    index: FxHashMap<String, usize>,
 }
 
 /// Result of filtering a run's violations against a [`Baseline`].
@@ -69,12 +70,14 @@ impl Baseline {
                 path.display()
             ));
         }
-        let mut keys =
-            FxHashMap::with_capacity_and_hasher(file.violations.len(), Default::default());
-        for key in file.violations {
-            keys.insert(key, false);
+        let mut sorted_keys = file.violations;
+        sorted_keys.sort_unstable();
+        sorted_keys.dedup();
+        let mut index = FxHashMap::with_capacity_and_hasher(sorted_keys.len(), Default::default());
+        for (i, key) in sorted_keys.iter().enumerate() {
+            index.insert(key.clone(), i);
         }
-        Ok(Self { keys })
+        Ok(Self { sorted_keys, index })
     }
 
     /// Write a sorted, deduplicated baseline file from `violations`. Returns the number of
@@ -107,26 +110,28 @@ impl Baseline {
         Ok(count)
     }
 
-    /// Filter `violations` against this baseline.
-    pub fn apply(mut self, graph: &Graph, violations: Vec<Violation>) -> Applied {
+    /// Filter `violations` against this baseline without cloning the loaded key map.
+    pub fn apply(&self, graph: &Graph, violations: Vec<Violation>) -> Applied {
         let mut remaining = Vec::with_capacity(violations.len());
         let mut baselined = 0;
+        let mut matched = vec![false; self.sorted_keys.len()];
         let mut key_buf = String::new();
         for v in violations {
             v.write_baseline_key(graph, &mut key_buf);
-            if let Some(matched) = self.keys.get_mut(key_buf.as_str()) {
-                *matched = true;
+            if let Some(&idx) = self.index.get(key_buf.as_str()) {
+                matched[idx] = true;
                 baselined += 1;
             } else {
                 remaining.push(v);
             }
         }
-        let mut stale: Vec<String> = self
-            .keys
-            .into_iter()
-            .filter_map(|(k, matched)| (!matched).then_some(k))
+        let stale: Vec<String> = self
+            .sorted_keys
+            .iter()
+            .zip(matched)
+            .filter(|&(_, seen)| !seen)
+            .map(|(k, _)| k.clone())
             .collect();
-        stale.sort_unstable();
         Applied {
             remaining,
             baselined,
@@ -141,21 +146,22 @@ impl Baseline {
         graph: &Graph,
         violations: &[Violation],
     ) -> Result<(usize, usize), String> {
-        let mut loaded = Self::load(path)?;
-        let total = loaded.keys.len();
+        let loaded = Self::load(path)?;
+        let total = loaded.sorted_keys.len();
+        let mut matched = vec![false; total];
         let mut key_buf = String::new();
         for v in violations {
             v.write_baseline_key(graph, &mut key_buf);
-            if let Some(matched) = loaded.keys.get_mut(key_buf.as_str()) {
-                *matched = true;
+            if let Some(&idx) = loaded.index.get(key_buf.as_str()) {
+                matched[idx] = true;
             }
         }
-        let mut kept: Vec<String> = loaded
-            .keys
+        let kept: Vec<String> = loaded
+            .sorted_keys
             .into_iter()
-            .filter_map(|(k, matched)| matched.then_some(k))
+            .zip(matched)
+            .filter_map(|(k, seen)| seen.then_some(k))
             .collect();
-        kept.sort_unstable();
         let kept_count = kept.len();
         let removed = total - kept_count;
         let file = BaselineFile {
@@ -230,7 +236,7 @@ mod tests {
         )
         .unwrap();
         let b = Baseline::load(&dupes).unwrap();
-        assert_eq!(b.keys.len(), 2);
+        assert_eq!(b.sorted_keys.len(), 2);
     }
 
     #[test]
@@ -273,14 +279,16 @@ mod tests {
         let ma = g.find("src/a.ts").unwrap();
         let mb = g.find("src/b.ts").unwrap();
 
-        let baseline = Baseline {
-            keys: [
-                ("unused-modules:src/a.ts".to_string(), false),
-                ("unused-modules:src/c.ts".to_string(), false),
-            ]
-            .into_iter()
-            .collect(),
-        };
+        let sorted_keys = vec![
+            "unused-modules:src/a.ts".to_string(),
+            "unused-modules:src/c.ts".to_string(),
+        ];
+        let index = sorted_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i))
+            .collect();
+        let baseline = Baseline { sorted_keys, index };
 
         let applied = baseline.apply(
             &g,

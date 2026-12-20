@@ -228,7 +228,16 @@ fn cruise_inner(
                 FileTree::with_unlisted(rel(&expanded_files), rel(&expanded_unlisted))
             })
         });
-        let discovered = discover(opts, &resolver, pool, entries, Some(walk_meta), None, None);
+        let discovered = discover(
+            opts,
+            &resolver,
+            pool,
+            entries,
+            Some(walk_meta),
+            None,
+            None,
+            None,
+        );
         (
             discovered,
             tree.map(|t| t.join().expect("the file tree thread panicked")),
@@ -237,91 +246,13 @@ fn cruise_inner(
     let discover_elapsed = t_discover.elapsed();
 
     // Move each discovered file's facts into an `Arc<CachedFile>` (zero cloning) so Head's
-    // `freeze` and Base's `discover` share immutable facts lock-free.
+    // `freeze` and subsequent incremental/base passes share immutable facts lock-free.
     let retain_symbols = cache_symbols && opts.extract.symbols;
-    let cached_files = capture_cache.then(|| {
-        let mut files =
-            FxHashMap::with_capacity_and_hasher(discovered.nodes.len(), Default::default());
-        for i in 0..discovered.nodes.len() {
-            if !matches!(discovered.nodes[i].key, NodeKey::Path(_)) {
-                continue;
-            }
-            let Some(Processed::Owned(p)) = discovered.nodes[i].processed.take() else {
-                continue;
-            };
-            if matches!(discovered.nodes[i].out, OutTargets::InlineKnownLocal) {
-                let targets = p
-                    .deps
-                    .iter()
-                    .map(|(_, res, _)| match res {
-                        DepResolution::KnownLocal(t) => *t,
-                        DepResolution::Resolved(_) => {
-                            unreachable!("InlineKnownLocal only contains KnownLocal deps")
-                        }
-                    })
-                    .collect();
-                discovered.nodes[i].out = OutTargets::Explicit(targets);
-            }
-            let mut own_used = if !retain_symbols && opts.extract.symbols {
-                Vec::with_capacity(p.deps.len())
-            } else {
-                Vec::new()
-            };
-            let deps = p
-                .deps
-                .into_iter()
-                .map(|(dep, res, used)| {
-                    let resolved = match res {
-                        DepResolution::Resolved(r) => r,
-                        DepResolution::KnownLocal(t) => {
-                            let NodeKey::Path(ref target_path) = discovered.nodes[t as usize].key
-                            else {
-                                unreachable!("KnownLocal always points to a Path node");
-                            };
-                            Resolved {
-                                target: Target::Local(target_path.clone()),
-                                kinds: DepKinds::LOCAL,
-                            }
-                        }
-                    };
-                    let cached_used = if retain_symbols {
-                        used
-                    } else {
-                        if opts.extract.symbols {
-                            own_used.push(used);
-                        }
-                        UsedNames::All
-                    };
-                    (dep, resolved, cached_used)
-                })
-                .collect();
-            let (cached_exports, own_exports) = if retain_symbols {
-                (p.exports, vec![])
-            } else {
-                (vec![], p.exports)
-            };
-            let arc = Arc::new(CachedFile {
-                deps,
-                file_suppressions: p.file_suppressions,
-                parse_error: p.parse_error,
-                exports: cached_exports,
-                extracted_symbols: retain_symbols,
-            });
-            let NodeKey::Path(ref path) = discovered.nodes[i].key else {
-                unreachable!();
-            };
-            files.insert(path.clone(), Arc::clone(&arc));
-            discovered.nodes[i].processed = Some(Processed::Reused {
-                cached: arc,
-                own_exports,
-                own_used,
-            });
-        }
-        files
-    });
+    let cached_files =
+        capture_cache.then(|| capture_cached_files(&mut discovered, opts, retain_symbols));
 
     let t_freeze = Instant::now();
-    let mut output = freeze(opts, &resolver, pool, discovered, None);
+    let mut output = freeze(opts, &resolver, pool, discovered, None, None);
     let freeze_elapsed = t_freeze.elapsed();
     output.file_tree = file_tree;
     output.timings = CruiseTimings {
@@ -331,28 +262,250 @@ fn cruise_inner(
     };
 
     let cache = capture_cache.then(|| {
-        let manifest_dirs = output
-            .manifests
-            .iter()
-            .map(|m| {
-                if m.rel_dir.is_empty() {
-                    opts.root.clone()
-                } else {
-                    opts.root.join(&m.rel_dir)
-                }
-            })
-            .collect();
-        CruiseReuseCache {
-            expanded: saved_expanded.unwrap(),
-            workspace: resolver.workspace().clone(),
-            manifests: output.manifests.clone(),
-            manifest_dirs,
-            manifest_peers: opts.manifest_peers,
-            manifest_tool_configs: opts.manifest_tool_configs,
-            files: cached_files.unwrap(),
-        }
+        build_reuse_cache(
+            opts,
+            saved_expanded.unwrap(),
+            resolver.workspace().clone(),
+            &output.manifests,
+            cached_files.unwrap(),
+        )
     });
     Ok((output, cache))
+}
+
+fn capture_cached_files(
+    discovered: &mut Discovered,
+    opts: &CruiseOptions,
+    retain_symbols: bool,
+) -> FxHashMap<PathBuf, Arc<CachedFile>> {
+    let mut files = FxHashMap::with_capacity_and_hasher(discovered.nodes.len(), Default::default());
+    for i in 0..discovered.nodes.len() {
+        if !matches!(discovered.nodes[i].key, NodeKey::Path(_)) {
+            continue;
+        }
+        if let Some(Processed::Reused { cached, .. }) = &discovered.nodes[i].processed {
+            let NodeKey::Path(ref path) = discovered.nodes[i].key else {
+                unreachable!();
+            };
+            files.insert(path.clone(), Arc::clone(cached));
+            continue;
+        }
+        let Some(Processed::Owned(p)) = discovered.nodes[i].processed.take() else {
+            continue;
+        };
+        if matches!(discovered.nodes[i].out, OutTargets::InlineKnownLocal) {
+            let targets = p
+                .deps
+                .iter()
+                .map(|(_, res, _)| match res {
+                    DepResolution::KnownLocal(t) => *t,
+                    DepResolution::Resolved(_) => {
+                        unreachable!("InlineKnownLocal only contains KnownLocal deps")
+                    }
+                })
+                .collect();
+            discovered.nodes[i].out = OutTargets::Explicit(targets);
+        }
+        let mut own_used = if !retain_symbols && opts.extract.symbols {
+            Vec::with_capacity(p.deps.len())
+        } else {
+            Vec::new()
+        };
+        let deps = p
+            .deps
+            .into_iter()
+            .map(|(dep, res, used)| {
+                let resolved = match res {
+                    DepResolution::Resolved(r) => r,
+                    DepResolution::KnownLocal(t) => {
+                        let NodeKey::Path(ref target_path) = discovered.nodes[t as usize].key
+                        else {
+                            unreachable!("KnownLocal always points to a Path node");
+                        };
+                        Resolved {
+                            target: Target::Local(target_path.clone()),
+                            kinds: DepKinds::LOCAL,
+                        }
+                    }
+                };
+                let cached_used = if retain_symbols {
+                    used
+                } else {
+                    if opts.extract.symbols {
+                        own_used.push(used);
+                    }
+                    UsedNames::All
+                };
+                (dep, resolved, cached_used)
+            })
+            .collect();
+        let (cached_exports, own_exports) = if retain_symbols {
+            (p.exports, vec![])
+        } else {
+            (vec![], p.exports)
+        };
+        let arc = Arc::new(CachedFile {
+            deps,
+            file_suppressions: p.file_suppressions,
+            parse_error: p.parse_error,
+            exports: cached_exports,
+            extracted_symbols: retain_symbols,
+        });
+        let NodeKey::Path(ref path) = discovered.nodes[i].key else {
+            unreachable!();
+        };
+        files.insert(path.clone(), Arc::clone(&arc));
+        discovered.nodes[i].processed = Some(Processed::Reused {
+            cached: arc,
+            own_exports,
+            own_used,
+        });
+    }
+    files
+}
+
+fn build_reuse_cache(
+    opts: &CruiseOptions,
+    expanded: Expanded,
+    workspace: Workspace,
+    manifests: &[DeclaredManifest],
+    files: FxHashMap<PathBuf, Arc<CachedFile>>,
+) -> CruiseReuseCache {
+    let manifest_dirs = manifests
+        .iter()
+        .map(|m| {
+            if m.rel_dir.is_empty() {
+                opts.root.clone()
+            } else {
+                opts.root.join(&m.rel_dir)
+            }
+        })
+        .collect();
+    CruiseReuseCache {
+        expanded,
+        workspace,
+        manifests: manifests.to_vec(),
+        manifest_dirs,
+        manifest_peers: opts.manifest_peers,
+        manifest_tool_configs: opts.manifest_tool_configs,
+        files,
+    }
+}
+
+/// Incrementally re-discover the on-disk graph after modifying or deleting a small set of files
+/// (such as between `--fix` convergence passes), reusing cached AST/resolution facts and manifests
+/// for all unaffected files.
+#[allow(clippy::too_many_arguments)]
+pub fn cruise_incremental_in_pool(
+    opts: &CruiseOptions,
+    pool: &rayon::ThreadPool,
+    mut cache: CruiseReuseCache,
+    modified: &FxHashSet<PathBuf>,
+    deleted: &FxHashSet<PathBuf>,
+    resolve_config_changed: bool,
+    tool_config_changed: bool,
+    cache_symbols: bool,
+) -> Result<(CruiseOutput, CruiseReuseCache), String> {
+    let t_walk = Instant::now();
+    for p in modified.iter().chain(deleted.iter()) {
+        cache.files.remove(p);
+    }
+    let gitignore_changed = modified
+        .iter()
+        .chain(deleted.iter())
+        .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(".gitignore"));
+    if gitignore_changed {
+        cache.expanded = crate::walk::expand_entries(opts)?;
+    } else if !deleted.is_empty() {
+        cache.expanded.sources.retain(|p| !deleted.contains(p));
+        cache.expanded.files.retain(|p| !deleted.contains(p));
+        cache.expanded.unlisted.retain(|p| !deleted.contains(p));
+    }
+    let mut resolve_cfg = opts.resolve.clone();
+    resolve_cfg.threads = opts.threads;
+    if !cache.expanded.has_tsconfig
+        && !resolve_config_changed
+        && matches!(resolve_cfg.tsconfig, oxcruise_resolve::TsconfigMode::Auto)
+    {
+        resolve_cfg.tsconfig = oxcruise_resolve::TsconfigMode::None;
+    }
+    let resolver = if !resolve_config_changed {
+        Resolver::new_with_workspace(resolve_cfg, cache.workspace.clone())
+    } else {
+        Resolver::new(resolve_cfg)
+    };
+    let walk = t_walk.elapsed();
+
+    let t_discover = Instant::now();
+    let entries = cache.expanded.sources.clone();
+    let invalidation = ReuseInvalidation {
+        deleted,
+        resolve_config_changed,
+    };
+    let (mut discovered, file_tree) = std::thread::scope(|scope| {
+        let tree = opts.file_tree.then(|| {
+            let files_ref = &cache.expanded.files;
+            let unlisted_ref = &cache.expanded.unlisted;
+            scope.spawn(move || {
+                let rel = |paths: &[std::path::PathBuf]| -> Vec<String> {
+                    paths
+                        .iter()
+                        .map(|p| oxcruise_resolve::relative_to(&opts.root, p))
+                        .collect()
+                };
+                FileTree::with_unlisted(rel(files_ref), rel(unlisted_ref))
+            })
+        });
+        let discovered = discover(
+            opts,
+            &resolver,
+            pool,
+            entries,
+            None,
+            None,
+            Some(&cache),
+            Some(&invalidation),
+        );
+        (
+            discovered,
+            tree.map(|t| t.join().expect("the file tree thread panicked")),
+        )
+    });
+    let discover_elapsed = t_discover.elapsed();
+
+    let retain_symbols = cache_symbols && opts.extract.symbols;
+    let cached_files = capture_cached_files(&mut discovered, opts, retain_symbols);
+
+    let t_freeze = Instant::now();
+    let reusable_manifests = (!resolve_config_changed
+        && (!opts.manifest_tool_configs || !tool_config_changed)
+        && opts.manifests
+        && !cache.manifests.is_empty()
+        && (!opts.manifest_peers || cache.manifest_peers)
+        && (!opts.manifest_tool_configs || cache.manifest_tool_configs))
+        .then_some(&cache);
+    let mut output = freeze(opts, &resolver, pool, discovered, reusable_manifests, None);
+    let freeze_elapsed = t_freeze.elapsed();
+    output.file_tree = file_tree;
+    output.timings = CruiseTimings {
+        walk,
+        discover: discover_elapsed,
+        freeze: freeze_elapsed,
+    };
+
+    let next_cache = build_reuse_cache(
+        opts,
+        cache.expanded,
+        resolver.workspace().clone(),
+        &output.manifests,
+        cached_files,
+    );
+    Ok((output, next_cache))
+}
+
+struct ReuseInvalidation<'a> {
+    deleted: &'a FxHashSet<PathBuf>,
+    resolve_config_changed: bool,
 }
 
 /// Discover the base-commit graph using an in-memory [`OverlayFs`] and an immutable
@@ -402,6 +555,7 @@ pub fn cruise_base_in_pool(
             None,
             Some(overlay.as_ref()),
             Some(cache),
+            None,
         );
         (
             discovered,
@@ -418,7 +572,14 @@ pub fn cruise_base_in_pool(
         && (!opts.manifest_peers || cache.manifest_peers)
         && (!opts.manifest_tool_configs || cache.manifest_tool_configs))
         .then_some(cache);
-    let mut output = freeze(opts, &resolver, pool, discovered, reusable_manifests);
+    let mut output = freeze(
+        opts,
+        &resolver,
+        pool,
+        discovered,
+        reusable_manifests,
+        Some(overlay.as_ref()),
+    );
     let freeze_elapsed = t_freeze.elapsed();
     output.file_tree = file_tree;
     output.timings = CruiseTimings {
@@ -923,22 +1084,34 @@ fn process(
     local_index: Option<&LocalIndex<'_>>,
     overlay: Option<&OverlayFs>,
     reuse: Option<&CruiseReuseCache>,
+    invalidation: Option<&ReuseInvalidation<'_>>,
     path: &Path,
 ) -> Processed {
-    if let (Some(ov), Some(cache)) = (overlay, reuse)
-        && !ov.files.contains_key(path)
+    if let Some(cache) = reuse
+        && overlay.is_none_or(|ov| !ov.files.contains_key(path))
         && let Some(cached) = cache.files.get(path)
         && (!extract_opts.symbols || cached.extracted_symbols)
     {
         let dep_reusable = |head_res: &Resolved| -> bool {
-            !ov.resolve_config_changed
-                && match &head_res.target {
-                    Target::Core(_) | Target::Skip | Target::Npm { .. } => true,
-                    Target::Local(p) => {
-                        !ov.absent.contains(p.as_path()) && !ov.may_collide_with_deleted(p)
+            if let Some(ov) = overlay {
+                !ov.resolve_config_changed
+                    && match &head_res.target {
+                        Target::Core(_) | Target::Skip | Target::Npm { .. } => true,
+                        Target::Local(p) => {
+                            !ov.absent.contains(p.as_path()) && !ov.may_collide_with_deleted(p)
+                        }
+                        Target::Unresolved(_) => false,
                     }
-                    Target::Unresolved(_) => false,
-                }
+            } else if let Some(inv) = invalidation {
+                !inv.resolve_config_changed
+                    && match &head_res.target {
+                        Target::Core(_) | Target::Skip | Target::Npm { .. } => true,
+                        Target::Local(p) => !inv.deleted.contains(p.as_path()),
+                        Target::Unresolved(_) => false,
+                    }
+            } else {
+                false
+            }
         };
         if cached.deps.iter().all(|(_, r, _)| dep_reusable(r)) {
             return Processed::Reused {
@@ -1240,6 +1413,7 @@ fn is_static_es(dep: &RawDependency) -> bool {
 
 /// The graph is built on the calling thread, which sleeps while the pool parses; only the
 /// parse-and-resolve jobs run on the pool.
+#[allow(clippy::too_many_arguments)]
 fn discover(
     opts: &CruiseOptions,
     resolver: &Resolver,
@@ -1248,6 +1422,7 @@ fn discover(
     walk_meta: Option<WalkMeta>,
     overlay: Option<&OverlayFs>,
     reuse: Option<&CruiseReuseCache>,
+    invalidation: Option<&ReuseInvalidation<'_>>,
 ) -> Discovered {
     let mut extract_opts = opts.extract.clone();
     if !extract_opts.symbols {
@@ -1327,6 +1502,7 @@ fn discover(
                                 local_index_ref,
                                 overlay,
                                 reuse,
+                                invalidation,
                                 path,
                             ),
                         )
@@ -1357,7 +1533,15 @@ fn discover(
                         let tx = tx.clone();
                         scope.spawn(move |_| {
                             let done = catch_unwind(AssertUnwindSafe(|| {
-                                process(resolver, extract_opts, None, overlay, reuse, &path)
+                                process(
+                                    resolver,
+                                    extract_opts,
+                                    None,
+                                    overlay,
+                                    reuse,
+                                    invalidation,
+                                    &path,
+                                )
                             }));
                             let _ = tx.send((idx, done));
                         });
@@ -1604,6 +1788,7 @@ fn freeze(
     pool: &rayon::ThreadPool,
     mut d: Discovered,
     reusable_manifests: Option<&CruiseReuseCache>,
+    overlay: Option<&OverlayFs>,
 ) -> CruiseOutput {
     let ws = resolver.workspace();
     let mut modules: Vec<Module> = Vec::with_capacity(d.nodes.len());
@@ -1645,7 +1830,7 @@ fn freeze(
         {
             reused
         } else {
-            attach_manifests(opts, resolver, pool, &d, &mut modules)
+            attach_manifests(opts, resolver, pool, &d, &mut modules, overlay)
         }
     } else {
         vec![]
@@ -1897,6 +2082,7 @@ fn export_of(e: ExportFact, from: Option<ModuleId>) -> Export {
         duplicate_of: e.duplicate_of,
         fix: e.fix,
         flags: e.flags,
+        tags: e.tags,
     }
 }
 
@@ -1908,6 +2094,7 @@ fn attach_manifests(
     pool: &rayon::ThreadPool,
     d: &Discovered,
     modules: &mut [Module],
+    overlay: Option<&OverlayFs>,
 ) -> Vec<DeclaredManifest> {
     let mut manifests_found: Vec<Arc<Manifest>> = vec![];
     let mut dir_to_slot: FxHashMap<PathBuf, usize> = FxHashMap::default();
@@ -1984,6 +2171,7 @@ fn attach_manifests(
                             &decl,
                             pkg_json.as_ref(),
                             opts.manifest_tool_config_entries,
+                            overlay,
                             &mut alloc,
                         )
                     });
@@ -2200,6 +2388,109 @@ mod overlay_cache_tests {
         assert!(files.iter().any(|p| p == "src/old.css"), "{files:?}");
         assert!(!files.iter().any(|p| p == "src/added.ts"), "{files:?}");
     }
+
+    #[test]
+    fn incremental_cruise_matches_fresh_cruise_after_edits_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/index.ts"),
+            "import { a } from './a';\nconsole.log(a);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/a.ts"),
+            "export const a = 1;\nexport const dead = 2;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/unused.ts"), "export const u = 1;\n").unwrap();
+
+        let mut opts = CruiseOptions::new(&root, vec!["src".to_string()]);
+        opts.extract.symbols = true;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let (_first, cache) = cruise_in_pool_with_cache(&opts, &pool, true).unwrap();
+
+        // Simulate a fix pass: edit `src/a.ts` (remove `export`) and delete `src/unused.ts`.
+        std::fs::write(
+            root.join("src/a.ts"),
+            "export const a = 1;\nconst dead = 2;\n",
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("src/unused.ts")).unwrap();
+
+        let modified = FxHashSet::from_iter([root.join("src/a.ts")]);
+        let deleted = FxHashSet::from_iter([root.join("src/unused.ts")]);
+        let (inc, _next_cache) = cruise_incremental_in_pool(
+            &opts, &pool, cache, &modified, &deleted, false, false, true,
+        )
+        .unwrap();
+        let fresh = cruise_in_pool(&opts, &pool).unwrap();
+
+        assert_eq!(snapshot_graph(&inc.graph), snapshot_graph(&fresh.graph));
+        let inc_exports: Vec<&str> = inc
+            .graph
+            .module(inc.graph.find("src/a.ts").unwrap())
+            .exports
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(inc_exports, vec!["a"]);
+    }
+
+    #[test]
+    fn incremental_cruise_refreshes_entries_when_gitignore_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/index.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("src/dead.ts"), "export const d = 1;\n").unwrap();
+
+        let opts = CruiseOptions::new(&root, vec!["src".to_string()]);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let (first, cache) = cruise_in_pool_with_cache(&opts, &pool, false).unwrap();
+        assert!(first.graph.find("src/dead.ts").is_some());
+
+        // Adding `src/dead.ts` to `.gitignore` excludes it on the next incremental pass.
+        std::fs::write(root.join(".gitignore"), "src/dead.ts\n").unwrap();
+        let modified = FxHashSet::from_iter([root.join(".gitignore")]);
+        let (ignored, cache) = cruise_incremental_in_pool(
+            &opts,
+            &pool,
+            cache,
+            &modified,
+            &FxHashSet::default(),
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(ignored.graph.find("src/dead.ts").is_none());
+
+        // Removing the `.gitignore` entry brings `src/dead.ts` back.
+        std::fs::write(root.join(".gitignore"), "").unwrap();
+        let (restored, _cache) = cruise_incremental_in_pool(
+            &opts,
+            &pool,
+            cache,
+            &modified,
+            &FxHashSet::default(),
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(restored.graph.find("src/dead.ts").is_some());
+    }
 }
 
 #[cfg(test)]
@@ -2248,8 +2539,17 @@ mod local_index_tests {
             .num_threads(opts.threads.unwrap_or(2))
             .build()
             .unwrap();
-        let discovered = discover(opts, &resolver, &pool, expanded.sources, None, None, None);
-        freeze(opts, &resolver, &pool, discovered, None).graph
+        let discovered = discover(
+            opts,
+            &resolver,
+            &pool,
+            expanded.sources,
+            None,
+            None,
+            None,
+            None,
+        );
+        freeze(opts, &resolver, &pool, discovered, None, None).graph
     }
 
     #[test]

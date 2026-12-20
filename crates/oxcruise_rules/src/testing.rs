@@ -48,6 +48,7 @@ fn parse_export(token: &str, line: u32) -> Export {
         duplicate_of: None,
         fix: None,
         flags: oxcruise_core::ExportFlags::empty(),
+        tags: None,
     };
     let mut member_kind = MemberKind::Enum;
     let mut rest = &token[end..];
@@ -193,6 +194,23 @@ impl Tester {
             .find(|d| d.name == dep_name)
             .expect("dep declared in manifest");
         d.bins = bins.iter().map(|s| s.to_string()).collect();
+        d.installed = true;
+        self
+    }
+
+    /// Attach `peerDependencies` metadata to `dep_name` in `rel_dir`'s manifest.
+    pub fn with_peers(mut self, rel_dir: &str, dep_name: &str, peers: &[&str]) -> Self {
+        let m = self
+            .manifests
+            .iter_mut()
+            .find(|m| m.rel_dir == rel_dir)
+            .expect("manifest added first");
+        let d = m
+            .deps
+            .iter_mut()
+            .find(|d| d.name == dep_name)
+            .expect("dep declared in manifest");
+        d.peers = peers.iter().map(|s| s.to_string()).collect();
         d.installed = true;
         self
     }
@@ -407,6 +425,7 @@ impl Tester {
                 duplicate_of: None,
                 fix: None,
                 flags: oxcruise_core::ExportFlags::empty(),
+                tags: None,
             };
             for tok in &tokens {
                 if let Some(r) = tok.strip_prefix("reexport=") {

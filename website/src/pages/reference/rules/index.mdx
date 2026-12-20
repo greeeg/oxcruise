@@ -7,11 +7,12 @@ description: "All built-in oxcruise rules, by category."
 
 # Rules
 
-Oxcruise has 19 built-in rules. Each rule is in one category.
+Oxcruise has 21 built-in rules. Each rule is in one category.
 A category switches all its rules on or off together. See [Rules and categories](/features/rules-and-categories).
 
 | Rule | Category | Default |
 |---|---|---|
+| [`barrel-files`](/reference/rules/barrel-files) | restriction | off |
 | [`circular-dependencies`](/reference/rules/circular-dependencies) | correctness | error |
 | [`coupling`](/reference/rules/coupling) | restriction | off |
 | [`cross-package-relative-dependencies`](/reference/rules/cross-package-relative-dependencies) | correctness | error |
@@ -25,6 +26,7 @@ A category switches all its rules on or off together. See [Rules and categories]
 | [`orphan-modules`](/reference/rules/orphan-modules) | suspicious | warn |
 | [`package-exports`](/reference/rules/package-exports) | restriction | off |
 | [`peer-dependencies`](/reference/rules/peer-dependencies) | restriction | off |
+| [`type-only-dependencies`](/reference/rules/type-only-dependencies) | restriction | off |
 | [`undeclared-packages`](/reference/rules/undeclared-packages) | correctness | error |
 | [`unresolved-dependencies`](/reference/rules/unresolved-dependencies) | correctness | error |
 | [`unused-exports`](/reference/rules/unused-exports) | suspicious | warn |
@@ -64,11 +66,13 @@ Default level: `off`.
 
 Default level: `off`.
 
+* [`barrel-files`](/reference/rules/barrel-files): Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules.
 * [`coupling`](/reference/rules/coupling): Enforces Robert Martin's module coupling thresholds: maximum fan-out (`ce`), maximum fan-in (`ca`), and the Stable Dependencies Principle (`from.instability >= to.instability`).
 * [`layers`](/reference/rules/layers): Enforces a layered architecture: a layer can import only the layers that `allow` lists for it.
 * [`optional-dependencies`](/reference/rules/optional-dependencies): Reports use of optional dependencies.
 * [`package-exports`](/reference/rules/package-exports): Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`).
 * [`peer-dependencies`](/reference/rules/peer-dependencies): Reports use of peer dependencies.
+* [`type-only-dependencies`](/reference/rules/type-only-dependencies): Reports packages in `package.json` `dependencies` that code imports only for types (`import type`, `export type`, or `/// <reference types>`) and never at runtime.
 * [`visibility`](/reference/rules/visibility): Restricts what a folder shows to the code outside it.
 
 ## Conventions
@@ -79,7 +83,8 @@ When a convention lists no packages, it is always active.
 
 * The entry points are globs relative to that `package.json`. They are production files that the tool loads.
 * The dev entry points are globs for tests, stories and tool configuration files. They are entry points in a normal run, and `--production` skips them.
-* The `unused-packages` rule counts the packages of a convention as used.
+* The `unused-packages` and `type-only-dependencies` rules count the packages of a convention as used.
+* Framework conventions (such as `next`, `remix`, `react-router`, `astro` and `sveltekit`) also list framework export names that `unused-exports` keeps alive when `includeEntryExports` is `true`.
 * Use the `conventions` option of the rules to switch conventions off or to select some of them.
 
 | Convention | Active when it declares | Entry points | Dev entry points | Packages used |
@@ -92,7 +97,7 @@ When a convention lists no packages, it is always active.
 | playwright | `@playwright/test`<br />`playwright` | – | `playwright.config.*`<br />`e2e/**`<br />`tests/**`<br />`**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | `@playwright/*` |
 | cypress | `cypress` | – | `cypress.config.*`<br />`cypress/**` | `@cypress/*` |
 | storybook | `storybook`<br />`@storybook/*` | – | `**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue,mdx}`<br />`.storybook/**` | `@storybook/*`<br />`storybook` |
-| next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}instrumentation.*` | `next.config.*` | `@next/*`<br />`eslint-config-next` |
+| next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}proxy.*`<br />`{src/,}instrumentation.*`<br />`{src/,}instrumentation-client.*`<br />`{src/,}mdx-components.*` | `next.config.*` | `@next/*`<br />`eslint-config-next` |
 | remix | `@remix-run/*` | `app/routes/**`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `remix.config.*` | `@remix-run/*` |
 | react-router | `@react-router/dev` | `app/routes/**`<br />`app/routes.*`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `react-router.config.*` | `@react-router/*` |
 | astro | `astro` | `src/pages/**`<br />`src/content/**`<br />`src/content.config.*`<br />`src/middleware.*`<br />`src/actions/**` | `astro.config.*` | `@astrojs/*` |
@@ -193,6 +198,11 @@ When a convention lists no packages, it is always active.
 | vitepress | `vitepress` | `.vitepress/theme/**`<br />`docs/.vitepress/theme/**` | `.vitepress/config.*`<br />`docs/.vitepress/config.*` | – |
 | expo | `expo` | `app/**` | `app.config.*`<br />`metro.config.*` | `expo-*`<br />`@expo/*` |
 | wxt | `wxt` | `entrypoints/**`<br />`src/entrypoints/**` | `wxt.config.*` | `@wxt-dev/*` |
+| tailwindcss | `tailwindcss` | – | `tailwind.config.*` | `@tailwindcss/*`<br />`autoprefixer`<br />`postcss` |
+| tanstack-start | `@tanstack/react-start`<br />`@tanstack/start` | `app/router.*`<br />`app/client.*`<br />`app/ssr.*`<br />`app/routes/**`<br />`src/router.*`<br />`src/client.*`<br />`src/ssr.*`<br />`src/routes/**` | `app.config.*` | `@tanstack/*`<br />`vinxi` |
+| bun | `bun-types`<br />`@types/bun` | – | `**/*.test.*`<br />`**/*.spec.*` | `bun-types`<br />`@types/bun` |
+| knip | `knip` | – | `knip.config.*`<br />`knip.*` | – |
+| oxcruise | `oxcruise` | – | `oxcruise.config.*` | – |
 
 ### Tool configuration files
 
@@ -200,13 +210,26 @@ Oxcruise also reads the configuration files of these tools statically without ru
 This discovery runs whenever a supported file exists beside a `package.json`, even if a workspace root declares the tool.
 In JS and TS configuration files, static `import`, `export` and `require` statements also mark packages as used.
 The `conventions` option controls this discovery together with the table above.
-Only Vite entries are production entry points; the others are dev entry points that `--production` skips.
+Bundler, Next.js and Drizzle entries are production entry points; test runners, Storybook and Babel entries are dev entry points that `--production` skips.
 
 | Convention | Files read | Entry points | Packages used |
 |---|---|---|---|
 | vite | `vite.config.*`<br />`index.html` and custom HTML inputs | `build.rollupOptions.input`, `build.rolldownOptions.input`, `build.lib.entry`, HTML `<script src>` | Packages loaded by `vite.config.*` |
+| webpack / rspack | `webpack.config.*`<br />`rspack.config.*` | `entry` (strings, arrays, objects, `import`) | `module.rules[].loader`, `use`, `oneOf`, nested `rules` |
+| next | `next.config.*` | `images.loaderFile` | `transpilePackages`, `serverExternalPackages`, `experimental.swcPlugins` |
+| rollup / rolldown | `rollup.config.*`<br />`rolldown.config.*` | `input` | Packages imported by the config file |
+| tsup / tsdown | `tsup.config.*`<br />`tsdown.config.*` | `entry` | Packages imported by the config file |
+| drizzle | `drizzle.config.*` | `schema` | Packages imported by the config file |
 | jest | `jest.config.*`<br />`package.json#jest` | Relative and `<rootDir>` paths in setup, transform, environment, reporters, serializers, `moduleNameMapper` (including inline `projects` objects) | Bare package names in those fields, `testEnvironment: "jsdom"` |
 | vitest | `vitest.config.*`<br />`vitest.workspace.*`<br />`vite.config.*#test` | Relative paths in `setupFiles`, `globalSetup`, `environment`, `reporters`, `runner`, `sequence.sequencer`, `snapshotSerializers`, `coverage.customProviderModule` (including inline `projects`/`workspace` objects) | Bare package names in those fields, `environment`, `coverage.provider`, `browser.provider` |
 | playwright | `playwright.config.*` | `globalSetup`, `globalTeardown`, `testDir`, `projects[].testDir`, relative `reporter` paths | Custom `reporter` packages |
+| cypress | `cypress.config.*` | `e2e` and `component` `specPattern`, `supportFile`, `indexHtmlFile` | Packages imported by `cypress.config.*` |
 | storybook | `.storybook/main.*` | `stories`, relative `addons`, `framework` and `core.builder` paths | `addons`, `framework`, `core.builder` |
 | babel | `babel.config.*`<br />`.babelrc*`<br />`package.json#babel` | Relative `presets`, `plugins` and `extends` paths (including `env` and `overrides`) | `presets`, `plugins` (with Babel shorthand resolution) and `extends` |
+| eslint | `eslint.config.*`<br />`.eslintrc*` | – | `extends`, `plugins`, `parser` (including `overrides` and ESLint shorthand resolution) |
+| tailwindcss | `tailwind.config.*` | – | `plugins`, `presets` |
+| postcss | `postcss.config.*` | – | `plugins` |
+| prettier | `prettier.config.*`<br />`.prettierrc*` | – | `plugins` |
+| stylelint / commitlint | `stylelint.config.*` / `.stylelintrc*`<br />`commitlint.config.*` / `.commitlintrc*` | – | `extends`, `plugins` |
+| nuxt / astro / sveltekit / rsbuild | `nuxt.config.*`<br />`astro.config.*`<br />`svelte.config.*`<br />`rsbuild.config.*` | – | `modules`, `extends` (Nuxt) and static config imports |
+| typescript | `tsconfig.json`<br />`tsconfig.*.json` | – | `extends`, `types`, `plugins` |

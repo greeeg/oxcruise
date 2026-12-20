@@ -22,6 +22,8 @@ pub struct EntrySet {
     pub roots: BitSet,
     /// Production entries declared by a manifest, a convention, a plugin, or `oxcruise-ignore-file`.
     pub declared: BitSet,
+    /// Entry points explicitly published by `package.json` (`main`, `module`, `types`, `bin`, `exports`).
+    pub package_entries: BitSet,
     /// Dev/support entries declared by a convention or a plugin. Entry points in a normal run;
     /// excluded in `--production` mode.
     pub dev_declared: BitSet,
@@ -58,6 +60,7 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
     let n = graph.module_count();
     let mut roots = BitSet::new(n);
     let mut declared = BitSet::new(n);
+    let mut package_entries = BitSet::new(n);
     let mut dev_declared = BitSet::new(n);
     let none = Captures::default();
     let plugins = PathPatterns::new(inputs.plugin_entries, Role::Referencing).ok();
@@ -111,33 +114,13 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
 
     for (i, manifest) in inputs.manifests.iter().enumerate() {
         let owned = &owned_by[i];
-        // the files the package publishes
-        for entry in &manifest.entry_files {
-            for path in source_candidates(manifest, entry) {
-                if let Some(m) = graph.find(&path)
-                    && graph.module(m).kind == ModuleKind::Local
-                {
-                    declared.insert(m.idx());
-                    break;
-                }
-            }
-        }
-        // wildcard `exports`: every module that one of the patterns can name
-        let wildcards: Vec<String> = manifest
-            .entry_files
-            .iter()
-            .filter(|e| e.contains('*'))
-            .flat_map(|e| source_candidates(manifest, e))
-            .collect();
-        if !wildcards.is_empty()
-            && let Ok(p) = PathPatterns::new(&wildcards, Role::Referencing)
-        {
-            for &m in owned {
-                if p.is_match(&graph.module(m).path, &none) {
-                    declared.insert(m.idx());
-                }
-            }
-        }
+        insert_manifest_package_entries(
+            graph,
+            manifest,
+            owned,
+            &mut package_entries,
+            Some(&mut declared),
+        );
         // what the tools of the package load (pre-compiled patterns), and files named like programs
         let active: Vec<_> = conventions::active(manifest, inputs.conventions).collect();
         let prod_convs: Vec<_> = active
@@ -274,7 +257,105 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
     EntrySet {
         roots,
         declared,
+        package_entries,
         dev_declared,
+    }
+}
+
+/// Compute only the `package.json` published entry points (`main`, `module`, `types`, `bin`,
+/// `exports`) without running convention or tool-config entry matching.
+pub fn package_entries(graph: &Graph, manifests: &[DeclaredManifest]) -> BitSet {
+    let mut out = BitSet::new(graph.module_count());
+    if manifests.is_empty() {
+        return out;
+    }
+    let any_wildcard = manifests
+        .iter()
+        .any(|m| m.entry_files.iter().any(|e| e.contains('*')));
+    let mut owned_by: Vec<Vec<ModuleId>> = if any_wildcard {
+        vec![vec![]; manifests.len()]
+    } else {
+        vec![]
+    };
+    if any_wildcard {
+        for m in graph.module_ids() {
+            let module = graph.module(m);
+            if module.kind == ModuleKind::Local
+                && let Some(i) = module.manifest
+            {
+                owned_by[i as usize].push(m);
+            }
+        }
+    }
+    for (i, manifest) in manifests.iter().enumerate() {
+        let owned = if any_wildcard {
+            owned_by[i].as_slice()
+        } else {
+            &[]
+        };
+        insert_manifest_package_entries(graph, manifest, owned, &mut out, None);
+    }
+    out
+}
+
+fn compile_export_wildcards(patterns: &[String]) -> Option<regex::RegexSet> {
+    let regexes: Vec<String> = patterns
+        .iter()
+        .map(|pat| {
+            let mut out = String::with_capacity(pat.len() + 4);
+            out.push('^');
+            for (i, part) in pat.split('*').enumerate() {
+                if i > 0 {
+                    out.push_str(".*");
+                }
+                out.push_str(&regex::escape(part));
+            }
+            out.push('$');
+            out
+        })
+        .collect();
+    regex::RegexSet::new(regexes).ok()
+}
+
+fn insert_manifest_package_entries(
+    graph: &Graph,
+    manifest: &DeclaredManifest,
+    owned: &[ModuleId],
+    package_entries: &mut BitSet,
+    mut declared: Option<&mut BitSet>,
+) {
+    // the files the package publishes
+    for entry in &manifest.entry_files {
+        for path in source_candidates(manifest, entry) {
+            if let Some(m) = graph.find(&path)
+                && graph.module(m).kind == ModuleKind::Local
+            {
+                if let Some(d) = declared.as_deref_mut() {
+                    d.insert(m.idx());
+                }
+                package_entries.insert(m.idx());
+                break;
+            }
+        }
+    }
+    // wildcard `exports`: Node subpath `*` spans nested directories including `/`
+    let wildcards: Vec<String> = manifest
+        .entry_files
+        .iter()
+        .filter(|e| e.contains('*'))
+        .flat_map(|e| source_candidates(manifest, e))
+        .collect();
+    if !wildcards.is_empty()
+        && let Some(p) = compile_export_wildcards(&wildcards)
+    {
+        for &m in owned {
+            if p.is_match(&graph.module(m).path) {
+                if let Some(d) = declared.as_deref_mut() {
+                    d.insert(m.idx());
+                }
+                package_entries.insert(m.idx());
+            }
+        }
     }
 }
 
@@ -451,10 +532,21 @@ fn with_source_extensions(path: &str) -> Vec<String> {
 
 const TOOL_EXTS: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"];
 
-/// Only Vite build/HTML entries are production entries; test runners, Storybook and Babel
-/// config entries are dev/support entries skipped in `--production` mode.
+/// Build, bundler, framework, and schema config entries are production entries; test runners,
+/// Storybook, and Babel config entries are dev/support entries skipped in `--production` mode.
 fn is_prod_tool_config(convention: &str) -> bool {
-    convention == "vite"
+    matches!(
+        convention,
+        "vite"
+            | "webpack"
+            | "rspack"
+            | "next"
+            | "rollup"
+            | "rolldown"
+            | "tsup"
+            | "tsdown"
+            | "drizzle"
+    )
 }
 
 fn is_glob_pattern(s: &str) -> bool {
@@ -549,5 +641,18 @@ mod tests {
         m.rel_dir = "packages/a".into();
         let c = source_candidates(&m, "dist/index.js");
         assert!(c.contains(&"packages/a/src/index.ts".to_string()), "{c:?}");
+    }
+
+    #[test]
+    fn export_wildcards_span_nested_directories() {
+        let p = compile_export_wildcards(&["src/*.ts".to_string()]).unwrap();
+        assert!(p.is_match("src/index.ts"));
+        assert!(p.is_match("src/nested/index.ts"));
+        assert!(!p.is_match("src/nested/index.js"));
+
+        let q = compile_export_wildcards(&["src/*/index.ts".to_string()]).unwrap();
+        assert!(q.is_match("src/a/index.ts"));
+        assert!(q.is_match("src/a/b/index.ts"));
+        assert!(!q.is_match("src/index.ts"));
     }
 }

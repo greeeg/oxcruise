@@ -143,6 +143,7 @@ fn export_reporting_with_zero_line_omits_loc_instead_of_panicking() {
         duplicate_of: None,
         fix: None,
         flags: oxcruise_core::ExportFlags::empty(),
+        tags: None,
     });
     let g = Graph::build(vec![m], vec![]);
     let e = engine(json!({
@@ -162,7 +163,12 @@ fn only_the_unused_rules_have_a_production_option() {
         .collect();
     assert_eq!(
         with,
-        ["unused-exports", "unused-modules", "unused-packages"]
+        [
+            "type-only-dependencies",
+            "unused-exports",
+            "unused-modules",
+            "unused-packages"
+        ]
     );
     assert!(!oxcruise_rules::RuleEnum::has_production_option("nope"));
 }
@@ -209,4 +215,111 @@ fn cli_level_overrides_update_wanted_analyses() {
     .unwrap();
     assert!(!e.wants_symbols());
     assert!(!e.wants_file_tree());
+}
+
+#[test]
+fn custom_jsdoc_tags_include_off_slots_reactivated_by_level_only_override() {
+    let from_cfg = |val: Value| {
+        let config: OxcruiseConfig = serde_json::from_value(val).unwrap();
+        Engine::new(&config, None).unwrap()
+    };
+
+    // 1. An `off` override with options retained by a later level-only `"error"` override.
+    let e = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": "warn" },
+        "overrides": [
+            {
+                "files": ["src/**"],
+                "rules": { "unused-exports": { "level": "off", "ignoreTagged": ["@custom"] } }
+            },
+            {
+                "files": ["src/api/**"],
+                "rules": { "unused-exports": "error" }
+            }
+        ]
+    }));
+    assert_eq!(e.custom_jsdoc_tags(), vec!["custom"]);
+
+    // 2. An `off` base with options retained by a later level-only `"error"` override.
+    let e_base = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": { "level": "off", "ignoreTagged": ["@from-base"] } },
+        "overrides": [
+            {
+                "files": ["src/**"],
+                "rules": { "unused-exports": "error" }
+            }
+        ]
+    }));
+    assert_eq!(e_base.custom_jsdoc_tags(), vec!["from-base"]);
+
+    // 3. An `off` override with no later level-only override stays excluded.
+    let e_dead = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": "warn" },
+        "overrides": [
+            {
+                "files": ["src/**"],
+                "rules": { "unused-exports": { "level": "off", "ignoreTagged": ["@dead"] } }
+            }
+        ]
+    }));
+    assert!(e_dead.custom_jsdoc_tags().is_empty());
+}
+
+#[test]
+fn settings_conventions_applies_to_type_only_dependencies() {
+    let from_cfg = |val: Value| {
+        let config: OxcruiseConfig = serde_json::from_value(val).unwrap();
+        Engine::new(&config, None).unwrap()
+    };
+
+    let disabled = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "settings": { "conventions": false },
+        "rules": { "type-only-dependencies": "error" }
+    }));
+    assert!(!disabled.wants_tool_configs());
+
+    // Explicit per-rule `conventions: true` still overrides `settings.conventions: false`.
+    let overridden = from_cfg(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "settings": { "conventions": false },
+        "rules": { "type-only-dependencies": { "level": "error", "conventions": true } }
+    }));
+    assert!(overridden.wants_tool_configs());
+}
+
+#[test]
+fn barrel_files_does_not_request_entries_or_tool_configs() {
+    let e = engine(json!({ "barrel-files": "error" }));
+    assert!(e.wants_symbols());
+    assert!(e.wants_manifests());
+    assert!(!e.wants_tool_configs());
+    assert!(!e.wants_tool_config_entries());
+
+    let no_entries = engine(json!({
+        "barrel-files": { "level": "error", "ignoreEntries": false }
+    }));
+    assert!(no_entries.wants_symbols());
+    assert!(!no_entries.wants_manifests());
+}
+
+#[test]
+fn rule_fix_kind_distinguishes_safe_and_dangerous() {
+    use oxcruise_core::FixKind;
+    assert_eq!(
+        oxcruise_rules::RuleEnum::fix_kind("unused-exports"),
+        Some(FixKind::Safe)
+    );
+    assert_eq!(
+        oxcruise_rules::RuleEnum::fix_kind("unused-packages"),
+        Some(FixKind::Safe)
+    );
+    assert_eq!(
+        oxcruise_rules::RuleEnum::fix_kind("unused-modules"),
+        Some(FixKind::Dangerous)
+    );
+    assert_eq!(oxcruise_rules::RuleEnum::fix_kind("layers"), None);
 }

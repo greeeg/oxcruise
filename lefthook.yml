@@ -11,8 +11,8 @@ pre-commit:
       stage_fixed: true
 
     - name: sync-readme
-      glob: "{README.md,LICENSE,tasks/npm/sync-readme.mjs}"
-      run: node tasks/npm/sync-readme.mjs && git add npm/oxcruise/README.md npm/oxcruise/LICENSE
+      glob: "{README.md,LICENSE,skills/oxcruise/SKILL.md,tasks/npm/sync-readme.mjs}"
+      run: node tasks/npm/sync-readme.mjs && git add npm/oxcruise/README.md npm/oxcruise/LICENSE npm/oxcruise/skills/oxcruise/SKILL.md
 
     - name: oxfmt
       glob: "*.{js,mjs,cjs,ts,mts,cts}"

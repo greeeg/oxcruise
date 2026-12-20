@@ -16,9 +16,9 @@ This page compares Oxcruise with [Knip](https://knip.dev) in features, performan
 | Unused exports and types | `unused-exports` (`types: true` by default) | `exports`, `types` |
 | Enum and namespace members | `unused-exports` (`members: true` or `{ enum, namespace }`) | `enumMembers`, `namespaceMembers` |
 | Duplicate exports | `unused-exports` (`duplicates: "all" \| "aliases" \| "off"`) | `duplicates` |
-| Unused packages | `unused-packages` (enable `devDependencies` via `sections`) | `dependencies`, `devDependencies` |
+| Unused packages | `unused-packages` (enable `devDependencies` via `sections`) and `type-only-dependencies` | `dependencies`, `devDependencies` |
 | Production mode | `--production` (`devEntries` and tests excluded) | `--production` |
-| Automatic fixes | `--fix` (top-level exports and `package.json` entries) | `--fix` (exports, types, dependencies, files) |
+| Automatic fixes | `--fix` (multi-pass for top-level exports and `package.json` entries), `--fix-dry-run`, `--fix-dangerously` (deletes `unused-modules` files) | `--fix` (exports, types, dependencies, files) |
 | Architecture rules | Built-in cycles, layers, visibility, folder structure, `forbid`, and `--visualize` | Circular dependencies (`--cycles`) only |
 
 ## Performance
@@ -30,12 +30,12 @@ Values show the best wall time of 3 runs and peak RSS memory.
 
 | Target | Oxcruise (time / peak RSS) | Knip 6.56.2 | Speedup |
 | --- | --- | --- | --- |
-| 1,000 modules (TS) | 0.02 s / 28 MB | 0.26 s / 116 MB | 12x |
-| 1,000 modules (TS, `--production`) | 0.02 s / 29 MB | 0.26 s / 116 MB | 13x |
-| 5,000 modules (TS) | 0.06 s / 64 MB | 0.56 s / 225 MB | 10x |
-| 5,000 modules (TS, `--production`) | 0.06 s / 63 MB | 0.54 s / 223 MB | 9x |
-| 20,000 modules (TS) | 0.21 s / 160 MB | 1.71 s / 547 MB | 8x |
-| 20,000 modules (TS, `--production`) | 0.22 s / 167 MB | 1.66 s / 526 MB | 8x |
+| 1,000 modules (TS) | 0.02 s / 29 MB | 0.28 s / 120 MB | 13x |
+| 1,000 modules (TS, `--production`) | 0.02 s / 29 MB | 0.27 s / 117 MB | 13x |
+| 5,000 modules (TS) | 0.06 s / 62 MB | 0.56 s / 223 MB | 10x |
+| 5,000 modules (TS, `--production`) | 0.07 s / 65 MB | 0.55 s / 224 MB | 8x |
+| 20,000 modules (TS) | 0.21 s / 158 MB | 1.76 s / 544 MB | 8x |
+| 20,000 modules (TS, `--production`) | 0.23 s / 162 MB | 1.73 s / 526 MB | 8x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
@@ -45,7 +45,7 @@ Both tools parse JS and TS with oxc and resolve modules with `oxc_resolver`.
 Their analysis pipelines differ in two main ways:
 
 * **Whole-graph liveness.** Oxcruise computes export usage in one linear forward worklist pass over `(module, name)` marks. Knip walks importers per export.
-* **Tool integration.** Knip ships over 200 dynamic plugins that execute JavaScript tool configs. Oxcruise uses a static table of [conventions](/reference/rules#conventions) and static AST extraction for common [tool configuration files](/reference/rules#tool-configuration-files) (Vite, Jest, Vitest, Playwright, Storybook, and Babel). It also parses `package.json` `scripts` and accepts `definePlugin({ entries, devEntries })` for custom tools.
+* **Tool integration.** Knip ships over 200 dynamic plugins that execute JavaScript tool configs. Oxcruise uses a static table of [conventions](/reference/rules#conventions) and static AST extraction for common [tool configuration files](/reference/rules#tool-configuration-files) (Vite, Webpack/Rspack, Next.js, Jest, Vitest, Playwright, Cypress, Storybook, ESLint, Babel, Tailwind/PostCSS, and tsconfig). It also parses `package.json` `scripts` and accepts `definePlugin({ entries, devEntries })` for custom tools.
 
 ## What Oxcruise does not implement
 
@@ -53,7 +53,7 @@ Oxcruise intentionally leaves out several Knip features to stay fast and side-ef
 
 * **Class members.** Oxcruise tracks top-level exports, enum members, and namespace members, not unused methods or properties on classes.
 * **Executing JS tool configs.** Oxcruise evaluates supported config files statically from their AST and never runs arbitrary project code during analysis.
-* **Catalogs and JSDoc visibility tags.** Oxcruise does not track package manager catalogs or JSDoc `@public`/`@internal` tags.
+* **Package manager catalogs.** Oxcruise does not track package manager catalogs.
 
 ## Config and concept mapping
 

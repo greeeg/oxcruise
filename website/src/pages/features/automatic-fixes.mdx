@@ -1,42 +1,58 @@
 ---
 title: "Automatic fixes"
-description: "Use --fix to remove unused exports and unused dependencies."
+description: "Use --fix, --fix-dry-run and --fix-dangerously to remove unused exports, unused dependencies and unused modules."
 ---
 
 # Automatic fixes
 
-The `--fix` flag applies the automatic fixes of two rules:
+Oxcruise applies automatic fixes for three built-in rules and for plugin rules that attach a `fix`:
 
-| Rule | Fix |
-|---|---|
-| `unused-exports` | Removes the `export` keyword, or removes the name from an export list (top-level exports only). |
-| `unused-packages` | Removes the entry from the `package.json`. |
+| Rule | Fix | Flag |
+|---|---|---|
+| `unused-exports` | Removes the `export` keyword, or removes the name from an export list (top-level exports only). | `--fix` |
+| `unused-packages` | Removes the entry from `package.json`. | `--fix` |
+| `unused-modules` | Deletes the unreachable module from disk. | `--fix-dangerously` |
 
 :::warning
-`--fix` changes files on disk. Commit your work before you run it, and review the changes afterward.
+`--fix` modifies files on disk, and `--fix-dangerously` deletes files from disk. Commit your work before you run them, and preview first with `--fix-dry-run`.
 :::
 
-## Run a fix
+## Preview fixes with `--fix-dry-run`
+
+Run `--fix-dry-run` to see what Oxcruise would edit or delete without modifying any files:
+
+```sh
+npx oxcruise --fix-dry-run
+npx oxcruise --fix-dry-run --fix-dangerously
+```
+
+Oxcruise prints the first-pass list of planned edits and deletions to stderr, and reports the remaining unfixable violations.
+Fixes unlocked by earlier edits appear only after you apply the first pass.
+When `--fix-dry-run --fix-dangerously` plans to delete a file, Oxcruise omits violations inside that deleted file from the remaining list.
+
+## Apply safe fixes with `--fix`
 
 ```sh
 npx oxcruise --fix
 ```
 
-Oxcruise applies the fixes, then reports the violations that remain.
-It writes a note to stderr, for example `fixed 5 problem(s); run again to see what that unlocked`.
+Oxcruise applies safe fixes in multiple passes (up to 5 passes) until no further fixes apply.
+A fix in pass 1 can unlock another fix in pass 2, for example when removing an export makes another helper unused.
+When two edits overlap in the same file, Oxcruise applies one in the current pass and the other in the next pass.
+If more fixes remain after 5 passes, Oxcruise prints a note to stderr asking you to run the command again.
 
-## Run again
+## Apply destructive fixes with `--fix-dangerously`
 
-A fix can make more code unused. For example, when Oxcruise removes an export, the code that only that export used can become unused too.
-Oxcruise does not follow these chains in one run. Run the command again until it reports no more fixes.
+```sh
+npx oxcruise --fix-dangerously
+```
 
-When two fixes edit the same part of a file, Oxcruise applies one of them. The other fix waits for the next run.
+`--fix-dangerously` implies `--fix` and also applies destructive fixes, such as deleting modules reported by `unused-modules`.
+Combine it with `--fix-dry-run` to list the files that Oxcruise plans to delete before modifying disk.
 
 ## Where `--fix` does not work
 
-Oxcruise refuses `--fix` together with `--init`, `--migrate`, `--rules`, `--print-config` and `--visualize`.
-`--fix` works with `--baseline` (fixes only new violations) and `--write-baseline` (fixes first, then writes the remaining violations).
-Rules other than the two above have no automatic fix.
-`unused-exports` does not fix unused enum or namespace members, or duplicate exports.
-In `.mdx` files, `unused-exports` skips local exports, because a declaration without `export` becomes Markdown text.
-It still fixes re-exports in `.mdx` files.
+* Oxcruise refuses `--fix`, `--fix-dry-run` and `--fix-dangerously` together with `--init`, `--migrate`, `--rules`, `--print-config`, `--visualize` and `--prune-baseline`.
+* `--fix` works with `--baseline` (fixes only new violations), `--workspace` (fixes only matching workspaces) and `--write-baseline` (fixes first, then writes the remaining violations). `--write-baseline` refuses `--fix-dry-run`.
+* `unused-exports` does not fix unused enum or namespace members, or duplicate exports.
+* In `.mdx` files, `unused-exports` skips local exports, because a declaration without `export` becomes Markdown text. It still fixes re-exports in `.mdx` files.

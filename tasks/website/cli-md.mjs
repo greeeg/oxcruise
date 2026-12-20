@@ -55,12 +55,19 @@ ${usage.replace("Usage: ", "")}
 \`\`\`
 
 A mode flag replaces the check. Use one mode flag at a time.
-The \`--write-baseline\` flag is also a mode flag.
+The \`--write-baseline\` and \`--prune-baseline\` flags are also mode flags.
 
 Most mode flags refuse check flags such as \`--fix\`, \`--quiet\` and \`--threads\`.
-The \`--rules\` flag accepts \`-f\` and refuses \`-c\`/\`--config\` and \`--cwd\`.
-The \`--visualize\` flag accepts input flags (except \`--affected\` and \`--affected-files\`), config flags, \`--diff\`, \`--baseline\`, \`--open\`, \`--cwd\` and \`--threads\`.
-The \`--write-baseline\` flag accepts input flags, \`--rule\`, \`--fix\` and \`--threads\`.
+The \`--rules\` flag accepts \`-f\`, \`-c\`/\`--config\` and \`--cwd\`.
+The \`--visualize\` flag accepts input flags (except \`--affected\`, \`--affected-files\` and \`--workspace\`), config flags, \`--diff\`, \`--baseline\`, \`--open\`, \`--cwd\` and \`--threads\`.
+The \`--write-baseline\` flag accepts input flags (except \`--diff\`), \`--rule\`, \`--fix\`, \`--fix-dangerously\` and \`--threads\`, and refuses \`--fix-dry-run\`.
+
+:::warning
+Run \`--prune-baseline\` with the same config file, rule levels, and graph scope used to create the baseline.
+Remove \`--affected\` and \`--affected-files\`, and keep the same paths, \`--ignore-pattern\`, \`--max-depth\`, and \`--rule\` flags, or \`--prune-baseline\` can delete live baseline entries.
+:::
+
+The \`--prune-baseline\` flag removes stale entries and refuses \`--diff\`, \`--workspace\`, \`--fix\`, \`--fix-dry-run\` and \`--fix-dangerously\`.
 
 The exit code is:
 

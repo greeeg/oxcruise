@@ -69,7 +69,7 @@ oxcruise validates and visualises JS/TS module graphs on the oxc toolchain.
 | `crates/oxcruise_config` | `OxcruiseConfig` schema (`serde` + `schemars`), JSONC, `extends` layering, JS/TS config loading, and `--migrate` from dependency-cruiser. |
 | `crates/oxcruise_macros` | `declare_rule!` macro for rule metadata, options, and doc-comment extraction. |
 | `crates/oxcruise_rules` | `Rule` trait, built-in rules, registry, declarative `forbid` compiler, and rule engine (overrides, suppressions, ordering). |
-| `crates/oxcruise_report` | `CruiseResult` JSON model and built-in reporters (streaming JSON, human, GitHub, text). |
+| `crates/oxcruise_report` | `CruiseResult` JSON model and built-in reporters (streaming JSON, human, GitHub, GitLab, Markdown, SARIF, text). |
 | `crates/oxcruise_visualize` | Compact graph data and prebuilt static assets (`apps/visualizer`) for `--visualize`. |
 | `apps/oxcruise` | Binary + `cdylib` crate: CLI (`CliRunner`), `--baseline`, `--fix`, napi bindings (`napi` feature), and Node JS host (`src-js/`). |
 | `apps/visualizer` | Web app powering `--visualize`. |
@@ -151,7 +151,7 @@ Never hand-edit generated files — edit the source, regenerate, and commit both
 |---|---|---|
 | `npm/oxcruise/configuration_schema.json`, `apps/oxcruise/src-js/config.generated.ts`, `apps/oxcruise/src-js/plugins/kinds.generated.ts` | `crates/oxcruise_config/src/config.rs`, `crates/oxcruise_core/src/kinds.rs` | `just config-ts` |
 | `website/src` reference pages (rules, config, CLI) | Doc comments in `declare_rule!`, `config.rs`, `args.rs` | `just website-gen` |
-| `npm/oxcruise/README.md`, `npm/oxcruise/LICENSE` | `README.md`, `LICENSE` | `just sync-readme` |
+| `npm/oxcruise/README.md`, `npm/oxcruise/LICENSE`, `npm/oxcruise/skills/oxcruise/SKILL.md` | `README.md`, `LICENSE`, `skills/oxcruise/SKILL.md` | `just sync-readme` |
 | `crates/oxcruise_visualize/assets` | `apps/visualizer` | `just visualizer-build` |
 | Graph-buffer test fixtures | `apps/oxcruise/src/js_plugins/graph_buffer.rs` | `just js-fixtures` |
 | `insta` snapshots | Code under test | `INSTA_UPDATE=always cargo test` (review the diff or use `cargo insta review`) |

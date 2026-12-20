@@ -12,5 +12,5 @@ pub use options::CruiseOptions;
 pub use oxcruise_extract::is_parseable_path;
 pub use runtime::{
     CruiseOutput, CruiseReuseCache, CruiseTimings, cruise, cruise_base_in_pool, cruise_in_pool,
-    cruise_in_pool_with_cache,
+    cruise_in_pool_with_cache, cruise_incremental_in_pool,
 };

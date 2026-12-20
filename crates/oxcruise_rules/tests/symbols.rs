@@ -1255,3 +1255,54 @@ fn wxt_convention_marks_entrypoints_and_config() {
         .with_manifest("", &wxt_manifest)
         .pass(&["entrypoints/popup/main.ts", "wxt.config.ts -> wxt [npm]"]);
 }
+
+#[test]
+fn type_only_dependencies_seeds_peer_closure_from_convention_used_packages() {
+    // `@storybook/react` is exempted by the active `storybook` convention and declares `react` as
+    // a peer dependency, so `react` is kept alive at runtime even when source code only imports it
+    // via `import type`.
+    Tester::rule("type-only-dependencies", json!({}))
+        .with_manifest(
+            "",
+            &[
+                ("dependencies", "react"),
+                ("devDependencies", "storybook"),
+                ("devDependencies", "@storybook/react"),
+            ],
+        )
+        .with_peers("", "@storybook/react", &["react"])
+        .pass(&["src/index.ts -> react [npm type-only]"]);
+
+    // With conventions disabled, `@storybook/react` does not seed runtime usage and `react` is reported.
+    let fail = Tester::rule("type-only-dependencies", json!({ "conventions": false }))
+        .with_manifest(
+            "",
+            &[
+                ("dependencies", "react"),
+                ("devDependencies", "storybook"),
+                ("devDependencies", "@storybook/react"),
+            ],
+        )
+        .with_peers("", "@storybook/react", &["react"])
+        .fail(&["src/index.ts -> react [npm type-only]"]);
+    assert!(fail.contains("`react`"), "{fail}");
+}
+
+#[test]
+fn unused_exports_sveltekit_restricts_route_exports_to_plus_files() {
+    let fail = exports(json!({ "includeEntryExports": true }))
+        .with_manifest("", &[("devDependencies", "@sveltejs/kit")])
+        .fail(&[
+            "src/routes/+page.ts [exports=load]",
+            "src/routes/helpers.ts [exports=load]",
+            "src/hooks.server.ts [exports=handle]",
+            "src/params/integer.ts [exports=match]",
+        ]);
+    // `+page.ts`, `hooks.server.ts`, and `params/integer.ts` have framework-consumed exports.
+    assert!(!fail.contains("+page.ts"), "{fail}");
+    assert!(!fail.contains("hooks.server.ts"), "{fail}");
+    assert!(!fail.contains("params/integer.ts"), "{fail}");
+    // Colocated helper under `src/routes/` without `+` prefix is NOT a SvelteKit route file.
+    assert!(fail.contains("src/routes/helpers.ts"), "{fail}");
+    assert!(fail.contains("`load`"), "{fail}");
+}

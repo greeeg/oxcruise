@@ -178,7 +178,7 @@ fn fix_ranges(deps: &[DeclaredDep], unused: &[bool]) -> Vec<(u32, u32)> {
 }
 
 /// `@scope/name/sub/path` -> `@scope/name`, `name/sub` -> `name`.
-fn package_name(specifier: &str) -> &str {
+pub(crate) fn package_name(specifier: &str) -> &str {
     let mut parts = specifier.splitn(if specifier.starts_with('@') { 3 } else { 2 }, '/');
     let first = parts.next().unwrap_or(specifier);
     match (specifier.starts_with('@'), parts.next()) {
@@ -196,26 +196,46 @@ fn types_target(name: &str) -> Option<String> {
     })
 }
 
-/// Indices of `manifests` that are `i` or an ancestor directory of `i`, nearest first.
-fn ancestor_manifests(manifests: &[oxcruise_core::DeclaredManifest], i: usize) -> Vec<usize> {
-    let dir = &manifests[i].rel_dir;
-    let mut anc: Vec<usize> = manifests
+/// Precompute ancestor manifest indices (self first, then nearest ancestor upward) for every
+/// manifest in O(M * directory depth) using a directory-prefix map instead of O(M^2).
+pub(crate) fn all_ancestor_manifests(
+    manifests: &[oxcruise_core::DeclaredManifest],
+) -> Vec<Vec<usize>> {
+    let mut by_dir: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(manifests.len(), Default::default());
+    let mut root_idx = None;
+    for (idx, m) in manifests.iter().enumerate() {
+        if m.rel_dir.is_empty() {
+            root_idx = Some(idx);
+        } else {
+            by_dir.insert(m.rel_dir.as_str(), idx);
+        }
+    }
+    manifests
         .iter()
         .enumerate()
-        .filter(|&(j, m)| {
-            j == i
-                || m.rel_dir.is_empty()
-                || (!dir.is_empty()
-                    && dir.starts_with(m.rel_dir.as_str())
-                    && dir.as_bytes().get(m.rel_dir.len()) == Some(&b'/'))
+        .map(|(i, m)| {
+            let mut anc = vec![i];
+            if !m.rel_dir.is_empty() {
+                let mut cur = m.rel_dir.as_str();
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    if let Some(&idx) = by_dir.get(parent) {
+                        anc.push(idx);
+                    }
+                    cur = parent;
+                }
+                if let Some(root) = root_idx
+                    && root != i
+                {
+                    anc.push(root);
+                }
+            }
+            anc
         })
-        .map(|(j, _)| j)
-        .collect();
-    anc.sort_by(|&a, &b| manifests[b].rel_dir.len().cmp(&manifests[a].rel_dir.len()));
-    anc
+        .collect()
 }
 
-fn mark_package_in_ancestors<'a>(
+pub(crate) fn mark_package_in_ancestors<'a>(
     declared_sets: &[FxHashSet<&str>],
     ancestors: &[usize],
     pkg: &'a str,
@@ -255,6 +275,10 @@ impl Rule for UnusedPackages {
 
     fn has_production_option() -> bool {
         true
+    }
+
+    fn fix_kind() -> Option<oxcruise_core::FixKind> {
+        Some(oxcruise_core::FixKind::Safe)
     }
 
     fn requirements(&self) -> Analyses {
@@ -350,6 +374,7 @@ impl Rule for UnusedPackages {
         } else {
             vec![]
         };
+        let ancestors_by_manifest = all_ancestor_manifests(manifests);
         for (i, manifest) in manifests.iter().enumerate() {
             if manifest.script_bins.is_empty()
                 && manifest.script_packages.is_empty()
@@ -357,9 +382,9 @@ impl Rule for UnusedPackages {
             {
                 continue;
             }
-            let ancestors = ancestor_manifests(manifests, i);
+            let ancestors = &ancestors_by_manifest[i];
             for bin in &manifest.script_bins {
-                for &anc in &ancestors {
+                for &anc in ancestors {
                     if let Some(providers) = bin_maps[anc].get(bin.as_str()) {
                         for &name in providers {
                             used[anc].insert(name);
@@ -369,7 +394,7 @@ impl Rule for UnusedPackages {
                 }
             }
             for pkg in &manifest.script_packages {
-                mark_package_in_ancestors(&declared_sets, &ancestors, pkg, &mut used);
+                mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut used);
             }
             if !self.production {
                 for tc in &manifest.tool_configs {
@@ -377,7 +402,7 @@ impl Rule for UnusedPackages {
                         continue;
                     }
                     for pkg in &tc.packages {
-                        mark_package_in_ancestors(&declared_sets, &ancestors, pkg, &mut used);
+                        mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut used);
                     }
                 }
             }
@@ -430,9 +455,8 @@ impl Rule for UnusedPackages {
                 if !unused[k] {
                     continue;
                 }
-                let fix = Some(ranges[k]).filter(|r| r.1 > r.0).map(|(s, e)| Fix {
-                    file: manifest.rel_path.clone(),
-                    edits: vec![(s, e, String::new())],
+                let fix = Some(ranges[k]).filter(|r| r.1 > r.0).map(|(s, e)| {
+                    Fix::safe(manifest.rel_path.clone(), vec![(s, e, String::new())])
                 });
                 cx.report_file(
                     first_module,

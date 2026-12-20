@@ -51,8 +51,9 @@ When no entry point exists, modules that no other module imports count as entry 
 * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
   They are public in a normal run, and `production` mode skips them.
 * `conventions`: `false`, or a list of names, to use only some tool [conventions](/reference/rules#conventions) and [tool configuration files](/reference/rules#tool-configuration-files).
-* `includeEntryExports`: also check the exports of entry points.
+* `includeEntryExports`: also check the exports of entry points. Known framework exports (for example Next.js `metadata` or Remix `loader`) stay allowed unless `conventions` is `false`.
 * `ignoreExportsUsedInFile`: skip an export that its own file uses.
+* `ignoreTagged`: JSDoc tags that keep an export alive. Supports built-in `@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`, and custom `@tag-name` tags. Defaults to `["@public", "@ignore"]`.
 * `types`: set to `false` to skip unused types and interfaces.
 * `members`: set to `false` to skip unused enum and namespace members, or `{ enum, namespace }` to configure each kind.
 * `duplicates`: `"all"` (default) reports all duplicate exports, `"aliases"` skips `default` with one named export, and `"off"` disables duplicate checks.

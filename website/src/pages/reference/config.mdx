@@ -220,6 +220,7 @@ How the rule handles unlisted layers and unmatched local targets.
 |---|---|
 | `"allow"` | Unlisted layers and unmatched local targets are unrestricted (default). |
 | `"disallow"` | Unlisted layers cannot import other layers, and layers cannot import unmatched local modules. |
+| `"strict"` | Same edge restrictions as `"disallow"`, and also reports every local module that does not belong to any declared layer. |
 
 ### Level
 
@@ -311,6 +312,7 @@ The built-in and plugin rules, by name. A rule listed here wins over its categor
 
 | Rule | Type | Description |
 |---|---|---|
+| [`barrel-files`](/reference/rules/barrel-files) | [`Level`](#level) or object | Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules. |
 | [`circular-dependencies`](/reference/rules/circular-dependencies) | [`Level`](#level) or object ([`CircularFolder`](#circularfolder)) | Reports dependencies that are part of a circular chain of imports. |
 | [`coupling`](/reference/rules/coupling) | [`Level`](#level) or object ([`StableDependenciesOption`](#stabledependenciesoption)) | Enforces Robert Martin's module coupling thresholds: maximum fan-out (`ce`), maximum fan-in (`ca`), and the Stable Dependencies Principle (`from.instability >= to.instability`). |
 | [`cross-package-relative-dependencies`](/reference/rules/cross-package-relative-dependencies) | [`Level`](#level) or object | Reports relative imports that reach into another workspace package, for example `../other-package/src/x`. |
@@ -324,6 +326,7 @@ The built-in and plugin rules, by name. A rule listed here wins over its categor
 | [`orphan-modules`](/reference/rules/orphan-modules) | [`Level`](#level) or object | Reports modules that no other module imports and that import no module. |
 | [`package-exports`](/reference/rules/package-exports) | [`Level`](#level) or object | Enforces that cross-package imports within a workspace only target modules exposed by the target package's `package.json` (`exports`, `main`, `module`, `types`, or `bin`). |
 | [`peer-dependencies`](/reference/rules/peer-dependencies) | [`Level`](#level) or object | Reports use of peer dependencies. |
+| [`type-only-dependencies`](/reference/rules/type-only-dependencies) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter)) | Reports packages in `package.json` `dependencies` that code imports only for types (`import type`, `export type`, or `/// <reference types>`) and never at runtime. |
 | [`undeclared-packages`](/reference/rules/undeclared-packages) | [`Level`](#level) or object | Reports imports of installed npm packages that no `package.json` section declares. |
 | [`unresolved-dependencies`](/reference/rules/unresolved-dependencies) | [`Level`](#level) or object | Reports an import that oxcruise cannot resolve to a file or a package. |
 | [`unused-exports`](/reference/rules/unused-exports) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter), [`DuplicateExports`](#duplicateexports), [`MemberFilter`](#memberfilter)) | Reports exports that no other module imports. |
@@ -337,9 +340,9 @@ Shared defaults inherited by built-in rules unless overridden per rule.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `conventions` | [`ConventionFilter`](#conventionfilter) |  | Active tool conventions filter (inherited by `unused-*` rules). |
-| `devEntries` | `string` or a list |  | Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules). |
-| `test` | `string` or a list |  | Globs of test files (inherited by `dependencies-on-tests`, `dev-dependencies-in-production`, `unused-exports`, `unused-modules`, `unused-packages`). |
+| `conventions` | [`ConventionFilter`](#conventionfilter) |  | Active tool conventions filter (inherited by `unused-*` rules and `type-only-dependencies`). |
+| `devEntries` | `string` or a list |  | Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules and `type-only-dependencies`). |
+| `test` | `string` or a list |  | Globs of test files (inherited by `dependencies-on-tests`, `dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`, `unused-modules`, `unused-packages`). |
 
 ### StableDependenciesOption
 

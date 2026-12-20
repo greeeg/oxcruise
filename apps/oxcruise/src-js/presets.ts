@@ -2,6 +2,7 @@
 // Zero runtime overhead: each helper returns a plain `OxcruiseConfigInput` fragment
 // usable directly in `extends: [...]`.
 
+import type { LayerDefault } from "./config.generated.ts";
 import type { OxcruiseConfigInput } from "./package/define.ts";
 
 export interface LayeredPresetOptions {
@@ -11,6 +12,10 @@ export interface LayeredPresetOptions {
   allow: Record<string, string | readonly string[]>;
   /** Severity for the `layers` rule (default: `"error"`). */
   level?: "error" | "warn";
+  /** Default policy for unlisted layers and unmatched local modules (`"allow"`, `"disallow"`, or `"strict"`). */
+  default?: LayerDefault;
+  /** Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks. */
+  ignore?: string | readonly string[];
 }
 
 /** Enforce a layered architecture using the built-in `layers` rule. */
@@ -21,6 +26,8 @@ export function layeredPreset(options: LayeredPresetOptions): OxcruiseConfigInpu
         level: options.level ?? "error",
         layers: options.layers,
         allow: options.allow,
+        ...(options.default !== undefined ? { default: options.default } : {}),
+        ...(options.ignore !== undefined ? { ignore: options.ignore } : {}),
       },
     },
   };
@@ -31,6 +38,10 @@ export interface FeatureSlicedPresetOptions {
   root?: string;
   /** Severity for architecture rules (default: `"error"`). */
   level?: "error" | "warn";
+  /** Default policy for unlisted layers and unmatched local modules (`"allow"`, `"disallow"`, or `"strict"`). */
+  default?: LayerDefault;
+  /** Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks. */
+  ignore?: string | readonly string[];
 }
 
 /** Feature-Sliced Design preset (`app` -> `pages` -> `widgets` -> `features` -> `entities` -> `shared`) with cross-slice isolation. */
@@ -57,6 +68,8 @@ export function featureSlicedPreset(options: FeatureSlicedPresetOptions = {}): O
           entities: ["shared"],
           shared: [],
         },
+        ...(options.default !== undefined ? { default: options.default } : {}),
+        ...(options.ignore !== undefined ? { ignore: options.ignore } : {}),
       },
     },
     forbid: [
@@ -83,6 +96,10 @@ export interface HexagonalPresetOptions {
   root?: string;
   /** Severity for architecture rules (default: `"error"`). */
   level?: "error" | "warn";
+  /** Default policy for unlisted layers and unmatched local modules (`"allow"`, `"disallow"`, or `"strict"`). */
+  default?: LayerDefault;
+  /** Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks. */
+  ignore?: string | readonly string[];
 }
 
 /** Hexagonal / Clean Architecture preset (`domain` <- `application` <- `infrastructure` / `adapters`). */
@@ -103,6 +120,8 @@ export function hexagonalPreset(options: HexagonalPresetOptions = {}): OxcruiseC
           application: ["domain"],
           adapters: ["application", "domain"],
         },
+        ...(options.default !== undefined ? { default: options.default } : {}),
+        ...(options.ignore !== undefined ? { ignore: options.ignore } : {}),
       },
     },
   };
@@ -128,6 +147,75 @@ export function monorepoStrictPreset(
       "undeclared-packages": level,
       "dev-dependencies-in-production": level,
       "dependencies-on-tests": level,
+      "package-exports": level,
+    },
+  };
+}
+
+export interface BulletproofPresetOptions {
+  /** Root directory containing `app`, `features`, and shared folders (default: `"src"`). */
+  root?: string;
+  /** Severity for architecture rules (default: `"error"`). */
+  level?: "error" | "warn";
+  /** Default policy for unlisted layers and unmatched local modules (`"allow"`, `"disallow"`, or `"strict"`). */
+  default?: LayerDefault;
+  /** Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks. */
+  ignore?: string | readonly string[];
+}
+
+/** Bulletproof React architecture preset: unidirectional flow (`shared` <- `features` <- `app`) with feature slice isolation. */
+export function bulletproofPreset(options: BulletproofPresetOptions = {}): OxcruiseConfigInput {
+  const root = (options.root ?? "src").replace(/\/+$/, "");
+  const level = options.level ?? "error";
+  return {
+    rules: {
+      layers: {
+        level,
+        layers: {
+          app: `${root}/app/**`,
+          features: `${root}/features/{feature}/**`,
+          shared: [
+            `${root}/components/**`,
+            `${root}/hooks/**`,
+            `${root}/lib/**`,
+            `${root}/utils/**`,
+            `${root}/types/**`,
+            `${root}/config/**`,
+            `${root}/stores/**`,
+            `${root}/testing/**`,
+          ],
+        },
+        allow: {
+          app: ["features", "shared"],
+          features: ["shared"],
+          shared: [],
+        },
+        isolate: ["features"],
+        ...(options.default !== undefined ? { default: options.default } : {}),
+        ...(options.ignore !== undefined ? { ignore: options.ignore } : {}),
+      },
+    },
+  };
+}
+
+export interface DeepModulesPresetOptions {
+  /** Severity for architecture rules (default: `"warn"`). */
+  level?: "error" | "warn";
+  /** Maximum outgoing dependencies per module (default: `12`). */
+  maxFanOut?: number;
+}
+
+/** Deep-modules preset: discourages shallow barrel files, high fan-out hubs, and circular dependencies. */
+export function deepModulesPreset(options: DeepModulesPresetOptions = {}): OxcruiseConfigInput {
+  const level = options.level ?? "warn";
+  return {
+    rules: {
+      "circular-dependencies": level,
+      "barrel-files": level,
+      coupling: {
+        level,
+        maxFanOut: options.maxFanOut ?? 12,
+      },
     },
   };
 }

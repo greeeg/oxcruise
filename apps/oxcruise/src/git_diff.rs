@@ -64,6 +64,8 @@ pub fn resolve_git_diff(
     cwd: &Path,
     git_ref: &str,
     ignore: &PathMatcher,
+    wants_file_tree: bool,
+    wants_tool_config_entries: bool,
 ) -> Result<GitDiffInput, String> {
     let target_ref = if let Some((left, right)) = git_ref.split_once("...") {
         let left = if left.is_empty() { "HEAD" } else { left };
@@ -163,12 +165,24 @@ pub fn resolve_git_diff(
             continue;
         };
         let abs = repo_root.join(git_rel);
-        if is_resolve_config_path(&abs) {
+        let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
+        let is_res_cfg = is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs);
+        let is_tool_cfg = !is_res_cfg
+            && is_tool_config_for_cwd(&abs, &plain_cwd, in_cwd, wants_tool_config_entries);
+        if is_res_cfg {
             overlay.resolve_config_changed = true;
-        } else if is_tool_config_path(&abs) {
+        } else if is_tool_cfg {
             overlay.tool_config_changed = true;
         }
-        overlay.absent.insert(abs);
+        if should_mark_absent(
+            &abs,
+            &plain_cwd,
+            in_cwd,
+            is_res_cfg || is_tool_cfg,
+            wants_file_tree,
+        ) {
+            overlay.absent.insert(abs);
+        }
     }
 
     let mut has_base_diff = false;
@@ -188,8 +202,10 @@ pub fn resolve_git_diff(
             continue;
         };
         let abs = repo_root.join(git_rel);
-        let is_res_cfg = is_resolve_config_path(&abs);
-        let is_tool_cfg = !is_res_cfg && is_tool_config_path(&abs);
+        let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
+        let is_res_cfg = is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs);
+        let is_tool_cfg = !is_res_cfg
+            && is_tool_config_for_cwd(&abs, &plain_cwd, in_cwd, wants_tool_config_entries);
         if is_res_cfg {
             overlay.resolve_config_changed = true;
         } else if is_tool_cfg {
@@ -200,10 +216,12 @@ pub fn resolve_git_diff(
         let code = status.as_bytes().first().copied().unwrap_or(0);
         match code {
             b'A' => {
-                overlay.absent.insert(abs);
+                if should_mark_absent(&abs, &plain_cwd, in_cwd, is_cfg, wants_file_tree) {
+                    overlay.absent.insert(abs);
+                }
             }
             b'D' => {
-                if is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore) {
+                if wants_file_tree && in_cwd {
                     overlay.deleted_paths.insert(abs.clone());
                 }
                 if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
@@ -211,13 +229,9 @@ pub fn resolve_git_diff(
                     blobs_to_read.push((git_rel.to_string(), abs));
                 }
             }
-            b'M' | b'T' | b'U' | b'C' => {
-                if let Ok(rel) = abs.strip_prefix(&plain_cwd) {
-                    git_modified_rel.insert(rel.to_string_lossy().replace('\\', "/"));
-                }
-                if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
-                    blobs_to_read.push((git_rel.to_string(), abs));
-                }
+            b'M' | b'T' | b'U' | b'C' if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) => {
+                git_modified_rel.insert(oxcruise_resolve::relative_to(&plain_cwd, &abs));
+                blobs_to_read.push((git_rel.to_string(), abs));
             }
             _ => {}
         }
@@ -255,17 +269,28 @@ pub fn resolve_git_diff(
     })
 }
 
-fn is_in_cwd_and_not_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
-    if !abs.starts_with(cwd) {
+fn is_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
+    if ignore.is_empty() {
         return false;
     }
-    if !ignore.is_empty() {
-        let rel = oxcruise_resolve::relative_to(cwd, abs);
-        if ignore.is_match(&rel) {
-            return false;
-        }
-    }
-    true
+    let rel = oxcruise_resolve::relative_to(cwd, abs);
+    ignore.is_match(&rel)
+}
+
+fn is_in_cwd_and_not_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
+    abs.starts_with(cwd) && !is_ignored(abs, cwd, ignore)
+}
+
+fn should_mark_absent(
+    abs: &Path,
+    cwd: &Path,
+    in_cwd: bool,
+    is_cfg: bool,
+    wants_file_tree: bool,
+) -> bool {
+    is_cfg
+        || (in_cwd && wants_file_tree)
+        || ((in_cwd || !abs.starts_with(cwd)) && oxcruise_graph::is_parseable_path(abs))
 }
 
 fn should_load_blob(abs: &Path, cwd: &Path, ignore: &PathMatcher, is_cfg: bool) -> bool {
@@ -275,11 +300,43 @@ fn should_load_blob(abs: &Path, cwd: &Path, ignore: &PathMatcher, is_cfg: bool) 
     if !oxcruise_graph::is_parseable_path(abs) {
         return false;
     }
-    is_in_cwd_and_not_ignored(abs, cwd, ignore)
+    !is_ignored(abs, cwd, ignore)
+}
+
+fn is_in_cwd_or_ancestor(abs: &Path, cwd: &Path) -> bool {
+    abs.starts_with(cwd) || abs.parent().is_some_and(|p| cwd.starts_with(p))
+}
+
+fn is_tool_config_for_cwd(
+    abs: &Path,
+    cwd: &Path,
+    in_cwd: bool,
+    wants_tool_config_entries: bool,
+) -> bool {
+    let Some(name) = abs.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name.ends_with(".html") {
+        // HTML files are only read by Vite entry discovery inside the project (never as
+        // `oxcruise-report.html` visualizer output, and never outside `cwd` or when ignored).
+        return wants_tool_config_entries && in_cwd && name != "oxcruise-report.html";
+    }
+    // Tool discovery does not apply graph ignore patterns, so keep non-HTML tool configs tracked
+    // even when excluded by `ignorePatterns`.
+    if !abs.starts_with(cwd)
+        && !abs.parent().is_some_and(|p| cwd.starts_with(p))
+        && !abs
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|gp| cwd.starts_with(gp))
+    {
+        return false;
+    }
+    is_tool_config_path(abs)
 }
 
 /// Files that affect module resolution, workspace discovery, or declared `package.json` manifests.
-fn is_resolve_config_path(path: &Path) -> bool {
+pub(crate) fn is_resolve_config_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -290,25 +347,57 @@ fn is_resolve_config_path(path: &Path) -> bool {
             && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
 }
 
-/// Static tool configs that can affect entry-point discovery without affecting module resolution.
-fn is_tool_config_path(path: &Path) -> bool {
+/// Static tool configs read by `oxcruise_graph::tool_configs::discover`.
+pub(crate) fn is_tool_config_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    name == "index.html"
-        || name.starts_with("oxcruise.config.")
-        || name == ".oxcruiserc.json"
-        || name.starts_with("vite.config.")
-        || name.starts_with("vitest.config.")
-        || name.starts_with("webpack.config.")
-        || name.starts_with("next.config.")
-        || name.starts_with("nuxt.config.")
-        || name.starts_with("astro.config.")
-        || name.starts_with("svelte.config.")
-        || name.starts_with("jest.config.")
-        || name.starts_with("eslint.config.")
-        || name.starts_with("playwright.config.")
-        || name.starts_with("storybook")
+    if path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        == Some(".storybook")
+        && name.starts_with("main.")
+    {
+        return true;
+    }
+    matches!(
+        name,
+        ".babelrc" | ".eslintrc" | ".prettierrc" | ".stylelintrc" | ".commitlintrc"
+    ) || [
+        "vite.config.",
+        "vitest.config.",
+        "vitest.workspace.",
+        "jest.config.",
+        "playwright.config.",
+        "cypress.config.",
+        "babel.config.",
+        ".babelrc.",
+        "eslint.config.",
+        ".eslintrc.",
+        "next.config.",
+        "nuxt.config.",
+        "astro.config.",
+        "svelte.config.",
+        "webpack.config.",
+        "rspack.config.",
+        "rsbuild.config.",
+        "rollup.config.",
+        "rolldown.config.",
+        "tsup.config.",
+        "tsdown.config.",
+        "postcss.config.",
+        "tailwind.config.",
+        "prettier.config.",
+        ".prettierrc.",
+        "stylelint.config.",
+        ".stylelintrc.",
+        "commitlint.config.",
+        ".commitlintrc.",
+        "drizzle.config.",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 fn load_blobs_batch(
@@ -860,40 +949,15 @@ pub fn compute_graph_diff(
 
     // 4. Violation diff using borrowed keys directly from `(Graph, Violation)` — avoids
     // materialising `ViolationOut` for Head or non-resolved Base violations.
-    type ViolKey<'a> = (
-        &'a str,
-        ViolationLevel,
-        ViolationKind,
-        &'a str,
-        Option<&'a str>,
-        &'a str,
-    );
-    fn key_of<'a>(graph: &'a Graph, v: &'a Violation) -> ViolKey<'a> {
-        let kind = match (&v.subject, v.edge, v.path.len()) {
-            (Subject::Export(_), ..) => ViolationKind::Export,
-            (Subject::File(_) | Subject::Path(_), ..) => ViolationKind::File,
-            (_, Some(_), n) if n > 0 => ViolationKind::Cycle,
-            (_, Some(_), _) => ViolationKind::Dependency,
-            (_, None, n) if n > 0 => ViolationKind::Reachability,
-            (_, None, _) => ViolationKind::Module,
-        };
-        let from = match &v.subject {
-            Subject::File(f) | Subject::Path(f) => f.as_str(),
-            _ => graph.module(v.from).path.as_str(),
-        };
-        let to = v.to.map(|m| graph.module(m).path.as_str());
-        (v.rule.as_str(), v.level, kind, from, to, v.message.as_str())
-    }
-
     let mut base_counts: FxHashMap<ViolKey<'_>, usize> =
         FxHashMap::with_capacity_and_hasher(base_violations.len(), Default::default());
     for v in base_violations {
-        *base_counts.entry(key_of(base_graph, v)).or_default() += 1;
+        *base_counts.entry(violation_key(base_graph, v)).or_default() += 1;
     }
 
     let mut added_violation_indices = Vec::new();
     for (i, v) in head_violations.iter().enumerate() {
-        let k = key_of(head_graph, v);
+        let k = violation_key(head_graph, v);
         if let Some(c) = base_counts.get_mut(&k)
             && *c > 0
         {
@@ -906,12 +970,12 @@ pub fn compute_graph_diff(
     let mut head_counts: FxHashMap<ViolKey<'_>, usize> =
         FxHashMap::with_capacity_and_hasher(head_violations.len(), Default::default());
     for v in head_violations {
-        *head_counts.entry(key_of(head_graph, v)).or_default() += 1;
+        *head_counts.entry(violation_key(head_graph, v)).or_default() += 1;
     }
 
     let mut resolved_raw: Vec<Violation> = Vec::new();
     for v in base_violations {
-        let k = key_of(base_graph, v);
+        let k = violation_key(base_graph, v);
         if let Some(c) = head_counts.get_mut(&k)
             && *c > 0
         {
@@ -955,6 +1019,91 @@ pub fn compute_graph_diff(
     }
 }
 
+type ViolKey<'a> = (
+    &'a str,
+    ViolationLevel,
+    ViolationKind,
+    &'a str,
+    Option<&'a str>,
+    &'a str,
+    &'a str,
+);
+
+fn violation_key<'a>(graph: &'a Graph, v: &'a Violation) -> ViolKey<'a> {
+    let kind = match (&v.subject, v.edge, v.path.len()) {
+        (Subject::Export(_), ..) => ViolationKind::Export,
+        (Subject::File(_) | Subject::Path(_), ..) => ViolationKind::File,
+        (_, Some(_), n) if n > 0 => ViolationKind::Cycle,
+        (_, Some(_), _) => ViolationKind::Dependency,
+        (_, None, n) if n > 0 => ViolationKind::Reachability,
+        (_, None, _) => ViolationKind::Module,
+    };
+    let from = match &v.subject {
+        Subject::File(f) | Subject::Path(f) => f.as_str(),
+        _ => graph.module(v.from).path.as_str(),
+    };
+    let to = v.to.map(|m| graph.module(m).path.as_str());
+    let detail = match &v.subject {
+        Subject::Export(i) => v
+            .detail
+            .as_deref()
+            .or_else(|| {
+                graph
+                    .module(v.from)
+                    .exports
+                    .get(*i as usize)
+                    .map(|e| e.name.as_str())
+            })
+            .unwrap_or(""),
+        _ => v.detail.as_deref().unwrap_or(""),
+    };
+    (
+        v.rule.as_str(),
+        v.level,
+        kind,
+        from,
+        to,
+        v.message.as_str(),
+        detail,
+    )
+}
+
+/// Filter `head_violations` down to only those newly introduced relative to `base_violations`,
+/// preserving the original deterministic order of `head_violations`.
+pub fn filter_added_violations(
+    base_graph: &Graph,
+    head_graph: &Graph,
+    base_violations: &[Violation],
+    head_violations: Vec<Violation>,
+) -> Vec<Violation> {
+    let keep: Vec<bool> = {
+        let mut base_counts: FxHashMap<ViolKey<'_>, usize> =
+            FxHashMap::with_capacity_and_hasher(base_violations.len(), Default::default());
+        for v in base_violations {
+            *base_counts.entry(violation_key(base_graph, v)).or_default() += 1;
+        }
+        head_violations
+            .iter()
+            .map(|v| {
+                let k = violation_key(head_graph, v);
+                if let Some(c) = base_counts.get_mut(&k)
+                    && *c > 0
+                {
+                    *c -= 1;
+                    return false;
+                }
+                true
+            })
+            .collect()
+    };
+
+    head_violations
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(v, k)| k.then_some(v))
+        .collect()
+}
+
 fn removed_module_of(m: &oxcruise_core::Module, base_ws: &[WorkspacePackage]) -> VizRemovedModule {
     VizRemovedModule {
         path: m.path.clone(),
@@ -975,4 +1124,153 @@ fn npm_package_from_module_path(path: &str) -> Option<&str> {
         end += 1 + shown[end + 1..].find('/')?;
     }
     Some(&shown[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use oxcruise_core::{
+        Export, ExportFlags, ExportKind, Graph, Loc, Module, ModuleId, ModuleKind, Subject,
+        Violation, ViolationLevel,
+    };
+
+    use super::filter_added_violations;
+
+    fn graph_with_export(export_name: &str) -> Graph {
+        let mut m = Module::new("src/api.ts", ModuleKind::Local);
+        m.exports.push(Export {
+            name: export_name.into(),
+            kind: ExportKind::Local,
+            is_type: false,
+            loc: Loc { line: 1, col: 1 },
+            from: None,
+            imported: None,
+            suppressed: vec![],
+            members: vec![],
+            used_in_file: false,
+            duplicate_of: None,
+            fix: None,
+            flags: ExportFlags::empty(),
+            tags: None,
+        });
+        Graph::build(vec![m], vec![])
+    }
+
+    #[test]
+    fn filter_added_violations_distinguishes_replaced_exports_with_same_message() {
+        let base_graph = graph_with_export("oldApi");
+        let head_graph = graph_with_export("newApi");
+        let mk = |detail: Option<&'static str>| {
+            let mut v = Violation::module(
+                "acme/no-bad-export",
+                ViolationLevel::Error,
+                ModuleId(0),
+                "Export is not allowed".to_string(),
+            );
+            v.subject = Subject::Export(0);
+            v.detail = detail.map(Cow::Borrowed);
+            v
+        };
+
+        // Without explicit detail, export name distinguishes `oldApi` from `newApi`.
+        let added = filter_added_violations(&base_graph, &head_graph, &[mk(None)], vec![mk(None)]);
+        assert_eq!(added.len(), 1);
+
+        // Same export name with matching message is treated as pre-existing.
+        let same_graph = graph_with_export("oldApi");
+        let added_same =
+            filter_added_violations(&base_graph, &same_graph, &[mk(None)], vec![mk(None)]);
+        assert!(added_same.is_empty());
+
+        // Explicit `detail` (e.g. enum member) distinguishes violations on the same export.
+        let added_detail = filter_added_violations(
+            &base_graph,
+            &same_graph,
+            &[mk(Some("Status.Old"))],
+            vec![mk(Some("Status.New"))],
+        );
+        assert_eq!(added_detail.len(), 1);
+    }
+
+    #[test]
+    fn tool_config_classifier_ignores_oxcruise_configs_and_report_html() {
+        use super::{is_tool_config_for_cwd, is_tool_config_path, should_mark_absent};
+        use std::path::Path;
+
+        let cwd = Path::new("/repo/packages/app");
+        assert!(!is_tool_config_path(Path::new("/repo/oxcruise.config.ts")));
+        assert!(!is_tool_config_path(Path::new("/repo/.oxcruiserc.json")));
+        assert!(!is_tool_config_for_cwd(
+            Path::new("/repo/packages/app/oxcruise-report.html"),
+            cwd,
+            true,
+            true
+        ));
+        assert!(!is_tool_config_for_cwd(
+            Path::new("/repo/packages/app/index.html"),
+            cwd,
+            true,
+            false
+        ));
+        assert!(is_tool_config_for_cwd(
+            Path::new("/repo/packages/app/index.html"),
+            cwd,
+            true,
+            true
+        ));
+        assert!(is_tool_config_path(Path::new("/repo/vite.config.ts")));
+        // Non-HTML tool configs stay tracked even when `in_cwd` is false due to graph ignore.
+        assert!(is_tool_config_for_cwd(
+            Path::new("/repo/packages/app/.prettierrc"),
+            cwd,
+            false,
+            false
+        ));
+        // Added parseable files outside `cwd` must stay in `overlay.absent` so local imports
+        // outside `cwd` cannot hide newly introduced violations; ignored files inside `cwd` skip.
+        assert!(should_mark_absent(
+            Path::new("/repo/packages/lib/new.ts"),
+            cwd,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_mark_absent(
+            Path::new("/repo/packages/app/ignored.ts"),
+            cwd,
+            false,
+            false,
+            false
+        ));
+
+        // Modified/deleted parseable files outside `cwd` must also load their Base blob so
+        // followed sibling dependencies do not leak Head contents into Base.
+        let ignore =
+            oxcruise_graph::PathMatcher::new(&["ignored.ts", "../skip/**"]).expect("valid globs");
+        assert!(super::should_load_blob(
+            Path::new("/repo/packages/lib/b.ts"),
+            cwd,
+            &ignore,
+            false
+        ));
+        assert!(!super::should_load_blob(
+            Path::new("/repo/packages/skip/b.ts"),
+            cwd,
+            &ignore,
+            false
+        ));
+        assert!(!super::should_load_blob(
+            Path::new("/repo/packages/app/ignored.ts"),
+            cwd,
+            &ignore,
+            false
+        ));
+        assert!(!super::should_load_blob(
+            Path::new("/repo/packages/lib/README.md"),
+            cwd,
+            &ignore,
+            false
+        ));
+    }
 }

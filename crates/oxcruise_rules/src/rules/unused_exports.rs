@@ -147,7 +147,8 @@ pub struct UnusedExportsConfig {
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub test: Vec<String>,
-    /// JSDoc tags that mark an export as intentionally public or ignored (`@public`, `@internal`, `@ignore`).
+    /// JSDoc tags that mark an export as intentionally retained (built-in `@public`, `@internal`,
+    /// `@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).
     /// Defaults to `["@public", "@ignore"]`.
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
@@ -216,8 +217,9 @@ declare_rule! {
     /// * `devEntries`: globs of dev entry points, for example scripts, Storybook and tool configuration files.
     ///   They are public in a normal run, and `production` mode skips them.
     /// * `conventions`: `false`, or a list of names, to use only some tool [conventions](/reference/rules#conventions) and [tool configuration files](/reference/rules#tool-configuration-files).
-    /// * `includeEntryExports`: also check the exports of entry points.
+    /// * `includeEntryExports`: also check the exports of entry points. Known framework exports (for example Next.js `metadata` or Remix `loader`) stay allowed unless `conventions` is `false`.
     /// * `ignoreExportsUsedInFile`: skip an export that its own file uses.
+    /// * `ignoreTagged`: JSDoc tags that keep an export alive. Supports built-in `@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`, and custom `@tag-name` tags. Defaults to `["@public", "@ignore"]`.
     /// * `types`: set to `false` to skip unused types and interfaces.
     /// * `members`: set to `false` to skip unused enum and namespace members, or `{ enum, namespace }` to configure each kind.
     /// * `duplicates`: `"all"` (default) reports all duplicate exports, `"aliases"` skips `default` with one named export, and `"off"` disables duplicate checks.
@@ -248,6 +250,7 @@ declare_rule! {
 pub struct UnusedExports {
     config: UnusedExportsConfig,
     ignore_flags: ExportFlags,
+    ignore_custom_tags: Arc<[String]>,
     entries: Option<Arc<PathPatterns>>,
     dev_entries: Option<Arc<PathPatterns>>,
     ignore: Option<Arc<PathPatterns>>,
@@ -256,6 +259,8 @@ pub struct UnusedExports {
     usage: OnceLock<(ExportUsage, Option<BitSet>)>,
     /// Modules excluded in production mode (tests, convention/plugin dev entries, `devEntries`).
     non_prod: OnceLock<BitSet>,
+    /// Active framework conventions that declare `exports`, indexed by manifest id.
+    framework_convs: OnceLock<Vec<Vec<&'static crate::conventions::Convention>>>,
 }
 
 impl UnusedExports {
@@ -264,13 +269,39 @@ impl UnusedExports {
         Self {
             config: self.config.clone(),
             ignore_flags: self.ignore_flags,
+            ignore_custom_tags: Arc::clone(&self.ignore_custom_tags),
             entries: self.entries.clone(),
             dev_entries: self.dev_entries.clone(),
             ignore: self.ignore.clone(),
             test: self.test.clone(),
             usage: OnceLock::new(),
             non_prod: OnceLock::new(),
+            framework_convs: OnceLock::new(),
         }
+    }
+
+    fn framework_convs_by_manifest<'a>(
+        &'a self,
+        cx: &RuleCtx<'a>,
+    ) -> &'a [Vec<&'static crate::conventions::Convention>] {
+        self.framework_convs.get_or_init(|| {
+            if !self.config.include_entry_exports || !self.config.conventions.is_enabled() {
+                return vec![];
+            }
+            let filters = [self.config.conventions.clone()];
+            cx.manifests()
+                .iter()
+                .map(|manifest| {
+                    crate::conventions::active(manifest, &filters)
+                        .filter(|c| !c.exports.is_empty())
+                        .collect()
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn custom_jsdoc_tags(&self) -> &[String] {
+        &self.ignore_custom_tags
     }
 
     fn has_default_non_prod(&self) -> bool {
@@ -401,21 +432,37 @@ impl Rule for UnusedExports {
         let config: UnusedExportsConfig = parse_options(Self::NAME, value)?;
         crate::conventions::validate_filter(&config.conventions)?;
         let mut ignore_flags = ExportFlags::empty();
+        let mut ignore_custom_tags: Vec<String> = vec![];
         for tag in &config.ignore_tagged {
-            match tag.trim_start_matches('@') {
+            let bare = tag.trim_start_matches('@');
+            match bare {
                 "public" => ignore_flags |= ExportFlags::PUBLIC,
                 "internal" => ignore_flags |= ExportFlags::INTERNAL,
                 "ignore" => ignore_flags |= ExportFlags::IGNORE,
+                "alpha" => ignore_flags |= ExportFlags::ALPHA,
+                "beta" => ignore_flags |= ExportFlags::BETA,
+                "deprecated" => ignore_flags |= ExportFlags::DEPRECATED,
                 other => {
-                    return Err(format!(
-                        "invalid options for `{}`: unknown JSDoc tag `@{other}` in `ignoreTagged` (expected `@public`, `@internal`, or `@ignore`)",
-                        Self::NAME
-                    ));
+                    let valid = !other.is_empty()
+                        && other.as_bytes()[0].is_ascii_alphabetic()
+                        && other
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                    if !valid {
+                        return Err(format!(
+                            "invalid options for `{}`: invalid JSDoc tag `{tag}` in `ignoreTagged` (expected `@tag-name`)",
+                            Self::NAME
+                        ));
+                    }
+                    if !ignore_custom_tags.iter().any(|t| t == other) {
+                        ignore_custom_tags.push(other.to_string());
+                    }
                 }
             }
         }
         Ok(Self {
             ignore_flags,
+            ignore_custom_tags: ignore_custom_tags.into(),
             entries: Some(Arc::new(PathPatterns::new(
                 &config.entries,
                 Role::Referencing,
@@ -435,11 +482,16 @@ impl Rule for UnusedExports {
             config,
             usage: OnceLock::new(),
             non_prod: OnceLock::new(),
+            framework_convs: OnceLock::new(),
         })
     }
 
     fn has_production_option() -> bool {
         true
+    }
+
+    fn fix_kind() -> Option<oxcruise_core::FixKind> {
+        Some(oxcruise_core::FixKind::Safe)
     }
 
     fn requirements(&self) -> Analyses {
@@ -459,6 +511,7 @@ impl Rule for UnusedExports {
             let _ = self.non_prod(cx);
         }
         let _ = self.usage(cx);
+        let _ = self.framework_convs_by_manifest(cx);
     }
 
     fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {
@@ -480,6 +533,44 @@ impl Rule for UnusedExports {
         {
             return;
         }
+        let convs_by_manifest = self.framework_convs_by_manifest(cx);
+        let candidate_convs: &[&crate::conventions::Convention] = module
+            .manifest
+            .and_then(|idx| convs_by_manifest.get(idx as usize))
+            .map_or(&[], Vec::as_slice);
+        let matching_conv_mask: u64 = if candidate_convs.is_empty() {
+            0
+        } else {
+            let rel = module
+                .manifest
+                .and_then(|idx| cx.manifests().get(idx as usize))
+                .map_or(module.path.as_str(), |manifest| {
+                    if manifest.rel_dir.is_empty() {
+                        module.path.as_str()
+                    } else {
+                        module
+                            .path
+                            .strip_prefix(manifest.rel_dir.as_str())
+                            .and_then(|s| s.strip_prefix('/'))
+                            .unwrap_or(module.path.as_str())
+                    }
+                });
+            let mut mask = 0u64;
+            for (ci, c) in candidate_convs.iter().enumerate().take(64) {
+                if c.matches_entry(rel) || c.matches_dev_entry(rel) {
+                    // SvelteKit only consumes route exports (`load`, `actions`, ...) from
+                    // `+`-prefixed files under `src/routes/`, not colocated helper modules.
+                    if c.name == "sveltekit"
+                        && rel.starts_with("src/routes/")
+                        && !rel.rsplit('/').next().is_some_and(|f| f.starts_with('+'))
+                    {
+                        continue;
+                    }
+                    mask |= 1u64 << ci;
+                }
+            }
+            mask
+        };
         for (i, x) in module.exports.iter().enumerate() {
             if x.kind == ExportKind::Star {
                 continue;
@@ -501,6 +592,15 @@ impl Rule for UnusedExports {
                     if (x.is_type && !self.config.types)
                         || (x.used_in_file && self.config.ignore_exports_used_in_file)
                         || x.flags.intersects(self.ignore_flags)
+                        || (!self.ignore_custom_tags.is_empty()
+                            && x.tags.as_deref().is_some_and(|tags| {
+                                tags.iter()
+                                    .any(|t| self.ignore_custom_tags.iter().any(|w| w == t))
+                            }))
+                        || (matching_conv_mask != 0
+                            && candidate_convs.iter().enumerate().take(64).any(|(ci, c)| {
+                                (matching_conv_mask & (1u64 << ci)) != 0 && c.has_export(&x.name)
+                            }))
                     {
                         continue;
                     }

@@ -60,7 +60,7 @@ jobs:
       - run: just config-ts
       - run: git diff --exit-code -- npm/oxcruise/configuration_schema.json apps/oxcruise/src-js
       - run: node tasks/npm/sync-readme.mjs
-      - run: git diff --exit-code -- npm/oxcruise/README.md npm/oxcruise/LICENSE
+      - run: git diff --exit-code -- npm/oxcruise/README.md npm/oxcruise/LICENSE npm/oxcruise/skills/oxcruise/SKILL.md
 
   website:
     runs-on: ubuntu-latest

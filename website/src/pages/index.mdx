@@ -41,12 +41,12 @@ npx oxcruise --visualize
 ## Why use Oxcruise
 
 - **Fast.** Oxcruise reads, parses, extracts, and resolves modules in parallel on every core. See [Performance](/features/performance).
-- **One parser, no peer dependencies.** It parses TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro, and MDX with exact `type-only` information. You do not install `typescript`.
-- **Architecture rules.** Built-in categories catch cycles, unresolved imports, and package mistakes out of the box. Add `layers`, `visibility`, `folder-structure`, and `forbid` rules with globs, `{name}` captures, and `!` negation.
-- **Unused code detection.** Rules find unused exports, modules, and packages, with `--production`, `--fix`, `package.json` `scripts`, and static tool-config awareness. See [Compare with Knip](/compare/knip).
+- **One parser, no peer dependencies.** It parses TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro, MDX, and CSS/SCSS/Less with exact `type-only` information. You do not install `typescript`.
+- **Architecture rules.** Built-in categories catch cycles, unresolved imports, and package mistakes out of the box. Add `layers`, `visibility`, `coupling`, `package-exports`, `barrel-files`, `folder-structure`, `forbid`, and `oxcruise/presets` helpers.
+- **Unused code detection.** Rules find unused exports, modules, packages, and type-only dependencies, with `--production`, multi-pass `--fix`, `--fix-dry-run`, `--fix-dangerously`, `package.json` `scripts`, and static tool-config awareness. See [Compare with Knip](/compare/knip).
 - **Interactive architecture maps.** The `--visualize` mode writes a single self-contained HTML report (with optional `--diff` blast-radius highlighting) that opens in a browser or in GitHub Pull Request Artifacts without a server. See [Visualize the graph](/features/visualize).
-- **Monorepo aware.** Each module uses its nearest `tsconfig.json`. Oxcruise resolves workspace packages and `#imports`.
-- **Incremental adoption.** Ratcheting baselines (`--write-baseline`, `--baseline`, and `--fail-on-stale-baseline`) and inline ignore comments let you enable rules without blocking on existing violations. See [Ignore code](/features/ignore).
+- **Monorepo aware.** Each module uses its nearest `tsconfig.json`. Oxcruise resolves workspace packages and `#imports`, supports nested configs, and scopes checks and fixes with `--workspace`.
+- **Incremental adoption.** In-memory git-diff PR gating (`--diff=origin/main`), ratcheting baselines (`--write-baseline`, `--baseline`, `--prune-baseline`, and `--fail-on-stale-baseline`), and inline ignore comments let you enable rules without blocking on existing violations. See [Ignore code](/features/ignore).
 - **Plugins and programmatic API.** TypeScript plugins inspect the finished graph to add custom rules or reporters, and `cruise()` exposes the graph for architecture tests.
 - **Migration from dependency-cruiser.** Run `npx oxcruise --migrate` to convert an existing `.dependency-cruiser.*` config file. See [Compare with dependency-cruiser](/compare/dependency-cruiser#migration).
 

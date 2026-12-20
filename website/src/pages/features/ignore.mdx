@@ -112,7 +112,7 @@ A rule stays suppressed on a merged dependency only when every import suppresses
 * To keep a module and the modules that it imports, put `// oxcruise-ignore-file` at the top.
   The `unused-modules` rule and the `unused-exports` rule then treat the module as an entry point.
 * To suppress one unused export, put `// oxcruise-ignore-next-line unused-exports` above it.
-* A violation of `unused-packages` is in a `package.json`. A comment cannot suppress it. Use the `ignore` option.
+* A violation of `unused-packages` or `type-only-dependencies` is in a `package.json`. A comment cannot suppress it. Use the `ignore` option.
 
 ### Plugin rules
 
@@ -144,7 +144,7 @@ npx oxcruise --baseline oxcruise-baseline.json
 npx oxcruise --baseline oxcruise-baseline.json --fail-on-stale-baseline
 ```
 
-When a baseline entry becomes stale, run `--write-baseline oxcruise-baseline.json` again to remove it.
+When a baseline entry becomes stale, run `--prune-baseline oxcruise-baseline.json` to remove stale entries without adding new violations, or run `--write-baseline oxcruise-baseline.json` to rewrite the baseline.
 
 ### Baseline file format
 
@@ -173,7 +173,8 @@ Keys omit the rule level, so raising a rule from `warn` to `error` keeps baselin
 * Inline ignore comments run before the baseline. A suppressed violation does not enter a baseline.
 * Baselined warnings do not count toward `--max-warnings`, and `--quiet` hides only remaining warnings.
 * Without `--fail-on-stale-baseline`, stale entries print a hint to stderr and keep exit code `0`. With `--fail-on-stale-baseline`, stale entries list on stderr and exit with code `1`. A missing or invalid baseline file exits with code `2`.
-* `--write-baseline FILE` overwrites `FILE` if it exists, accepts input flags, `--rule`, `--fix`, and `--threads`, and refuses reporting and gating flags.
+* `--write-baseline FILE` overwrites `FILE` if it exists, accepts input flags (except `--diff`), `--rule`, `--fix`, `--fix-dangerously`, and `--threads`, and refuses `--fix-dry-run` and reporting or gating flags.
+* `--prune-baseline FILE` removes stale entries from `FILE` without adding new violations, and refuses `--diff`, `--workspace`, `--fix`, `--fix-dry-run`, `--fix-dangerously`, and reporting or gating flags. Remove `--affected` and `--affected-files` before you run it, or it can delete live baseline entries outside the affected set.
 * Oxcruise deduplicates duplicate keys on load, so git merge conflicts in `violations` resolve safely.
 * With `--baseline --fix`, Oxcruise fixes only new violations and leaves baselined code untouched. If a partial `unused-packages` fix leaves `package.json` invalid JSON, Oxcruise skips writing that file.
 * With `--write-baseline FILE --fix`, Oxcruise applies automatic fixes first and writes only the remaining violations to `FILE`.

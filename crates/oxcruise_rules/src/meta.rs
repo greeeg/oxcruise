@@ -105,6 +105,9 @@ pub struct AnalysisCache {
     /// options (`entries`/`devEntries`/`test` empty, default conventions), computed lazily once
     /// and shared between `unused-modules` and `unused-exports`.
     pub default_prod_reached: OnceLock<Option<BitSet>>,
+    /// Published `package.json` entry points (`main`, `module`, `types`, `bin`, `exports`),
+    /// computed lazily when `ENTRIES` did not run.
+    pub package_entries: OnceLock<BitSet>,
 }
 
 impl AnalysisCache {
@@ -221,7 +224,23 @@ impl AnalysisCache {
             default_test_modules: OnceLock::new(),
             default_prod_non_prod: OnceLock::new(),
             default_prod_reached: OnceLock::new(),
+            package_entries: OnceLock::new(),
         }
+    }
+
+    /// Published `package.json` entry points (`main`, `module`, `types`, `bin`, `exports`).
+    /// Reuses an existing [`EntrySet`] when `Analyses::ENTRIES` ran; otherwise computes only
+    /// manifest entry points without running convention or tool-config globs.
+    pub fn package_entries(&self, graph: &Graph, manifests: &[DeclaredManifest]) -> &BitSet {
+        if let Some(e) = self
+            .default_entries
+            .as_ref()
+            .or_else(|| self.entries.values().next())
+        {
+            return &e.package_entries;
+        }
+        self.package_entries
+            .get_or_init(|| entries::package_entries(graph, manifests))
     }
 
     /// Modules matching the default test heuristic (`*.test.*`, `*.spec.*`, test dirs).
@@ -390,6 +409,12 @@ impl<'a> RuleCtx<'a> {
             .push(Violation::module(self.rule, self.level, m, message.into()));
     }
 
+    pub fn report_module_fix(&self, m: ModuleId, message: impl Into<String>, fix: Fix) {
+        let mut v = Violation::module(self.rule, self.level, m, message.into());
+        v.fix = Some(fix);
+        self.out.borrow_mut().push(v);
+    }
+
     /// Violation on a dependency; carries its line and column.
     pub fn report_edge(&self, e: EdgeId, message: impl Into<String>) {
         self.report_edge_with_path(e, message, vec![]);
@@ -438,10 +463,7 @@ impl<'a> RuleCtx<'a> {
         v.fix = module.exports[export]
             .fix
             .filter(|_| fixable)
-            .map(|(s, e)| Fix {
-                file: module.path.clone(),
-                edits: vec![(s, e, String::new())],
-            });
+            .map(|(s, e)| Fix::safe(module.path.clone(), vec![(s, e, String::new())]));
         self.out.borrow_mut().push(v);
     }
 
@@ -529,6 +551,12 @@ pub trait Rule: RuleMeta + Sized + Default + std::fmt::Debug + Send + Sync {
         false
     }
 
+    /// Whether the rule attaches automatic fixes, and whether they are safe (`--fix`) or
+    /// dangerous (`--fix-dangerously`).
+    fn fix_kind() -> Option<oxcruise_core::FixKind> {
+        None
+    }
+
     /// Which tool conventions this rule counts as entry points (rules that need `ENTRIES`).
     fn conventions(&self) -> ConventionFilter {
         ConventionFilter::default()
@@ -537,6 +565,11 @@ pub trait Rule: RuleMeta + Sized + Default + std::fmt::Debug + Send + Sync {
     /// The hooks below that this rule overrides. A hook missing here is never called, so keep
     /// it in step with the `check_*` methods; the default runs all of them.
     const HOOKS: Hooks = Hooks::all();
+
+    /// Effective hooks for this configured rule instance (defaults to [`Self::HOOKS`]).
+    fn active_hooks(&self) -> Hooks {
+        Self::HOOKS
+    }
 
     /// Optional pre-pass invoked in parallel across rules before `check_module`/`check_edge`
     /// evaluation, so per-run caches (`OnceLock`) initialize without futex contention inside `par_iter`.

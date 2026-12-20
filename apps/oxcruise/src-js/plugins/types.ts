@@ -108,6 +108,13 @@ export interface Export {
   readonly from: Module | undefined;
   /** Name read from `from`: `a` in `export { a as b } from "x"`. */
   readonly imported: string | undefined;
+  /**
+   * JSDoc tags attached to this export (without leading `@`). Built-in tags (`"public"`,
+   * `"internal"`, `"ignore"`, `"alpha"`, `"beta"`, `"deprecated"`) are always extracted when
+   * `symbols` is enabled; custom tags are populated when declared in a plugin's `jsdocTags` or
+   * configured in an active `unused-exports.ignoreTagged` rule. (Not serialized in `ExportJson`.)
+   */
+  readonly tags: readonly string[];
 }
 
 /** One import, export, require... of `from` pointing at `to`. */
@@ -182,11 +189,19 @@ export interface TextEdit {
   readonly text: string;
 }
 
+/** Whether an automatic fix is safe for `--fix` or requires `--fix-dangerously`. */
+export type FixKind = "safe" | "dangerous";
+
 /** Automatic fix attached to a plugin violation. */
 export interface PluginFix {
   /** File path relative to `cwd` (defaults to the reported module/file). */
   readonly file?: string;
-  readonly edits: readonly TextEdit[];
+  /** Byte-range text edits to apply; required unless `deleteFile` is `true`, and cannot be combined with `deleteFile: true`. */
+  readonly edits?: readonly TextEdit[];
+  /** Delete `file` from disk instead of editing it (always treated as `"dangerous"` and requires `--fix-dangerously`; cannot be combined with `edits` or `kind: "safe"`). */
+  readonly deleteFile?: boolean;
+  /** Whether `--fix` (`"safe"`, default) or `--fix-dangerously` (`"dangerous"`) applies this fix. */
+  readonly kind?: FixKind;
 }
 
 export type ReportPathHop = Module | { readonly module: Module; readonly dependency?: Dependency };
@@ -271,7 +286,7 @@ export type InferOptions<S extends OptionsSchema> = {
 };
 
 export interface RuleDefinition<Options = Record<string, unknown>> {
-  meta?: { docs?: string; fixable?: boolean; schema?: OptionsSchema };
+  meta?: { docs?: string; fixable?: boolean; fixKind?: FixKind; schema?: OptionsSchema };
   create(context: RuleContext<Options>): RuleVisitors;
 }
 
@@ -408,4 +423,9 @@ export interface PluginDefinition {
    * which costs an extra walk over every file.
    */
   needs?: "symbols"[];
+  /**
+   * Custom JSDoc tag names (with or without leading `@`, e.g. `["@api-public"]`) to collect on
+   * exports into `Export.tags` when symbols are extracted.
+   */
+  jsdocTags?: readonly string[];
 }

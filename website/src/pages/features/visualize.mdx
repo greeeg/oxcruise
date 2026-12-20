@@ -23,7 +23,7 @@ npx oxcruise --visualize=pr-diff.html --diff=origin/main...HEAD
 To see an output before you run the mode, open the [example site](https://cal-diy-visualizer.oxcruise.dev/). It shows the architecture of [Cal.com](https://github.com/calcom/cal.com).
 
 The mode accepts these input flags: paths, `-c`, `--cwd`, `--disable-nested-config`, `--rule`, `--report-unused-disable-directives`, `--ignore-pattern`, `--max-depth`, `--diff`, `--baseline`, `--production`, `--symbols`, `--threads` and `--open`.
-It refuses the flags that change the report or the exit code: `-f`, `--fix`, `--quiet`, `--max-warnings`, `--fail-on-stale-baseline`, `--affected` and `--affected-files`.
+It refuses the flags that change the report or the exit code: `-f`, `--fix`, `--fix-dry-run`, `--fix-dangerously`, `--quiet`, `--max-warnings`, `--fail-on-stale-baseline`, `--affected`, `--affected-files` and `--workspace`.
 The mode shows the graph, so it exits with `0` when the project has violations.
 
 :::note

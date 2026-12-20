@@ -3,18 +3,60 @@
 //! Runs once per manifest directory inside `attach_manifests` (only when
 //! `opts.manifest_tool_configs` is set).
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxcruise_core::{DeclaredManifest, ToolConfigFact, strip_jsonc};
 use oxcruise_extract::tool_config::{
-    JsConfigEval, eval_js_config, extract_babel_config, extract_generic_config,
-    extract_html_script_entries, extract_jest_config, extract_playwright_config,
-    extract_storybook_config, extract_tsconfig, extract_vite_config, extract_vitest_config,
+    JsConfigEval, eval_js_config, extract_babel_config, extract_cypress_config,
+    extract_eslint_config, extract_generic_config, extract_html_script_entries,
+    extract_jest_config, extract_next_config, extract_playwright_config, extract_storybook_config,
+    extract_tsconfig, extract_vite_config, extract_vitest_config, extract_webpack_config,
     vite_root,
 };
+use oxcruise_resolve::OverlayFs;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
+
+fn read_dir_names(dir: &Path, overlay: Option<&OverlayFs>) -> Vec<String> {
+    if let Some(ov) = overlay {
+        return ov.read_dir_names(dir);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
+fn read_file_to_string(path: &Path, overlay: Option<&OverlayFs>) -> std::io::Result<String> {
+    match overlay {
+        Some(ov) => ov.read_to_string(path),
+        None => std::fs::read_to_string(path),
+    }
+}
+
+fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
+    let mut out = dir.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+            Component::RootDir | Component::Prefix(_) => {
+                out = PathBuf::from(rel);
+                break;
+            }
+        }
+    }
+    out
+}
 
 /// Statically discover tool config facts in `dir` (and embedded keys in `pkg_json`).
 /// When `discover_entries` is false, entry-only sources such as Vite HTML `<script src>` files
@@ -24,6 +66,7 @@ pub(crate) fn discover(
     manifest: &DeclaredManifest,
     pkg_json: Option<&Value>,
     discover_entries: bool,
+    overlay: Option<&OverlayFs>,
     alloc: &mut Allocator,
 ) -> Vec<ToolConfigFact> {
     let mut by_conv: FxHashMap<String, (Vec<String>, Vec<String>)> = FxHashMap::default();
@@ -41,14 +84,7 @@ pub(crate) fn discover(
     let mut has_storybook_dir = false;
 
     // Single read_dir, sorted by filename for determinism.
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    names.sort();
+    let names = read_dir_names(dir, overlay);
 
     for name in &names {
         if name == ".storybook" {
@@ -59,7 +95,7 @@ pub(crate) fn discover(
             continue;
         };
         let path = dir.join(name);
-        let Ok(source) = std::fs::read_to_string(&path) else {
+        let Ok(source) = read_file_to_string(&path, overlay) else {
             continue;
         };
         let eval = if is_json_config(name) {
@@ -98,6 +134,22 @@ pub(crate) fn discover(
             ConfigKind::Tsconfig => {
                 push_fact(extract_tsconfig(&eval.value));
             }
+            ConfigKind::Webpack { convention } => {
+                push_fact(extract_webpack_config(
+                    convention,
+                    &eval.value,
+                    &eval.imports,
+                ));
+            }
+            ConfigKind::Eslint => {
+                push_fact(extract_eslint_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::Cypress => {
+                push_fact(extract_cypress_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::Next => {
+                push_fact(extract_next_config(&eval.value, &eval.imports));
+            }
             ConfigKind::Generic {
                 convention,
                 entry_keys,
@@ -117,18 +169,11 @@ pub(crate) fn discover(
     // `.storybook/main.*`
     if has_storybook_dir {
         let sb_dir = dir.join(".storybook");
-        let mut sb_names: Vec<String> = std::fs::read_dir(&sb_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        sb_names.sort();
+        let sb_names = read_dir_names(&sb_dir, overlay);
         for name in &sb_names {
             if is_js_config_stem(name, "main") {
                 let path = sb_dir.join(name);
-                if let Ok(source) = std::fs::read_to_string(&path) {
+                if let Ok(source) = read_file_to_string(&path, overlay) {
                     alloc.reset();
                     let eval = eval_js_config(&path, &source, alloc);
                     push_fact(extract_storybook_config(&eval.value, &eval.imports));
@@ -172,8 +217,8 @@ pub(crate) fn discover(
         html_sorted.sort();
         let mut html_entries = vec![];
         for rel_html in html_sorted {
-            let full = dir.join(&rel_html);
-            if let Ok(html) = std::fs::read_to_string(&full) {
+            let full = join_normalized(dir, &rel_html);
+            if let Ok(html) = read_file_to_string(&full, overlay) {
                 let html_rel_dir = rel_html.rsplit_once('/').map_or("", |(parent, _)| parent);
                 html_entries.extend(extract_html_script_entries(
                     &html,
@@ -217,6 +262,12 @@ enum ConfigKind {
     Playwright,
     Babel,
     Tsconfig,
+    Webpack {
+        convention: &'static str,
+    },
+    Eslint,
+    Cypress,
+    Next,
     Generic {
         convention: &'static str,
         entry_keys: &'static [&'static str],
@@ -243,18 +294,15 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
     } else if name == "tsconfig.json" || (name.starts_with("tsconfig.") && name.ends_with(".json"))
     {
         Some(ConfigKind::Tsconfig)
-    } else if is_js_config_stem(name, "eslint.config") {
-        Some(ConfigKind::Generic {
-            convention: "eslint",
-            entry_keys: &[],
-            pkg_keys: &["extends"],
-        })
+    } else if is_js_config_stem(name, "eslint.config")
+        || name == ".eslintrc"
+        || is_js_or_json_config_stem(name, ".eslintrc")
+    {
+        Some(ConfigKind::Eslint)
     } else if is_js_config_stem(name, "next.config") {
-        Some(ConfigKind::Generic {
-            convention: "next",
-            entry_keys: &[],
-            pkg_keys: &["transpilePackages", "serverExternalPackages"],
-        })
+        Some(ConfigKind::Next)
+    } else if is_js_config_stem(name, "cypress.config") {
+        Some(ConfigKind::Cypress)
     } else if is_js_config_stem(name, "astro.config") {
         Some(ConfigKind::Generic {
             convention: "astro",
@@ -275,14 +323,12 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
         })
     } else if is_js_config_stem(name, "webpack.config") || is_js_config_stem(name, "rspack.config")
     {
-        Some(ConfigKind::Generic {
+        Some(ConfigKind::Webpack {
             convention: if name.starts_with("rspack") {
                 "rspack"
             } else {
                 "webpack"
             },
-            entry_keys: &["entry"],
-            pkg_keys: &[],
         })
     } else if is_js_config_stem(name, "rsbuild.config") {
         Some(ConfigKind::Generic {
@@ -311,13 +357,17 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
             entry_keys: &["entry"],
             pkg_keys: &[],
         })
-    } else if is_js_or_json_config_stem(name, "postcss.config")
-        || is_js_config_stem(name, "tailwind.config")
-    {
+    } else if is_js_or_json_config_stem(name, "postcss.config") {
         Some(ConfigKind::Generic {
             convention: "postcss",
             entry_keys: &[],
             pkg_keys: &["plugins"],
+        })
+    } else if is_js_config_stem(name, "tailwind.config") {
+        Some(ConfigKind::Generic {
+            convention: "tailwindcss",
+            entry_keys: &[],
+            pkg_keys: &["plugins", "presets"],
         })
     } else if is_js_or_json_config_stem(name, "prettier.config")
         || name == ".prettierrc"
@@ -338,6 +388,7 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
             pkg_keys: &["extends", "plugins"],
         })
     } else if is_js_or_json_config_stem(name, "commitlint.config")
+        || name == ".commitlintrc"
         || is_js_or_json_config_stem(name, ".commitlintrc")
     {
         Some(ConfigKind::Generic {
@@ -371,5 +422,8 @@ fn is_js_or_json_config_stem(name: &str, stem: &str) -> bool {
 }
 
 fn is_json_config(name: &str) -> bool {
-    matches!(name, ".babelrc" | ".prettierrc" | ".stylelintrc") || name.ends_with(".json")
+    matches!(
+        name,
+        ".babelrc" | ".eslintrc" | ".prettierrc" | ".stylelintrc" | ".commitlintrc"
+    ) || name.ends_with(".json")
 }

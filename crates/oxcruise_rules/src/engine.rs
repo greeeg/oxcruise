@@ -104,6 +104,8 @@ pub struct RunResult {
     pub usage: Option<ExportUsage>,
     /// All-edges strongly connected components, when already computed during the run.
     pub scc_all: Option<Scc>,
+    /// Per-module coupling metrics, when `Analyses::METRICS` ran (e.g. `coupling` enabled).
+    pub metrics: Option<Vec<oxcruise_graph::analyses::Metrics>>,
     /// Default entry points, populated only when requested (e.g. `--visualize`).
     pub entries: Option<EntrySet>,
     /// Active `layers` rule summary, populated only when requested (e.g. `--visualize`).
@@ -162,13 +164,14 @@ fn apply_settings(
         rule,
         "dependencies-on-tests"
             | "dev-dependencies-in-production"
+            | "type-only-dependencies"
             | "unused-exports"
             | "unused-modules"
             | "unused-packages"
     );
     let needs_unused = matches!(
         rule,
-        "unused-exports" | "unused-modules" | "unused-packages"
+        "type-only-dependencies" | "unused-exports" | "unused-modules" | "unused-packages"
     );
     let inject_test = needs_test && settings.test.is_some();
     let inject_dev = needs_unused && settings.dev_entries.is_some();
@@ -735,22 +738,7 @@ impl Engine {
             if !matches!(plan.source, Source::Builtin) {
                 continue;
             }
-            // an override without a level is on when anything else switches the rule on
-            let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
-            let some_on = on(plan.base.as_ref().map(|b| b.level))
-                || plan.overrides.iter().any(|(_, o)| on(o.level));
-            let compiled = plan
-                .base
-                .iter()
-                .filter(|e| e.level != Level::Off)
-                .filter_map(|e| e.compiled.as_deref())
-                .chain(
-                    plan.overrides
-                        .iter()
-                        .filter(|(_, o)| o.level.map_or(some_on, |l| l != Level::Off))
-                        .filter_map(|(_, o)| o.compiled.as_deref()),
-                );
-            for rule in compiled {
+            for rule in active_compiled_builtins(plan) {
                 wanted |= rule.requirements();
             }
         }
@@ -760,6 +748,25 @@ impl Engine {
     /// Whether `cruise` must extract exports and the names each import uses.
     pub fn wants_symbols(&self) -> bool {
         self.wanted().contains(Analyses::SYMBOLS)
+    }
+
+    /// Custom JSDoc tag names (without leading `@`) configured in any active `unused-exports` rule.
+    pub fn custom_jsdoc_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = vec![];
+        for plan in &self.plans {
+            if !matches!(plan.source, Source::Builtin) {
+                continue;
+            }
+            for rule in active_compiled_builtins(plan) {
+                for t in rule.custom_jsdoc_tags() {
+                    if !tags.contains(t) {
+                        tags.push(t.clone());
+                    }
+                }
+            }
+        }
+        tags.sort();
+        tags
     }
 
     /// Whether `cruise` must read the `package.json` of every module.
@@ -1139,6 +1146,7 @@ impl Engine {
 
         let plugins_elapsed = t_plugins.elapsed();
         let scc_all = analyses.scc_all.take();
+        let metrics = analyses.metrics.take();
         let entries = if needs.entries {
             let mut set = analyses.default_entries.take();
             let dev_pat = self.dev_entries_pat.get_or_init(|| {
@@ -1208,6 +1216,7 @@ impl Engine {
             fatal,
             usage,
             scc_all,
+            metrics,
             entries,
             layers,
             timings: RunTimings {
@@ -1386,6 +1395,37 @@ impl PathScope<'_> {
             .to_violation_level()
             .is_some_and(|level| self.slots.contains(&(slot, level)))
     }
+}
+
+/// Compiled built-in rule instances on `plan` that can supply options for at least one
+/// active effective setting, including an `off` base or override whose options can be
+/// retained when a later level-only override turns the rule on.
+fn active_compiled_builtins(plan: &Plan) -> impl Iterator<Item = &RuleEnum> {
+    let on = |l: Option<Level>| l.is_some_and(|l| l != Level::Off);
+    let some_on =
+        on(plan.base.as_ref().map(|b| b.level)) || plan.overrides.iter().any(|(_, o)| on(o.level));
+    let later_level_only_on = move |from: usize| {
+        plan.overrides[from..]
+            .iter()
+            .any(|(_, o)| !o.has_options && on(o.level))
+    };
+    let base_active = some_on
+        && plan
+            .base
+            .as_ref()
+            .is_some_and(|b| b.level != Level::Off || later_level_only_on(0));
+    let base = base_active
+        .then(|| plan.base.as_ref().and_then(|b| b.compiled.as_deref()))
+        .flatten();
+    let overrides = plan
+        .overrides
+        .iter()
+        .enumerate()
+        .filter(move |(k, (_, o))| {
+            some_on && (o.level.is_none_or(|l| l != Level::Off) || later_level_only_on(k + 1))
+        })
+        .filter_map(|(_, (_, o))| o.compiled.as_deref());
+    base.into_iter().chain(overrides)
 }
 
 fn unknown_rule_message(name: &str) -> String {

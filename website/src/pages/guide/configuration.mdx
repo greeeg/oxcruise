@@ -104,6 +104,32 @@ These dependencies need no setting:
 * Triple-slash directives
 * `new URL("./x", import.meta.url)` and `new Worker(new URL(...))`
 
+## Architecture templates (`oxcruise/presets`)
+
+Import composable TypeScript config helpers from `oxcruise/presets` and pass them to `extends`:
+
+```ts
+// oxcruise.config.ts
+import { defineConfig } from "oxcruise";
+import { bulletproofPreset, deepModulesPreset } from "oxcruise/presets";
+
+export default defineConfig({
+  extends: [
+    bulletproofPreset({ root: "src", default: "strict", ignore: ["src/main.tsx"] }),
+    deepModulesPreset({ maxFanOut: 12 }),
+  ],
+});
+```
+
+| Helper | Rules configured | Key options |
+|---|---|---|
+| `layeredPreset` | Custom `layers` hierarchy | `layers`, `allow`, `level`, `default`, `ignore` |
+| `hexagonalPreset` | `domain` ← `application` ← `adapters` / `infrastructure` | `root`, `level`, `default`, `ignore` |
+| `featureSlicedPreset` | FSD layers (`app` through `shared`) with slice isolation | `root`, `level`, `default`, `ignore` |
+| `bulletproofPreset` | `app` → `features` (isolated) → `shared` | `root`, `level`, `default`, `ignore` |
+| `deepModulesPreset` | `circular-dependencies`, `barrel-files`, `coupling` | `level`, `maxFanOut` |
+| `monorepoStrictPreset` | Strict correctness and workspace hygiene categories and rules | `level` |
+
 ## Check the result
 
 Run `npx oxcruise --print-config`. Oxcruise prints the config as JSON after it merges `extends` and shows the level of every category.

@@ -252,6 +252,17 @@ fn write_module(
         buf.extend_from_slice(b"\n      ]");
     }
 
+    if let Some(metrics) = report.metrics.and_then(|ms| ms.get(m.idx())) {
+        buf.extend_from_slice(b",\n      \"metrics\": {\n        \"ca\": ");
+        write_u32(buf, metrics.ca);
+        buf.extend_from_slice(b",\n        \"ce\": ");
+        write_u32(buf, metrics.ce);
+        buf.extend_from_slice(b",\n        \"instability\": ");
+        serde_json::to_writer(&mut *buf, &metrics.instability)
+            .expect("writing finite f64 to Vec<u8> cannot fail");
+        buf.extend_from_slice(b"\n      }");
+    }
+
     buf.extend_from_slice(b"\n    }");
 }
 
@@ -654,6 +665,7 @@ mod tests {
             warnings: &[],
             stale_baseline: &[],
             scc_all: None,
+            metrics: None,
             symbols: None,
         };
         assert_matches_streamed(&report);
@@ -683,6 +695,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: None,
             },
             Export {
                 name: "MyType".into(),
@@ -697,6 +710,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: None,
             },
             Export {
                 name: "*".into(),
@@ -711,6 +725,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: None,
             },
             Export {
                 name: "ns\"\\\n".into(),
@@ -725,6 +740,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: None,
             },
         ];
 
@@ -958,7 +974,11 @@ mod tests {
         let stale = vec!["rule:a.ts".into(), "rule:b\"c.ts".into()];
         let used_fn = |_m: ModuleId, name: &str| name == "default";
 
-        // With symbols & staleBaseline
+        // With symbols, metrics & staleBaseline
+        let metrics: Vec<_> = graph
+            .module_ids()
+            .map(|m| oxcruise_graph::analyses::module_metrics(&graph, m))
+            .collect();
         let report_with = GraphReport {
             graph: &graph,
             workspace: &workspace,
@@ -973,11 +993,12 @@ mod tests {
             warnings: &warnings,
             stale_baseline: &stale,
             scc_all: None,
+            metrics: Some(&metrics),
             symbols: Some(&used_fn),
         };
         assert_matches_streamed(&report_with);
 
-        // Without symbols, without staleBaseline, without warnings
+        // Without symbols, without metrics, without staleBaseline, without warnings
         let report_without = GraphReport {
             graph: &graph,
             workspace: &workspace,
@@ -992,6 +1013,7 @@ mod tests {
             warnings: &[],
             stale_baseline: &[],
             scc_all: None,
+            metrics: None,
             symbols: None,
         };
         assert_matches_streamed(&report_without);
@@ -1019,6 +1041,7 @@ mod tests {
                 duplicate_of: None,
                 fix: None,
                 flags: ExportFlags::empty(),
+                tags: None,
             });
             modules.push(m);
         }
@@ -1072,6 +1095,7 @@ mod tests {
             warnings: &[],
             stale_baseline: &[],
             scc_all: None,
+            metrics: None,
             symbols: Some(&used_fn),
         };
 

@@ -22,6 +22,8 @@ expect(result.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 | `entries` | The entries: a string or a list of strings. The default is `entries` from the config file, or `.`. |
 | `config` | Config file path, `false` to disable config discovery and nested configs, or an in-memory config object. |
 | `affected` | Restrict violations to files changed since a git ref (`string`) or an explicit list of changed files (`string[]`). |
+| `diff` | Compare against a git ref (`true` for `HEAD`, or a git ref string) and report only newly introduced violations, as for `--diff`. |
+| `workspace` | Restrict violations to matching workspace packages (a package name or directory glob, or a list of globs), as for `--workspace`. |
 | `baseline` | Path to a baseline file, as for `--baseline`. Oxcruise leaves baselined violations out of `violations` and counts them in `summary.baselined`. |
 | `ignorePatterns` | Globs of modules to leave out, in addition to the config file. |
 | `maxDepth` | Follow dependencies at most this many hops from the entries. |
@@ -171,7 +173,7 @@ console.log(report);
 
 ## Generate a report with `visualize()`
 
-The `visualize()` function writes the same self-contained HTML report as `--visualize`. It accepts `CruiseOptions` (except `affected`), plus `outFile` (default `"oxcruise-report.html"`, resolved relative to `cwd`), `diff` (`true` for `HEAD`, or a git ref string) and `open` (default `false`). When `outFile` is an existing directory, `visualize()` writes `<dir>/index.html` and returns that file path.
+The `visualize()` function writes the same self-contained HTML report as `--visualize`. It accepts `CruiseOptions` (except `affected` and `workspace`), plus `outFile` (default `"oxcruise-report.html"`, resolved relative to `cwd`) and `open` (default `false`). When `outFile` is an existing directory, `visualize()` writes `<dir>/index.html` and returns that file path.
 
 ```ts
 import { visualize } from "oxcruise";

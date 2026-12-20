@@ -37,9 +37,19 @@ pub(crate) fn collect_within(
         if c.is_jsdoc() {
             jsdoc(body, content.start + offset, c.span.start + offset, b);
             if b.opts.symbols {
-                let flags = jsdoc_export_flags(body);
-                if !flags.is_empty() {
-                    b.jsdoc_tags.push((abs_end, flags));
+                if b.opts.custom_jsdoc_tags.is_empty() {
+                    let flags = jsdoc_export_flags(body);
+                    if !flags.is_empty() {
+                        b.jsdoc_tags.push((abs_end, flags));
+                    }
+                } else {
+                    let (flags, custom) = jsdoc_export_tags(body, &b.opts.custom_jsdoc_tags);
+                    if !flags.is_empty() {
+                        b.jsdoc_tags.push((abs_end, flags));
+                    }
+                    if !custom.is_empty() {
+                        b.jsdoc_custom_tags.push((abs_end, custom));
+                    }
                 }
             }
         }
@@ -142,23 +152,73 @@ fn jsdoc_export_flags(body: &str) -> ExportFlags {
     let mut flags = ExportFlags::empty();
     let mut pos = 0;
     while let Some(rel) = memchr::memchr(b'@', &bytes[pos..]) {
-        let start = pos + rel + 1;
+        let at = pos + rel;
+        let start = at + 1;
         pos = start;
+        if at > 0 && !bytes[at - 1].is_ascii_whitespace() && bytes[at - 1] != b'*' {
+            continue;
+        }
         let rest = &body[start..];
         let is_word = |tag: &str| {
             rest.strip_prefix(tag).is_some_and(|after| {
-                after.is_empty() || !after.as_bytes()[0].is_ascii_alphanumeric()
+                after.is_empty()
+                    || !matches!(after.as_bytes()[0], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_')
             })
         };
-        if is_word("public") {
-            flags |= ExportFlags::PUBLIC;
-        } else if is_word("internal") {
-            flags |= ExportFlags::INTERNAL;
-        } else if is_word("ignore") {
-            flags |= ExportFlags::IGNORE;
+        match rest.as_bytes().first().copied() {
+            Some(b'p') if is_word("public") => flags |= ExportFlags::PUBLIC,
+            Some(b'i') if is_word("internal") => flags |= ExportFlags::INTERNAL,
+            Some(b'i') if is_word("ignore") => flags |= ExportFlags::IGNORE,
+            Some(b'a') if is_word("alpha") => flags |= ExportFlags::ALPHA,
+            Some(b'b') if is_word("beta") => flags |= ExportFlags::BETA,
+            Some(b'd') if is_word("deprecated") => flags |= ExportFlags::DEPRECATED,
+            _ => {}
         }
     }
     flags
+}
+
+fn jsdoc_export_tags(body: &str, custom_wanted: &[String]) -> (ExportFlags, Vec<String>) {
+    let bytes = body.as_bytes();
+    if memchr::memchr(b'@', bytes).is_none() {
+        return (ExportFlags::empty(), vec![]);
+    }
+    let mut flags = ExportFlags::empty();
+    let mut custom = vec![];
+    let mut pos = 0;
+    while let Some(rel) = memchr::memchr(b'@', &bytes[pos..]) {
+        let at = pos + rel;
+        let start = at + 1;
+        pos = start;
+        if at > 0 && !bytes[at - 1].is_ascii_whitespace() && bytes[at - 1] != b'*' {
+            continue;
+        }
+        let rest = &body[start..];
+        let tag_len = rest
+            .bytes()
+            .take_while(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .count();
+        if tag_len == 0 {
+            continue;
+        }
+        let tag = &rest[..tag_len];
+        match tag {
+            "public" => flags |= ExportFlags::PUBLIC,
+            "internal" => flags |= ExportFlags::INTERNAL,
+            "ignore" => flags |= ExportFlags::IGNORE,
+            "alpha" => flags |= ExportFlags::ALPHA,
+            "beta" => flags |= ExportFlags::BETA,
+            "deprecated" => flags |= ExportFlags::DEPRECATED,
+            other
+                if custom_wanted.iter().any(|w| w == other)
+                    && !custom.iter().any(|c| c == other) =>
+            {
+                custom.push(other.to_string());
+            }
+            _ => {}
+        }
+    }
+    (flags, custom)
 }
 
 /// JSDoc `@import {X} from "y"` tags and `import("y")` type expressions.

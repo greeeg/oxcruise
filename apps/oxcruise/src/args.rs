@@ -14,12 +14,16 @@ const CHECK_ONLY: &[&str] = &[
     "production",
     "symbols",
     "fix",
+    "fix_dry_run",
+    "fix_dangerously",
     "max_depth",
     "max_warnings",
     "baseline",
     "fail_on_stale_baseline",
     "affected",
     "affected_files",
+    "diff",
+    "workspace",
     "report_unused_disable_directives",
     "threads",
 ];
@@ -28,20 +32,39 @@ const CHECK_ONLY: &[&str] = &[
 const NOT_FOR_VISUALIZE: &[&str] = &[
     "format",
     "fix",
+    "fix_dry_run",
+    "fix_dangerously",
     "quiet",
     "max_warnings",
     "fail_on_stale_baseline",
     "affected",
     "affected_files",
+    "workspace",
 ];
 
-/// Flags that a check has but `--write-baseline` / `--prune-baseline` refuses: it writes a baseline file, it does not report or gate.
+/// Flags that a check has but `--write-baseline` refuses: it writes a baseline file, it does not report or gate.
 const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "format",
+    "fix_dry_run",
     "quiet",
     "max_warnings",
     "baseline",
     "fail_on_stale_baseline",
+    "diff",
+];
+
+/// Flags that `--prune-baseline` refuses: pruning operates on the full graph and does not fix or scope by workspace.
+const NOT_FOR_PRUNE_BASELINE: &[&str] = &[
+    "format",
+    "fix",
+    "fix_dry_run",
+    "fix_dangerously",
+    "quiet",
+    "max_warnings",
+    "baseline",
+    "fail_on_stale_baseline",
+    "diff",
+    "workspace",
 ];
 
 /// [`CHECK_ONLY`] without `--format` (`--rules` accepts `-c` and `--cwd` to show effective levels and plugin/forbid rules).
@@ -53,12 +76,16 @@ const NOT_FOR_RULES: &[&str] = &[
     "production",
     "symbols",
     "fix",
+    "fix_dry_run",
+    "fix_dangerously",
     "max_depth",
     "max_warnings",
     "baseline",
     "fail_on_stale_baseline",
     "affected",
     "affected_files",
+    "diff",
+    "workspace",
     "report_unused_disable_directives",
     "threads",
 ];
@@ -109,17 +136,6 @@ pub struct Cli {
         conflicts_with_all = NOT_FOR_VISUALIZE
     )]
     pub visualize: Option<Option<PathBuf>>,
-    /// Compare the current git state against GIT_REF (default: `HEAD`) and highlight the blast radius. Requires `--visualize`
-    #[arg(
-        long,
-        value_name = "GIT_REF",
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "HEAD",
-        requires = "visualize",
-        help_heading = "Mode Options"
-    )]
-    pub diff: Option<String>,
     /// Open the generated report in the default browser. Requires `--visualize`
     #[arg(long, help_heading = "Mode Options", requires = "visualize")]
     pub open: bool,
@@ -170,8 +186,22 @@ pub struct Cli {
     /// Only report violations in these changed files and their transitive dependents (for non-git CI). Repeat the flag for more files
     #[arg(long, value_name = "FILE", help_heading = "Input Options")]
     pub affected_files: Vec<String>,
+    /// Compare against GIT_REF (default: `HEAD`). In check mode, report only newly introduced violations; with `--visualize`, highlight the diff and blast radius
+    #[arg(
+        long,
+        value_name = "GIT_REF",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "HEAD",
+        conflicts_with_all = ["affected", "affected_files"],
+        help_heading = "Input Options"
+    )]
+    pub diff: Option<String>,
+    /// Only report violations (and apply fixes) in matching workspace packages (by package name or directory glob). Repeat for more workspaces
+    #[arg(long, value_name = "GLOB", help_heading = "Input Options")]
+    pub workspace: Vec<String>,
 
-    /// The output format: default, long, json, github, sarif, text, or plugin/reporter
+    /// The output format: default, long, json, github, gitlab, markdown, sarif, text, or plugin/reporter
     #[arg(
         short,
         long,
@@ -185,12 +215,17 @@ pub struct Cli {
     #[arg(long, help_heading = "Input Options")]
     pub symbols: bool,
 
-    /// Apply the automatic fixes of `unused-exports` and `unused-packages`: remove an `export`
-    /// keyword, a list entry or a `package.json` entry. Run again for the fixes that these changes unlock
+    /// Apply safe automatic fixes (`unused-exports`, `unused-packages`, and plugin rules), repeating until convergence
     #[arg(long, help_heading = "Output Options")]
     pub fix: bool,
+    /// Preview first-pass automatic fixes without modifying files on disk and report what would be fixed
+    #[arg(long, help_heading = "Output Options")]
+    pub fix_dry_run: bool,
+    /// Also apply destructive fixes, such as deleting files reported by `unused-modules`. Implies `--fix` unless `--fix-dry-run` is passed
+    #[arg(long, help_heading = "Output Options")]
+    pub fix_dangerously: bool,
 
-    /// Production mode for `unused-exports`, `unused-packages` and `unused-modules`.
+    /// Production mode for `unused-exports`, `unused-packages`, `unused-modules` and `type-only-dependencies`.
     /// The rules ignore tests and dev entries, and they do not check `devDependencies`
     #[arg(long, help_heading = "Input Options")]
     pub production: bool,
@@ -219,7 +254,7 @@ pub struct Cli {
         long,
         value_name = "FILE",
         help_heading = "Baseline Options",
-        conflicts_with_all = NOT_FOR_WRITE_BASELINE
+        conflicts_with_all = NOT_FOR_PRUNE_BASELINE
     )]
     pub prune_baseline: Option<PathBuf>,
     /// Exit with an error when the baseline contains entries that no longer match a violation. Requires `--baseline`
@@ -274,6 +309,10 @@ pub enum Mode {
 }
 
 impl Cli {
+    pub fn fix_enabled(&self) -> bool {
+        self.fix || self.fix_dry_run || self.fix_dangerously
+    }
+
     pub fn mode(&self) -> Mode {
         if self.init {
             Mode::Init

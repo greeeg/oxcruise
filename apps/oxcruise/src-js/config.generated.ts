@@ -110,7 +110,7 @@ export type DuplicateExports = "all" | "aliases" | "off";
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "LayerDefault".
  */
-export type LayerDefault = "allow" | "disallow";
+export type LayerDefault = "allow" | "disallow" | "strict";
 /**
  * Report unused members of exported enums and namespaces: `true` (all, the default), `false`
  * (none), or `{ enum, namespace }` to configure each kind on its own.
@@ -425,6 +425,38 @@ export interface Override {
  */
 export interface Rules {
   /**
+   * Reports pure barrel files: modules that define no local exports and only re-export symbols from other modules.
+   */
+  "barrel-files"?:
+    | Level
+    | {
+        /**
+         * Flag any pure re-export module containing `export * from "..."` even if it re-exports from
+         * a single source (default: `true`).
+         */
+        forbidStar?: boolean;
+        /**
+         * Globs of modules to skip.
+         */
+        ignore?: string | readonly string[];
+        /**
+         * Skip package entry points declared in `package.json` (`main`, `module`, `types`, `exports`, `bin`)
+         * (default: `true`).
+         */
+        ignoreEntries?: boolean;
+        /**
+         * Ignore type-only re-exports (`export type { ... } from "..."`) so pure type barrels are not
+         * reported (default: `false`).
+         */
+        ignoreTypeOnly?: boolean;
+        level?: Level;
+        /**
+         * Minimum number of distinct re-exported source modules before a pure re-export module is
+         * flagged as a barrel file (default: `1`, minimum: `1`).
+         */
+        minReexports?: number;
+      };
+  /**
    * Reports dependencies that are part of a circular chain of imports.
    */
   "circular-dependencies"?:
@@ -574,9 +606,15 @@ export interface Rules {
         };
         /**
          * `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
-         * `"disallow"` denies unlisted layers and imports into unmatched local modules.
+         * `"disallow"` denies unlisted layers and imports into unmatched local modules;
+         * `"strict"` enforces `"disallow"` and also reports unlayered local modules.
          */
-        default?: "allow" | "disallow";
+        default?: "allow" | "disallow" | "strict";
+        /**
+         * Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks
+         * (neither flagged as unlayered nor rejected as import targets).
+         */
+        ignore?: string | readonly string[];
         /**
          * Ignore `import type` and `export type` edges (default: `false`).
          */
@@ -635,6 +673,37 @@ export interface Rules {
         level?: Level;
       };
   /**
+   * Reports packages in `package.json` `dependencies` that code imports only for types (`import type`, `export type`, or `/// <reference types>`) and never at runtime.
+   */
+  "type-only-dependencies"?:
+    | Level
+    | {
+        /**
+         * Which tool conventions and tool configuration files count as runtime usage: `true` (all,
+         * the default), `false`, or names.
+         */
+        conventions?: boolean | string | readonly string[];
+        /**
+         * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
+         * mode, the rule ignores their direct dependencies (not helpers they import).
+         */
+        devEntries?: string | readonly string[];
+        /**
+         * Globs of package names to skip.
+         */
+        ignore?: string | readonly string[];
+        level?: Level;
+        /**
+         * Production mode: tests, dev entries, and tool configuration files do not count as runtime
+         * usage. `package.json` scripts still count as runtime usage.
+         */
+        production?: boolean;
+        /**
+         * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+         */
+        test?: string | readonly string[];
+      };
+  /**
    * Reports imports of installed npm packages that no `package.json` section declares.
    */
   "undeclared-packages"?:
@@ -690,7 +759,8 @@ export interface Rules {
          */
         ignoreExportsUsedInFile?: boolean;
         /**
-         * JSDoc tags that mark an export as intentionally public or ignored (`@public`, `@internal`, `@ignore`).
+         * JSDoc tags that mark an export as intentionally retained (built-in `@public`, `@internal`,
+         * `@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).
          * Defaults to `["@public", "@ignore"]`.
          */
         ignoreTagged?: string | readonly string[];
@@ -931,16 +1001,17 @@ export interface ResolveSection {
  */
 export interface Settings {
   /**
-   * Active tool conventions filter (inherited by `unused-*` rules).
+   * Active tool conventions filter (inherited by `unused-*` rules and `type-only-dependencies`).
    */
   conventions?: ConventionFilter | null;
   /**
-   * Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules).
+   * Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules and `type-only-dependencies`).
    */
   devEntries?: OneOrMany | null;
   /**
    * Globs of test files (inherited by `dependencies-on-tests`,
-   * `dev-dependencies-in-production`, `unused-exports`, `unused-modules`, `unused-packages`).
+   * `dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`,
+   * `unused-modules`, `unused-packages`).
    */
   test?: OneOrMany | null;
 }

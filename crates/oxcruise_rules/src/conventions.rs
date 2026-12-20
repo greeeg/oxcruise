@@ -8,6 +8,7 @@
 use std::sync::{LazyLock, OnceLock};
 
 use oxcruise_core::DeclaredManifest;
+use rustc_hash::FxHashSet;
 use serde::Deserialize;
 
 use crate::pattern::{Captures, PathPatterns, Role};
@@ -22,6 +23,8 @@ struct RawConvention {
     #[serde(default)]
     dev_entries: Vec<String>,
     uses: Vec<String>,
+    #[serde(default)]
+    exports: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -36,6 +39,10 @@ pub struct Convention {
     pub dev_entries: Vec<String>,
     /// Package-name globs counted as used while the convention is active.
     pub uses: Vec<String>,
+    /// Export names consumed by the framework on files matching `entries` or `dev_entries`.
+    pub exports: Vec<String>,
+    /// O(1) lookup set for `exports` (populated once when `TABLE` initializes).
+    export_set: FxHashSet<String>,
     /// Lazily compiled production entry globs (matched against manifest-relative paths).
     entry_patterns: OnceLock<PathPatterns>,
     /// Lazily compiled dev entry globs (matched against manifest-relative paths).
@@ -83,21 +90,30 @@ impl Convention {
     pub fn matches_use(&self, pkg: &str) -> bool {
         !self.uses.is_empty() && self.uses_patterns().is_match(pkg, &Captures::default())
     }
+
+    pub fn has_export(&self, name: &str) -> bool {
+        self.export_set.contains(name)
+    }
 }
 
 static TABLE: LazyLock<Vec<Convention>> = LazyLock::new(|| {
     let raw: Vec<RawConvention> =
         serde_json::from_str(include_str!("conventions.json")).expect("conventions.json is valid");
     raw.into_iter()
-        .map(|r| Convention {
-            name: r.name,
-            when: r.when,
-            entries: r.entries,
-            dev_entries: r.dev_entries,
-            uses: r.uses,
-            entry_patterns: OnceLock::new(),
-            dev_entry_patterns: OnceLock::new(),
-            uses_patterns: OnceLock::new(),
+        .map(|r| {
+            let export_set: FxHashSet<String> = r.exports.iter().cloned().collect();
+            Convention {
+                name: r.name,
+                when: r.when,
+                entries: r.entries,
+                dev_entries: r.dev_entries,
+                uses: r.uses,
+                exports: r.exports,
+                export_set,
+                entry_patterns: OnceLock::new(),
+                dev_entry_patterns: OnceLock::new(),
+                uses_patterns: OnceLock::new(),
+            }
         })
         .collect()
 });

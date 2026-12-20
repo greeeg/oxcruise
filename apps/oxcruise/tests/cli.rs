@@ -86,6 +86,17 @@ fn formats() {
     for f in ["github", "text"] {
         snap(&["packages", "-f", f]);
     }
+    let gl = run(&["packages", "-f", "gitlab"]);
+    assert_eq!(gl.result.code(), 1, "{}", gl.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&gl.stdout).expect("valid gitlab JSON");
+    let issues = parsed.as_array().unwrap();
+    assert!(!issues.is_empty());
+    assert!(issues[0]["fingerprint"].as_str().unwrap().len() == 16);
+
+    let md = run(&["packages", "-f", "markdown"]);
+    assert_eq!(md.result.code(), 1, "{}", md.stderr);
+    assert!(md.stdout.contains("### Oxcruise:"), "{}", md.stdout);
+    assert!(md.stdout.contains("| Level | Rule | Location | Message |"));
 }
 
 #[test]
@@ -630,6 +641,98 @@ fn fix_removes_unused_exports_and_dependencies() {
 fn fix_refuses_the_file_writing_modes() {
     let o = run_in(&unused_fixture(), &["--init", "--fix"]);
     assert_eq!(o.result.code(), 2, "{}", o.stderr);
+    let o = run_in(&unused_fixture(), &["--init", "--fix-dry-run"]);
+    assert_eq!(o.result.code(), 2, "{}", o.stderr);
+    let o = run_in(&unused_fixture(), &["--init", "--fix-dangerously"]);
+    assert_eq!(o.result.code(), 2, "{}", o.stderr);
+    let o = run_in(
+        &unused_fixture(),
+        &["--write-baseline", "b.json", "--fix-dry-run"],
+    );
+    assert_eq!(o.result.code(), 2, "{}", o.stderr);
+}
+
+#[test]
+fn fix_dry_run_does_not_modify_files_and_fix_dangerously_deletes_unused_modules() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "demo", "main": "src/index.ts", "dependencies": { "dead-pkg": "1.0.0" } }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        (
+            "src/lib.ts",
+            "export const used = 1;\nexport const unusedExport = 2;\n",
+        ),
+        (
+            "src/dead.ts",
+            "import './dead-leaf';\nexport const dead = 1;\n",
+        ),
+        ("src/dead-leaf.ts", "export const leaf = 2;\n"),
+        (
+            "oxcruise.config.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "error" }
+            }"#,
+        ),
+    ]);
+
+    // 1. `--fix-dry-run` with `-f json` reports valid JSON and does not touch disk.
+    let dry = run_in(d.path(), &["--fix-dry-run", "-f", "json"]);
+    assert!(dry.stderr.contains("would fix"), "{}", dry.stderr);
+    assert!(dry.stderr.contains("edit src/lib.ts"), "{}", dry.stderr);
+    let dry_json: serde_json::Value = serde_json::from_str(&dry.stdout).expect("valid JSON");
+    // Safe fixes (unused-exports, unused-packages) are excluded from remaining; unused-modules stay.
+    assert!(
+        dry_json["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["rule"] == "unused-modules")
+    );
+    assert!(
+        std::fs::read_to_string(d.path().join("src/lib.ts"))
+            .unwrap()
+            .contains("export const unusedExport")
+    );
+    assert!(d.path().join("src/dead.ts").exists());
+
+    // 2. `--fix-dry-run --fix-dangerously` previews deleting unused-modules too, still no writes.
+    let dry_dang = run_in(
+        d.path(),
+        &["--fix-dry-run", "--fix-dangerously", "-f", "json"],
+    );
+    assert!(dry_dang.stderr.contains("would fix"), "{}", dry_dang.stderr);
+    assert!(
+        dry_dang.stderr.contains("delete src/dead.ts"),
+        "{}",
+        dry_dang.stderr
+    );
+    let dry_dang_json: serde_json::Value = serde_json::from_str(&dry_dang.stdout).unwrap();
+    assert_eq!(dry_dang_json["violations"].as_array().unwrap().len(), 0);
+    assert!(d.path().join("src/dead.ts").exists());
+    assert!(d.path().join("src/dead-leaf.ts").exists());
+
+    // 3. Plain `--fix` removes unused export and unused package, but NEVER deletes unused modules.
+    let safe = run_in(d.path(), &["--fix", "-f", "json"]);
+    assert!(safe.stderr.contains("fixed"), "{}", safe.stderr);
+    assert!(
+        !std::fs::read_to_string(d.path().join("src/lib.ts"))
+            .unwrap()
+            .contains("export const unusedExport")
+    );
+    assert!(d.path().join("src/dead.ts").exists());
+    assert!(d.path().join("src/dead-leaf.ts").exists());
+
+    // 4. `--fix-dangerously` deletes unused modules and converges to 0 violations.
+    let dang = run_in(d.path(), &["--fix-dangerously", "-f", "json"]);
+    assert_eq!(dang.result, CliRunResult::Success, "{}", dang.stderr);
+    assert!(!d.path().join("src/dead.ts").exists());
+    assert!(!d.path().join("src/dead-leaf.ts").exists());
 }
 
 /// `used` of every export of the json report, as `module:name -> used`.
@@ -723,6 +826,351 @@ fn fix_removes_neighbouring_unused_dependencies_in_one_run() {
         !second.stdout.contains("unused-packages"),
         "{}",
         second.stdout
+    );
+}
+
+#[test]
+fn type_only_dependencies_reports_runtime_deps_only_imported_for_types() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "demo",
+              "main": "src/index.ts",
+              "scripts": { "check": "script-pkg run" },
+              "dependencies": {
+                "type-only-pkg": "^1.0.0",
+                "runtime-pkg": "^1.0.0",
+                "unused-pkg": "^1.0.0",
+                "ignored-type-pkg": "^1.0.0",
+                "script-pkg": "^1.0.0"
+              },
+              "devDependencies": {
+                "dev-type-pkg": "^1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            r#"
+            import type { A } from 'type-only-pkg';
+            import type { B } from 'runtime-pkg';
+            import { bVal } from 'runtime-pkg';
+            import type { C } from 'dev-type-pkg';
+            import type { D } from 'ignored-type-pkg';
+            import type { E } from 'script-pkg';
+            export type All = [A, B, C, D, E];
+            export const val = bVal;
+            "#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "type-only-dependencies": { "level": "error", "ignore": ["ignored-*"] }
+              }
+            }"#,
+        ),
+    ]);
+
+    let o = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(o.result.code(), 1, "{}\n{}", o.stdout, o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let viols = v["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert_eq!(viols[0]["rule"], "type-only-dependencies");
+    assert_eq!(viols[0]["from"], "package.json");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("type-only-pkg"),
+        "{viols:#?}"
+    );
+}
+
+#[test]
+fn workspace_flag_scopes_violations_and_fixes_while_preserving_cross_package_resolution() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@acme/b": ["./packages/b/src/index.ts"] } } }"#,
+        ),
+        (
+            "packages/a/package.json",
+            r#"{ "name": "@acme/a", "main": "src/index.ts", "dependencies": { "@acme/b": "workspace:*" } }"#,
+        ),
+        (
+            "packages/a/src/index.ts",
+            "import { used } from '@acme/b';\nexport const a = used;\nexport const aUnused = 1;\n",
+        ),
+        (
+            "packages/b/package.json",
+            r#"{ "name": "@acme/b", "main": "src/index.ts" }"#,
+        ),
+        (
+            "packages/b/src/index.ts",
+            "export const used = 1;\nexport const bUnused = 2;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["packages"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-exports": { "level": "error", "includeEntryExports": true }
+              }
+            }"#,
+        ),
+    ]);
+
+    // Unscoped: both @acme/a and @acme/b report their unused exports; `used` in @acme/b is kept alive by @acme/a.
+    let all = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(all.result.code(), 1, "{}", all.stderr);
+    let all_json: serde_json::Value = serde_json::from_str(&all.stdout).unwrap();
+    let all_viols = all_json["violations"].as_array().unwrap();
+    assert_eq!(all_viols.len(), 3, "{all_viols:#?}"); // a, aUnused, bUnused
+
+    // Scoped by package name `@acme/b`: only bUnused is reported, and `used` is STILL considered used!
+    let b_only = run_in(d.path(), &["--workspace", "@acme/b", "-f", "json"]);
+    assert_eq!(b_only.result.code(), 1, "{}", b_only.stderr);
+    let b_json: serde_json::Value = serde_json::from_str(&b_only.stdout).unwrap();
+    let b_viols = b_json["violations"].as_array().unwrap();
+    assert_eq!(b_viols.len(), 1, "{b_viols:#?}");
+    assert_eq!(b_viols[0]["from"], "packages/b/src/index.ts");
+
+    // Scoped by directory glob `packages/a`: only @acme/a violations are reported.
+    let a_only = run_in(d.path(), &["--workspace", "packages/a", "-f", "json"]);
+    assert_eq!(a_only.result.code(), 1, "{}", a_only.stderr);
+    let a_json: serde_json::Value = serde_json::from_str(&a_only.stdout).unwrap();
+    let a_viols = a_json["violations"].as_array().unwrap();
+    assert_eq!(a_viols.len(), 2, "{a_viols:#?}");
+    assert!(
+        a_viols
+            .iter()
+            .all(|v| v["from"].as_str().unwrap().starts_with("packages/a/"))
+    );
+
+    // Negated `--workspace` excludes matching packages across both name and directory identifiers.
+    let excl_b = run_in(d.path(), &["--workspace", "!@acme/b", "-f", "json"]);
+    assert_eq!(excl_b.result.code(), 1, "{}", excl_b.stderr);
+    let excl_b_json: serde_json::Value = serde_json::from_str(&excl_b.stdout).unwrap();
+    let excl_b_viols = excl_b_json["violations"].as_array().unwrap();
+    assert_eq!(excl_b_viols.len(), 2, "{excl_b_viols:#?}");
+    assert!(
+        excl_b_viols
+            .iter()
+            .all(|v| v["from"].as_str().unwrap().starts_with("packages/a/"))
+    );
+
+    let excl_mixed = run_in(
+        d.path(),
+        &[
+            "--workspace",
+            "packages/*",
+            "--workspace",
+            "!@acme/b",
+            "-f",
+            "json",
+        ],
+    );
+    assert_eq!(excl_mixed.result.code(), 1, "{}", excl_mixed.stderr);
+    let excl_mixed_json: serde_json::Value = serde_json::from_str(&excl_mixed.stdout).unwrap();
+    let excl_mixed_viols = excl_mixed_json["violations"].as_array().unwrap();
+    assert_eq!(excl_mixed_viols.len(), 2, "{excl_mixed_viols:#?}");
+    assert!(
+        excl_mixed_viols
+            .iter()
+            .all(|v| v["from"].as_str().unwrap().starts_with("packages/a/"))
+    );
+
+    // `--workspace` with `--fix` only modifies @acme/b, leaving @acme/a untouched.
+    let fix_b = run_in(d.path(), &["--workspace", "@acme/b", "--fix", "-f", "json"]);
+    assert_eq!(fix_b.result, CliRunResult::Success, "{}", fix_b.stderr);
+    assert!(
+        !std::fs::read_to_string(d.path().join("packages/b/src/index.ts"))
+            .unwrap()
+            .contains("export const bUnused")
+    );
+    assert!(
+        std::fs::read_to_string(d.path().join("packages/a/src/index.ts"))
+            .unwrap()
+            .contains("export const aUnused")
+    );
+
+    // Non-matching workspace warns on stderr and reports 0 violations.
+    let none = run_in(
+        d.path(),
+        &["--workspace", "@acme/nonexistent", "-f", "json"],
+    );
+    assert_eq!(none.result, CliRunResult::Success);
+    assert!(
+        none.stderr.contains("matched no workspace packages"),
+        "{}",
+        none.stderr
+    );
+}
+
+#[test]
+fn barrel_files_flags_pure_reexport_barrels_and_respects_entries() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "demo", "main": "src/index.ts" }"#,
+        ),
+        ("src/index.ts", "export * from './components/index';\n"),
+        (
+            "src/components/index.ts",
+            "export { Button } from './Button';\nexport { Input } from './Input';\n",
+        ),
+        ("src/components/star.ts", "export * from './Button';\n"),
+        (
+            "src/components/mixed.ts",
+            "export { Button } from './Button';\nexport const localVal = 1;\n",
+        ),
+        ("src/components/Button.ts", "export const Button = 'btn';\n"),
+        ("src/components/Input.ts", "export const Input = 'inp';\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "barrel-files": { "level": "error", "minReexports": 2 }
+              }
+            }"#,
+        ),
+    ]);
+
+    let o = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(o.result.code(), 1, "{}\n{}", o.stdout, o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let viols = v["violations"].as_array().unwrap();
+    let paths: Vec<&str> = viols.iter().map(|x| x["from"].as_str().unwrap()).collect();
+    // src/index.ts is skipped (package entry), mixed.ts has a local export,
+    // components/index.ts has 2 re-export sources, components/star.ts has `export *`.
+    assert_eq!(
+        paths,
+        vec!["src/components/index.ts", "src/components/star.ts"],
+        "{viols:#?}"
+    );
+}
+
+#[test]
+fn unused_exports_ignore_tagged_supports_extended_and_custom_jsdoc_tags() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "demo", "main": "src/index.ts" }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        (
+            "src/lib.ts",
+            r#"
+export const used = 1;
+
+/** @alpha */
+export const alphaApi = 2;
+
+/** @beta */
+export const betaApi = 3;
+
+/** @deprecated */
+export const oldApi = 4;
+
+/** @expected-unused */
+export const customTagged = 5;
+
+/** @other-tag */
+export const stillUnused = 6;
+"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-exports": {
+                  "level": "error",
+                  "ignoreTagged": ["@alpha", "@beta", "@deprecated", "@expected-unused"]
+                }
+              }
+            }"#,
+        ),
+    ]);
+
+    let o = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(o.result.code(), 1, "{}\n{}", o.stdout, o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let viols = v["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stillUnused"),
+        "{viols:#?}"
+    );
+
+    // Invalid tag syntax exits 2.
+    let bad = run_in(
+        d.path(),
+        &["--rule", r#"unused-exports:ignoreTagged=["@123bad"]"#],
+    );
+    assert_eq!(bad.result, CliRunResult::InvalidOptions);
+}
+
+#[test]
+fn framework_convention_exports_are_recognized_under_include_entry_exports() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "next-app", "dependencies": { "next": "^15.0.0" } }"#,
+        ),
+        (
+            "app/page.tsx",
+            r#"
+export const metadata = { title: 'Home' };
+export function generateMetadata() { return { title: 'Home' }; }
+export const strayHelper = 42;
+export default function Page() { return null; }
+"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["app"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-exports": { "level": "error", "includeEntryExports": true }
+              }
+            }"#,
+        ),
+    ]);
+
+    let o = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(o.result.code(), 1, "{}\n{}", o.stdout, o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let viols = v["violations"].as_array().unwrap();
+    // `default`, `metadata`, and `generateMetadata` are recognized Next.js exports;
+    // only `strayHelper` is reported.
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("strayHelper"),
+        "{viols:#?}"
     );
 }
 
@@ -825,7 +1273,6 @@ fn visualize_supports_symbols_and_production() {
 #[test]
 fn open_flag_requires_visualize() {
     assert_eq!(run(&["--open"]).result, CliRunResult::InvalidOptions);
-    assert_eq!(run(&["--diff"]).result, CliRunResult::InvalidOptions);
 }
 
 #[test]
@@ -1028,6 +1475,141 @@ fn visualize_diff_with_folder_structure_does_not_panic_and_diffs_violations() {
     let v = extract_viz_data(&std::fs::read_to_string(&out).unwrap());
     assert_eq!(v["diff"]["addedViolations"], 1);
     assert_eq!(v["diff"]["resolvedViolations"], 1);
+}
+
+#[test]
+fn check_diff_gates_only_newly_introduced_violations() {
+    let d = project(&[
+        (
+            "oxcruise.config.json",
+            r#"{
+              "entries": ["src/index.ts"],
+              "categories": { "correctness": "error", "suspicious": "error" },
+              "rules": {
+                "circular-dependencies": "error",
+                "unused-exports": "warn"
+              }
+            }"#,
+        ),
+        ("src/index.ts", "import './old-a';\n"),
+        (
+            "src/old-a.ts",
+            "import './old-b';\nexport const oldUnused = 1;\n",
+        ),
+        ("src/old-b.ts", "import './old-a';\n"),
+    ]);
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+
+    // Baseline check (without --diff) fails on the pre-existing cycle.
+    let full = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(full.result.code(), 1, "{}", full.stderr);
+    let full_json: serde_json::Value = serde_json::from_str(&full.stdout).unwrap();
+    assert!(full_json["summary"]["error"].as_u64().unwrap() >= 1);
+
+    // Zero-diff fast path: working tree == HEAD -> 0 newly introduced violations, exits 0.
+    let clean = run_in(d.path(), &["--diff", "-f", "json"]);
+    assert_eq!(clean.result, CliRunResult::Success, "{}", clean.stderr);
+    let clean_json: serde_json::Value = serde_json::from_str(&clean.stdout).unwrap();
+    assert_eq!(clean_json["violations"].as_array().unwrap().len(), 0);
+    assert_eq!(clean_json["summary"]["error"], 0);
+    assert_eq!(clean_json["summary"]["warn"], 0);
+
+    // Invalid ref exits 2.
+    assert_eq!(
+        run_in(d.path(), &["--diff=nonexistent-ref"]).result,
+        CliRunResult::InvalidOptions
+    );
+
+    // Introduce a new cycle and a new unused export in working tree while old ones remain.
+    std::fs::write(
+        d.path().join("src/index.ts"),
+        "import './old-a';\nimport './new-a';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("src/new-a.ts"),
+        "import './new-b';\nexport const newUnused = 2;\n",
+    )
+    .unwrap();
+    std::fs::write(d.path().join("src/new-b.ts"), "import './new-a';\n").unwrap();
+
+    // Check mode `--diff=HEAD` reports ONLY the newly introduced cycle and unused export,
+    // and is deterministic across 1, 2, and 8 threads.
+    let mut first_stdout = String::new();
+    for threads in ["1", "2", "8"] {
+        let o = run_in(
+            d.path(),
+            &["--diff=HEAD", "-f", "json", "--threads", threads],
+        );
+        assert_eq!(o.result.code(), 1, "{}", o.stderr);
+        if first_stdout.is_empty() {
+            first_stdout = o.stdout.clone();
+        } else {
+            assert_eq!(
+                o.stdout, first_stdout,
+                "diff output differed on threads={threads}"
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+        let viols = v["violations"].as_array().unwrap();
+        assert_eq!(viols.len(), 2, "expected only 2 new violations: {viols:#?}");
+        assert!(
+            viols
+                .iter()
+                .all(|x| !x["from"].as_str().unwrap().contains("old-"))
+        );
+        assert!(viols.iter().any(|x| x["rule"] == "circular-dependencies"));
+        assert!(viols.iter().any(|x| x["rule"] == "unused-exports"));
+    }
+
+    // Bare `--diff` with positional path treats `src/index.ts` as path, not GIT_REF.
+    let bare = run_in(d.path(), &["--diff", "src/index.ts", "-f", "json"]);
+    assert_eq!(bare.result.code(), 1, "{}", bare.stderr);
+
+    // `--quiet` hides warnings while still failing on errors; `--max-warnings=0` works.
+    let quiet = run_in(d.path(), &["--diff=HEAD", "--quiet", "-f", "json"]);
+    assert_eq!(quiet.result.code(), 1, "{}", quiet.stderr);
+    let quiet_json: serde_json::Value = serde_json::from_str(&quiet.stdout).unwrap();
+    assert_eq!(quiet_json["violations"].as_array().unwrap().len(), 1);
+    assert_eq!(quiet_json["violations"][0]["rule"], "circular-dependencies");
+
+    // Commit and test merge-base range `--diff=HEAD~1...HEAD`.
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "add new cycle"]);
+    let range = run_in(d.path(), &["--diff=HEAD~1...HEAD", "-f", "json"]);
+    assert_eq!(range.result.code(), 1, "{}", range.stderr);
+    let range_json: serde_json::Value = serde_json::from_str(&range.stdout).unwrap();
+    assert_eq!(range_json["violations"].as_array().unwrap().len(), 2);
+
+    // Conflicts with incompatible flags.
+    for args in [
+        &["--diff", "--affected"][..],
+        &["--diff", "--affected-files", "src/index.ts"],
+        &["--diff", "--write-baseline", "base.json"],
+        &["--diff", "--prune-baseline", "base.json"],
+        &["--diff", "--init"],
+        &["--diff", "--rules"],
+    ] {
+        assert_eq!(
+            run_in(d.path(), args).result,
+            CliRunResult::InvalidOptions,
+            "{args:?}"
+        );
+    }
 }
 
 fn folder_structure_fixture() -> PathBuf {
@@ -2055,4 +2637,750 @@ fn write_baseline_is_deterministic_across_thread_counts() {
         .collect();
     assert_eq!(outputs[0], outputs[1]);
     assert_eq!(outputs[0], outputs[2]);
+}
+
+#[test]
+fn review_fixes_workspace_hoisting_barrels_dry_run_and_prod_tool_configs() {
+    // 1. `--workspace` in a single-package repo warns instead of silently exiting 0.
+    let single = project(&[
+        (
+            "package.json",
+            r#"{ "name": "single", "main": "src/index.ts" }"#,
+        ),
+        ("src/index.ts", "import './a';\n"),
+        ("src/a.ts", "import './b';\n"),
+        ("src/b.ts", "import './a';\n"),
+    ]);
+    let single_ws = run_in(single.path(), &["--workspace", "single", "-f", "json"]);
+    assert_eq!(single_ws.result, CliRunResult::Success);
+    assert!(
+        single_ws.stderr.contains("matched no workspace packages"),
+        "{}",
+        single_ws.stderr
+    );
+
+    // 2. `--prune-baseline` rejects `--fix`, `--fix-dangerously`, and `--workspace`.
+    for bad in [
+        &["--prune-baseline", "base.json", "--fix"][..],
+        &["--prune-baseline", "base.json", "--fix-dangerously"],
+        &["--prune-baseline", "base.json", "--workspace", "pkg"],
+    ] {
+        assert_eq!(
+            run_in(single.path(), bad).result,
+            CliRunResult::InvalidOptions,
+            "{bad:?}"
+        );
+    }
+
+    // 3. `type-only-dependencies` respects monorepo hoisted dependencies across ancestor manifests.
+    let mono = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "root",
+              "private": true,
+              "workspaces": ["packages/*"],
+              "dependencies": {
+                "hoisted-runtime": "^1.0.0",
+                "hoisted-type-only": "^1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "src/root.ts",
+            "import type { R } from 'hoisted-runtime';\nexport type RootT = R;\n",
+        ),
+        (
+            "packages/app/package.json",
+            r#"{ "name": "@acme/app", "main": "src/index.ts" }"#,
+        ),
+        (
+            "packages/app/src/index.ts",
+            "import { run } from 'hoisted-runtime';\nimport type { T } from 'hoisted-type-only';\nexport const x = run;\nexport type AppT = T;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src", "packages"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "type-only-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+    let mono_out = run_in(mono.path(), &["-f", "json"]);
+    assert_eq!(
+        mono_out.result.code(),
+        1,
+        "{}\n{}",
+        mono_out.stdout,
+        mono_out.stderr
+    );
+    let mono_json: serde_json::Value = serde_json::from_str(&mono_out.stdout).unwrap();
+    let mono_viols = mono_json["violations"].as_array().unwrap();
+    assert_eq!(mono_viols.len(), 1, "{mono_viols:#?}");
+    assert!(
+        mono_viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("hoisted-type-only"),
+        "{mono_viols:#?}"
+    );
+
+    // 4. `--baseline` + `--workspace` does not mark unselected workspace entries as stale.
+    let ws_base = project(&[
+        (
+            "package.json",
+            r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#,
+        ),
+        (
+            "packages/a/package.json",
+            r#"{ "name": "@acme/a", "main": "src/index.ts" }"#,
+        ),
+        ("packages/a/src/index.ts", "import './x';\n"),
+        ("packages/a/src/x.ts", "import './y';\n"),
+        ("packages/a/src/y.ts", "import './x';\n"),
+        (
+            "packages/b/package.json",
+            r#"{ "name": "@acme/b", "main": "src/index.ts" }"#,
+        ),
+        ("packages/b/src/index.ts", "export const ok = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{ "entries": ["packages"], "categories": { "correctness": "error", "suspicious": "off" } }"#,
+        ),
+    ]);
+    let wb = run_in(ws_base.path(), &["--write-baseline", "base.json"]);
+    assert_eq!(wb.result, CliRunResult::Success, "{}", wb.stderr);
+    let scoped = run_in(
+        ws_base.path(),
+        &[
+            "--baseline",
+            "base.json",
+            "--fail-on-stale-baseline",
+            "--workspace",
+            "@acme/b",
+        ],
+    );
+    assert_eq!(scoped.result, CliRunResult::Success, "{}", scoped.stderr);
+
+    // 5. `barrel-files` rejects `minReexports: 0` with exit 2 and ignores `unused-modules` file suppressions.
+    let barrel = project(&[
+        ("package.json", r#"{ "name": "demo" }"#),
+        (
+            "src/index.ts",
+            "// oxcruise-ignore-file unused-modules\nexport * from './a';\n",
+        ),
+        ("src/a.ts", "export const a = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "barrel-files": "error" }
+            }"#,
+        ),
+    ]);
+    assert_eq!(
+        run_in(barrel.path(), &["--rule", "barrel-files:minReexports=0"]).result,
+        CliRunResult::InvalidOptions
+    );
+    let barrel_out = run_in(barrel.path(), &["-f", "json"]);
+    assert_eq!(barrel_out.result.code(), 1, "{}", barrel_out.stdout);
+
+    // 6. `webpack.config.js` entry files stay production entries under `--production`.
+    let wp = project(&[
+        ("package.json", r#"{ "name": "wp-app" }"#),
+        (
+            "webpack.config.js",
+            "module.exports = { entry: './src/app.ts' };\n",
+        ),
+        ("src/app.ts", "export const boot = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-modules": "error" }
+            }"#,
+        ),
+    ]);
+    let wp_prod = run_in(wp.path(), &["--production", "-f", "json"]);
+    assert_eq!(
+        wp_prod.result,
+        CliRunResult::Success,
+        "{}\n{}",
+        wp_prod.stdout,
+        wp_prod.stderr
+    );
+
+    // 7. `--rules -f json` reports `unused-modules` as fixable.
+    let rules_json = run(&["--rules", "-f", "json"]);
+    assert_eq!(rules_json.result, CliRunResult::Success);
+    let list: serde_json::Value = serde_json::from_str(&rules_json.stdout).unwrap();
+    let unused_mods = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "unused-modules")
+        .unwrap();
+    assert_eq!(unused_mods["fixable"], true);
+}
+
+#[test]
+fn diff_reads_tool_configs_from_base_overlay_and_supports_extensionless_commitlintrc() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "tool-diff",
+              "main": "src/index.ts",
+              "dependencies": {
+                "@acme/format-plugin": "^1.0.0",
+                "@acme/commit-config": "^1.0.0"
+              }
+            }"#,
+        ),
+        (".prettierrc", r#"{ "plugins": ["@acme/format-plugin"] }"#),
+        (".commitlintrc", r#"{ "extends": ["@acme/commit-config"] }"#),
+        ("src/index.ts", "export const ok = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-packages": "error" }
+            }"#,
+        ),
+    ]);
+
+    // Both `.prettierrc` and extensionless `.commitlintrc` mark their packages as used.
+    let clean = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(clean.result, CliRunResult::Success, "{}", clean.stdout);
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Removing `@acme/format-plugin` from `.prettierrc` and deleting `.commitlintrc`
+    // must both be detected as newly unused under `--diff=HEAD`.
+    std::fs::write(d.path().join(".prettierrc"), r#"{ "plugins": [] }"#).unwrap();
+    std::fs::remove_file(d.path().join(".commitlintrc")).unwrap();
+    let diff = run_in(d.path(), &["--diff=HEAD", "-f", "json"]);
+    assert_eq!(diff.result.code(), 1, "{}\n{}", diff.stdout, diff.stderr);
+    let diff_json: serde_json::Value = serde_json::from_str(&diff.stdout).unwrap();
+    let viols = diff_json["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 2, "{viols:#?}");
+    let msgs: Vec<&str> = viols
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("@acme/format-plugin"))
+            && msgs.iter().any(|m| m.contains("@acme/commit-config")),
+        "{msgs:#?}"
+    );
+}
+
+#[test]
+fn type_only_dependencies_attributes_child_runtime_peers_to_root_manifest() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "root",
+              "private": true,
+              "workspaces": ["packages/*"],
+              "dependencies": {
+                "peer-host": "^1.0.0",
+                "type-only-pkg": "^1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "src/root.ts",
+            "import type { H } from 'peer-host';\nimport type { T } from 'type-only-pkg';\nexport type Pair = [H, T];\n",
+        ),
+        (
+            "packages/app/package.json",
+            r#"{
+              "name": "@acme/app",
+              "main": "src/index.ts",
+              "dependencies": {
+                "renderer-pkg": "^1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "packages/app/node_modules/renderer-pkg/package.json",
+            r#"{
+              "name": "renderer-pkg",
+              "version": "1.0.0",
+              "main": "index.js",
+              "peerDependencies": { "peer-host": "^1.0.0" }
+            }"#,
+        ),
+        (
+            "packages/app/node_modules/renderer-pkg/index.js",
+            "module.exports = { render() {} };\n",
+        ),
+        (
+            "packages/app/src/index.ts",
+            "import { render } from 'renderer-pkg';\nexport const run = render;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src", "packages"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "type-only-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+
+    let out = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(out.result.code(), 1, "{}\n{}", out.stdout, out.stderr);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let viols = json["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("type-only-pkg"),
+        "{viols:#?}"
+    );
+}
+
+#[test]
+fn settings_conventions_false_applies_to_type_only_dependencies() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "main": "src/index.ts",
+              "dependencies": {
+                "next": "^15.0.0",
+                "eslint-config-next": "^15.0.0"
+              }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import type { Config } from 'eslint-config-next';\nexport type C = Config;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "settings": { "conventions": false },
+              "rules": { "type-only-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+
+    let out = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(out.result.code(), 1, "{}\n{}", out.stdout, out.stderr);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let viols = json["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert!(
+        viols[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("eslint-config-next"),
+        "{viols:#?}"
+    );
+}
+
+#[test]
+fn diff_with_multipass_fix_converges_and_keeps_preexisting_untouched() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { keep } from './pre';\nexport const main = keep;\n",
+        ),
+        (
+            "src/pre.ts",
+            "export const keep = 1;\nexport const legacyDead = 2;\n",
+        ),
+    ]);
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Add a new chain of unused exports (`outer` uses `inner` from another module).
+    // Pass 1 strips `export` from `outer` (not `legacyDead`), unlocking `inner` for pass 2?
+    // Even simpler: `outer` is unused export in `src/new_a.ts` which only exists to re-export
+    // `inner` from `src/new_b.ts`. Pass 1 removes `export { inner } from './new_b'` -> pass 2
+    // removes `export` on `inner` in `src/new_b.ts`!
+    std::fs::write(
+        d.path().join("src/index.ts"),
+        "import { keep } from './pre';\nimport './new_a';\nexport const main = keep;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("src/new_a.ts"),
+        "export { inner } from './new_b';\n",
+    )
+    .unwrap();
+    std::fs::write(d.path().join("src/new_b.ts"), "export const inner = 42;\n").unwrap();
+
+    let fixed = run_in(d.path(), &["--diff=HEAD", "--fix", "-f", "json"]);
+    assert_eq!(fixed.result.code(), 0, "{}\n{}", fixed.stdout, fixed.stderr);
+    assert!(
+        fixed.stderr.contains("fixed 2 problem(s)"),
+        "expected 2-pass convergence: {}",
+        fixed.stderr
+    );
+    // Pre-existing unused export in `src/pre.ts` must remain untouched.
+    assert!(
+        std::fs::read_to_string(d.path().join("src/pre.ts"))
+            .unwrap()
+            .contains("export const legacyDead = 2;"),
+        "pre-existing violation must not be modified"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("src/new_b.ts")).unwrap(),
+        "const inner = 42;\n"
+    );
+}
+
+#[test]
+fn fix_dry_run_dangerously_omits_violations_inside_deleted_files() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-modules": "error",
+                "unused-exports": "error"
+              }
+            }"#,
+        ),
+        ("src/index.ts", "export const alive = 1;\n"),
+        ("src/dead.ts", "export const deadExport = 2;\n"),
+    ]);
+
+    let dry = run_in(
+        d.path(),
+        &["--fix-dry-run", "--fix-dangerously", "-f", "json"],
+    );
+    assert_eq!(dry.result.code(), 0, "{}\n{}", dry.stdout, dry.stderr);
+    assert!(
+        dry.stderr.contains("delete src/dead.ts (unused-modules)"),
+        "{}",
+        dry.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&dry.stdout).unwrap();
+    assert_eq!(json["violations"].as_array().unwrap().len(), 0, "{json}");
+    assert_eq!(json["summary"]["error"], 0);
+    // Dry run must leave disk untouched.
+    assert!(d.path().join("src/dead.ts").exists());
+}
+
+#[test]
+fn rules_json_reports_fix_kind() {
+    let out = run(&["--rules", "-f", "json"]);
+    assert_eq!(out.result.code(), 0, "{}", out.stderr);
+    let list: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let arr = list.as_array().unwrap();
+    let find = |name: &str| arr.iter().find(|r| r["name"] == name).unwrap();
+    assert_eq!(find("unused-exports")["fixable"], true);
+    assert_eq!(find("unused-exports")["fixKind"], "safe");
+    assert_eq!(find("unused-packages")["fixable"], true);
+    assert_eq!(find("unused-packages")["fixKind"], "safe");
+    assert_eq!(find("unused-modules")["fixable"], true);
+    assert_eq!(find("unused-modules")["fixKind"], "dangerous");
+    assert_eq!(find("layers")["fixable"], false);
+    assert!(find("layers").get("fixKind").is_none());
+}
+
+#[test]
+fn fix_dangerously_prunes_deleted_explicit_entries_on_reanalysis() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-modules": "error" }
+            }"#,
+        ),
+        ("src/index.ts", "export const alive = 1;\n"),
+        ("src/dead.ts", "import './dead2';\nexport const dead = 2;\n"),
+        ("src/dead2.ts", "export const dead2 = 3;\n"),
+    ]);
+
+    // Missing explicit input still fails initial validation.
+    let missing = run_in(d.path(), &["--fix-dangerously", "src/does-not-exist.ts"]);
+    assert_eq!(missing.result, CliRunResult::InvalidOptions);
+    assert!(
+        missing.stderr.contains("does not exist"),
+        "{}",
+        missing.stderr
+    );
+
+    // Explicit inputs deleted across cascading passes (`./` relative and absolute paths) do not
+    // fail re-analysis with `entry ... does not exist`.
+    let abs_dead2 = std::fs::canonicalize(d.path())
+        .unwrap()
+        .join("src/dead2.ts")
+        .to_string_lossy()
+        .into_owned();
+    let multi = run_in(
+        d.path(),
+        &[
+            "--fix-dangerously",
+            "-f",
+            "json",
+            "src/index.ts",
+            "./src/dead.ts",
+            &abs_dead2,
+        ],
+    );
+    assert_eq!(multi.result.code(), 0, "{}\n{}", multi.stdout, multi.stderr);
+    assert!(
+        multi.stderr.contains("fixed 2 problem(s)"),
+        "{}",
+        multi.stderr
+    );
+    assert!(!d.path().join("src/dead.ts").exists());
+    assert!(!d.path().join("src/dead2.ts").exists());
+    assert!(d.path().join("src/index.ts").exists());
+    let json: serde_json::Value = serde_json::from_str(&multi.stdout).unwrap();
+    assert_eq!(json["summary"]["error"], 0, "{json}");
+}
+
+#[test]
+fn review_batch2_barrel_ignore_type_only_type_only_prod_workspace_cycles_and_json_metrics() {
+    // 1. `barrel-files` with `ignoreTypeOnly: true` skips pure type-only barrels.
+    let barrel = project(&[
+        ("package.json", r#"{ "name": "demo" }"#),
+        ("src/a.ts", "export type A = string;\nexport const a = 1;\n"),
+        ("src/b.ts", "export type B = number;\nexport const b = 2;\n"),
+        (
+            "src/types-barrel.ts",
+            "export type { A } from './a';\nexport type { B } from './b';\n",
+        ),
+        (
+            "src/runtime-barrel.ts",
+            "export { a } from './a';\nexport { b } from './b';\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "barrel-files": { "level": "error", "ignoreTypeOnly": true }
+              }
+            }"#,
+        ),
+    ]);
+    let bo = run_in(barrel.path(), &["-f", "json"]);
+    assert_eq!(bo.result.code(), 1, "{}\n{}", bo.stdout, bo.stderr);
+    let bv: serde_json::Value = serde_json::from_str(&bo.stdout).unwrap();
+    let b_froms: Vec<&str> = bv["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["from"].as_str().unwrap())
+        .collect();
+    assert_eq!(b_froms, vec!["src/runtime-barrel.ts"]);
+
+    // 2. `type-only-dependencies` treats `/// <reference types>` as type-only and honors `--production`.
+    let tod = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "demo",
+              "main": "src/index.ts",
+              "dependencies": {
+                "ref-pkg": "1.0.0",
+                "test-only-rt": "1.0.0"
+              }
+            }"#,
+        ),
+        (
+            "node_modules/ref-pkg/package.json",
+            r#"{ "name": "ref-pkg", "main": "index.js" }"#,
+        ),
+        ("node_modules/ref-pkg/index.js", "module.exports = {};\n"),
+        (
+            "node_modules/test-only-rt/package.json",
+            r#"{ "name": "test-only-rt", "main": "index.js" }"#,
+        ),
+        (
+            "node_modules/test-only-rt/index.js",
+            "module.exports = { x: 1 };\n",
+        ),
+        (
+            "src/index.ts",
+            "/// <reference types=\"ref-pkg\" />\nimport type { X } from 'test-only-rt';\nexport type Out = X;\n",
+        ),
+        (
+            "src/index.test.ts",
+            "import { x } from 'test-only-rt';\nconsole.log(x);\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "type-only-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+    let tod_dev = run_in(tod.path(), &["-f", "json"]);
+    assert_eq!(
+        tod_dev.result.code(),
+        1,
+        "{}\n{}",
+        tod_dev.stdout,
+        tod_dev.stderr
+    );
+    let tod_dev_v: serde_json::Value = serde_json::from_str(&tod_dev.stdout).unwrap();
+    let dev_msgs: Vec<&str> = tod_dev_v["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(dev_msgs.len(), 1, "{dev_msgs:?}");
+    assert!(dev_msgs[0].contains("`ref-pkg`"), "{dev_msgs:?}");
+
+    let tod_prod = run_in(tod.path(), &["--production", "-f", "json"]);
+    assert_eq!(
+        tod_prod.result.code(),
+        1,
+        "{}\n{}",
+        tod_prod.stdout,
+        tod_prod.stderr
+    );
+    let tod_prod_v: serde_json::Value = serde_json::from_str(&tod_prod.stdout).unwrap();
+    let prod_msgs: Vec<&str> = tod_prod_v["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(prod_msgs.len(), 2, "{prod_msgs:?}");
+    assert!(prod_msgs.iter().any(|m| m.contains("`ref-pkg`")));
+    assert!(prod_msgs.iter().any(|m| m.contains("`test-only-rt`")));
+
+    // 3. `--workspace` reports cross-workspace cycles even when scoping to the second participant.
+    let ws = project(&[
+        (
+            "package.json",
+            r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@acme/a": ["./packages/a/src/index.ts"], "@acme/b": ["./packages/b/src/index.ts"] } } }"#,
+        ),
+        (
+            "packages/a/package.json",
+            r#"{ "name": "@acme/a", "main": "src/index.ts" }"#,
+        ),
+        (
+            "packages/b/package.json",
+            r#"{ "name": "@acme/b", "main": "src/index.ts" }"#,
+        ),
+        (
+            "packages/a/src/index.ts",
+            "import { b } from '@acme/b';\nexport const a = b;\n",
+        ),
+        (
+            "packages/b/src/index.ts",
+            "import { a } from '@acme/a';\nexport const b = a;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["packages"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "circular-dependencies": "error" }
+            }"#,
+        ),
+    ]);
+    let ws_b = run_in(ws.path(), &["--workspace", "@acme/b", "-f", "json"]);
+    assert_eq!(ws_b.result.code(), 1, "{}\n{}", ws_b.stdout, ws_b.stderr);
+    let ws_b_v: serde_json::Value = serde_json::from_str(&ws_b.stdout).unwrap();
+    assert_eq!(ws_b_v["violations"].as_array().unwrap().len(), 1);
+    assert_eq!(ws_b_v["violations"][0]["rule"], "circular-dependencies");
+
+    // 4. `-f json` emits `metrics` on modules when `coupling` (`Analyses::METRICS`) is enabled.
+    let met = project(&[
+        ("package.json", r#"{ "name": "demo" }"#),
+        ("src/a.ts", "import './b';\n"),
+        ("src/b.ts", "export const b = 1;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "coupling": { "level": "warn", "maxFanOut": 10 } }
+            }"#,
+        ),
+    ]);
+    let mo = run_in(met.path(), &["-f", "json"]);
+    assert_eq!(mo.result.code(), 0, "{}\n{}", mo.stdout, mo.stderr);
+    let mv: serde_json::Value = serde_json::from_str(&mo.stdout).unwrap();
+    let mod_a = mv["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["path"] == "src/a.ts")
+        .unwrap();
+    assert_eq!(mod_a["metrics"]["ca"], 0);
+    assert_eq!(mod_a["metrics"]["ce"], 1);
+    assert_eq!(mod_a["metrics"]["instability"], 1.0);
 }

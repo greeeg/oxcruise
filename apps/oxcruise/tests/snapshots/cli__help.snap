@@ -17,7 +17,6 @@ Mode Options:
       --init                Write a starter config file. The default is `oxcruise.config.ts`. Use `-c` to choose the file and its format
       --migrate[=<FILE>]    Convert a dependency-cruiser config (found automatically, or FILE) to the `-c` file. The default target is `oxcruise.config.ts`
       --visualize[=<FILE>]  Write a self-contained HTML architecture report (graph, insights and violations) to FILE. The default is `oxcruise-report.html`
-      --diff[=<GIT_REF>]    Compare the current git state against GIT_REF (default: `HEAD`) and highlight the blast radius. Requires `--visualize`
       --open                Open the generated report in the default browser. Requires `--visualize`
       --rules               List the built-in rules by category. Use `-f json` to print them as JSON
       --print-config        Print the resolved config as JSON, with `extends` applied and the level of every category
@@ -37,12 +36,16 @@ Input Options:
       --max-depth <N>          Follow dependencies at most N hops from the entries. Deeper modules are not in the graph, so no output or rule sees them
       --affected [<GIT_REF>]   Only report violations in files changed since GIT_REF (default: `HEAD`) and their transitive dependents
       --affected-files <FILE>  Only report violations in these changed files and their transitive dependents (for non-git CI). Repeat the flag for more files
+      --diff[=<GIT_REF>]       Compare against GIT_REF (default: `HEAD`). In check mode, report only newly introduced violations; with `--visualize`, highlight the diff and blast radius
+      --workspace <GLOB>       Only report violations (and apply fixes) in matching workspace packages (by package name or directory glob). Repeat for more workspaces
       --symbols                Extract exports and the names that each import uses, for `json` output, `--visualize` and plugins. Rules that need them enable this flag
-      --production             Production mode for `unused-exports`, `unused-packages` and `unused-modules`. The rules ignore tests and dev entries, and they do not check `devDependencies`
+      --production             Production mode for `unused-exports`, `unused-packages`, `unused-modules` and `type-only-dependencies`. The rules ignore tests and dev entries, and they do not check `devDependencies`
 
 Output Options:
-  -f, --format <FORMAT>  The output format: default, long, json, github, sarif, text, or plugin/reporter [default: default]
-      --fix              Apply the automatic fixes of `unused-exports` and `unused-packages`: remove an `export` keyword, a list entry or a `package.json` entry. Run again for the fixes that these changes unlock
+  -f, --format <FORMAT>  The output format: default, long, json, github, gitlab, markdown, sarif, text, or plugin/reporter [default: default]
+      --fix              Apply safe automatic fixes (`unused-exports`, `unused-packages`, and plugin rules), repeating until convergence
+      --fix-dry-run      Preview first-pass automatic fixes without modifying files on disk and report what would be fixed
+      --fix-dangerously  Also apply destructive fixes, such as deleting files reported by `unused-modules`. Implies `--fix` unless `--fix-dry-run` is passed
       --quiet            Report errors only. Warnings still count for the warning limits
 
 Handle warnings:

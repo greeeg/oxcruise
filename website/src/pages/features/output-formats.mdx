@@ -1,6 +1,6 @@
 ---
 title: "Output formats"
-description: "The output formats of Oxcruise: default, long, json, github, text and plugin reporters."
+description: "The output formats of Oxcruise: default, long, json, github, gitlab, markdown, sarif, text and plugin reporters."
 ---
 
 # Output formats
@@ -13,6 +13,9 @@ Use `-f <FORMAT>` or `--format <FORMAT>` to choose the output format.
 | `long` | The `default` output, plus the documentation of each rule that reported. |
 | `json` | The whole graph and all violations, for programs. |
 | `github` | Annotations for GitHub Actions. |
+| `gitlab` | GitLab Code Quality JSON report. |
+| `markdown` | Concise Markdown summary and table for PR comments. |
+| `sarif` | SARIF 2.1.0 JSON for code-scanning tools. |
 | `text` | One line for each dependency. |
 | `plugin/reporter` | A reporter from a [JS plugin](/features/js-plugins). |
 
@@ -44,7 +47,7 @@ The `json` format is the complete result of a run. Its keys are in camelCase.
 
 | Key | Content |
 |---|---|
-| `version` | The version of the format. The current version is `5`. |
+| `version` | The version of the format. The current version is `6`. |
 | `modules` | Each module with its `path`, `kind`, `dependencies` and `dependents`. |
 | `violations` | Each violation. See below. |
 | `summary` | `error`, `warn`, `suppressed`, `baselined`, `totalModules` and `totalDependencies`. |
@@ -60,10 +63,10 @@ Each violation has these keys:
 | `rule`, `level` | The name of the rule and the level `error` or `warn`. |
 | `kind` | What the violation is about. See below. |
 | `from`, `to` | The path of the module, and the path of the target. `to` is absent when the violation has no target. |
-| `line`, `col` | The position. Absent when the violation has no position. |
+| `line`, `col` | The start position. Absent when the violation has no position. |
+| `endLine`, `endCol` | The end position. `endLine` is present whenever `line` is present; `endCol` is present on dependency violations that have a position. |
 | `message` | The text of the violation. |
 | `path` | For a `cycle` or `reachability` violation, the list of `module` and `kinds`. |
-| `specifierLen` | The length of the specifier as written, with its quotes. Reporters use it to underline the specifier. |
 
 A violation `kind` is `dependency`, `module`, `cycle`, `reachability`, `export` or `file`.
 For an `export` violation, `from` is the module. For a `file` violation, `from` is the path of a `package.json`, or the path of a file or folder that the `folder-structure` rule checks. That path can be one that does not exist, such as a required file.
@@ -79,6 +82,7 @@ Each module in `modules` has these keys:
 | `parseError` | The error message, when Oxcruise could not parse the module. |
 | `dependencies`, `dependents` | The dependencies of the module, and the paths of the modules that import it. |
 | `exports` | The exports of the module. Present with `--symbols` when the module has at least one export. Each export has `name`, `kind`, `isType`, `line`, `col`, `from`, `imported` and `used`. |
+| `metrics` | Coupling metrics (`ca`, `ce`, `instability`), when computed. |
 
 Each dependency has these keys:
 
@@ -106,6 +110,86 @@ The `github` format writes one workflow command for each violation:
 ```text
 ::error file=packages/app/src/index.ts,line=8,col=21,title=undeclared-packages::`left-pad` is not declared in package.json
 ::warning file=packages/app/src/orphan.ts,title=orphan-modules::this module is not imported by any module and imports nothing
+```
+
+## gitlab
+
+The `gitlab` format writes a GitLab Code Quality JSON array with `description`, `check_name`, a line-independent `fingerprint`, `severity` (`major` for errors, `minor` for warnings), and `location`:
+
+```json
+[
+  {
+    "description": "circular dependency: packages/app/src/cycle-a.ts → packages/app/src/cycle-b.ts → packages/app/src/cycle-a.ts",
+    "check_name": "circular-dependencies",
+    "fingerprint": "20325817bd912ba4",
+    "severity": "major",
+    "location": {
+      "path": "packages/app/src/cycle-a.ts",
+      "lines": {
+        "begin": 1
+      }
+    }
+  }
+]
+```
+
+## markdown
+
+The `markdown` format writes a concise summary heading and table for GitHub and GitLab PR comments, especially with `--diff=origin/main -f markdown`:
+
+```markdown
+### Oxcruise: 1 error, 1 warning
+
+| Level | Rule | Location | Message |
+| --- | --- | --- | --- |
+| error | `circular-dependencies` | `packages/app/src/cycle-a.ts:1:19` | circular dependency: packages/app/src/cycle-a.ts → packages/app/src/cycle-b.ts → packages/app/src/cycle-a.ts |
+| warn | `orphan-modules` | `packages/app/src/orphan.ts` | this module is not imported by any module and imports nothing |
+```
+
+## sarif
+
+The `sarif` format writes a SARIF 2.1.0 JSON report for GitHub Code Scanning and compatible tools:
+
+```json
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "informationUri": "https://oxcruise.dev",
+          "name": "oxcruise",
+          "rules": [
+            {
+              "helpUri": "https://oxcruise.dev/reference/rules/orphan-modules",
+              "id": "orphan-modules"
+            }
+          ],
+          "version": "0.8.0"
+        }
+      },
+      "results": [
+        {
+          "level": "warning",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "packages/app/src/orphan.ts"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "this module is not imported by any module and imports nothing"
+          },
+          "ruleId": "orphan-modules"
+        }
+      ]
+    }
+  ]
+}
 ```
 
 ## text

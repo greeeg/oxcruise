@@ -94,6 +94,10 @@ export interface CruiseOptions {
   config?: string | false | OxcruiseConfigInput;
   /** Restrict reported violations to files changed since a git ref (`string`) or an explicit list of changed files (`string[]`). */
   affected?: string | readonly string[];
+  /** Compare against a git ref (`true` defaults to `"HEAD"`) and report only newly introduced violations (the CLI's `--diff`). */
+  diff?: string | true;
+  /** Only report violations in matching workspace packages, by package name or directory glob (the CLI's `--workspace`). */
+  workspace?: string | readonly string[];
   /** Path to a baseline file (the CLI's `--baseline`). Violations listed in it are left out of `violations` and counted in `summary.baselined`. */
   baseline?: string;
   /** Globs of modules to leave out of the graph, on top of the config's `ignorePatterns`. */
@@ -102,8 +106,9 @@ export interface CruiseOptions {
   maxDepth?: number;
   threads?: number;
   /**
-   * Production mode for `unused-exports`, `unused-packages` and `unused-modules`: tests and dev
-   * entries are left out, and `devDependencies` are not checked (the CLI's `--production`).
+   * Production mode for `unused-exports`, `unused-packages`, `unused-modules` and
+   * `type-only-dependencies`: tests and dev entries are left out, and `devDependencies` are not
+   * checked (the CLI's `--production`).
    */
   production?: boolean;
   /**
@@ -394,10 +399,10 @@ export class CruiseResult {
   }
 }
 
-export interface VisualizeOptions extends Omit<CruiseOptions, "affected"> {
+export interface VisualizeOptions extends Omit<CruiseOptions, "affected" | "workspace" | "diff"> {
   /** Output HTML file path (default: `"oxcruise-report.html"` relative to `cwd`). */
   outFile?: string;
-  /** Compare the current git state against a git ref (`true` defaults to `"HEAD"`). */
+  /** Compare the current git state against a git ref (`true` defaults to `"HEAD"`) and highlight the diff and blast radius. */
   diff?: string | true;
   /** Open the generated HTML report in the default browser (default: `false`). */
   open?: boolean;
@@ -437,6 +442,8 @@ function buildCliArgs(
   } else if (Array.isArray(options.affected)) {
     for (const f of options.affected) args.push(`--affected-files=${f}`);
   }
+  if (options.diff === true) args.push("--diff");
+  else if (typeof options.diff === "string") args.push(`--diff=${options.diff}`);
   if (options.baseline !== undefined) args.push(`--baseline=${options.baseline}`);
   if (options.maxDepth !== undefined) args.push(`--max-depth=${options.maxDepth}`);
   if (options.threads !== undefined) args.push(`--threads=${options.threads}`);
@@ -473,6 +480,7 @@ function buildCliArgs(
   }
   const toList = (v: string | readonly string[] | undefined): readonly string[] | undefined =>
     typeof v === "string" ? [v] : v;
+  flag("--workspace", toList(options.workspace));
   flag("--ignore-pattern", toList(options.ignorePatterns));
   // after `--`, so that a path starting with a dash is not taken for a flag
   const entries = toList(options.entries);
@@ -514,8 +522,6 @@ export async function visualize(options: VisualizeOptions = {}): Promise<Visuali
       ? join(rawTarget, "index.html")
       : rawTarget;
   const extraFlags = [`--visualize=${rawTarget}`];
-  if (options.diff === true) extraFlags.push("--diff");
-  else if (typeof options.diff === "string") extraFlags.push(`--diff=${options.diff}`);
   if (options.open) extraFlags.push("--open");
   const { args, tempDir } = buildCliArgs(options, extraFlags);
 

@@ -11,9 +11,12 @@ bitflags! {
     /// JSDoc visibility/ignore tags attached to an exported declaration (1 byte).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct ExportFlags: u8 {
-        const PUBLIC   = 1 << 0;
-        const INTERNAL = 1 << 1;
-        const IGNORE   = 1 << 2;
+        const PUBLIC     = 1 << 0;
+        const INTERNAL   = 1 << 1;
+        const IGNORE     = 1 << 2;
+        const ALPHA      = 1 << 3;
+        const BETA       = 1 << 4;
+        const DEPRECATED = 1 << 5;
     }
 }
 
@@ -100,9 +103,13 @@ pub struct Export {
     /// Byte range to delete to remove the export from its file, when that is safe.
     #[serde(default)]
     pub fix: Option<(u32, u32)>,
-    /// JSDoc tags (`@public`, `@internal`, `@ignore`) on the exported declaration.
+    /// Built-in JSDoc tags (`@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`).
     #[serde(default)]
     pub flags: ExportFlags,
+    /// Custom JSDoc tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
+    /// Boxed behind `Option` so projects without custom tags pay only 8 bytes per export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Box<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

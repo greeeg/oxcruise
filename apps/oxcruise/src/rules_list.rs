@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use oxcruise_config::{Category, Level, OxcruiseConfig};
-use oxcruise_rules::{RuleEnum, builtin_rules};
+use oxcruise_rules::{ExternalRules, RuleEnum, builtin_rules};
 
 fn level_str(l: Level) -> &'static str {
     match l {
@@ -35,21 +35,31 @@ fn effective_builtin_levels(config: Option<&OxcruiseConfig>) -> BTreeMap<&'stati
     out
 }
 
-pub fn json(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
+pub fn json(
+    out: &mut dyn Write,
+    config: Option<&OxcruiseConfig>,
+    external_rules: Option<&dyn ExternalRules>,
+) {
     let eff = effective_builtin_levels(config);
     let mut list: Vec<serde_json::Value> = builtin_rules()
         .into_iter()
         .map(|r| {
             let default_level = level_str(r.category.default_level());
+            let fix_kind = RuleEnum::fix_kind(r.name);
             let mut obj = serde_json::json!({
                 "name": r.name,
                 "category": r.category.as_str(),
                 "version": r.version,
                 "defaultLevel": default_level,
-                "fixable": matches!(r.name, "unused-exports" | "unused-packages"),
+                "fixable": fix_kind.is_some(),
                 "hasProductionOption": RuleEnum::has_production_option(r.name),
                 "docs": r.docs,
             });
+            if let Some(kind) = fix_kind
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("fixKind".into(), serde_json::json!(kind));
+            }
             if config.is_some()
                 && let Some(map) = obj.as_object_mut()
             {
@@ -82,15 +92,22 @@ pub fn json(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
         for (name, entry) in &cfg.rules {
             if name.contains('/') {
                 let level = entry.parts().0.unwrap_or(Level::Error);
-                list.push(serde_json::json!({
+                let fix_kind = external_rules.and_then(|e| e.rule_fix_kind(name));
+                let mut obj = serde_json::json!({
                     "name": name,
                     "category": "plugin",
                     "version": "1",
                     "defaultLevel": "off",
                     "effectiveLevel": level_str(level),
-                    "fixable": false,
+                    "fixable": fix_kind.is_some(),
                     "docs": "",
-                }));
+                });
+                if let Some(kind) = fix_kind
+                    && let Some(map) = obj.as_object_mut()
+                {
+                    map.insert("fixKind".into(), serde_json::json!(kind));
+                }
+                list.push(obj);
             }
         }
     }
@@ -179,10 +196,16 @@ fn summary(docs: &str) -> String {
         paragraph.push(line.trim());
     }
     let text = paragraph.join(" ");
-    match text.find(". ") {
-        Some(i) => text[..=i].to_string(),
-        None => text,
+    let bytes = text.as_bytes();
+    let mut in_code = false;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+        } else if !in_code && bytes[i] == b'.' && bytes.get(i + 1) == Some(&b' ') {
+            return text[..=i].to_string();
+        }
     }
+    text
 }
 
 #[cfg(test)]

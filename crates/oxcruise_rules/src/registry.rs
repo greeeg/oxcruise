@@ -42,6 +42,14 @@ macro_rules! register_rules {
                 false
             }
 
+            /// Whether the built-in rule `name` provides automatic fixes and their safety kind.
+            pub fn fix_kind(name: &str) -> Option<oxcruise_core::FixKind> {
+                $(if name == <$ty as RuleMeta>::NAME {
+                    return <$ty as Rule>::fix_kind();
+                })*
+                None
+            }
+
             pub fn requirements(&self) -> Analyses {
                 match self {
                     $(RuleEnum::$ty(r) => r.requirements(),)*
@@ -59,7 +67,7 @@ macro_rules! register_rules {
             /// The hooks this rule implements.
             pub fn hooks(&self) -> Hooks {
                 match self {
-                    $(RuleEnum::$ty(_) => <$ty as Rule>::HOOKS,)*
+                    $(RuleEnum::$ty(r) => r.active_hooks(),)*
                     RuleEnum::Declarative(r) => r.hooks(),
                 }
             }
@@ -114,6 +122,13 @@ macro_rules! register_rules {
             pub(crate) fn is_plain_unused_exports(&self) -> bool {
                 matches!(self, RuleEnum::UnusedExports(r) if r.is_plain())
             }
+
+            pub(crate) fn custom_jsdoc_tags(&self) -> &[String] {
+                match self {
+                    RuleEnum::UnusedExports(r) => r.custom_jsdoc_tags(),
+                    _ => &[],
+                }
+            }
         }
 
         /// The JSON schema of the options of every built-in rule, sorted by name. `None` for a rule
@@ -151,11 +166,13 @@ register_rules! {
     OptionalDependencies,
     PeerDependencies,
     Layers,
+    BarrelFiles,
     Coupling,
     PackageExports,
     FolderStructure,
     Visibility,
     CrossPackageRelativeDependencies,
+    TypeOnlyDependencies,
     UnusedExports,
     UnusedPackages,
     UnusedModules,

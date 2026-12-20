@@ -20,14 +20,23 @@ import type {
 } from "./types.ts";
 
 const MAGIC = 0x5247584f;
-const VERSION = 6;
+const VERSION = 7;
 const NO_PACKAGE = 0xffffffff;
 const MODULE_KINDS: ModuleKind[] = ["local", "package", "builtin", "unresolved"];
 const MODULE_SYSTEMS: ModuleSystem[] = ["esm", "cjs", "amd", "tsd"];
-const HEADER_WORDS = 29;
+const HEADER_WORDS = 31;
 const MODULE_STRIDE = 6;
 const NO_REF = 0xffffffff;
 const EXPORT_KINDS: ExportKind[] = ["local", "reexport", "star", "namespace"];
+const BUILTIN_EXPORT_TAGS = [
+  "public",
+  "internal",
+  "ignore",
+  "alpha",
+  "beta",
+  "deprecated",
+] as const;
+const EMPTY_STRINGS: readonly string[] = Object.freeze([]);
 const DYNAMIC_IMPORT_BIT = DEP_KINDS.indexOf("dynamic-import");
 
 /** Typed views over the buffer. */
@@ -54,6 +63,8 @@ export class GraphBuffer {
   private readonly names: Uint32Array;
   private readonly memberOffsets: Uint32Array;
   private readonly members: Uint32Array;
+  private readonly tagOffsets: Uint32Array;
+  private readonly tags: Uint32Array;
   /** Exports and used names were extracted (`cruise({ symbols: true })`, or a symbol rule/plugin). */
   readonly symbols: boolean;
   private readonly strings: (string | undefined)[];
@@ -97,6 +108,8 @@ export class GraphBuffer {
     this.cwdStr = h[25]!;
     this.sccRuntime = view(h[26]!, this.moduleCount);
     this.packageDirStrings = view(h[27]!, packageCount);
+    this.tagOffsets = view(h[29]!, h[16]! + 1);
+    this.tags = view(h[30]!, this.tagOffsets[h[16]!]!);
     this.strings = new Array<string | undefined>(stringCount).fill(undefined);
     this.nameLists = new Array<string[] | undefined>(this.edgeCount).fill(undefined);
   }
@@ -148,6 +161,19 @@ export class GraphBuffer {
     const out: string[] = [];
     for (let i = this.memberOffsets[x]!; i < this.memberOffsets[x + 1]!; i++)
       out.push(this.string(this.members[i]!));
+    return out;
+  }
+  /** JSDoc tags attached to export `x` (without leading `@`). */
+  exportTags(x: number): readonly string[] {
+    const tagBits = (this.exportFlags(x) >>> 5) & 0x3f;
+    const tStart = this.tagOffsets[x]!;
+    const tEnd = this.tagOffsets[x + 1]!;
+    if (tagBits === 0 && tStart === tEnd) return EMPTY_STRINGS;
+    const out: string[] = [];
+    for (let b = 0; b < BUILTIN_EXPORT_TAGS.length; b++) {
+      if ((tagBits & (1 << b)) !== 0) out.push(BUILTIN_EXPORT_TAGS[b]!);
+    }
+    for (let i = tStart; i < tEnd; i++) out.push(this.string(this.tags[i]!));
     return out;
   }
   /** Module a re-export reads from, or undefined. */
@@ -342,6 +368,7 @@ class ModuleFacade implements Module {
           loc: line === 0 ? undefined : { line, col: buf.exportCol(x) },
           from: from === undefined ? undefined : this.g.module_(from),
           imported: buf.exportImported(x),
+          tags: buf.exportTags(x),
         };
       });
     }
