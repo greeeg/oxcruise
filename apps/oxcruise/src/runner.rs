@@ -393,6 +393,7 @@ impl CliRunner {
             },
         };
         let t_report = Instant::now();
+        let mut broken_pipe = false;
         if let Err(e) = render_graph_in_pool(
             &pool,
             &format,
@@ -402,12 +403,15 @@ impl CliRunner {
             out,
         ) {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
-                return CliRunResult::Success;
+                broken_pipe = true;
+            } else {
+                return fail(err, e);
             }
-            return fail(err, e);
         }
         let report_elapsed = t_report.elapsed();
-        if std::env::var_os("OXCRUISE_TIMINGS").is_some_and(|v| !v.is_empty() && v != "0") {
+        if !broken_pipe
+            && std::env::var_os("OXCRUISE_TIMINGS").is_some_and(|v| !v.is_empty() && v != "0")
+        {
             if args.diff.is_some() {
                 let _ = writeln!(
                     err,
@@ -440,7 +444,7 @@ impl CliRunner {
                 );
             }
         }
-        if format == OutputFormat::Human || format == OutputFormat::Long {
+        if !broken_pipe && (format == OutputFormat::Human || format == OutputFormat::Long) {
             if !stale_baseline.is_empty() && !args.fail_on_stale_baseline {
                 let plural = if stale_baseline.len() == 1 {
                     "entry"
@@ -465,7 +469,7 @@ impl CliRunner {
             );
         }
 
-        if args.fail_on_stale_baseline && !stale_baseline.is_empty() {
+        if !broken_pipe && args.fail_on_stale_baseline && !stale_baseline.is_empty() {
             let plural = if stale_baseline.len() == 1 {
                 "entry"
             } else {
@@ -490,10 +494,12 @@ impl CliRunner {
         } else if let Some(max) = args.max_warnings
             && warnings > max as usize
         {
-            let _ = writeln!(
-                err,
-                "error: found {warnings} warning(s), which exceeds the maximum of {max}"
-            );
+            if !broken_pipe {
+                let _ = writeln!(
+                    err,
+                    "error: found {warnings} warning(s), which exceeds the maximum of {max}"
+                );
+            }
             CliRunResult::MaxWarningsExceeded { warnings, max }
         } else if args.fail_on_stale_baseline && !stale_baseline.is_empty() {
             CliRunResult::StaleBaseline {
@@ -503,7 +509,9 @@ impl CliRunner {
             CliRunResult::Success
         };
 
-        let _ = out.flush();
+        if !broken_pipe {
+            let _ = out.flush();
+        }
         let _ = err.flush();
         if self.fast_exit {
             std::mem::forget((
@@ -1877,5 +1885,27 @@ mod tests {
                 String::from_utf8_lossy(&err)
             );
         }
+
+        // When violations exist, BrokenPipe must still preserve the policy verdict (`FoundErrors`)
+        // instead of returning `Success`.
+        std::fs::write(
+            dir.path().join("src/index.ts"),
+            "import './does-not-exist';\n",
+        )
+        .unwrap();
+        let mut out = BrokenPipeWriter;
+        let mut err = Vec::new();
+        let res = CliRunner::new(vec!["src".into(), "-f".into(), "json".into()])
+            .with_cwd(dir.path().to_path_buf())
+            .run(&mut out, &mut err);
+        assert!(
+            matches!(res, CliRunResult::FoundErrors { errors } if errors > 0),
+            "expected FoundErrors on BrokenPipe with violations, got {res:?}"
+        );
+        assert!(
+            err.is_empty(),
+            "expected empty stderr on BrokenPipe, got: {}",
+            String::from_utf8_lossy(&err)
+        );
     }
 }

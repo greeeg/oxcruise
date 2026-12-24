@@ -323,10 +323,6 @@ struct Symbols<'a> {
     referenced: SmallBitSet,
     /// `export ` keyword of `export <declaration>`, sorted by statement start.
     keyword_fixes: Vec<(u32, (u32, u32))>,
-    /// Number of `export <declaration>` statements declaring each binding name. When > 1 (merged
-    /// declarations like `class + interface`, `function + namespace`, or function overloads),
-    /// stripping `export ` from one declaration would break TypeScript (`TS2395`).
-    decl_export_counts: FxHashMap<&'a str, u32>,
     /// Specifier or statement of a listed export, by exported name; `None` when two exports
     /// of the file share the name, which makes the match unsafe.
     listed_fixes: FxHashMap<&'a str, Option<(u32, u32)>>,
@@ -382,7 +378,6 @@ impl<'a> Symbols<'a> {
             reexported_imports: vec![],
             referenced: SmallBitSet::default(),
             keyword_fixes: vec![],
-            decl_export_counts: FxHashMap::default(),
             listed_fixes: FxHashMap::default(),
         }
     }
@@ -434,6 +429,18 @@ impl<'a> Symbols<'a> {
             } else {
                 None
             };
+        // Count top-level `export <declaration>` bindings only (namespace-local `export`
+        // declarations do not merge with module-scope bindings).
+        let mut decl_export_counts: FxHashMap<&str, u32> = FxHashMap::default();
+        if !b.exports[exports..].is_empty() {
+            for stmt in stmts {
+                if let Statement::ExportDeclaration(x) = stmt {
+                    for (name, _) in declaration_names(&x.declaration) {
+                        *decl_export_counts.entry(name).or_default() += 1;
+                    }
+                }
+            }
+        }
         for (idx, (e, &(_, _, stmt))) in b.exports[exports..].iter_mut().zip(export_pos).enumerate()
         {
             let kw = (e.kind == ExportKind::Local && !self.keyword_fixes.is_empty())
@@ -454,7 +461,7 @@ impl<'a> Symbols<'a> {
                         .any(|(j, &(_, _, s))| j != idx && s == stmt),
                 };
             let merged_decl = e.local_name().is_some_and(|local| {
-                self.decl_export_counts
+                decl_export_counts
                     .get(local)
                     .is_some_and(|&count| count > 1)
             });
@@ -1065,9 +1072,6 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
         self.symbols
             .keyword_fixes
             .push((it.span.start, (it.span.start, it.declaration.span().start)));
-        for (name, _) in declaration_names(&it.declaration) {
-            *self.symbols.decl_export_counts.entry(name).or_default() += 1;
-        }
         walk::walk_export_declaration(self, it);
     }
 

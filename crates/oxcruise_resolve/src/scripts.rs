@@ -12,7 +12,18 @@ pub struct ScriptUses {
 
 /// Extract invoked binary names and preloaded package names from `package.json` `"scripts"`.
 pub fn extract_script_uses(scripts: &[(String, String)]) -> ScriptUses {
-    let own_scripts: FxHashSet<&str> = scripts.iter().map(|(k, _)| k.as_str()).collect();
+    extract_script_uses_with_own_scripts(scripts, std::iter::empty::<&str>())
+}
+
+/// Like [`extract_script_uses`], also treating `extra_own_scripts` as known `package.json` script
+/// names so external command configs (such as `vercel.json`) do not mistake `pnpm <script>` for
+/// a binary package.
+pub fn extract_script_uses_with_own_scripts<'a>(
+    scripts: &'a [(String, String)],
+    extra_own_scripts: impl IntoIterator<Item = &'a str>,
+) -> ScriptUses {
+    let mut own_scripts: FxHashSet<&str> = scripts.iter().map(|(k, _)| k.as_str()).collect();
+    own_scripts.extend(extra_own_scripts);
     let mut ctx = Ctx {
         own_scripts,
         bins: FxHashSet::default(),
@@ -214,7 +225,9 @@ impl Ctx<'_> {
             }
             break;
         }
-        self.analyze_command(&args[i..], depth + 1);
+        if let Some(rest) = args.get(i..) {
+            self.analyze_command(rest, depth + 1);
+        }
     }
 
     fn unwrap_timeout(&mut self, args: &[String], depth: u8) {
@@ -237,7 +250,9 @@ impl Ctx<'_> {
             i += 1;
             break;
         }
-        self.analyze_command(&args[i..], depth + 1);
+        if let Some(rest) = args.get(i..) {
+            self.analyze_command(rest, depth + 1);
+        }
     }
 
     fn unwrap_shell(&mut self, args: &[String], depth: u8) {
@@ -727,10 +742,10 @@ impl Ctx<'_> {
             if a == "--" {
                 break;
             }
-            if matches!(a, "--extends" | "-x" | "--format" | "--parser-preset") {
+            if matches!(a, "--extends" | "-x") {
                 if let Some(val) = args.get(i + 1) {
                     for item in val.split(',') {
-                        if let Some(pkg) = oxcruise_core::bare_package_name(item) {
+                        if let Some(pkg) = resolve_commitlint_extends(item.trim()) {
                             self.packages.insert(pkg);
                         }
                     }
@@ -738,10 +753,33 @@ impl Ctx<'_> {
                 i += 2;
                 continue;
             }
-            for prefix in ["--extends=", "-x=", "--format=", "--parser-preset="] {
+            if matches!(a, "--format" | "--parser-preset") {
+                if let Some(val) = args.get(i + 1) {
+                    for item in val.split(',') {
+                        if let Some(pkg) = oxcruise_core::bare_package_name(item.trim()) {
+                            self.packages.insert(pkg);
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a
+                .strip_prefix("--extends=")
+                .or_else(|| a.strip_prefix("-x="))
+            {
+                for item in val.split(',') {
+                    if let Some(pkg) = resolve_commitlint_extends(item.trim()) {
+                        self.packages.insert(pkg);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            for prefix in ["--format=", "--parser-preset="] {
                 if let Some(val) = a.strip_prefix(prefix) {
                     for item in val.split(',') {
-                        if let Some(pkg) = oxcruise_core::bare_package_name(item) {
+                        if let Some(pkg) = oxcruise_core::bare_package_name(item.trim()) {
                             self.packages.insert(pkg);
                         }
                     }
@@ -1299,6 +1337,36 @@ fn is_url_or_port(token: &str) -> bool {
         || (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Normalize Commitlint `--extends` / `-x` config shorthands matching `@commitlint/resolve-extends`:
+/// - `conventional` -> `commitlint-config-conventional`
+/// - `commitlint-config-conventional` -> `commitlint-config-conventional`
+/// - `@scope` -> `@scope/commitlint-config`
+/// - `@commitlint/config-conventional` -> `@commitlint/config-conventional`
+fn resolve_commitlint_extends(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with(['.', '/', '~', '$']) || raw.contains(':') {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('@') {
+        if rest.is_empty() {
+            return None;
+        }
+        return if rest.contains('/') {
+            oxcruise_core::bare_package_name(raw)
+        } else {
+            Some(format!("@{rest}/commitlint-config"))
+        };
+    }
+    let first = raw.split('/').next().unwrap_or(raw);
+    if first.is_empty() {
+        return None;
+    }
+    if first == "commitlint-config" || first.starts_with("commitlint-config-") {
+        Some(first.to_string())
+    } else {
+        Some(format!("commitlint-config-{first}"))
+    }
+}
+
 fn resolve_babel_shorthand(raw: &str, kind: &str) -> Option<String> {
     if raw.is_empty() || raw.starts_with(['.', '/', '~', '$']) {
         return None;
@@ -1318,7 +1386,11 @@ fn resolve_babel_shorthand(raw: &str, kind: &str) -> Option<String> {
         let Some((scope, name_and_sub)) = rest.split_once('/') else {
             return Some(format!("@{rest}/{babel_exact}"));
         };
-        let name = name_and_sub.split('/').next().unwrap_or(name_and_sub);
+        // Subpath imports (`@acme/tooling/babel`) bypass Babel prefix insertion.
+        if let Some((pkg, _)) = name_and_sub.split_once('/') {
+            return (!scope.is_empty() && !pkg.is_empty()).then(|| format!("@{scope}/{pkg}"));
+        }
+        let name = name_and_sub;
         if scope == "babel" {
             if name.starts_with(short_prefix) || name.starts_with(babel_prefix) {
                 return Some(format!("@babel/{name}"));
@@ -1330,11 +1402,14 @@ fn resolve_babel_shorthand(raw: &str, kind: &str) -> Option<String> {
         }
         return Some(format!("@{scope}/{babel_prefix}{name}"));
     }
-    let first = raw.split('/').next().unwrap_or(raw);
-    if first.starts_with(babel_prefix) {
-        Some(first.to_string())
+    // Unscoped subpath imports (`tooling/babel`) bypass Babel prefix insertion.
+    if let Some((pkg, _)) = raw.split_once('/') {
+        return (!pkg.is_empty()).then(|| pkg.to_string());
+    }
+    if raw.starts_with(babel_prefix) {
+        Some(raw.to_string())
     } else {
-        Some(format!("{babel_prefix}{first}"))
+        Some(format!("{babel_prefix}{raw}"))
     }
 }
 
@@ -1864,5 +1939,108 @@ mod tests {
                 u.packages
             );
         }
+    }
+
+    #[test]
+    fn malformed_wrappers_and_commitlint_babel_normalizations() {
+        // Malformed trailing value-taking flags must never panic.
+        let _ = uses(&[
+            ("a", "env -u"),
+            ("b", "bun run env -u"),
+            ("c", "timeout -s"),
+            ("d", "vp run env -C"),
+            (
+                "e",
+                "start-server-and-test \"timeout -k\" 3000 \"env --unset\"",
+            ),
+        ]);
+
+        // Commitlint `--extends` / `-x` normalizes shorthand configs while keeping `--format` /
+        // `--parser-preset` literal.
+        let cl = uses(&[
+            ("cl1", "commitlint --extends conventional -x=@acme"),
+            (
+                "cl2",
+                "commitlint --extends=commitlint-config-lerna --format my-fmt --parser-preset my-preset",
+            ),
+        ]);
+        assert!(
+            cl.packages
+                .contains(&"commitlint-config-conventional".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            cl.packages.contains(&"@acme/commitlint-config".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            cl.packages.contains(&"commitlint-config-lerna".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            cl.packages.contains(&"my-fmt".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            cl.packages.contains(&"my-preset".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            !cl.packages.contains(&"conventional".to_string()),
+            "{:?}",
+            cl.packages
+        );
+
+        // Babel preserves package subpaths without inserting `babel-plugin-` / `babel-preset-`.
+        let babel = uses(&[(
+            "b",
+            "babel src --plugins @acme/tooling/babel,tooling/babel --presets @acme/presets/react,custom/preset",
+        )]);
+        assert!(
+            babel.packages.contains(&"@acme/tooling".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            babel.packages.contains(&"tooling".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            babel.packages.contains(&"@acme/presets".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            babel.packages.contains(&"custom".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            !babel
+                .packages
+                .contains(&"@acme/babel-plugin-tooling".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            !babel.packages.contains(&"babel-plugin-tooling".to_string()),
+            "{:?}",
+            babel.packages
+        );
+
+        // `extract_script_uses_with_own_scripts` skips `pnpm <pkg-script>`.
+        let vercel = vec![(
+            "buildCommand".to_string(),
+            "pnpm eslint && vite build".to_string(),
+        )];
+        let vu = extract_script_uses_with_own_scripts(&vercel, ["eslint"]);
+        assert!(!vu.bins.contains(&"eslint".to_string()), "{:?}", vu.bins);
+        assert!(vu.bins.contains(&"vite".to_string()), "{:?}", vu.bins);
     }
 }

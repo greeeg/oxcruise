@@ -239,3 +239,113 @@ fn diff_with_multipass_fix_converges_and_keeps_preexisting_untouched() {
         "const inner = 42;\n"
     );
 }
+
+#[test]
+fn diff_detects_vercel_json_only_change() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts", "devDependencies": { "vite": "^6.0.0" } }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-packages": { "level": "error", "sections": ["dependencies", "devDependencies"] } }
+            }"#,
+        ),
+        ("vercel.json", r#"{ "buildCommand": "vite build" }"#),
+        ("src/index.ts", "export const x = 1;\n"),
+    ]);
+
+    init_git_repo(d.path());
+
+    // Removing the only command referencing `vite` from `vercel.json` introduces a new violation.
+    std::fs::write(
+        d.path().join("vercel.json"),
+        r#"{ "buildCommand": "echo ok" }"#,
+    )
+    .unwrap();
+
+    let diffed = run_in(d.path(), &["--diff=HEAD", "-f", "json"]);
+    assert_eq!(
+        diffed.result.code(),
+        1,
+        "{}\n{}",
+        diffed.stdout,
+        diffed.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&diffed.stdout).unwrap();
+    let msgs: Vec<&str> = json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("vite")),
+        "expected newly unused `vite` after vercel.json change: {msgs:#?}"
+    );
+}
+
+#[test]
+fn diff_detects_pnpm_included_catalog_only_change() {
+    let d = project(&[
+        (
+            "pnpm-workspace.yaml",
+            "packages:\n  - packages/*\ninclude:\n  - catalogs/tools.yaml\n",
+        ),
+        (
+            "catalogs/tools.yaml",
+            "catalog:\n  cli-tool: npm:eslint@^9.0.0\n",
+        ),
+        (
+            "package.json",
+            r#"{
+              "name": "root",
+              "main": "src/index.ts",
+              "scripts": { "lint": "eslint ." },
+              "devDependencies": { "cli-tool": "catalog:" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-packages": { "level": "error", "sections": ["dependencies", "devDependencies"] } }
+            }"#,
+        ),
+        ("src/index.ts", "export const x = 1;\n"),
+    ]);
+
+    init_git_repo(d.path());
+
+    // Change only the included catalog YAML so `cli-tool` no longer aliases `eslint`.
+    std::fs::write(
+        d.path().join("catalogs/tools.yaml"),
+        "catalog:\n  cli-tool: npm:prettier@^3.0.0\n",
+    )
+    .unwrap();
+
+    let diffed = run_in(d.path(), &["--diff=HEAD", "-f", "json"]);
+    assert_eq!(
+        diffed.result.code(),
+        1,
+        "{}\n{}",
+        diffed.stdout,
+        diffed.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&diffed.stdout).unwrap();
+    let msgs: Vec<&str> = json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("cli-tool")),
+        "expected newly unused `cli-tool` after included catalog change: {msgs:#?}"
+    );
+}

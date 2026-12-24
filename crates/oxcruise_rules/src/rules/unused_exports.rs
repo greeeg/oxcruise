@@ -439,31 +439,27 @@ impl UnusedExports {
 
     /// Full (non-production) export usage, used under `--production --fix` to avoid stripping
     /// `export` from symbols still imported by tests or dev entries.
+    ///
+    /// Includes all `non_prod` modules (dev conventions, default test heuristics, configured
+    /// `test` globs, and `dev_entries`) as reachability roots so test-only imports are always
+    /// credited even when no test-runner convention claims the test files.
     fn full_usage<'a>(&'a self, cx: &RuleCtx<'a>) -> &'a ExportUsage {
-        if self.is_plain_prod()
-            && let Some(shared) = &cx.analyses().usage
-        {
-            return shared;
-        }
         self.full_usage
             .get_or_init(|| {
                 let g = cx.graph();
                 let none = Captures::default();
-                let mut extra = BitSet::new(g.module_count());
-                let mut has_extra = false;
-                for patterns in [&self.entries, &self.dev_entries] {
-                    if let Some(p) = patterns
-                        && !p.is_empty()
-                    {
-                        for m in g.module_ids() {
-                            let module = g.module(m);
-                            if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
-                                extra.insert(m.idx());
-                                has_extra = true;
-                            }
+                let mut extra = self.non_prod(cx).clone();
+                if let Some(p) = &self.entries
+                    && !p.is_empty()
+                {
+                    for m in g.module_ids() {
+                        let module = g.module(m);
+                        if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
+                            extra.insert(m.idx());
                         }
                     }
                 }
+                let has_extra = extra.any();
                 Box::new(
                     entries::compute_usage(
                         g,

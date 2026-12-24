@@ -128,7 +128,15 @@ pub(crate) fn discover(
             ConfigKind::Vercel => {
                 let scripts = extract_vercel_scripts(&eval.value);
                 if !scripts.is_empty() {
-                    let uses = oxcruise_resolve::extract_script_uses(&scripts);
+                    let pkg_scripts = pkg_json
+                        .and_then(|v| v.get("scripts"))
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(|m| m.keys().map(String::as_str));
+                    let uses = oxcruise_resolve::extract_script_uses_with_own_scripts(
+                        &scripts,
+                        pkg_scripts,
+                    );
                     extra_script_bins.extend(uses.bins);
                     extra_script_packages.extend(uses.packages);
                 }

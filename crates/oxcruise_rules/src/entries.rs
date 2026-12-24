@@ -546,6 +546,7 @@ fn is_prod_tool_config(convention: &str) -> bool {
             | "tsup"
             | "tsdown"
             | "drizzle"
+            | "wrangler"
     )
 }
 

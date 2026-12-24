@@ -289,12 +289,46 @@ fn aliased_kind(
     base
 }
 
-fn alias_matches(key: &str, spec: &str) -> bool {
+pub(crate) fn alias_matches(key: &str, spec: &str) -> bool {
     let key = key.strip_suffix('$').unwrap_or(key);
     spec == key
         || spec
             .strip_prefix(key)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether `spec` matches an explicitly configured `alias` or `tsconfig.paths` mapping.
+/// Used to avoid silently skipping custom-scheme specifiers (`virtual:api`) that have a broken
+/// configured alias or path mapping.
+pub(crate) fn has_explicit_alias_or_tsconfig_path(
+    r: &Resolver,
+    from_file: &Path,
+    from_tsconfig: Option<Option<&TsConfig>>,
+    spec: &str,
+) -> bool {
+    if r.config().alias.iter().any(|(k, _)| alias_matches(k, spec)) {
+        return true;
+    }
+    if !matches!(r.config().tsconfig, crate::TsconfigMode::None) {
+        let owned_ts;
+        let ts = match from_tsconfig {
+            Some(ts) => ts,
+            None => {
+                owned_ts = r
+                    .oxc(crate::ResolveMode::Esm)
+                    .find_tsconfig(from_file)
+                    .ok()
+                    .flatten();
+                owned_ts.as_deref()
+            }
+        };
+        if let Some(ts) = ts
+            && tsconfig_paths_match(ts, spec)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn tsconfig_paths_match(ts: &TsConfig, spec: &str) -> bool {

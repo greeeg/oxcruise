@@ -32,7 +32,7 @@ pub(crate) fn split<'a>(ext: &str, source: &'a str) -> SplitResult<'a> {
         scan_from = b.end;
         blocks.push(b);
     }
-    script_tags(source, scan_from, &mut blocks, &mut external_scripts);
+    script_tags(ext, source, scan_from, &mut blocks, &mut external_scripts);
     SplitResult {
         blocks,
         external_scripts,
@@ -75,6 +75,7 @@ fn find_ascii_ci(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 }
 
 fn script_tags<'a>(
+    ext: &str,
     source: &'a str,
     from: usize,
     out: &mut Vec<Block>,
@@ -82,7 +83,25 @@ fn script_tags<'a>(
 ) {
     let bytes = source.as_bytes();
     let mut pos = from;
-    while let Some(tag_start) = find_ascii_ci(bytes, pos, b"<script") {
+    while let Some(rel) = memchr::memchr(b'<', &bytes[pos..]) {
+        let tag_start = pos + rel;
+        // Skip HTML comments (`<!-- ... -->`) so commented-out script tags are ignored.
+        if bytes.get(tag_start..tag_start + 4) == Some(b"<!--") {
+            match find_ascii_ci(bytes, tag_start + 4, b"-->") {
+                Some(end) => {
+                    pos = end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if !bytes
+            .get(tag_start..tag_start + "<script".len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"<script"))
+        {
+            pos = tag_start + 1;
+            continue;
+        }
         let after_name = tag_start + "<script".len();
         // `<scripts>` or `<script-foo>` are not script tags.
         match bytes.get(after_name) {
@@ -98,7 +117,11 @@ fn script_tags<'a>(
         let attrs = &source[after_name..gt];
         let self_closing = attrs.trim_end().ends_with('/');
         let st = source_type_from_attrs(attrs);
+        // Astro `<script is:inline src="...">` emits a raw runtime `<script>` tag that bypasses
+        // module bundling (e.g. files served from `public/`).
+        let is_astro_inline = ext == "astro" && has_attr(attrs, "is:inline");
         if st.is_some()
+            && !is_astro_inline
             && let Some((raw_src, rel_start, _rel_end)) = attr_with_span(attrs, "src")
             && let Some((src, trim_start, trim_end)) = clean_script_src(raw_src)
         {
@@ -185,35 +208,78 @@ fn attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
     attr_with_span(attrs, name).map(|(v, _, _)| v)
 }
 
+fn has_attr(attrs: &str, name: &str) -> bool {
+    scan_attrs(attrs, name, true).is_some()
+}
+
 fn attr_with_span<'a>(attrs: &'a str, name: &str) -> Option<(&'a str, usize, usize)> {
+    scan_attrs(attrs, name, false).and_then(|v| v)
+}
+
+/// Scan HTML tag attributes while skipping quoted values so text inside another attribute's value
+/// never matches as an attribute name.
+///
+/// Returns `Some(Some((value, start, end)))` when `name` has a value, `Some(None)` when `name` is
+/// a boolean attribute (only returned when `allow_boolean` is true), or `None` when absent.
+fn scan_attrs<'a>(
+    attrs: &'a str,
+    target: &str,
+    allow_boolean: bool,
+) -> Option<Option<(&'a str, usize, usize)>> {
     let bytes = attrs.as_bytes();
-    let mut from = 0;
-    while let Some(at) = find_ascii_ci(bytes, from, name.as_bytes()) {
-        from = at + name.len();
-        let boundary = at == 0 || bytes[at - 1].is_ascii_whitespace();
-        let mut i = at + name.len();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        // Skip whitespace and stray `/` (e.g. trailing self-closing slash).
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
-        if !boundary || bytes.get(i) != Some(&b'=') {
+        if i >= len {
+            break;
+        }
+        // Read attribute name.
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>' | b'"' | b'\'')
+        {
+            i += 1;
+        }
+        let attr_name = &attrs[name_start..i];
+        let matched = !attr_name.is_empty() && attr_name.eq_ignore_ascii_case(target);
+
+        // Skip whitespace before optional `=`.
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            if matched && allow_boolean {
+                return Some(None);
+            }
+            // If we got stuck on a stray quote/char, advance by one byte.
+            if i == name_start {
+                i += 1;
+            }
             continue;
         }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1; // skip `=`
+        while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        return match bytes.get(i) {
+        let val = match bytes.get(i) {
             Some(&q @ (b'"' | b'\'')) => {
                 let start = i + 1;
-                let end = start + attrs[start..].find(q as char)?;
+                let rel_end = attrs[start..].find(q as char)?;
+                let end = start + rel_end;
+                i = end + 1;
                 Some((&attrs[start..end], start, end))
             }
             Some(_) => {
                 let start = i;
-                let mut end = start;
-                while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
-                    end += 1;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
                 }
+                let mut end = i;
                 // Strip trailing `/` from unquoted self-closing `<script src=./a.ts/>`.
                 if end > start && bytes[end - 1] == b'/' && attrs[end..].trim().is_empty() {
                     end -= 1;
@@ -222,6 +288,14 @@ fn attr_with_span<'a>(attrs: &'a str, name: &str) -> Option<(&'a str, usize, usi
             }
             None => None,
         };
+        if matched {
+            if let Some(v) = val {
+                return Some(Some(v));
+            }
+            if allow_boolean {
+                return Some(None);
+            }
+        }
     }
     None
 }
@@ -293,6 +367,57 @@ import Layout from '../layouts/Base.astro';
                 .map(|d| d.specifier.as_str())
                 .collect::<Vec<_>>(),
             vec!["./helper.ts"]
+        );
+    }
+
+    #[test]
+    fn handles_html_comments_quoted_attr_values_astro_inline_and_vue_default_export() {
+        let alloc = Allocator::default();
+        let astro = r#"---
+import Base from '../layouts/Base.astro';
+---
+<!-- <script src="./commented-out.ts"></script> -->
+<script is:inline src="/analytics.js"></script>
+<script data-note=" src='./decoy.ts'" src="./real.ts"></script>
+"#;
+        let fa = extract(
+            Path::new("src/pages/index.astro"),
+            astro,
+            &ExtractOptions {
+                symbols: true,
+                ..Default::default()
+            },
+            &alloc,
+        );
+        let specs: Vec<&str> = fa.deps.iter().map(|d| d.specifier.as_str()).collect();
+        assert_eq!(specs, vec!["../layouts/Base.astro", "./real.ts"]);
+        // Astro external scripts are side-effect scripts (no synthetic default import).
+        assert!(!fa.imports.iter().any(|i| i.specifier == "./real.ts"));
+
+        // Vue external `<script src="./Comp.ts">` credits Comp.ts's default export.
+        let vue = "<script data-note=\"src='./wrong.ts'\" lang=\"ts\" src=\"./Comp.ts\"></script>\n<template><div/></template>\n";
+        let fv = extract(
+            Path::new("src/Comp.vue"),
+            vue,
+            &ExtractOptions {
+                symbols: true,
+                ..Default::default()
+            },
+            &alloc,
+        );
+        assert_eq!(
+            fv.deps
+                .iter()
+                .map(|d| d.specifier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["./Comp.ts"]
+        );
+        assert!(
+            fv.imports
+                .iter()
+                .any(|i| i.specifier == "./Comp.ts" && i.imported == "default"),
+            "expected Vue external script to import default export: {:?}",
+            fv.imports
         );
     }
 }

@@ -27,23 +27,63 @@ fn escape_code_content(s: &str) -> String {
     out
 }
 
+/// Return true if `rest` contains a backtick run of exact length `ticks` (CommonMark code span
+/// closing delimiter).
+fn has_closing_backticks(rest: &str, ticks: usize) -> bool {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == ticks {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// Escape untrusted message text for a Markdown table cell:
 /// - strips Unicode bidi control characters everywhere
 /// - escapes `|` and collapses newlines everywhere
-/// - outside inline backtick code spans, escapes `<`, `>`, `[`, `]` and breaks `@mentions` / `#123`
-///   with a zero-width space so PR comments cannot trigger unintended pings or HTML/link injection.
+/// - outside inline backtick code spans (tracking CommonMark delimiter run lengths), escapes
+///   `<`, `>`, `[`, `]` and breaks `@mentions` / `#123` with a zero-width space so PR comments
+///   cannot trigger unintended pings or HTML/link injection.
 fn escape_cell(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_code = false;
-    for c in s.chars() {
+    let mut code_ticks: usize = 0;
+    let mut chars = s.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
         if is_bidi_control(c) || c == '\r' {
             continue;
         }
-        match c {
-            '`' => {
-                in_code = !in_code;
+        if c == '`' {
+            let mut run = 1usize;
+            let mut end = idx + 1;
+            while let Some(&(next_idx, '`')) = chars.peek() {
+                chars.next();
+                run += 1;
+                end = next_idx + 1;
+            }
+            for _ in 0..run {
                 out.push('`');
             }
+            if code_ticks == 0 {
+                if has_closing_backticks(&s[end..], run) {
+                    code_ticks = run;
+                }
+            } else if run == code_ticks {
+                code_ticks = 0;
+            }
+            continue;
+        }
+        let in_code = code_ticks > 0;
+        match c {
             '|' => out.push_str("\\|"),
             '\n' => out.push(' '),
             '<' if !in_code => out.push_str("&lt;"),
@@ -226,6 +266,13 @@ mod tests {
             ),
             "ping @\u{200B}alice & #\u{200B}123 &lt;img src=x&gt; \\[click\\](https://x) `keep @ok <T>` spoof"
         );
+        // Multi-backtick CommonMark code spans preserve `<T>` and single inner backticks.
+        assert_eq!(
+            escape_cell("bad ``<T>`` and `` `a` `` <raw>"),
+            "bad ``<T>`` and `` `a` `` &lt;raw&gt;"
+        );
+        // Unclosed backtick is literal text, not a code span, so `<script>` is still escaped.
+        assert_eq!(escape_cell("stray ` <script>"), "stray ` &lt;script&gt;");
         assert_eq!(code_cell("src/\u{202E}evil.ts"), "`src/evil.ts`");
     }
 }

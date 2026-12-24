@@ -1335,13 +1335,14 @@ fn next_nitro_and_prisma_conventions_cover_entries_and_packages() {
         )
         .pass(&["app/page.tsx -> next [npm]"]);
 
-    // Nitro 3 supports root `server.ts`, `server/{routes,api,...}/**`, and credits `rolldown`.
+    // Nitro 3 supports root `server.ts`, `server/{routes,api,...,modules,...}/**`, and credits `rolldown`.
     let nitro_manifest = [("dependencies", "nitro"), ("devDependencies", "rolldown")];
     files(json!({ "production": true }))
         .with_manifest("", &nitro_manifest)
         .pass(&[
             "server.ts -> src/shared.ts",
             "server/routes/health.ts -> src/shared.ts",
+            "server/modules/register.ts",
             "server/utils/db.ts",
         ]);
     let nitro_dead = files(json!({ "production": true }))
@@ -1365,4 +1366,165 @@ fn next_nitro_and_prisma_conventions_cover_entries_and_packages() {
             ],
         )
         .pass(&["src/index.ts"]);
+}
+
+#[test]
+fn unused_exports_production_fix_protects_test_imports_without_test_runner_convention() {
+    use oxcruise_config::OxcruiseConfig;
+    use oxcruise_rules::Engine;
+
+    // Plain project with NO vitest/jest in package.json: `src/util.test.ts` is matched only by
+    // the default test heuristic (and similarly for custom `test` globs). Under `--production --fix`,
+    // `testOnly` must still be reported without attaching a removal fix.
+    let mut graph = Tester::config(json!({})).graph(&[
+        "src/index.ts -> src/util.ts [names=prodFn]",
+        "src/util.test.ts -> src/util.ts [names=testOnly]",
+        "__specs__/extra.ts -> src/util.ts [names=customTestOnly]",
+        "src/util.ts [exports=prodFn,testOnly,customTestOnly,trulyDead]",
+    ]);
+    let util_id = graph.find("src/util.ts").unwrap();
+    let mut modules = graph.modules().to_vec();
+    for (i, exp) in modules[util_id.idx()].exports.iter_mut().enumerate() {
+        let start = (i * 20) as u32;
+        exp.fix = Some((start, start + 7));
+    }
+    let edges = graph.edges().to_vec();
+    graph = oxcruise_core::Graph::build(modules, edges);
+
+    let manifests = vec![oxcruise_core::DeclaredManifest {
+        rel_path: "package.json".to_string(),
+        rel_dir: String::new(),
+        name: Some("app".to_string()),
+        deps: vec![],
+        declared: vec![],
+        entry_files: vec!["src/index.ts".to_string()],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![],
+    }];
+
+    // Case 1: plain `--production` (default test heuristic only, no vitest/jest).
+    let cfg_plain: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": { "level": "error", "production": true } }
+    }))
+    .unwrap();
+    let res_plain = Engine::new(&cfg_plain, None).unwrap().run(
+        &graph,
+        std::path::Path::new("/"),
+        &[],
+        &manifests,
+        None,
+        true,
+    );
+    let test_only = res_plain
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`testOnly`"))
+        .expect("testOnly reported under --production");
+    assert!(
+        test_only.fix.is_none(),
+        "default-heuristic test import must block --fix"
+    );
+    let truly_dead = res_plain
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`trulyDead`"))
+        .expect("trulyDead reported");
+    assert!(truly_dead.fix.is_some());
+
+    // Case 2: configured `test` glob (`__specs__/**`).
+    let cfg_custom: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": {
+            "unused-exports": {
+                "level": "error",
+                "production": true,
+                "test": ["__specs__/**"]
+            }
+        }
+    }))
+    .unwrap();
+    let res_custom = Engine::new(&cfg_custom, None).unwrap().run(
+        &graph,
+        std::path::Path::new("/"),
+        &[],
+        &manifests,
+        None,
+        true,
+    );
+    let custom_only = res_custom
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`customTestOnly`"))
+        .expect("customTestOnly reported under --production");
+    assert!(
+        custom_only.fix.is_none(),
+        "configured `test` glob import must block --fix"
+    );
+}
+
+#[test]
+fn wrangler_main_modules_are_production_entries() {
+    use oxcruise_config::OxcruiseConfig;
+    use oxcruise_rules::Engine;
+
+    let mut graph = Tester::config(json!({})).graph(&["src/worker.ts -> hono [npm]"]);
+    let mut modules = graph.modules().to_vec();
+    for m in &mut modules {
+        if m.kind == oxcruise_core::ModuleKind::Local {
+            m.manifest = Some(0);
+        }
+    }
+    let edges = graph.edges().to_vec();
+    graph = oxcruise_core::Graph::build(modules, edges);
+
+    let manifests = vec![oxcruise_core::DeclaredManifest {
+        rel_path: "package.json".to_string(),
+        rel_dir: String::new(),
+        name: Some("worker".to_string()),
+        deps: vec![oxcruise_core::DeclaredDep {
+            name: "hono".to_string(),
+            section: oxcruise_core::DepSection::Dependencies,
+            range: (0, 0),
+            loc: oxcruise_core::Loc::default(),
+            bins: vec![],
+            peers: vec![],
+            installed: true,
+        }],
+        declared: vec!["hono".to_string()],
+        entry_files: vec![],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![oxcruise_core::ToolConfigFact {
+            convention: "wrangler".to_string(),
+            entries: vec!["src/worker.ts".to_string()],
+            packages: vec![],
+        }],
+    }];
+    let cfg: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": {
+            "unused-packages": { "level": "error", "production": true },
+            "unused-modules": { "level": "error", "production": true }
+        }
+    }))
+    .unwrap();
+    let res = Engine::new(&cfg, None).unwrap().run(
+        &graph,
+        std::path::Path::new("/"),
+        &[],
+        &manifests,
+        None,
+        false,
+    );
+    assert!(
+        res.violations.is_empty(),
+        "wrangler main should be a production entry; got: {:?}",
+        res.violations
+    );
 }

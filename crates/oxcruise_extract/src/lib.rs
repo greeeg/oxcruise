@@ -25,8 +25,8 @@ static FIND_IMPORT_PAREN: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"import("));
 
 pub use facts::{
-    ExportFact, ExportKind, ExtractOptions, FileFacts, ImportFact, RawDependency, Suppression,
-    UsedRefs,
+    ExportFact, ExportKind, ExtractOptions, FileFacts, ImportFact, RawDependency,
+    StylesheetContext, Suppression, UsedRefs,
 };
 
 /// Extensions oxcruise will parse as source.
@@ -76,6 +76,16 @@ pub fn extract(
                 Span::new(ext_script.start as u32, ext_script.end as u32),
                 ext_script.stmt_start as u32,
             );
+            // Vue `<script src="./Comp.ts">` loads the component's default export.
+            if ext == "vue" && builder.opts.symbols {
+                builder.imports.push(ImportFact {
+                    specifier: ext_script.src.to_string(),
+                    imported: "default".to_string(),
+                    local: None,
+                    is_type: false,
+                    refs: UsedRefs::Opaque,
+                });
+            }
         }
         for block in split.blocks {
             parse_block(

@@ -284,7 +284,8 @@
       "middleware/**",
       "plugins/**",
       "tasks/**",
-      "server/{routes,api,middleware,plugins,tasks,utils}/**"
+      "modules/**",
+      "server/{routes,api,middleware,plugins,tasks,modules,utils}/**"
     ],
     "devEntries": ["nitro.config.*"],
     "uses": ["nitropack", "nitro", "h3", "rolldown"]

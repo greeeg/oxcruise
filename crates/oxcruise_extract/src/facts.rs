@@ -20,6 +20,19 @@ pub struct ExtractOptions {
     pub custom_jsdoc_tags: Vec<String>,
 }
 
+/// Disambiguates stylesheet references that use the same specifier with different resolution
+/// rules (e.g. `@use './theme'` vs `@import url('./theme')` vs `@plugin 'pkg'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StylesheetContext {
+    /// Default (JS/TS modules, or Sass/Less/CSS `@import`/`@use`/`@forward`).
+    #[default]
+    Default,
+    /// CSS `url(...)` / `@import url(...)`: prefers `.css` over `.scss`/`.sass` and skips Sass partials.
+    Url,
+    /// `@plugin` / `@config`: JavaScript/TypeScript module resolved with the JS resolver first.
+    JsModule,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RawDependency {
     pub specifier: String,
@@ -31,6 +44,9 @@ pub struct RawDependency {
     pub loc: Loc,
     /// Rules silenced for this dependency by a comment; `"*"` means all.
     pub suppressed: Vec<String>,
+    /// Resolution context for stylesheet references; always `Default` for JS/TS files.
+    #[serde(skip)]
+    pub stylesheet_ctx: StylesheetContext,
 }
 
 impl RawDependency {
@@ -46,43 +62,93 @@ pub struct Suppression {
     pub loc: Loc,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExportFact {
     pub name: String,
     pub kind: ExportKind,
     pub from: Option<String>,
     pub is_type: bool,
     /// Name read from `from`: `a` in `export { a as b } from "x"`. Set with `symbols`.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub imported: Option<String>,
     /// Local binding of a `Local` export when different from `name` (or when `name == "default"`).
     /// Use [`ExportFact::local_name`] to read the effective local binding name.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub loc: Option<Loc>,
     /// Rules silenced for this export by a comment; `"*"` means all.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suppressed: Vec<String>,
     /// Members of an exported enum or TypeScript namespace.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<ExportMember>,
     /// The local binding is referenced elsewhere in the file.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub used_in_file: bool,
     /// Earlier export of the same binding under another name.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicate_of: Option<String>,
     /// Byte range to delete to remove this export from the file; set when that is safe.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<(u32, u32)>,
     /// Built-in JSDoc tags (`@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`).
-    #[serde(skip_serializing_if = "ExportFlags::is_empty")]
     pub flags: ExportFlags,
     /// Custom JSDoc tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
     /// Boxed behind `Option` so projects without custom tags pay only 8 bytes per export.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Box<Vec<String>>>,
+}
+
+impl Serialize for ExportFact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // `local` is populated only when `ExtractOptions::symbols` is enabled (which also sets
+        // `loc`); omit it when symbols were not collected to match pre-existing serialized facts.
+        let local = if self.local.is_some() || self.loc.is_some() {
+            self.local_name()
+        } else {
+            None
+        };
+        let len = 4
+            + usize::from(self.imported.is_some())
+            + usize::from(local.is_some())
+            + usize::from(self.loc.is_some())
+            + usize::from(!self.suppressed.is_empty())
+            + usize::from(!self.members.is_empty())
+            + usize::from(self.used_in_file)
+            + usize::from(self.duplicate_of.is_some())
+            + usize::from(self.fix.is_some())
+            + usize::from(!self.flags.is_empty())
+            + usize::from(self.tags.is_some());
+        let mut s = serializer.serialize_struct("ExportFact", len)?;
+        s.serialize_field("name", &self.name)?;
+        s.serialize_field("kind", &self.kind)?;
+        s.serialize_field("from", &self.from)?;
+        s.serialize_field("is_type", &self.is_type)?;
+        if let Some(v) = &self.imported {
+            s.serialize_field("imported", v)?;
+        }
+        if let Some(v) = local {
+            s.serialize_field("local", v)?;
+        }
+        if let Some(v) = &self.loc {
+            s.serialize_field("loc", v)?;
+        }
+        if !self.suppressed.is_empty() {
+            s.serialize_field("suppressed", &self.suppressed)?;
+        }
+        if !self.members.is_empty() {
+            s.serialize_field("members", &self.members)?;
+        }
+        if self.used_in_file {
+            s.serialize_field("used_in_file", &self.used_in_file)?;
+        }
+        if let Some(v) = &self.duplicate_of {
+            s.serialize_field("duplicate_of", v)?;
+        }
+        if let Some(v) = &self.fix {
+            s.serialize_field("fix", v)?;
+        }
+        if !self.flags.is_empty() {
+            s.serialize_field("flags", &self.flags)?;
+        }
+        if let Some(v) = &self.tags {
+            s.serialize_field("tags", v)?;
+        }
+        s.end()
+    }
 }
 
 impl ExportFact {
@@ -190,6 +256,7 @@ pub(crate) struct PendingDep {
     pub span: Span,
     /// Start of the enclosing statement, used to attach `ignore-next-line`.
     pub stmt_start: u32,
+    pub stylesheet_ctx: StylesheetContext,
 }
 
 pub(crate) struct PendingSuppression {
@@ -255,6 +322,25 @@ impl<'s> FactsBuilder<'s> {
         span: Span,
         stmt_start: u32,
     ) {
+        self.push_dep_with_context(
+            specifier,
+            kinds,
+            module_system,
+            span,
+            stmt_start,
+            StylesheetContext::Default,
+        );
+    }
+
+    pub fn push_dep_with_context(
+        &mut self,
+        specifier: &str,
+        kinds: DepKinds,
+        module_system: ModuleSystem,
+        span: Span,
+        stmt_start: u32,
+        stylesheet_ctx: StylesheetContext,
+    ) {
         if specifier.is_empty() {
             return;
         }
@@ -264,6 +350,7 @@ impl<'s> FactsBuilder<'s> {
             module_system,
             span,
             stmt_start,
+            stylesheet_ctx,
         });
     }
 
@@ -303,6 +390,7 @@ impl<'s> FactsBuilder<'s> {
                         if let Some(existing) = deps.iter_mut().find(|e| {
                             e.module_system == d.module_system
                                 && e.is_type_only() == is_type
+                                && e.stylesheet_ctx == d.stylesheet_ctx
                                 && e.specifier == d.specifier
                         }) {
                             existing.kinds |= d.kinds;
@@ -314,17 +402,21 @@ impl<'s> FactsBuilder<'s> {
                                 module_system: d.module_system,
                                 span: d.span,
                                 suppressed: vec![],
+                                stylesheet_ctx: d.stylesheet_ctx,
                             });
                         }
                     }
                 } else {
-                    let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
-                        FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
+                    let mut index: FxHashMap<
+                        (String, ModuleSystem, bool, StylesheetContext),
+                        usize,
+                    > = FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
                     for d in pending {
                         let key = (
                             d.specifier.clone(),
                             d.module_system,
                             d.kinds.contains(DepKinds::TYPE_ONLY),
+                            d.stylesheet_ctx,
                         );
                         match index.get(&key) {
                             Some(&i) => {
@@ -339,6 +431,7 @@ impl<'s> FactsBuilder<'s> {
                                     module_system: d.module_system,
                                     span: d.span,
                                     suppressed: vec![],
+                                    stylesheet_ctx: d.stylesheet_ctx,
                                 });
                             }
                         }
@@ -346,7 +439,7 @@ impl<'s> FactsBuilder<'s> {
                 }
             } else {
                 let li = self.line_index();
-                let mut index: FxHashMap<(String, ModuleSystem, bool), usize> =
+                let mut index: FxHashMap<(String, ModuleSystem, bool, StylesheetContext), usize> =
                     FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
                 let mut occurrences: Vec<Vec<Vec<String>>> = Vec::with_capacity(pending.len());
                 for d in pending {
@@ -356,6 +449,7 @@ impl<'s> FactsBuilder<'s> {
                         d.specifier.clone(),
                         d.module_system,
                         d.kinds.contains(DepKinds::TYPE_ONLY),
+                        d.stylesheet_ctx,
                     );
                     match index.get(&key) {
                         Some(&i) => {
@@ -372,6 +466,7 @@ impl<'s> FactsBuilder<'s> {
                                 module_system: d.module_system,
                                 span: d.span,
                                 suppressed: vec![],
+                                stylesheet_ctx: d.stylesheet_ctx,
                             });
                         }
                     }

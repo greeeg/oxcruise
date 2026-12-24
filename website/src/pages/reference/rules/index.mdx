@@ -97,7 +97,7 @@ When a convention lists no packages, it is always active.
 | playwright | `@playwright/test`<br />`playwright` | – | `playwright.config.*`<br />`e2e/**`<br />`tests/**`<br />`**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}` | `@playwright/*` |
 | cypress | `cypress` | – | `cypress.config.*`<br />`cypress/**` | `@cypress/*` |
 | storybook | `storybook`<br />`@storybook/*` | – | `**/*.stories.{js,jsx,ts,tsx,mjs,cjs,mts,cts,svelte,vue,mdx}`<br />`.storybook/**` | `@storybook/*`<br />`storybook` |
-| next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}proxy.*`<br />`{src/,}instrumentation.*`<br />`{src/,}instrumentation-client.*`<br />`{src/,}mdx-components.*` | `next.config.*` | `@next/*`<br />`eslint-config-next` |
+| next | `next` | `app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`src/app/**/{page,layout,loading,error,global-error,not-found,forbidden,unauthorized,template,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*`<br />`pages/**`<br />`src/pages/**`<br />`{src/,}middleware.*`<br />`{src/,}proxy.*`<br />`{src/,}instrumentation.*`<br />`{src/,}instrumentation-client.*`<br />`{src/,}mdx-components.*` | `next.config.*` | `@next/*`<br />`eslint-config-next`<br />`client-only`<br />`server-only` |
 | remix | `@remix-run/*` | `app/routes/**`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `remix.config.*` | `@remix-run/*` |
 | react-router | `@react-router/dev` | `app/routes/**`<br />`app/routes.*`<br />`app/root.*`<br />`app/entry.client.*`<br />`app/entry.server.*` | `react-router.config.*` | `@react-router/*` |
 | astro | `astro` | `src/pages/**`<br />`src/content/**`<br />`src/content.config.*`<br />`src/middleware.*`<br />`src/actions/**` | `astro.config.*` | `@astrojs/*` |
@@ -110,7 +110,7 @@ When a convention lists no packages, it is always active.
 | solid-start | `@solidjs/start` | `src/routes/**`<br />`src/app.*`<br />`src/entry-client.*`<br />`src/entry-server.*`<br />`src/middleware.*` | `app.config.*` | `@solidjs/*`<br />`vinxi` |
 | tanstack-router | `@tanstack/react-router`<br />`@tanstack/solid-router`<br />`@tanstack/router-plugin`<br />`@tanstack/start` | `src/routes/**`<br />`app/routes/**`<br />`app/router.*`<br />`app/client.*`<br />`app/ssr.*` | `app.config.*` | `@tanstack/*` |
 | vike | `vike` | `pages/**/+*.*`<br />`renderer/**/+*.*` | `vite.config.*` | `vike-*` |
-| nitro | `nitropack` | `routes/**`<br />`api/**`<br />`middleware/**`<br />`plugins/**`<br />`tasks/**`<br />`server/**` | `nitro.config.*` | `nitropack`<br />`h3` |
+| nitro | `nitropack`<br />`nitro` | `server.{ts,js,mjs,mts}`<br />`routes/**`<br />`api/**`<br />`middleware/**`<br />`plugins/**`<br />`tasks/**`<br />`modules/**`<br />`server/{routes,api,middleware,plugins,tasks,modules,utils}/**` | `nitro.config.*` | `nitropack`<br />`nitro`<br />`h3`<br />`rolldown` |
 | hono | `hono` | `src/index.*`<br />`app/routes/**` | `wrangler.*` | `@hono/*` |
 | eleventy | `@11ty/eleventy` | `_data/**`<br />`_includes/**` | `.eleventy.*`<br />`eleventy.config.*` | `@11ty/*` |
 | redwood | `@redwoodjs/*` | `web/src/Routes.*`<br />`web/src/App.*`<br />`web/src/pages/**`<br />`api/src/functions/**`<br />`api/src/graphql/**`<br />`api/src/services/**` | `redwood.toml` | `@redwoodjs/*` |
@@ -178,7 +178,7 @@ When a convention lists no packages, it is always active.
 | husky | `husky` | – | `.husky/**` | – |
 | lint-staged | `lint-staged` | – | `lint-staged.config.*`<br />`.lintstagedrc.*` | – |
 | lefthook | `lefthook`<br />`@evilmartians/lefthook` | – | `lefthook.*` | – |
-| prisma | `prisma`<br />`@prisma/client` | `prisma/seed.*` | `prisma.config.*` | `@prisma/*` |
+| prisma | `prisma`<br />`@prisma/client` | `prisma/seed.*` | `prisma.config.*` | `@prisma/*`<br />`@prisma/client`<br />`prisma` |
 | drizzle | `drizzle-kit`<br />`drizzle-orm` | – | `drizzle.config.*` | `drizzle-*` |
 | typeorm | `typeorm` | `src/migrations/**`<br />`src/entity/**`<br />`src/entities/**` | `ormconfig.*` | – |
 | mikro-orm | `@mikro-orm/core` | `src/migrations/**`<br />`src/entities/**` | `mikro-orm.config.*` | `@mikro-orm/*` |

@@ -19,11 +19,13 @@ use oxcruise_core::{
     DeclaredManifest, DepKinds, Edge, Export, FileTree, Graph, Module, ModuleId, ModuleKind,
     ModuleSystem, UsedNames,
 };
-use oxcruise_extract::{ExportFact, ImportFact, RawDependency, UsedRefs, extract};
+use oxcruise_extract::{
+    ExportFact, ImportFact, RawDependency, StylesheetContext, UsedRefs, extract,
+};
 use oxcruise_resolve::{
-    Manifest, OverlayFs, PreloadedInstalled, ResolveMode, Resolved, Resolver, Target, TsConfig,
-    Workspace, WorkspacePackage, bare_package_name, classify_core, is_skipped_specifier,
-    tsconfig_paths_match,
+    Manifest, OverlayFs, PreloadedInstalled, ResolveMode, Resolved, Resolver,
+    StylesheetResolveMode, Target, TsConfig, Workspace, WorkspacePackage, bare_package_name,
+    classify_core, is_skipped_specifier, tsconfig_paths_match,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1566,7 +1568,7 @@ fn process_source(
                         mode,
                         &mut dir_cache.manifest,
                         None,
-                        d.kinds.contains(DepKinds::URL),
+                        stylesheet_resolve_mode(d.stylesheet_ctx),
                     ))
                 } else if !d.specifier.starts_with(['.', '/']) {
                     dir_cache.resolve_bare(
@@ -1684,7 +1686,7 @@ fn process(
                             mode,
                             &mut dir_cache.manifest,
                             None,
-                            dep.kinds.contains(DepKinds::URL),
+                            stylesheet_resolve_mode(dep.stylesheet_ctx),
                         )
                     } else {
                         resolver.resolve_with_cached_context(
@@ -2675,11 +2677,14 @@ fn materialize_chunk(
 
         let edge_slice = &mut edges[edge_start..];
         Graph::sort_out_edges(edge_slice);
-        for e in edge_slice.iter() {
+        // Merge duplicate edges only when distinct stylesheet contexts (`@use` vs `@import url`)
+        // for the same specifier resolved to the same target module.
+        merge_same_target_edges(&mut edges, edge_start);
+        for e in &edges[edge_start..] {
             out_to.push(e.to);
             out_flags.push(u8::from(e.is_type_only()));
         }
-        out_counts.push(edge_slice.len() as u32);
+        out_counts.push((edges.len() - edge_start) as u32);
         modules.push(m);
     }
 
@@ -2810,6 +2815,78 @@ fn freeze(
         file_tree: None,
         timings: CruiseTimings::default(),
     }
+}
+
+fn stylesheet_resolve_mode(ctx: StylesheetContext) -> StylesheetResolveMode {
+    match ctx {
+        StylesheetContext::Default => StylesheetResolveMode::Default,
+        StylesheetContext::Url => StylesheetResolveMode::PreferCss,
+        StylesheetContext::JsModule => StylesheetResolveMode::JsFirst,
+    }
+}
+
+/// Merge adjacent sorted edges in `edges[start..]` that share `(to, specifier, module_system,
+/// is_type_only)`. Only triggered when a stylesheet references the same specifier under two
+/// different contexts (e.g. `@use './theme'` and `@import url('./theme')`) that resolve to the
+/// same target.
+fn merge_same_target_edges(edges: &mut Vec<Edge>, start: usize) {
+    let slice = &edges[start..];
+    if slice.len() <= 1 {
+        return;
+    }
+    let has_dup = slice.windows(2).any(|w| {
+        w[0].to == w[1].to
+            && w[0].module_system == w[1].module_system
+            && w[0].is_type_only() == w[1].is_type_only()
+            && w[0].specifier == w[1].specifier
+    });
+    if !has_dup {
+        return;
+    }
+    let mut write = start;
+    for read in (start + 1)..edges.len() {
+        let same = edges[write].to == edges[read].to
+            && edges[write].module_system == edges[read].module_system
+            && edges[write].is_type_only() == edges[read].is_type_only()
+            && edges[write].specifier == edges[read].specifier;
+        if same {
+            let src_kinds = edges[read].kinds;
+            let src_loc = edges[read].loc;
+            let src_supp = std::mem::take(&mut edges[read].suppressed);
+            let dst = &mut edges[write];
+            dst.kinds |= src_kinds;
+            match (dst.loc, src_loc) {
+                (Some(a), Some(b)) if (b.line, b.col) < (a.line, a.col) => dst.loc = Some(b),
+                (None, Some(b)) => dst.loc = Some(b),
+                _ => {}
+            }
+            dst.suppressed = intersect_edge_suppressions(&dst.suppressed, &src_supp);
+        } else {
+            write += 1;
+            if write != read {
+                edges.swap(write, read);
+            }
+        }
+    }
+    edges.truncate(write + 1);
+}
+
+fn intersect_edge_suppressions(a: &[String], b: &[String]) -> Vec<String> {
+    if a.is_empty() || b.is_empty() {
+        return vec![];
+    }
+    let a_all = a.iter().any(|r| r == "*");
+    let b_all = b.iter().any(|r| r == "*");
+    if a_all && b_all {
+        return vec!["*".to_string()];
+    }
+    if a_all {
+        return b.to_vec();
+    }
+    if b_all {
+        return a.to_vec();
+    }
+    a.iter().filter(|r| b.contains(r)).cloned().collect()
 }
 
 /// Remember where `dep` leads, for the re-exports that read from its specifier. An ES
@@ -4229,5 +4306,43 @@ mod local_index_tests {
             .package
             .map(|i| out.workspace[i as usize].name.as_str());
         assert_eq!(owner, Some("@acme/a"));
+    }
+
+    #[test]
+    fn stylesheet_keeps_distinct_contexts_separate_and_merges_same_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/index.ts"), "import './app.scss';\n").unwrap();
+        std::fs::write(
+            root.join("src/app.scss"),
+            "@use './theme';\n@import url('./theme');\n@use './only';\n@import url('./only');\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/theme.scss"), "$c: red;\n").unwrap();
+        std::fs::write(root.join("src/theme.css"), "body {}\n").unwrap();
+        std::fs::write(root.join("src/only.css"), "p {}\n").unwrap();
+
+        let opts = CruiseOptions::new(&root, vec!["src/index.ts".to_string()]);
+        let out = cruise(&opts).unwrap();
+        let g = &out.graph;
+        let app = g
+            .module_ids()
+            .find(|&m| g.module(m).path == "src/app.scss")
+            .unwrap();
+        let mut targets: Vec<(&str, DepKinds)> = g
+            .out_edges(app)
+            .iter()
+            .map(|e| (g.module(e.to).path.as_str(), e.kinds))
+            .collect();
+        targets.sort_by_key(|&(p, _)| p);
+        assert_eq!(targets.len(), 3, "{targets:?}");
+        assert_eq!(targets[0].0, "src/only.css");
+        assert!(targets[0].1.contains(DepKinds::IMPORT | DepKinds::URL));
+        assert_eq!(targets[1].0, "src/theme.css");
+        assert!(targets[1].1.contains(DepKinds::URL));
+        assert_eq!(targets[2].0, "src/theme.scss");
+        assert!(targets[2].1.contains(DepKinds::IMPORT));
+        assert!(!targets[2].1.contains(DepKinds::URL));
     }
 }

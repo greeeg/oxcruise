@@ -178,6 +178,38 @@ impl OverlayFs {
         path.is_file()
     }
 
+    pub fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        let p = crate::plain(path);
+        if self.absent.contains(p.as_ref()) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "absent in overlay"));
+        }
+        if self.files.contains_key(p.as_ref()) || self.dirs.contains(p.as_ref()) {
+            if !self.deleted.contains(p.as_ref())
+                && let Ok(canon) = std::fs::canonicalize(path)
+            {
+                return Ok(crate::simplify_path(&canon));
+            }
+            // Virtual deleted file/dir: canonicalize the nearest existing ancestor on disk.
+            let mut suffix = Vec::new();
+            let mut cur = p.as_ref();
+            while let Some(parent) = cur.parent() {
+                if let Some(name) = cur.file_name() {
+                    suffix.push(name.to_os_string());
+                }
+                if let Ok(mut base) = std::fs::canonicalize(parent) {
+                    base = crate::simplify_path(&base);
+                    for part in suffix.into_iter().rev() {
+                        base.push(part);
+                    }
+                    return Ok(base);
+                }
+                cur = parent;
+            }
+            return Ok(p.into_owned());
+        }
+        std::fs::canonicalize(path).map(|c| crate::simplify_path(&c))
+    }
+
     /// List file and subdirectory names directly inside `dir` as they existed in the base commit,
     /// sorted for determinism.
     pub fn read_dir_names(&self, dir: &Path) -> Vec<String> {

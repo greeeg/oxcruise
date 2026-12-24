@@ -1779,7 +1779,26 @@ pub fn extract_wrangler_toml(source: &str) -> ToolConfigFact {
         }
         if line.starts_with('[') {
             let header = line.split('#').next().unwrap_or(line).trim();
-            in_allowed_section = header.starts_with("[env.") && !header.starts_with("[[");
+            // Accept only direct `[env.<name>]` tables, excluding descendant tables such as
+            // `[env.production.vars]` where `main` is an environment variable, not an entry point.
+            in_allowed_section = !header.starts_with("[[")
+                && header
+                    .strip_prefix("[env.")
+                    .and_then(|s| s.strip_suffix(']'))
+                    .map(str::trim)
+                    .is_some_and(|name| {
+                        if let Some(rest) = name.strip_prefix('"') {
+                            rest.strip_suffix('"')
+                                .is_some_and(|inner| !inner.contains('"'))
+                        } else if let Some(rest) = name.strip_prefix('\'') {
+                            rest.strip_suffix('\'')
+                                .is_some_and(|inner| !inner.contains('\''))
+                        } else {
+                            !name.is_empty()
+                                && !name.contains('.')
+                                && !name.contains(char::is_whitespace)
+                        }
+                    });
             continue;
         }
         if !in_allowed_section {
@@ -2390,6 +2409,9 @@ main = "not-an-entry"
 
 [env.production]
 main = "./src/prod.ts"
+
+[env.production.vars]
+main = "src/not-a-prod-entry.ts"
 "#;
         assert_eq!(
             extract_wrangler_toml(wrangler_toml).entries,

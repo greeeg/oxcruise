@@ -510,6 +510,8 @@ fn unaliased_import_and_export_facts_omit_duplicate_local_allocations() {
     let alpha = export(&f, "alpha");
     assert_eq!(alpha.local, None);
     assert_eq!(alpha.local_name(), Some("alpha"));
+    let serialized = serde_json::to_value(alpha).unwrap();
+    assert_eq!(serialized["local"], "alpha");
 
     let beta = export(&f, "beta");
     assert_eq!(beta.local.as_deref(), Some("inner"));
@@ -518,4 +520,22 @@ fn unaliased_import_and_export_facts_omit_duplicate_local_allocations() {
     let def = export(&f, "default");
     assert_eq!(def.local.as_deref(), Some("inner"));
     assert_eq!(def.local_name(), Some("inner"));
+
+    // Anonymous default export has no local binding in JSON either.
+    let f_anon = facts("b.ts", "export default 42;\n");
+    let anon_json = serde_json::to_value(export(&f_anon, "default")).unwrap();
+    assert!(anon_json.get("local").is_none());
+}
+
+#[test]
+fn namespace_local_export_does_not_suppress_module_level_fix() {
+    let f = facts(
+        "ns.ts",
+        "export const x = 1;\nexport namespace N { export const x = 2; }\n",
+    );
+    let x = export(&f, "x");
+    assert!(
+        x.fix.is_some(),
+        "module-level `export const x` should stay fixable when a nested namespace also exports `x`"
+    );
 }
