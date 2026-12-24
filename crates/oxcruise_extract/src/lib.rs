@@ -126,6 +126,7 @@ pub fn extract(
 pub(crate) fn parse_options() -> ParseOptions {
     ParseOptions {
         preserve_parens: false,
+        build_module_record: true,
         ..Default::default()
     }
 }
@@ -161,27 +162,30 @@ pub(crate) fn collect_parsed(
         imports: builder.imports.len(),
         exports: builder.exports.len(),
     };
-    visitor::collect_module_record(&ret.module_record, offset, builder);
+    let record = ret
+        .module_record
+        .as_ref()
+        .expect("build_module_record is enabled");
+    visitor::collect_module_record(record, offset, builder);
     let base_can_skip = !builder.opts.symbols
         && builder.opts.calls.is_empty()
-        && ret.module_record.has_module_syntax
-        && ret.module_record.import_metas.is_empty()
+        && record.has_module_syntax
+        && record.import_metas.is_empty()
         && FIND_REQUIRE.find(text.as_bytes()).is_none()
         && (!ret.program.source_type.is_typescript()
             || FIND_IMPORT_PAREN.find(text.as_bytes()).is_none());
     let skipped_ast = if base_can_skip {
-        if ret.module_record.dynamic_imports.is_empty() {
+        if record.dynamic_imports.is_empty() {
             true
         } else if !ret.program.source_type.is_typescript()
             && ret.program.comments.is_empty()
             && builder.suppressions.is_empty()
-            && ret
-                .module_record
+            && record
                 .dynamic_imports
                 .iter()
                 .all(|di| simple_string_literal(text, di.module_request).is_some())
         {
-            for di in &ret.module_record.dynamic_imports {
+            for di in &record.dynamic_imports {
                 if let Some(spec) = simple_string_literal(text, di.module_request) {
                     builder.push_dep(
                         spec,
@@ -200,7 +204,7 @@ pub(crate) fn collect_parsed(
         false
     };
     if !skipped_ast {
-        visitor::collect_ast(&ret.program, &ret.module_record, offset, first, builder);
+        visitor::collect_ast(&ret.program, record, offset, first, builder);
     }
     comments::collect(&ret.program, text, offset, builder);
 }
@@ -236,10 +240,14 @@ pub(crate) fn collect_parsed_prefix(
         imports: builder.imports.len(),
         exports: builder.exports.len(),
     };
-    visitor::collect_module_record(&ret.module_record, offset, builder);
+    let record = ret
+        .module_record
+        .as_ref()
+        .expect("build_module_record is enabled");
+    visitor::collect_module_record(record, offset, builder);
     visitor::collect_ast_stmts(
         &ret.program.body[..leading_stmts],
-        &ret.module_record,
+        record,
         offset,
         first,
         builder,

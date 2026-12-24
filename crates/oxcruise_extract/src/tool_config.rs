@@ -39,9 +39,11 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
     }
 
     let mut import_set: FxHashSet<String> = FxHashSet::default();
-    for spec in ret.module_record.requested_modules.keys() {
-        if let Some(pkg) = bare_package_name(spec.as_str()) {
-            import_set.insert(pkg);
+    if let Some(record) = &ret.module_record {
+        for spec in record.requested_modules.keys() {
+            if let Some(pkg) = bare_package_name(spec.as_str()) {
+                import_set.insert(pkg);
+            }
         }
     }
 
