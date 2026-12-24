@@ -393,6 +393,7 @@ impl CliRunner {
             },
         };
         let t_report = Instant::now();
+        let mut broken_pipe = false;
         if let Err(e) = render_graph_in_pool(
             &pool,
             &format,
@@ -401,10 +402,16 @@ impl CliRunner {
             self.external_reporters.as_deref(),
             out,
         ) {
-            return fail(err, e);
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                broken_pipe = true;
+            } else {
+                return fail(err, e);
+            }
         }
         let report_elapsed = t_report.elapsed();
-        if std::env::var_os("OXCRUISE_TIMINGS").is_some_and(|v| !v.is_empty() && v != "0") {
+        if !broken_pipe
+            && std::env::var_os("OXCRUISE_TIMINGS").is_some_and(|v| !v.is_empty() && v != "0")
+        {
             if args.diff.is_some() {
                 let _ = writeln!(
                     err,
@@ -437,7 +444,7 @@ impl CliRunner {
                 );
             }
         }
-        if format == OutputFormat::Human || format == OutputFormat::Long {
+        if !broken_pipe && (format == OutputFormat::Human || format == OutputFormat::Long) {
             if !stale_baseline.is_empty() && !args.fail_on_stale_baseline {
                 let plural = if stale_baseline.len() == 1 {
                     "entry"
@@ -462,7 +469,7 @@ impl CliRunner {
             );
         }
 
-        if args.fail_on_stale_baseline && !stale_baseline.is_empty() {
+        if !broken_pipe && args.fail_on_stale_baseline && !stale_baseline.is_empty() {
             let plural = if stale_baseline.len() == 1 {
                 "entry"
             } else {
@@ -487,10 +494,12 @@ impl CliRunner {
         } else if let Some(max) = args.max_warnings
             && warnings > max as usize
         {
-            let _ = writeln!(
-                err,
-                "error: found {warnings} warning(s), which exceeds the maximum of {max}"
-            );
+            if !broken_pipe {
+                let _ = writeln!(
+                    err,
+                    "error: found {warnings} warning(s), which exceeds the maximum of {max}"
+                );
+            }
             CliRunResult::MaxWarningsExceeded { warnings, max }
         } else if args.fail_on_stale_baseline && !stale_baseline.is_empty() {
             CliRunResult::StaleBaseline {
@@ -500,7 +509,9 @@ impl CliRunner {
             CliRunResult::Success
         };
 
-        let _ = out.flush();
+        if !broken_pipe {
+            let _ = out.flush();
+        }
         let _ = err.flush();
         if self.fast_exit {
             std::mem::forget((
@@ -1835,5 +1846,66 @@ mod tests {
         assert!(scope.contains_path("./packages/a/package.json"));
         assert!(scope.contains_path("packages\\a\\package.json"));
         assert!(!scope.contains_path("./packages/b/package.json"));
+    }
+
+    #[test]
+    fn broken_pipe_on_stdout_exits_cleanly_without_stderr() {
+        struct BrokenPipeWriter;
+        impl std::io::Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "main": "src/index.ts" }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/index.ts"), "export const x = 1;\n").unwrap();
+
+        for fmt in ["json", "sarif", "gitlab", "markdown", "github", "text"] {
+            let mut out = BrokenPipeWriter;
+            let mut err = Vec::new();
+            let res = CliRunner::new(vec!["src".into(), "-f".into(), fmt.into()])
+                .with_cwd(dir.path().to_path_buf())
+                .run(&mut out, &mut err);
+            assert_eq!(res, CliRunResult::Success, "format={fmt}");
+            assert!(
+                err.is_empty(),
+                "expected empty stderr on BrokenPipe for {fmt}, got: {}",
+                String::from_utf8_lossy(&err)
+            );
+        }
+
+        // When violations exist, BrokenPipe must still preserve the policy verdict (`FoundErrors`)
+        // instead of returning `Success`.
+        std::fs::write(
+            dir.path().join("src/index.ts"),
+            "import './does-not-exist';\n",
+        )
+        .unwrap();
+        let mut out = BrokenPipeWriter;
+        let mut err = Vec::new();
+        let res = CliRunner::new(vec!["src".into(), "-f".into(), "json".into()])
+            .with_cwd(dir.path().to_path_buf())
+            .run(&mut out, &mut err);
+        assert!(
+            matches!(res, CliRunResult::FoundErrors { errors } if errors > 0),
+            "expected FoundErrors on BrokenPipe with violations, got {res:?}"
+        );
+        assert!(
+            err.is_empty(),
+            "expected empty stderr on BrokenPipe, got: {}",
+            String::from_utf8_lossy(&err)
+        );
     }
 }

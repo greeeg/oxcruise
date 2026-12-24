@@ -86,14 +86,14 @@ impl<'de> Deserialize<'de> for RuleEntry {
             serde_json::Value::Object(mut options) => {
                 let level = match options.remove("level") {
                     Some(l) => Some(
-                        serde_json::from_value(l)
+                        Level::deserialize(&l)
                             .map_err(|e| D::Error::custom(format!("invalid level: {e}")))?,
                     ),
                     None => None,
                 };
                 Ok(RuleEntry::Object { level, options })
             }
-            other => serde_json::from_value(other)
+            other => Level::deserialize(&other)
                 .map(RuleEntry::Level)
                 .map_err(D::Error::custom),
         }
@@ -287,10 +287,10 @@ impl<'de> Deserialize<'de> for FromSpec {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         match serde_json::Value::deserialize(d)? {
-            v @ serde_json::Value::Object(_) => serde_json::from_value(v)
+            v @ serde_json::Value::Object(_) => FromCondition::deserialize(&v)
                 .map(FromSpec::Cond)
                 .map_err(D::Error::custom),
-            other => serde_json::from_value(other)
+            other => Paths::deserialize(&other)
                 .map(FromSpec::Paths)
                 .map_err(D::Error::custom),
         }
@@ -361,10 +361,10 @@ impl<'de> Deserialize<'de> for ToSpec {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         match serde_json::Value::deserialize(d)? {
-            v @ serde_json::Value::Object(_) => serde_json::from_value(v)
+            v @ serde_json::Value::Object(_) => ToCondition::deserialize(&v)
                 .map(ToSpec::Cond)
                 .map_err(D::Error::custom),
-            other => serde_json::from_value(other)
+            other => Paths::deserialize(&other)
                 .map(ToSpec::Paths)
                 .map_err(D::Error::custom),
         }
@@ -522,7 +522,7 @@ impl<'de> Deserialize<'de> for JsPlugin {
         let value = serde_json::Value::deserialize(d)?;
         match value {
             serde_json::Value::String(s) => Ok(JsPlugin::Path(s)),
-            serde_json::Value::Object(_) => serde_json::from_value::<AliasedPlugin>(value)
+            serde_json::Value::Object(_) => AliasedPlugin::deserialize(&value)
                 .map(JsPlugin::Aliased)
                 .map_err(serde::de::Error::custom),
             _ => Err(serde::de::Error::custom(

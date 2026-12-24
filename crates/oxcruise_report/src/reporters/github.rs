@@ -4,8 +4,39 @@ use oxcruise_core::ViolationLevel;
 
 use crate::{CruiseResult, ViolationOut};
 
+#[inline]
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+fn strip_ansi_and_bidi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            // Skip ANSI CSI sequence: ESC [ <parameter/intermediate bytes> <final byte 0x40..=0x7E>
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if is_bidi_control(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn data(s: &str) -> String {
-    s.replace('%', "%25")
+    strip_ansi_and_bidi(s)
+        .replace('%', "%25")
         .replace('\r', "%0D")
         .replace('\n', "%0A")
 }
@@ -46,5 +77,7 @@ mod tests {
     fn escapes() {
         assert_eq!(data("a%b\nc"), "a%25b%0Ac");
         assert_eq!(property("a:b,c"), "a%3Ab%2Cc");
+        assert_eq!(data("\x1b[31mred\x1b[0m \u{202E}bidi"), "red bidi");
+        assert_eq!(property("\x1b[1mfile:a,b\x1b[0m\u{2066}"), "file%3Aa%2Cb");
     }
 }

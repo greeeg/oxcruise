@@ -96,10 +96,12 @@ pub(crate) fn collect_module_record(
             // `import source x from "mod"` imports the module source itself, not an export binding
             ImportImportName::Source(_) => continue,
         };
+        let local_str = e.local_name.name.as_str();
+        let local = (local_str != imported.as_str()).then(|| local_str.to_string());
         b.imports.push(ImportFact {
             specifier: e.module_request.name.to_string(),
             imported,
-            local: e.local_name.name.to_string(),
+            local,
             is_type: e.is_type,
             // the AST walk narrows this when it runs
             refs: if b.opts.symbols {
@@ -150,7 +152,10 @@ pub(crate) fn collect_module_record(
         let mut f = ExportFact::new(export_name(e), ExportKind::Local, None, e.is_type);
         if symbols {
             f.local = match &e.local_name {
-                ExportLocalName::Name(n) | ExportLocalName::Default(n) => Some(n.name.to_string()),
+                ExportLocalName::Name(n) | ExportLocalName::Default(n) => {
+                    let s = n.name.as_str();
+                    (s != f.name.as_str() || f.name == "default").then(|| s.to_string())
+                }
                 ExportLocalName::Null => None,
             };
         }
@@ -386,7 +391,7 @@ impl<'a> Symbols<'a> {
             let imp = &b.imports[i];
             if self.opaque.contains(rel as usize) || self.members.contains_key(&rel) {
                 for e in &mut b.exports[exports..] {
-                    if e.local.is_none()
+                    if e.kind != ExportKind::Local
                         && e.name == exported
                         && e.from.as_deref() == Some(imp.specifier.as_str())
                         && ((imp.imported == "*" && e.kind == ExportKind::Namespace)
@@ -424,6 +429,18 @@ impl<'a> Symbols<'a> {
             } else {
                 None
             };
+        // Count top-level `export <declaration>` bindings only (namespace-local `export`
+        // declarations do not merge with module-scope bindings).
+        let mut decl_export_counts: FxHashMap<&str, u32> = FxHashMap::default();
+        if !b.exports[exports..].is_empty() {
+            for stmt in stmts {
+                if let Statement::ExportDeclaration(x) = stmt {
+                    for (name, _) in declaration_names(&x.declaration) {
+                        *decl_export_counts.entry(name).or_default() += 1;
+                    }
+                }
+            }
+        }
         for (idx, (e, &(_, _, stmt))) in b.exports[exports..].iter_mut().zip(export_pos).enumerate()
         {
             let kw = (e.kind == ExportKind::Local && !self.keyword_fixes.is_empty())
@@ -443,8 +460,16 @@ impl<'a> Symbols<'a> {
                         .enumerate()
                         .any(|(j, &(_, _, s))| j != idx && s == stmt),
                 };
+            let merged_decl = e.local_name().is_some_and(|local| {
+                decl_export_counts
+                    .get(local)
+                    .is_some_and(|&count| count > 1)
+            });
             e.fix = match kw {
-                Some((s, end)) if single_export_stmt => Some((s + offset, end + offset)),
+                Some((s, end)) if single_export_stmt && !merged_decl => {
+                    Some((s + offset, end + offset))
+                }
+                _ if merged_decl => None,
                 _ => self
                     .listed_fixes
                     .get(e.name.as_str())
@@ -453,22 +478,26 @@ impl<'a> Symbols<'a> {
                     .map(|(s, end)| (s + offset, end + offset)),
             };
         }
-        let has_local_exports = b.exports[exports..].iter().any(|e| e.local.is_some());
+        let has_local_exports = b.exports[exports..]
+            .iter()
+            .any(|e| e.local_name().is_some());
         if !has_local_exports {
             return;
         }
         let mut members = declared_members(stmts, offset, &self.slots, b);
         for e in &mut b.exports[exports..] {
-            if let Some(local) = &e.local {
-                if let Some(slot) = self.slots.get(local.as_str())
-                    && slot.export_local != u32::MAX
-                    && self.referenced.contains(slot.export_local as usize)
-                {
+            if let Some(local) = e.local_name() {
+                let referenced = self.slots.get(local).is_some_and(|slot| {
+                    slot.export_local != u32::MAX
+                        && self.referenced.contains(slot.export_local as usize)
+                });
+                let found_members = (!members.is_empty())
+                    .then(|| members.remove(local))
+                    .flatten();
+                if referenced {
                     e.used_in_file = true;
                 }
-                if !members.is_empty()
-                    && let Some(m) = members.remove(local.as_str())
-                {
+                if let Some(m) = found_members {
                     e.members = m;
                 }
             }
@@ -494,22 +523,24 @@ fn declared_members(
         match decl {
             Some(Declaration::TSEnumDeclaration(e)) if is_export_local(e.id.name.as_str()) => {
                 let li = *li.get_or_insert_with(|| b.line_index());
-                let list = e.body.members.iter().filter_map(|m| match &m.id {
-                    TSEnumMemberName::Identifier(i) => Some(ExportMember {
-                        name: i.name.to_string(),
+                let sibling_used = enum_initializer_sibling_refs(e);
+                let list = e.body.members.iter().filter_map(|m| {
+                    let name = match &m.id {
+                        TSEnumMemberName::Identifier(i) => i.name.as_str(),
+                        TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => {
+                            s.value.as_str()?
+                        }
+                        TSEnumMemberName::ComputedTemplateString(_) => return None,
+                    };
+                    if sibling_used.contains(name) {
+                        return None;
+                    }
+                    Some(ExportMember {
+                        name: name.to_string(),
                         kind: MemberKind::Enum,
                         loc: li.loc(m.span.start + offset),
                         suppressed: vec![],
-                    }),
-                    TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => {
-                        s.value.as_str().map(|v| ExportMember {
-                            name: v.to_string(),
-                            kind: MemberKind::Enum,
-                            loc: li.loc(m.span.start + offset),
-                            suppressed: vec![],
-                        })
-                    }
-                    TSEnumMemberName::ComputedTemplateString(_) => None,
+                    })
                 });
                 out.entry(e.id.name.to_string()).or_default().extend(list);
             }
@@ -538,7 +569,81 @@ fn declared_members(
     out
 }
 
-fn declaration_names<'a>(d: &'a Declaration<'_>) -> Vec<(&'a str, u32)> {
+/// Member names of `e` referenced inside another member's initializer (e.g.
+/// `enum E { A = 1, B = A + 1 }` or `B = E.A + 1`), so they are internally used and must not
+/// be reported as unused enum members.
+fn enum_initializer_sibling_refs<'a>(e: &TSEnumDeclaration<'a>) -> FxHashSet<&'a str> {
+    let mut member_names: FxHashSet<&'a str> = FxHashSet::default();
+    let mut has_init = false;
+    for m in &e.body.members {
+        if m.initializer.is_some() {
+            has_init = true;
+        }
+        match &m.id {
+            TSEnumMemberName::Identifier(i) => {
+                member_names.insert(i.name.as_str());
+            }
+            TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => {
+                if let Some(v) = s.value.as_str() {
+                    member_names.insert(v);
+                }
+            }
+            TSEnumMemberName::ComputedTemplateString(_) => {}
+        }
+    }
+    if !has_init || member_names.len() <= 1 {
+        return FxHashSet::default();
+    }
+    struct InitVisitor<'a, 'b> {
+        enum_name: &'a str,
+        member_names: &'b FxHashSet<&'a str>,
+        used: FxHashSet<&'a str>,
+    }
+    impl<'a> Visit<'a> for InitVisitor<'a, '_> {
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            let name = it.name.as_str();
+            if self.member_names.contains(name) {
+                self.used.insert(name);
+            }
+        }
+        fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+            if let Expression::Identifier(id) = &it.object
+                && id.name.as_str() == self.enum_name
+            {
+                let prop = it.property.name.as_str();
+                if self.member_names.contains(prop) {
+                    self.used.insert(prop);
+                }
+                return;
+            }
+            walk::walk_static_member_expression(self, it);
+        }
+        fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+            if let Expression::Identifier(id) = &it.object
+                && id.name.as_str() == self.enum_name
+                && let Some(prop) = static_string(&it.expression)
+                && self.member_names.contains(prop)
+            {
+                self.used.insert(prop);
+                return;
+            }
+            walk::walk_computed_member_expression(self, it);
+        }
+    }
+    let mut visitor = InitVisitor {
+        enum_name: e.id.name.as_str(),
+        member_names: &member_names,
+        used: FxHashSet::default(),
+    };
+    for m in &e.body.members {
+        if let Some(init) = &m.initializer {
+            visitor.visit_expression(init);
+        }
+    }
+    visitor.used
+}
+
+fn declaration_names<'a>(d: &Declaration<'a>) -> Vec<(&'a str, u32)> {
     match d {
         Declaration::VariableDeclaration(v) => v
             .declarations
@@ -792,7 +897,7 @@ impl AstVisitor<'_, '_, '_> {
     }
 }
 
-fn static_string<'a>(e: &'a Expression<'_>) -> Option<&'a str> {
+fn static_string<'a>(e: &Expression<'a>) -> Option<&'a str> {
     match e.without_parentheses() {
         Expression::StringLiteral(s) => s.value.as_str(),
         Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {

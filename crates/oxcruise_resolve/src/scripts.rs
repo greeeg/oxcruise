@@ -12,7 +12,18 @@ pub struct ScriptUses {
 
 /// Extract invoked binary names and preloaded package names from `package.json` `"scripts"`.
 pub fn extract_script_uses(scripts: &[(String, String)]) -> ScriptUses {
-    let own_scripts: FxHashSet<&str> = scripts.iter().map(|(k, _)| k.as_str()).collect();
+    extract_script_uses_with_own_scripts(scripts, std::iter::empty::<&str>())
+}
+
+/// Like [`extract_script_uses`], also treating `extra_own_scripts` as known `package.json` script
+/// names so external command configs (such as `vercel.json`) do not mistake `pnpm <script>` for
+/// a binary package.
+pub fn extract_script_uses_with_own_scripts<'a>(
+    scripts: &'a [(String, String)],
+    extra_own_scripts: impl IntoIterator<Item = &'a str>,
+) -> ScriptUses {
+    let mut own_scripts: FxHashSet<&str> = scripts.iter().map(|(k, _)| k.as_str()).collect();
+    own_scripts.extend(extra_own_scripts);
     let mut ctx = Ctx {
         own_scripts,
         bins: FxHashSet::default(),
@@ -165,6 +176,30 @@ impl Ctx<'_> {
                 self.bins.insert(cmd.to_string());
                 self.extract_preload_flags(rest);
             }
+            "start-server-and-test" | "start-test" => {
+                self.bins.insert(cmd.to_string());
+                self.unwrap_start_server_and_test(rest, depth);
+            }
+            "babel" | "babel-node" => {
+                self.bins.insert(cmd.to_string());
+                self.extract_babel_cli_flags(rest);
+            }
+            "playwright" => {
+                self.bins.insert(cmd.to_string());
+                self.extract_playwright_cli_flags(rest);
+            }
+            "postcss" => {
+                self.bins.insert(cmd.to_string());
+                self.extract_postcss_cli_flags(rest);
+            }
+            "commitlint" => {
+                self.bins.insert(cmd.to_string());
+                self.extract_commitlint_cli_flags(rest);
+            }
+            "vp" => {
+                self.bins.insert(cmd.to_string());
+                self.handle_vp(rest, depth);
+            }
             _ if is_builtin_or_system(cmd) => {}
             _ => {
                 self.bins.insert(cmd.to_string());
@@ -190,7 +225,9 @@ impl Ctx<'_> {
             }
             break;
         }
-        self.analyze_command(&args[i..], depth + 1);
+        if let Some(rest) = args.get(i..) {
+            self.analyze_command(rest, depth + 1);
+        }
     }
 
     fn unwrap_timeout(&mut self, args: &[String], depth: u8) {
@@ -213,7 +250,9 @@ impl Ctx<'_> {
             i += 1;
             break;
         }
-        self.analyze_command(&args[i..], depth + 1);
+        if let Some(rest) = args.get(i..) {
+            self.analyze_command(rest, depth + 1);
+        }
     }
 
     fn unwrap_shell(&mut self, args: &[String], depth: u8) {
@@ -320,6 +359,7 @@ impl Ctx<'_> {
             if matches!(
                 a,
                 "--filter"
+                    | "--filter-prod"
                     | "-F"
                     | "--dir"
                     | "-C"
@@ -419,16 +459,333 @@ impl Ctx<'_> {
     fn handle_bun(&mut self, args: &[String], depth: u8) {
         let mut i = 0;
         while i < args.len() && args[i].starts_with('-') {
+            let a = args[i].as_str();
+            if a == "--" {
+                i += 1;
+                break;
+            }
+            if matches!(a, "--preload" | "-r" | "--require" | "--import") {
+                if let Some(val) = args.get(i + 1)
+                    && let Some(pkg) = oxcruise_core::bare_package_name(val)
+                {
+                    self.packages.insert(pkg);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a
+                .strip_prefix("--preload=")
+                .or_else(|| a.strip_prefix("--require="))
+                .or_else(|| a.strip_prefix("-r="))
+                .or_else(|| a.strip_prefix("--import="))
+            {
+                if let Some(pkg) = oxcruise_core::bare_package_name(val) {
+                    self.packages.insert(pkg);
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(
+                a,
+                "--cwd" | "-c" | "--config" | "--env-file" | "--conditions" | "--filter" | "-F"
+            ) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let Some(sub) = args.get(i).map(String::as_str) else {
+            return;
+        };
+        if matches!(sub, "x" | "exec") {
+            self.unwrap_exec(&args[i + 1..], depth);
+        } else if sub == "run" {
+            let mut j = i + 1;
+            while j < args.len() && args[j].starts_with('-') {
+                let a = args[j].as_str();
+                if a == "--" {
+                    j += 1;
+                    break;
+                }
+                if matches!(a, "--preload" | "-r" | "--require" | "--import") {
+                    if let Some(val) = args.get(j + 1)
+                        && let Some(pkg) = oxcruise_core::bare_package_name(val)
+                    {
+                        self.packages.insert(pkg);
+                    }
+                    j += 2;
+                    continue;
+                }
+                if let Some(val) = a
+                    .strip_prefix("--preload=")
+                    .or_else(|| a.strip_prefix("--require="))
+                    .or_else(|| a.strip_prefix("-r="))
+                    .or_else(|| a.strip_prefix("--import="))
+                {
+                    if let Some(pkg) = oxcruise_core::bare_package_name(val) {
+                        self.packages.insert(pkg);
+                    }
+                    j += 1;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "--cwd" | "-c" | "--config" | "--env-file" | "--filter" | "-F"
+                ) {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(target) = args.get(j).map(String::as_str)
+                && !self.own_scripts.contains(target)
+                && !looks_like_source_file(target)
+            {
+                self.analyze_command(&args[j..], depth + 1);
+            }
+        }
+    }
+
+    fn handle_vp(&mut self, args: &[String], depth: u8) {
+        let mut i = 0;
+        while i < args.len() && args[i].starts_with('-') {
             if matches!(args[i].as_str(), "--cwd" | "-c" | "--config") {
                 i += 2;
             } else {
                 i += 1;
             }
         }
-        if let Some(sub) = args.get(i).map(String::as_str)
-            && matches!(sub, "x" | "exec")
-        {
-            self.unwrap_exec(&args[i + 1..], depth);
+        let Some(sub) = args.get(i).map(String::as_str) else {
+            return;
+        };
+        match sub {
+            "exec" | "dlx" => self.unwrap_exec(&args[i + 1..], depth),
+            "run" => {
+                let mut j = i + 1;
+                while j < args.len() && args[j].starts_with('-') {
+                    j += 1;
+                }
+                if let Some(target) = args.get(j).map(String::as_str)
+                    && !self.own_scripts.contains(target)
+                    && !looks_like_source_file(target)
+                {
+                    self.analyze_command(&args[j..], depth + 1);
+                }
+            }
+            // Built-in Vite+ subcommands (`vp build`, `vp dev`, `vp fmt`, `vp lint`, `vp preview`,
+            // `vp test`) are served by `vp` itself, already recorded in `self.bins`.
+            "build" | "dev" | "fmt" | "lint" | "preview" | "test" => {}
+            _ => {}
+        }
+    }
+
+    fn unwrap_start_server_and_test(&mut self, args: &[String], depth: u8) {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if is_url_or_port(a) || self.own_scripts.contains(a) {
+                i += 1;
+                continue;
+            }
+            // Multi-word quoted commands (e.g. `"vite dev"` or `"playwright test"`) are parsed
+            // as shell scripts; bare single tokens are typically npm script names and are skipped
+            // so they are not recorded as missing binaries.
+            if a.contains(char::is_whitespace) {
+                self.parse_script(a, depth + 1);
+            }
+            i += 1;
+        }
+    }
+
+    fn extract_babel_cli_flags(&mut self, args: &[String]) {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if a == "--presets" {
+                if let Some(val) = args.get(i + 1) {
+                    for item in val.split(',') {
+                        if let Some(pkg) = resolve_babel_shorthand(item.trim(), "preset") {
+                            self.packages.insert(pkg);
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a.strip_prefix("--presets=") {
+                for item in val.split(',') {
+                    if let Some(pkg) = resolve_babel_shorthand(item.trim(), "preset") {
+                        self.packages.insert(pkg);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if a == "--plugins" {
+                if let Some(val) = args.get(i + 1) {
+                    for item in val.split(',') {
+                        if let Some(pkg) = resolve_babel_shorthand(item.trim(), "plugin") {
+                            self.packages.insert(pkg);
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a.strip_prefix("--plugins=") {
+                for item in val.split(',') {
+                    if let Some(pkg) = resolve_babel_shorthand(item.trim(), "plugin") {
+                        self.packages.insert(pkg);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    fn extract_playwright_cli_flags(&mut self, args: &[String]) {
+        let push_reporters = |val: &str, packages: &mut FxHashSet<String>| {
+            for item in val.split(',') {
+                let r = item.trim();
+                if matches!(
+                    r,
+                    "list"
+                        | "line"
+                        | "dot"
+                        | "html"
+                        | "blob"
+                        | "json"
+                        | "junit"
+                        | "github"
+                        | "null"
+                ) {
+                    continue;
+                }
+                if let Some(pkg) = oxcruise_core::bare_package_name(r) {
+                    packages.insert(pkg);
+                }
+            }
+        };
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if matches!(a, "--reporter" | "--add-reporter") {
+                if let Some(val) = args.get(i + 1) {
+                    push_reporters(val, &mut self.packages);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a
+                .strip_prefix("--reporter=")
+                .or_else(|| a.strip_prefix("--add-reporter="))
+            {
+                push_reporters(val, &mut self.packages);
+            }
+            i += 1;
+        }
+    }
+
+    fn extract_postcss_cli_flags(&mut self, args: &[String]) {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if matches!(a, "--use" | "-u") {
+                i += 1;
+                while i < args.len() && !args[i].starts_with('-') {
+                    if let Some(pkg) = oxcruise_core::bare_package_name(&args[i]) {
+                        self.packages.insert(pkg);
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if matches!(a, "--parser" | "--syntax" | "--stringifier") {
+                if let Some(val) = args.get(i + 1)
+                    && let Some(pkg) = oxcruise_core::bare_package_name(val)
+                {
+                    self.packages.insert(pkg);
+                }
+                i += 2;
+                continue;
+            }
+            for prefix in ["--use=", "-u=", "--parser=", "--syntax=", "--stringifier="] {
+                if let Some(val) = a.strip_prefix(prefix)
+                    && let Some(pkg) = oxcruise_core::bare_package_name(val)
+                {
+                    self.packages.insert(pkg);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn extract_commitlint_cli_flags(&mut self, args: &[String]) {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if matches!(a, "--extends" | "-x") {
+                if let Some(val) = args.get(i + 1) {
+                    for item in val.split(',') {
+                        if let Some(pkg) = resolve_commitlint_extends(item.trim()) {
+                            self.packages.insert(pkg);
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if matches!(a, "--format" | "--parser-preset") {
+                if let Some(val) = args.get(i + 1) {
+                    for item in val.split(',') {
+                        if let Some(pkg) = oxcruise_core::bare_package_name(item.trim()) {
+                            self.packages.insert(pkg);
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a
+                .strip_prefix("--extends=")
+                .or_else(|| a.strip_prefix("-x="))
+            {
+                for item in val.split(',') {
+                    if let Some(pkg) = resolve_commitlint_extends(item.trim()) {
+                        self.packages.insert(pkg);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            for prefix in ["--format=", "--parser-preset="] {
+                if let Some(val) = a.strip_prefix(prefix) {
+                    for item in val.split(',') {
+                        if let Some(pkg) = oxcruise_core::bare_package_name(item.trim()) {
+                            self.packages.insert(pkg);
+                        }
+                    }
+                }
+            }
+            i += 1;
         }
     }
 
@@ -441,7 +798,11 @@ impl Ctx<'_> {
             }
             if matches!(
                 a,
-                "-r" | "--require" | "--import" | "--loader" | "--experimental-loader"
+                "-r" | "--require"
+                    | "--import"
+                    | "--loader"
+                    | "--experimental-loader"
+                    | "--preload"
             ) {
                 if let Some(val) = args.get(i + 1)
                     && let Some(pkg) = oxcruise_core::bare_package_name(val)
@@ -451,12 +812,56 @@ impl Ctx<'_> {
                 i += 2;
                 continue;
             }
+            if a == "--test-reporter" {
+                if let Some(val) = args.get(i + 1)
+                    && !matches!(val.as_str(), "spec" | "tap" | "dot" | "junit" | "lcov")
+                    && let Some(pkg) = oxcruise_core::bare_package_name(val)
+                {
+                    self.packages.insert(pkg);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a.strip_prefix("--test-reporter=") {
+                if !matches!(val, "spec" | "tap" | "dot" | "junit" | "lcov")
+                    && let Some(pkg) = oxcruise_core::bare_package_name(val)
+                {
+                    self.packages.insert(pkg);
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(
+                a,
+                "--conditions"
+                    | "-C"
+                    | "--env-file"
+                    | "--env-file-if-exists"
+                    | "--test-reporter-destination"
+                    | "--test-name-pattern"
+                    | "--test-shard"
+                    | "--redirect-warnings"
+                    | "--diagnostic-dir"
+                    | "--heapsnapshot-signal"
+                    | "--inspect-port"
+                    | "--max-http-header-size"
+                    | "--input-type"
+                    | "--title"
+                    | "-e"
+                    | "--eval"
+                    | "-p"
+                    | "--print"
+            ) {
+                i += 2;
+                continue;
+            }
             for prefix in [
                 "--require=",
                 "-r=",
                 "--import=",
                 "--loader=",
                 "--experimental-loader=",
+                "--preload=",
             ] {
                 if let Some(val) = a.strip_prefix(prefix)
                     && let Some(pkg) = oxcruise_core::bare_package_name(val)
@@ -915,6 +1320,99 @@ fn is_env_assignment(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn looks_like_source_file(token: &str) -> bool {
+    token.contains('/')
+        || token.contains('\\')
+        || [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+            .iter()
+            .any(|ext| token.ends_with(ext))
+}
+
+fn is_url_or_port(token: &str) -> bool {
+    token.starts_with("http://")
+        || token.starts_with("https://")
+        || token.starts_with("http-get://")
+        || token.starts_with("tcp:")
+        || token.starts_with(':')
+        || (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Normalize Commitlint `--extends` / `-x` config shorthands matching `@commitlint/resolve-extends`:
+/// - `conventional` -> `commitlint-config-conventional`
+/// - `commitlint-config-conventional` -> `commitlint-config-conventional`
+/// - `@scope` -> `@scope/commitlint-config`
+/// - `@commitlint/config-conventional` -> `@commitlint/config-conventional`
+fn resolve_commitlint_extends(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with(['.', '/', '~', '$']) || raw.contains(':') {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('@') {
+        if rest.is_empty() {
+            return None;
+        }
+        return if rest.contains('/') {
+            oxcruise_core::bare_package_name(raw)
+        } else {
+            Some(format!("@{rest}/commitlint-config"))
+        };
+    }
+    let first = raw.split('/').next().unwrap_or(raw);
+    if first.is_empty() {
+        return None;
+    }
+    if first == "commitlint-config" || first.starts_with("commitlint-config-") {
+        Some(first.to_string())
+    } else {
+        Some(format!("commitlint-config-{first}"))
+    }
+}
+
+fn resolve_babel_shorthand(raw: &str, kind: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with(['.', '/', '~', '$']) {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("module:") {
+        return oxcruise_core::bare_package_name(rest);
+    }
+    if raw.contains(':') {
+        return None;
+    }
+    let (babel_prefix, babel_exact, short_prefix) = match kind {
+        "preset" => ("babel-preset-", "babel-preset", "preset-"),
+        "plugin" => ("babel-plugin-", "babel-plugin", "plugin-"),
+        _ => return None,
+    };
+    if let Some(rest) = raw.strip_prefix('@') {
+        let Some((scope, name_and_sub)) = rest.split_once('/') else {
+            return Some(format!("@{rest}/{babel_exact}"));
+        };
+        // Subpath imports (`@acme/tooling/babel`) bypass Babel prefix insertion.
+        if let Some((pkg, _)) = name_and_sub.split_once('/') {
+            return (!scope.is_empty() && !pkg.is_empty()).then(|| format!("@{scope}/{pkg}"));
+        }
+        let name = name_and_sub;
+        if scope == "babel" {
+            if name.starts_with(short_prefix) || name.starts_with(babel_prefix) {
+                return Some(format!("@babel/{name}"));
+            }
+            return Some(format!("@babel/{short_prefix}{name}"));
+        }
+        if name.starts_with(babel_prefix) || name == babel_exact {
+            return Some(format!("@{scope}/{name}"));
+        }
+        return Some(format!("@{scope}/{babel_prefix}{name}"));
+    }
+    // Unscoped subpath imports (`tooling/babel`) bypass Babel prefix insertion.
+    if let Some((pkg, _)) = raw.split_once('/') {
+        return (!pkg.is_empty()).then(|| pkg.to_string());
+    }
+    if raw.starts_with(babel_prefix) {
+        Some(raw.to_string())
+    } else {
+        Some(format!("{babel_prefix}{raw}"))
+    }
+}
+
 fn strip_node_modules_bin(cmd: &str) -> Option<&str> {
     let rest = cmd
         .strip_prefix("./node_modules/.bin/")
@@ -1344,5 +1842,205 @@ mod tests {
                 "ts-node"
             ]
         );
+    }
+
+    #[test]
+    fn bun_yarn_node_pnpm_start_server_and_tool_cli_flags() {
+        let u = uses(&[
+            ("dev", "vite dev"),
+            ("test:e2e", "playwright test"),
+            (
+                "a",
+                "bun --preload dotenv/config --require=@swc/register run vitest",
+            ),
+            ("b", "bun run dev && bun run src/script.ts"),
+            (
+                "c",
+                "yarn node --conditions development --env-file .env --test-reporter custom-reporter -r ts-node/register src/app.js",
+            ),
+            (
+                "d",
+                "pnpm -r exec eslint . && pnpm -C apps/web exec tsc --noEmit && pnpm -w run dev",
+            ),
+            (
+                "e",
+                "start-server-and-test dev http://localhost:3000 test:e2e",
+            ),
+            (
+                "f",
+                "start-server-and-test \"astro dev\" :4321 \"cypress run\"",
+            ),
+            (
+                "g",
+                "babel src --presets @babel/env,react --plugins=@babel/transform-runtime,my-plugin",
+            ),
+            (
+                "h",
+                "playwright test --reporter=list,allure-playwright --add-reporter @org/pw-reporter",
+            ),
+            (
+                "i",
+                "postcss src.css --use autoprefixer cssnano --parser postcss-scss --syntax=postcss-less",
+            ),
+            (
+                "j",
+                "commitlint --extends @commitlint/config-conventional --format @commitlint/format --parser-preset conventional-changelog-atom",
+            ),
+            ("k", "vp build && vp test && vp exec rimraf dist"),
+        ]);
+        for expected_bin in [
+            "astro",
+            "babel",
+            "commitlint",
+            "cypress",
+            "eslint",
+            "playwright",
+            "postcss",
+            "rimraf",
+            "start-server-and-test",
+            "tsc",
+            "vite",
+            "vitest",
+            "vp",
+        ] {
+            assert!(
+                u.bins.iter().any(|b| b == expected_bin),
+                "missing bin `{expected_bin}` in {:?}",
+                u.bins
+            );
+        }
+        assert!(
+            !u.bins.iter().any(|b| b == "dev" || b == "test:e2e"),
+            "{:?}",
+            u.bins
+        );
+        for expected_pkg in [
+            "@babel/plugin-transform-runtime",
+            "@babel/preset-env",
+            "@commitlint/config-conventional",
+            "@commitlint/format",
+            "@org/pw-reporter",
+            "@swc/register",
+            "allure-playwright",
+            "autoprefixer",
+            "babel-plugin-my-plugin",
+            "babel-preset-react",
+            "conventional-changelog-atom",
+            "cssnano",
+            "custom-reporter",
+            "dotenv",
+            "postcss-less",
+            "postcss-scss",
+            "ts-node",
+        ] {
+            assert!(
+                u.packages.iter().any(|p| p == expected_pkg),
+                "missing pkg `{expected_pkg}` in {:?}",
+                u.packages
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_wrappers_and_commitlint_babel_normalizations() {
+        // Malformed trailing value-taking flags must never panic.
+        let _ = uses(&[
+            ("a", "env -u"),
+            ("b", "bun run env -u"),
+            ("c", "timeout -s"),
+            ("d", "vp run env -C"),
+            (
+                "e",
+                "start-server-and-test \"timeout -k\" 3000 \"env --unset\"",
+            ),
+        ]);
+
+        // Commitlint `--extends` / `-x` normalizes shorthand configs while keeping `--format` /
+        // `--parser-preset` literal.
+        let cl = uses(&[
+            ("cl1", "commitlint --extends conventional -x=@acme"),
+            (
+                "cl2",
+                "commitlint --extends=commitlint-config-lerna --format my-fmt --parser-preset my-preset",
+            ),
+        ]);
+        assert!(
+            cl.packages
+                .contains(&"commitlint-config-conventional".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            cl.packages.contains(&"@acme/commitlint-config".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            cl.packages.contains(&"commitlint-config-lerna".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            cl.packages.contains(&"my-fmt".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            cl.packages.contains(&"my-preset".to_string()),
+            "{:?}",
+            cl.packages
+        );
+        assert!(
+            !cl.packages.contains(&"conventional".to_string()),
+            "{:?}",
+            cl.packages
+        );
+
+        // Babel preserves package subpaths without inserting `babel-plugin-` / `babel-preset-`.
+        let babel = uses(&[(
+            "b",
+            "babel src --plugins @acme/tooling/babel,tooling/babel --presets @acme/presets/react,custom/preset",
+        )]);
+        assert!(
+            babel.packages.contains(&"@acme/tooling".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            babel.packages.contains(&"tooling".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            babel.packages.contains(&"@acme/presets".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            babel.packages.contains(&"custom".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            !babel
+                .packages
+                .contains(&"@acme/babel-plugin-tooling".to_string()),
+            "{:?}",
+            babel.packages
+        );
+        assert!(
+            !babel.packages.contains(&"babel-plugin-tooling".to_string()),
+            "{:?}",
+            babel.packages
+        );
+
+        // `extract_script_uses_with_own_scripts` skips `pnpm <pkg-script>`.
+        let vercel = vec![(
+            "buildCommand".to_string(),
+            "pnpm eslint && vite build".to_string(),
+        )];
+        let vu = extract_script_uses_with_own_scripts(&vercel, ["eslint"]);
+        assert!(!vu.bins.contains(&"eslint".to_string()), "{:?}", vu.bins);
+        assert!(vu.bins.contains(&"vite".to_string()), "{:?}", vu.bins);
     }
 }

@@ -11,8 +11,8 @@ use oxcruise_extract::tool_config::{
     JsConfigEval, eval_js_config, extract_babel_config, extract_cypress_config,
     extract_eslint_config, extract_generic_config, extract_html_script_entries,
     extract_jest_config, extract_next_config, extract_playwright_config, extract_storybook_config,
-    extract_tsconfig, extract_vite_config, extract_vitest_config, extract_webpack_config,
-    vite_root,
+    extract_tsconfig, extract_vercel_scripts, extract_vite_config, extract_vitest_config,
+    extract_webpack_config, extract_wrangler_json, extract_wrangler_toml, vite_root,
 };
 use oxcruise_resolve::OverlayFs;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -33,11 +33,39 @@ fn read_dir_names(dir: &Path, overlay: Option<&OverlayFs>) -> Vec<String> {
     names
 }
 
-fn read_file_to_string(path: &Path, overlay: Option<&OverlayFs>) -> std::io::Result<String> {
-    match overlay {
-        Some(ov) => ov.read_to_string(path),
-        None => std::fs::read_to_string(path),
+fn read_file_to_string(
+    path: &Path,
+    canon_root: Option<&Path>,
+    canon_dir: Option<&Path>,
+    overlay: Option<&OverlayFs>,
+) -> std::io::Result<String> {
+    if let Some(ov) = overlay
+        && let Some(res) = ov.read_str(path)
+    {
+        return res.map(str::to_string);
     }
+    let canon = std::fs::canonicalize(path)?;
+    let contained = canon_root.is_some_and(|r| canon.starts_with(r))
+        || canon_dir.is_some_and(|d| canon.starts_with(d));
+    if !contained {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "tool config target escapes workspace root",
+        ));
+    }
+    if let Some(ov) = overlay
+        && let Some(res) = ov.read_str(&canon)
+    {
+        return res.map(str::to_string);
+    }
+    let meta = std::fs::metadata(&canon)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tool config path is not a regular file",
+        ));
+    }
+    std::fs::read_to_string(&canon)
 }
 
 fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
@@ -62,6 +90,7 @@ fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
 /// When `discover_entries` is false, entry-only sources such as Vite HTML `<script src>` files
 /// are skipped.
 pub(crate) fn discover(
+    root: &Path,
     dir: &Path,
     manifest: &DeclaredManifest,
     pkg_json: Option<&Value>,
@@ -69,14 +98,24 @@ pub(crate) fn discover(
     overlay: Option<&OverlayFs>,
     alloc: &mut Allocator,
 ) -> Vec<ToolConfigFact> {
-    let mut by_conv: FxHashMap<String, (Vec<String>, Vec<String>)> = FxHashMap::default();
+    let canon_root = std::fs::canonicalize(root).ok();
+    let canon_dir = std::fs::canonicalize(dir).ok();
+    #[derive(Default)]
+    struct ConvAcc {
+        entries: Vec<String>,
+        packages: Vec<String>,
+        bins: Vec<String>,
+    }
+
+    let mut by_conv: FxHashMap<String, ConvAcc> = FxHashMap::default();
     let mut push_fact = |fact: ToolConfigFact| {
-        if fact.entries.is_empty() && fact.packages.is_empty() {
+        if fact.entries.is_empty() && fact.packages.is_empty() && fact.bins.is_empty() {
             return;
         }
         let slot = by_conv.entry(fact.convention).or_default();
-        slot.0.extend(fact.entries);
-        slot.1.extend(fact.packages);
+        slot.entries.extend(fact.entries);
+        slot.packages.extend(fact.packages);
+        slot.bins.extend(fact.bins);
     };
 
     let mut has_vite_config = false;
@@ -95,9 +134,15 @@ pub(crate) fn discover(
             continue;
         };
         let path = dir.join(name);
-        let Ok(source) = read_file_to_string(&path, overlay) else {
+        let Ok(source) =
+            read_file_to_string(&path, canon_root.as_deref(), canon_dir.as_deref(), overlay)
+        else {
             continue;
         };
+        if matches!(kind, ConfigKind::WranglerToml) {
+            push_fact(extract_wrangler_toml(&source));
+            continue;
+        }
         let eval = if is_json_config(name) {
             let value = serde_json::from_str::<Value>(&strip_jsonc(&source)).unwrap_or(Value::Null);
             JsConfigEval {
@@ -109,6 +154,30 @@ pub(crate) fn discover(
             eval_js_config(&path, &source, alloc)
         };
         match kind {
+            ConfigKind::WranglerToml => unreachable!(),
+            ConfigKind::WranglerJson => {
+                push_fact(extract_wrangler_json(&eval.value));
+            }
+            ConfigKind::Vercel => {
+                let scripts = extract_vercel_scripts(&eval.value);
+                if !scripts.is_empty() {
+                    let pkg_scripts = pkg_json
+                        .and_then(|v| v.get("scripts"))
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(|m| m.keys().map(String::as_str));
+                    let uses = oxcruise_resolve::extract_script_uses_with_own_scripts(
+                        &scripts,
+                        pkg_scripts,
+                    );
+                    push_fact(ToolConfigFact {
+                        convention: "vercel".to_string(),
+                        entries: vec![],
+                        packages: uses.packages,
+                        bins: uses.bins,
+                    });
+                }
+            }
             ConfigKind::Vite => {
                 has_vite_config = true;
                 if detected_vite_root.is_none() {
@@ -173,7 +242,9 @@ pub(crate) fn discover(
         for name in &sb_names {
             if is_js_config_stem(name, "main") {
                 let path = sb_dir.join(name);
-                if let Ok(source) = read_file_to_string(&path, overlay) {
+                if let Ok(source) =
+                    read_file_to_string(&path, canon_root.as_deref(), canon_dir.as_deref(), overlay)
+                {
                     alloc.reset();
                     let eval = eval_js_config(&path, &source, alloc);
                     push_fact(extract_storybook_config(&eval.value, &eval.imports));
@@ -197,8 +268,8 @@ pub(crate) fn discover(
         discover_entries && (has_vite_config || manifest.declared.iter().any(|d| d == "vite"));
     if uses_vite {
         let mut html_files: FxHashSet<String> = FxHashSet::default();
-        if let Some((vite_entries, _)) = by_conv.get_mut("vite") {
-            vite_entries.retain(|e| {
+        if let Some(vite) = by_conv.get_mut("vite") {
+            vite.entries.retain(|e| {
                 if e.ends_with(".html") {
                     html_files.insert(e.clone());
                     false
@@ -218,7 +289,9 @@ pub(crate) fn discover(
         let mut html_entries = vec![];
         for rel_html in html_sorted {
             let full = join_normalized(dir, &rel_html);
-            if let Ok(html) = read_file_to_string(&full, overlay) {
+            if let Ok(html) =
+                read_file_to_string(&full, canon_root.as_deref(), canon_dir.as_deref(), overlay)
+            {
                 let html_rel_dir = rel_html.rsplit_once('/').map_or("", |(parent, _)| parent);
                 html_entries.extend(extract_html_script_entries(
                     &html,
@@ -229,24 +302,27 @@ pub(crate) fn discover(
         }
         if !html_entries.is_empty() {
             let slot = by_conv.entry("vite".to_string()).or_default();
-            slot.0.extend(html_entries);
+            slot.entries.extend(html_entries);
         }
     }
 
     let mut out: Vec<ToolConfigFact> = by_conv
         .into_iter()
-        .filter_map(|(convention, (mut entries, mut packages))| {
-            entries.sort();
-            entries.dedup();
-            packages.sort();
-            packages.dedup();
-            if entries.is_empty() && packages.is_empty() {
+        .filter_map(|(convention, mut acc)| {
+            acc.entries.sort();
+            acc.entries.dedup();
+            acc.packages.sort();
+            acc.packages.dedup();
+            acc.bins.sort();
+            acc.bins.dedup();
+            if acc.entries.is_empty() && acc.packages.is_empty() && acc.bins.is_empty() {
                 return None;
             }
             Some(ToolConfigFact {
                 convention,
-                entries,
-                packages,
+                entries: acc.entries,
+                packages: acc.packages,
+                bins: acc.bins,
             })
         })
         .collect();
@@ -268,6 +344,9 @@ enum ConfigKind {
     Eslint,
     Cypress,
     Next,
+    WranglerJson,
+    WranglerToml,
+    Vercel,
     Generic {
         convention: &'static str,
         entry_keys: &'static [&'static str],
@@ -402,6 +481,12 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
             entry_keys: &["schema"],
             pkg_keys: &[],
         })
+    } else if name == "wrangler.json" || name == "wrangler.jsonc" {
+        Some(ConfigKind::WranglerJson)
+    } else if name == "wrangler.toml" {
+        Some(ConfigKind::WranglerToml)
+    } else if name == "vercel.json" {
+        Some(ConfigKind::Vercel)
     } else {
         None
     }
@@ -426,4 +511,90 @@ fn is_json_config(name: &str) -> bool {
         name,
         ".babelrc" | ".eslintrc" | ".prettierrc" | ".stylelintrc" | ".commitlintrc"
     ) || name.ends_with(".json")
+        || name.ends_with(".jsonc")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_manifest() -> DeclaredManifest {
+        DeclaredManifest {
+            rel_path: "package.json".into(),
+            rel_dir: String::new(),
+            name: Some("app".into()),
+            deps: vec![],
+            declared: vec![],
+            entry_files: vec![],
+            out_dir: None,
+            root_dir: None,
+            script_bins: vec![],
+            script_packages: vec![],
+            tool_configs: vec![],
+        }
+    }
+
+    #[test]
+    fn vercel_config_emits_vercel_convention_fact_with_bins_and_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("vercel.json"),
+            r#"{ "devCommand": "node --import dotenv/config scripts/dev.js", "buildCommand": "vite build" }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].convention, "vercel");
+        assert_eq!(facts[0].packages, vec!["dotenv"]);
+        assert_eq!(facts[0].bins, vec!["vite"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_regular_files_and_symlinks_escaping_workspace_while_allowing_overlay() {
+        let outer = tempfile::tempdir().unwrap();
+        let ws = outer.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // External file targeted by a symlink inside the workspace.
+        let secret = outer.path().join("outside-wrangler.json");
+        std::fs::write(&secret, r#"{ "main": "src/escaped.ts" }"#).unwrap();
+        std::os::unix::fs::symlink(&secret, ws.join("wrangler.json")).unwrap();
+
+        // Named pipe (FIFO) named `wrangler.toml` — reading it without a regular-file guard
+        // would block indefinitely.
+        let fifo = ws.join("wrangler.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix");
+        assert!(status.success());
+
+        let mut alloc = Allocator::default();
+        let facts = discover(&ws, &ws, &empty_manifest(), None, true, None, &mut alloc);
+        assert!(facts.is_empty(), "expected no facts, got {facts:?}");
+
+        // Overlay-backed `wrangler.toml` remains readable without touching the on-disk FIFO.
+        let mut overlay = OverlayFs::default();
+        let plain_ws = oxcruise_resolve::simplify_path(&ws);
+        overlay.files.insert(
+            plain_ws.join("wrangler.toml"),
+            std::sync::Arc::from(b"main = \"src/worker.ts\"\n".as_slice()),
+        );
+        let facts_ov = discover(
+            &ws,
+            &ws,
+            &empty_manifest(),
+            None,
+            true,
+            Some(&overlay),
+            &mut alloc,
+        );
+        assert_eq!(facts_ov.len(), 1);
+        assert_eq!(facts_ov[0].convention, "wrangler");
+        assert_eq!(facts_ov[0].entries, vec!["src/worker.ts"]);
+    }
 }

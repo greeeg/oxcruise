@@ -81,7 +81,8 @@ impl Manifest {
             Some(ov) => ov.read_to_string(&path).ok()?,
             None => std::fs::read_to_string(&path).ok()?,
         };
-        let mut m: Manifest = serde_json::from_str(&text).ok()?;
+        let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+        let mut m: Manifest = serde_json::from_str(clean).ok()?;
         m.dir = dir.to_path_buf();
         Some(m)
     }
@@ -142,7 +143,7 @@ impl Manifest {
             scanned
                 .into_iter()
                 .map(|(section, name, start, end)| {
-                    let info = if peers {
+                    let mut info = if peers {
                         if let Some(pre) = preloaded {
                             pre.get(&self.dir, &name, root, workspace)
                         } else {
@@ -151,6 +152,19 @@ impl Manifest {
                     } else {
                         InstalledMeta::default()
                     };
+                    // For uninstalled `npm:` aliases (direct or via `catalog:`), credit the
+                    // target package's unscoped name as a fallback binary so `unused-packages`
+                    // and `--fix` do not delete aliased script tools.
+                    if peers
+                        && !info.found
+                        && let Some(spec) = dep_member_string_value(&text[start..end])
+                        && let Some(target_pkg) = resolve_npm_alias_target(&name, &spec, workspace)
+                    {
+                        let unscoped = target_pkg.rsplit('/').next().unwrap_or(target_pkg);
+                        if !unscoped.is_empty() && !info.bins.iter().any(|b| b == unscoped) {
+                            info.bins.push(unscoped.to_string());
+                        }
+                    }
                     DeclaredDep {
                         peers: info.peers,
                         bins: info.bins,
@@ -168,8 +182,9 @@ impl Manifest {
         declared.sort();
         declared.dedup();
 
+        let json_text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         let (entry_files, script_uses, doc) = if need_doc {
-            let doc = serde_json::from_str::<serde_json::Value>(text).ok();
+            let doc = serde_json::from_str::<serde_json::Value>(json_text).ok();
             let entry_files = doc.as_ref().map(entry_files_from_doc).unwrap_or_default();
             let script_uses = if peers {
                 doc.as_ref()
@@ -181,10 +196,10 @@ impl Manifest {
             };
             (entry_files, script_uses, doc)
         } else {
-            let extras = serde_json::from_str::<PkgExtras>(text).unwrap_or_default();
+            let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
             let entry_files = extras.into_entry_files();
             let script_uses = if peers {
-                let scripts = serde_json::from_str::<PkgScripts>(text)
+                let scripts = serde_json::from_str::<PkgScripts>(json_text)
                     .map(|s| s.scripts.0)
                     .unwrap_or_default();
                 if scripts.is_empty() {
@@ -966,19 +981,29 @@ fn parse_installed_meta(text: &str, name: &str) -> InstalledMeta {
     #[serde(rename_all = "camelCase")]
     struct InstalledPkg {
         #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
         peer_dependencies: DepNameSet,
         #[serde(default)]
         bin: Option<serde_json::Value>,
     }
-    let parsed = serde_json::from_str::<InstalledPkg>(text).unwrap_or_default();
+    let clean = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let parsed = serde_json::from_str::<InstalledPkg>(clean).unwrap_or_default();
     let peers = parsed.peer_dependencies.into_sorted_vec();
     let mut bins = vec![];
     match parsed.bin {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+            if let Some(pkg_name) = parsed.name.as_deref() {
+                let unscoped = pkg_name.rsplit('/').next().unwrap_or(pkg_name);
+                if !unscoped.is_empty() {
+                    bins.push(unscoped.to_string());
+                }
+            }
             let unscoped = name.rsplit('/').next().unwrap_or(name);
-            if !unscoped.is_empty() {
+            if !unscoped.is_empty() && !bins.iter().any(|b| b == unscoped) {
                 bins.push(unscoped.to_string());
             }
+            bins.sort();
         }
         Some(serde_json::Value::Object(map)) => {
             for (k, v) in map {
@@ -998,13 +1023,68 @@ fn parse_installed_meta(text: &str, name: &str) -> InstalledMeta {
     }
 }
 
+/// Extract the string version value from a scanned `"name": "version"` JSON member slice.
+fn dep_member_string_value(member: &str) -> Option<String> {
+    let b = member.as_bytes();
+    let (_, after_key) = read_string(member, 0)?;
+    let mut i = skip_ws(b, after_key);
+    if b.get(i) != Some(&b':') {
+        return None;
+    }
+    i = skip_ws(b, i + 1);
+    if b.get(i) != Some(&b'"') {
+        return None;
+    }
+    read_string(member, i).map(|(v, _)| v)
+}
+
+/// Resolve an `npm:<target>[@version]` alias (directly or through `pnpm-workspace.yaml`
+/// `catalog:`) to the target npm package name. Ignores Yarn's `npm:^1.0.0` version ranges.
+fn resolve_npm_alias_target<'a>(
+    dep_name: &str,
+    spec: &'a str,
+    workspace: Option<&'a crate::Workspace>,
+) -> Option<&'a str> {
+    let resolved = if spec.starts_with("catalog:") {
+        workspace?.catalogs.resolve(dep_name, spec)?
+    } else {
+        spec
+    };
+    let rest = resolved.strip_prefix("npm:")?;
+    if rest.is_empty() {
+        return None;
+    }
+    // Yarn uses `npm:^1.0.0`, `npm:~2.0.0`, `npm:1.2.3`, `npm:*`, etc. — not an alias.
+    let first = rest.as_bytes()[0];
+    if first.is_ascii_digit() || matches!(first, b'^' | b'~' | b'>' | b'<' | b'=' | b'*') {
+        return None;
+    }
+    let pkg = if let Some(after_at) = rest.strip_prefix('@') {
+        let slash = after_at.find('/')?;
+        let after_slash = &after_at[slash + 1..];
+        let pkg_len = after_slash.find('@').unwrap_or(after_slash.len());
+        if pkg_len == 0 {
+            return None;
+        }
+        &rest[..1 + slash + 1 + pkg_len]
+    } else {
+        let pkg_len = rest.find('@').unwrap_or(rest.len());
+        if pkg_len == 0 {
+            return None;
+        }
+        &rest[..pkg_len]
+    };
+    Some(pkg)
+}
+
 /// `(section, package name, start, end)` of every `"name": "range"` member of the dependency
 /// sections of a package.json, as byte offsets into `text`. Found by scanning the JSON text,
 /// because a parsed document has no positions.
 pub fn scan_dependency_members(text: &str) -> Vec<(DepSection, String, usize, usize)> {
     let b = text.as_bytes();
     let mut out = vec![];
-    let mut i = skip_ws(b, 0);
+    let start_pos = if text.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let mut i = skip_ws(b, start_pos);
     if b.get(i) != Some(&b'{') {
         return out;
     }
@@ -1423,5 +1503,37 @@ mod tests {
         std::fs::write(d.path().join("tsconfig.base.json"), "{}").unwrap();
         let (out, _) = tsconfig_options(&d.path().join("other/tsconfig.json"), 0, Some(&cache));
         assert_eq!(out, Some(normalize(&d.path().join("app/dist"))));
+    }
+
+    #[test]
+    fn npm_aliases_catalog_aliases_and_utf8_bom_in_package_json() {
+        let d = tree(&[
+            (
+                "pnpm-workspace.yaml",
+                "packages:\n  - packages/*\ncatalog:\n  cat-tool: npm:real-cat-cli@^1.0.0\n",
+            ),
+            (
+                "package.json",
+                "\u{FEFF}{\n  \"devDependencies\": {\n    \"my-tool\": \"npm:real-tool@^1.0.0\",\n    \"my-scoped\": \"npm:@scope/real-cli@^2.0.0\",\n    \"yarn-dep\": \"npm:^1.0.0\",\n    \"cat-tool\": \"catalog:\",\n    \"installed-alias\": \"npm:installed-real@^1.0.0\"\n  }\n}\n",
+            ),
+            (
+                "node_modules/installed-alias/package.json",
+                "\u{FEFF}{ \"name\": \"installed-real\", \"bin\": \"./cli.js\" }",
+            ),
+        ]);
+        let ws = crate::Workspace::discover(d.path());
+        let cache = ManifestCache::default();
+        let m = Manifest::read(d.path()).expect("BOM package.json must parse");
+        let (decl, _) = m.declared_inner(d.path(), true, false, Some(&ws), Some(&cache), None);
+        let by_name = |name: &str| decl.deps.iter().find(|dep| dep.name == name).unwrap();
+
+        assert_eq!(by_name("my-tool").bins, ["real-tool"]);
+        assert_eq!(by_name("my-scoped").bins, ["real-cli"]);
+        assert!(by_name("yarn-dep").bins.is_empty());
+        assert_eq!(by_name("cat-tool").bins, ["real-cat-cli"]);
+        assert_eq!(
+            by_name("installed-alias").bins,
+            ["installed-alias", "installed-real"]
+        );
     }
 }

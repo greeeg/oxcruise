@@ -87,7 +87,7 @@
       "{src/,}mdx-components.*"
     ],
     "devEntries": ["next.config.*"],
-    "uses": ["@next/*", "eslint-config-next"],
+    "uses": ["@next/*", "eslint-config-next", "client-only", "server-only"],
     "exports": [
       "default",
       "metadata",
@@ -276,10 +276,19 @@
   },
   {
     "name": "nitro",
-    "when": ["nitropack"],
-    "entries": ["routes/**", "api/**", "middleware/**", "plugins/**", "tasks/**", "server/**"],
+    "when": ["nitropack", "nitro"],
+    "entries": [
+      "server.{ts,js,mjs,mts}",
+      "routes/**",
+      "api/**",
+      "middleware/**",
+      "plugins/**",
+      "tasks/**",
+      "modules/**",
+      "server/{routes,api,middleware,plugins,tasks,modules,utils}/**"
+    ],
     "devEntries": ["nitro.config.*"],
-    "uses": ["nitropack", "h3"]
+    "uses": ["nitropack", "nitro", "h3", "rolldown"]
   },
   {
     "name": "hono",
@@ -755,7 +764,7 @@
     "when": ["prisma", "@prisma/client"],
     "entries": ["prisma/seed.*"],
     "devEntries": ["prisma.config.*"],
-    "uses": ["@prisma/*"]
+    "uses": ["@prisma/*", "@prisma/client", "prisma"]
   },
   {
     "name": "drizzle",

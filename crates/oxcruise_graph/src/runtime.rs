@@ -19,11 +19,13 @@ use oxcruise_core::{
     DeclaredManifest, DepKinds, Edge, Export, FileTree, Graph, Module, ModuleId, ModuleKind,
     ModuleSystem, UsedNames,
 };
-use oxcruise_extract::{ExportFact, ImportFact, RawDependency, UsedRefs, extract};
+use oxcruise_extract::{
+    ExportFact, ImportFact, RawDependency, StylesheetContext, UsedRefs, extract,
+};
 use oxcruise_resolve::{
-    Manifest, OverlayFs, PreloadedInstalled, ResolveMode, Resolved, Resolver, Target, TsConfig,
-    Workspace, WorkspacePackage, bare_package_name, classify_core, is_skipped_specifier,
-    tsconfig_paths_match,
+    Manifest, OverlayFs, PreloadedInstalled, ResolveMode, Resolved, Resolver,
+    StylesheetResolveMode, Target, TsConfig, Workspace, WorkspacePackage, bare_package_name,
+    classify_core, is_skipped_specifier, tsconfig_paths_match,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1417,8 +1419,22 @@ impl DirResolveCache {
     }
 }
 
-/// Read `path` as UTF-8 into a reusable byte buffer without `fstat` syscalls or `unsafe`.
-fn read_file_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> std::io::Result<&'a str> {
+/// Read `path` as UTF-8 into a reusable byte buffer without `unsafe`.
+///
+/// When `verify_regular` is true (for paths not already confirmed regular by the directory walk),
+/// checks `metadata().is_file()` before `File::open` so FIFOs / device nodes return
+/// `InvalidInput` instead of blocking indefinitely in `open()`.
+fn read_file_into_inner<'a>(
+    path: &Path,
+    buf: &'a mut Vec<u8>,
+    verify_regular: bool,
+) -> std::io::Result<&'a str> {
+    if verify_regular && !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     if buf.len() < INITIAL_SOURCE_BUF_CAP {
         buf.resize(INITIAL_SOURCE_BUF_CAP, 0);
     }
@@ -1438,6 +1454,12 @@ fn read_file_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> std::io::Result<&'a 
     }
     std::str::from_utf8(&buf[..len])
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Read `path` as UTF-8 into a reusable byte buffer, rejecting non-regular files (such as FIFOs).
+#[cfg(test)]
+fn read_file_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> std::io::Result<&'a str> {
+    read_file_into_inner(path, buf, true)
 }
 
 /// Append `path`'s raw bytes into `data[*used..]` without `fstat` syscalls or `unsafe`,
@@ -1497,6 +1519,7 @@ fn process_source(
     } else {
         Vec::new().into_iter()
     };
+    let is_stylesheet = oxcruise_extract::is_stylesheet_path(path);
     let from_dir = path.parent().unwrap_or(path);
     dir_cache.prepare_dir(run_id, from_dir);
     let mut file_ts: Option<Option<Arc<TsConfig>>> = None;
@@ -1507,7 +1530,8 @@ fn process_source(
             .into_iter()
             .map(|d| {
                 let used = dep_used.next().unwrap_or(UsedNames::All);
-                if let Some(idx_lookup) = local_index
+                if !is_stylesheet
+                    && let Some(idx_lookup) = local_index
                     && let Some(node_idx) =
                         idx_lookup.resolve_relative(from_dir, &d.specifier, &mut path_buf)
                 {
@@ -1537,7 +1561,16 @@ fn process_source(
                 } else {
                     ResolveMode::Esm
                 };
-                let res = if !d.specifier.starts_with(['.', '/']) {
+                let res = if is_stylesheet {
+                    DepResolution::Resolved(resolver.resolve_stylesheet_with_cached_context(
+                        path,
+                        &d.specifier,
+                        mode,
+                        &mut dir_cache.manifest,
+                        None,
+                        stylesheet_resolve_mode(d.stylesheet_ctx),
+                    ))
+                } else if !d.specifier.starts_with(['.', '/']) {
                     dir_cache.resolve_bare(
                         resolver,
                         local_index,
@@ -1597,6 +1630,7 @@ fn process(
     reuse: Option<&CruiseReuseCache>,
     invalidation: Option<&ReuseInvalidation<'_>>,
     path: &Path,
+    verified_regular: bool,
 ) -> Processed {
     if let Some(cache) = reuse
         && overlay.is_none_or(|ov| !ov.files.contains_key(path))
@@ -1645,13 +1679,24 @@ fn process(
                     } else {
                         ResolveMode::Esm
                     };
-                    resolver.resolve_with_cached_context(
-                        path,
-                        &dep.specifier,
-                        mode,
-                        &mut dir_cache.manifest,
-                        None,
-                    )
+                    if oxcruise_extract::is_stylesheet_path(path) {
+                        resolver.resolve_stylesheet_with_cached_context(
+                            path,
+                            &dep.specifier,
+                            mode,
+                            &mut dir_cache.manifest,
+                            None,
+                            stylesheet_resolve_mode(dep.stylesheet_ctx),
+                        )
+                    } else {
+                        resolver.resolve_with_cached_context(
+                            path,
+                            &dep.specifier,
+                            mode,
+                            &mut dir_cache.manifest,
+                            None,
+                        )
+                    }
                 };
                 let used = if extract_opts.symbols {
                     head_used.clone()
@@ -1687,7 +1732,7 @@ fn process(
     } else {
         SOURCE_BUF.with(|buf_cell| {
             let mut buf = buf_cell.borrow_mut();
-            let source_res = read_file_into(path, &mut buf);
+            let source_res = read_file_into_inner(path, &mut buf, !verified_regular);
             process_source(
                 resolver,
                 extract_opts,
@@ -2047,6 +2092,7 @@ fn discover(
                                     reuse,
                                     invalidation,
                                     path,
+                                    true,
                                 ),
                             )
                         })
@@ -2097,6 +2143,7 @@ fn discover(
                                         reuse,
                                         invalidation,
                                         &path,
+                                        false,
                                     )
                                 })
                             }));
@@ -2630,11 +2677,14 @@ fn materialize_chunk(
 
         let edge_slice = &mut edges[edge_start..];
         Graph::sort_out_edges(edge_slice);
-        for e in edge_slice.iter() {
+        // Merge duplicate edges only when distinct stylesheet contexts (`@use` vs `@import url`)
+        // for the same specifier resolved to the same target module.
+        merge_same_target_edges(&mut edges, edge_start);
+        for e in &edges[edge_start..] {
             out_to.push(e.to);
             out_flags.push(u8::from(e.is_type_only()));
         }
-        out_counts.push(edge_slice.len() as u32);
+        out_counts.push((edges.len() - edge_start) as u32);
         modules.push(m);
     }
 
@@ -2765,6 +2815,102 @@ fn freeze(
         file_tree: None,
         timings: CruiseTimings::default(),
     }
+}
+
+fn stylesheet_resolve_mode(ctx: StylesheetContext) -> StylesheetResolveMode {
+    match ctx {
+        StylesheetContext::Default => StylesheetResolveMode::Default,
+        StylesheetContext::Url => StylesheetResolveMode::PreferCss,
+        StylesheetContext::JsModule => StylesheetResolveMode::JsFirst,
+    }
+}
+
+/// Merge adjacent sorted edges in `edges[start..]` that share `(to, specifier, module_system,
+/// is_type_only)`. Only triggered when a stylesheet references the same specifier under two
+/// different contexts (e.g. `@use './theme'` and `@import url('./theme')`) that resolve to the
+/// same target.
+fn merge_same_target_edges(edges: &mut Vec<Edge>, start: usize) {
+    let slice = &edges[start..];
+    if slice.len() <= 1 {
+        return;
+    }
+    let has_dup = slice.windows(2).any(|w| {
+        w[0].to == w[1].to
+            && w[0].module_system == w[1].module_system
+            && w[0].is_type_only() == w[1].is_type_only()
+            && w[0].specifier == w[1].specifier
+    });
+    if !has_dup {
+        return;
+    }
+    let mut write = start;
+    for read in (start + 1)..edges.len() {
+        let same = edges[write].to == edges[read].to
+            && edges[write].module_system == edges[read].module_system
+            && edges[write].is_type_only() == edges[read].is_type_only()
+            && edges[write].specifier == edges[read].specifier;
+        if same {
+            let src_kinds = edges[read].kinds;
+            let src_loc = edges[read].loc;
+            let src_supp = std::mem::take(&mut edges[read].suppressed);
+            let src_used = std::mem::replace(&mut edges[read].used, UsedNames::none());
+            let dst = &mut edges[write];
+            dst.kinds |= src_kinds;
+            match (dst.loc, src_loc) {
+                (Some(a), Some(b)) if (b.line, b.col) < (a.line, a.col) => dst.loc = Some(b),
+                (None, Some(b)) => dst.loc = Some(b),
+                _ => {}
+            }
+            dst.suppressed = intersect_edge_suppressions(&dst.suppressed, &src_supp);
+            merge_used_names(&mut dst.used, src_used);
+        } else {
+            write += 1;
+            if write != read {
+                edges.swap(write, read);
+            }
+        }
+    }
+    edges.truncate(write + 1);
+}
+
+fn merge_used_names(dst: &mut UsedNames, src: UsedNames) {
+    match (&mut *dst, src) {
+        (UsedNames::All, _) => {}
+        (_, UsedNames::All) => *dst = UsedNames::All,
+        (UsedNames::Names(a), UsedNames::Names(b)) => {
+            if b.is_empty() {
+                return;
+            }
+            if a.is_empty() {
+                *a = b;
+                return;
+            }
+            let mut merged = Vec::with_capacity(a.len() + b.len());
+            merged.extend(std::mem::take(a).into_vec());
+            merged.extend(b.into_vec());
+            merged.sort_unstable();
+            merged.dedup();
+            *a = merged.into_boxed_slice();
+        }
+    }
+}
+
+fn intersect_edge_suppressions(a: &[String], b: &[String]) -> Vec<String> {
+    if a.is_empty() || b.is_empty() {
+        return vec![];
+    }
+    let a_all = a.iter().any(|r| r == "*");
+    let b_all = b.iter().any(|r| r == "*");
+    if a_all && b_all {
+        return vec!["*".to_string()];
+    }
+    if a_all {
+        return b.to_vec();
+    }
+    if b_all {
+        return a.to_vec();
+    }
+    a.iter().filter(|r| b.contains(r)).cloned().collect()
 }
 
 /// Remember where `dep` leads, for the re-exports that read from its specifier. An ES
@@ -2917,6 +3063,7 @@ fn attach_manifests(
                     decl.tool_configs = ALLOC.with(|a| {
                         let mut alloc = a.borrow_mut();
                         crate::tool_configs::discover(
+                            &opts.root,
                             &m.dir,
                             &decl,
                             pkg_json.as_ref(),
@@ -3577,6 +3724,22 @@ mod local_index_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn read_file_into_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.ts");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+
+        let mut buf = Vec::new();
+        let err = read_file_into(&fifo, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
     #[test]
     fn read_file_into_batch_handles_empty_large_and_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -4157,5 +4320,81 @@ mod local_index_tests {
             .package
             .map(|i| out.workspace[i as usize].name.as_str());
         assert_eq!(owner, Some("@acme/a"));
+    }
+
+    #[test]
+    fn stylesheet_keeps_distinct_contexts_separate_and_merges_same_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/index.ts"), "import './app.scss';\n").unwrap();
+        std::fs::write(
+            root.join("src/app.scss"),
+            "@use './theme';\n@import url('./theme');\n@use './only';\n@import url('./only');\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/theme.scss"), "$c: red;\n").unwrap();
+        std::fs::write(root.join("src/theme.css"), "body {}\n").unwrap();
+        std::fs::write(root.join("src/only.css"), "p {}\n").unwrap();
+
+        let opts = CruiseOptions::new(&root, vec!["src/index.ts".to_string()]);
+        let out = cruise(&opts).unwrap();
+        let g = &out.graph;
+        let app = g
+            .module_ids()
+            .find(|&m| g.module(m).path == "src/app.scss")
+            .unwrap();
+        let mut targets: Vec<(&str, DepKinds)> = g
+            .out_edges(app)
+            .iter()
+            .map(|e| (g.module(e.to).path.as_str(), e.kinds))
+            .collect();
+        targets.sort_by_key(|&(p, _)| p);
+        assert_eq!(targets.len(), 3, "{targets:?}");
+        assert_eq!(targets[0].0, "src/only.css");
+        assert!(targets[0].1.contains(DepKinds::IMPORT | DepKinds::URL));
+        assert_eq!(targets[1].0, "src/theme.css");
+        assert!(targets[1].1.contains(DepKinds::URL));
+        assert_eq!(targets[2].0, "src/theme.scss");
+        assert!(targets[2].1.contains(DepKinds::IMPORT));
+        assert!(!targets[2].1.contains(DepKinds::URL));
+    }
+
+    #[test]
+    fn merge_same_target_edges_unions_used_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/index.ts"), "import './app.css';\n").unwrap();
+        std::fs::write(
+            root.join("src/app.css"),
+            "@plugin './plugin.js';\n.hero { background: url('./plugin.js'); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/plugin.js"), "export const run = () => 1;\n").unwrap();
+
+        let mut opts = CruiseOptions::new(&root, vec!["src/index.ts".to_string()]);
+        opts.extract.symbols = true;
+        let out = cruise(&opts).unwrap();
+        let g = &out.graph;
+        let app = g
+            .module_ids()
+            .find(|&m| g.module(m).path == "src/app.css")
+            .unwrap();
+        let edges = g.out_edges(app);
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        assert_eq!(g.module(edges[0].to).path, "src/plugin.js");
+        assert!(edges[0].kinds.contains(DepKinds::IMPORT | DepKinds::URL));
+        assert_eq!(edges[0].used, UsedNames::All);
+
+        // Also check direct union of named sets.
+        let mut a = UsedNames::Names(["b".into(), "a".into()].into());
+        merge_used_names(&mut a, UsedNames::Names(["b".into(), "c".into()].into()));
+        assert_eq!(
+            a,
+            UsedNames::Names(["a".into(), "b".into(), "c".into()].into())
+        );
+        merge_used_names(&mut a, UsedNames::All);
+        assert_eq!(a, UsedNames::All);
     }
 }

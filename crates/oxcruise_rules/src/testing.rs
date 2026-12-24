@@ -249,6 +249,7 @@ impl Tester {
             convention: convention.to_string(),
             entries: entries.iter().map(|s| s.to_string()).collect(),
             packages: packages.iter().map(|s| s.to_string()).collect(),
+            bins: vec![],
         });
         self
     }

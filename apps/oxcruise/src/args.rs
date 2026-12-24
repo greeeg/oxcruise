@@ -344,9 +344,14 @@ pub fn parse_rule_overrides(specs: &[String]) -> Result<Vec<RuleOverride>, Vec<S
             None
         };
         let candidate = unquoted.as_deref().unwrap_or(raw);
-        serde_json::from_value(serde_json::Value::String(candidate.to_string())).map_err(|_| {
-            format!("invalid level `{raw}` for rule `{rule}`: expected `off`, `warn`, or `error`")
-        })
+        match candidate {
+            "off" => Ok(Level::Off),
+            "warn" => Ok(Level::Warn),
+            "error" => Ok(Level::Error),
+            _ => Err(format!(
+                "invalid level `{raw}` for rule `{rule}`: expected `off`, `warn`, or `error`"
+            )),
+        }
     };
 
     let mut out = Vec::with_capacity(specs.len());

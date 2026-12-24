@@ -46,6 +46,30 @@ pub fn is_skipped_specifier(spec: &str) -> bool {
         .any(|p| spec.starts_with(p))
 }
 
+/// Whether `spec` has a custom URL-like scheme (`uno:icons.css`, `virtual:pwa-register`,
+/// `cloudflare:workers`, `bun:sqlite`, `astro:content`, `directcss:./x`) that is not `node:`
+/// or `file:` and not a Windows drive prefix (`C:\...`). Checked after configured aliases and
+/// tsconfig paths so explicit aliases for virtual schemes still resolve.
+pub fn is_custom_scheme_specifier(spec: &str) -> bool {
+    let Some((scheme, _)) = spec.split_once(':') else {
+        return false;
+    };
+    if scheme.len() <= 1 {
+        return false;
+    }
+    let bytes = scheme.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+    {
+        return false;
+    }
+    !scheme.eq_ignore_ascii_case("node") && !scheme.eq_ignore_ascii_case("file")
+}
+
 pub fn core(resolved: &str) -> Resolved {
     let name = resolved.strip_prefix("node:").unwrap_or(resolved);
     let mut kinds = DepKinds::CORE;
@@ -189,9 +213,13 @@ pub(crate) fn package_from_path(path: &Path) -> Option<String> {
     npm_package_and_dir(path).map(|(pkg, _)| pkg)
 }
 
-/// `lodash/fp` -> `lodash`, `@a/b/c` -> `@a/b`; `None` for relative or `#` specifiers.
+/// `lodash/fp` -> `lodash`, `@a/b/c` -> `@a/b`; `None` for relative, `#`, or scheme specifiers.
 pub fn bare_package_name(spec: &str) -> Option<&str> {
-    if is_relative_or_absolute(spec) || spec.starts_with('#') || spec.is_empty() {
+    if is_relative_or_absolute(spec)
+        || spec.starts_with('#')
+        || spec.is_empty()
+        || spec.contains(':')
+    {
         return None;
     }
     if spec.starts_with('@') {
@@ -261,12 +289,50 @@ fn aliased_kind(
     base
 }
 
-fn alias_matches(key: &str, spec: &str) -> bool {
-    let key = key.strip_suffix('$').unwrap_or(key);
-    spec == key
-        || spec
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.starts_with('/'))
+pub(crate) fn alias_matches(key: &str, spec: &str) -> bool {
+    match key.strip_suffix('$') {
+        Some(exact) => spec == exact,
+        None => {
+            spec == key
+                || spec
+                    .strip_prefix(key)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    }
+}
+
+/// Whether `spec` matches an explicitly configured `alias` or `tsconfig.paths` mapping.
+/// Used to avoid silently skipping custom-scheme specifiers (`virtual:api`) that have a broken
+/// configured alias or path mapping.
+pub(crate) fn has_explicit_alias_or_tsconfig_path(
+    r: &Resolver,
+    from_file: &Path,
+    from_tsconfig: Option<Option<&TsConfig>>,
+    spec: &str,
+) -> bool {
+    if r.config().alias.iter().any(|(k, _)| alias_matches(k, spec)) {
+        return true;
+    }
+    if !matches!(r.config().tsconfig, crate::TsconfigMode::None) {
+        let owned_ts;
+        let ts = match from_tsconfig {
+            Some(ts) => ts,
+            None => {
+                owned_ts = r
+                    .oxc(crate::ResolveMode::Esm)
+                    .find_tsconfig(from_file)
+                    .ok()
+                    .flatten();
+                owned_ts.as_deref()
+            }
+        };
+        if let Some(ts) = ts
+            && tsconfig_paths_match(ts, spec)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn tsconfig_paths_match(ts: &TsConfig, spec: &str) -> bool {
@@ -302,5 +368,15 @@ mod tests {
         assert_eq!(bare_package_name("@a/b/c"), Some("@a/b"));
         assert_eq!(bare_package_name("./x"), None);
         assert_eq!(bare_package_name("#int"), None);
+    }
+
+    #[test]
+    fn alias_matches_exact_dollar_and_prefix_keys() {
+        assert!(alias_matches("/src$", "/src"));
+        assert!(!alias_matches("/src$", "/src/theme.scss"));
+        assert!(!alias_matches("/src$", "/src2"));
+        assert!(alias_matches("/src", "/src"));
+        assert!(alias_matches("/src", "/src/theme.scss"));
+        assert!(!alias_matches("/src", "/src2"));
     }
 }

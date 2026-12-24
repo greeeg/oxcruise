@@ -1470,16 +1470,19 @@ fn active_compiled_builtins(plan: &Plan) -> impl Iterator<Item = &RuleEnum> {
     base.into_iter().chain(overrides)
 }
 
+fn nearest_builtin_rule(name: &str) -> Option<&'static str> {
+    crate::registry::builtin_rules()
+        .into_iter()
+        .map(|r| r.name)
+        .min_by_key(|r| edit_distance(r, name))
+        .filter(|r| edit_distance(r, name) <= 3)
+}
+
 fn unknown_rule_message(name: &str) -> String {
     if name.contains('/') {
         format!("unknown rule `{name}`: plugin rules need `jsPlugins` and the npm package")
     } else {
-        let near = crate::registry::builtin_rules()
-            .into_iter()
-            .map(|r| r.name)
-            .min_by_key(|r| edit_distance(r, name))
-            .filter(|r| edit_distance(r, name) <= 3);
-        match near {
+        match nearest_builtin_rule(name) {
             Some(r) => format!("unknown rule `{name}`; did you mean `{r}`?"),
             None => format!("unknown rule `{name}`"),
         }
@@ -1601,6 +1604,27 @@ impl Engine {
             || self.external.as_ref().is_some_and(|x| x.rule_exists(name))
     }
 
+    fn nearest_rule<'a>(&'a self, name: &str) -> Option<&'a str> {
+        let mut best: Option<(&'a str, usize)> =
+            nearest_builtin_rule(name).map(|r| (r, edit_distance(r, name)));
+        for p in &self.plans {
+            let d = edit_distance(&p.name, name);
+            if d <= 3 && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((p.name.as_str(), d));
+            }
+        }
+        best.map(|(r, _)| r)
+    }
+
+    fn unknown_directive_message(&self, rule: &str, directive: &str) -> String {
+        match self.nearest_rule(rule) {
+            Some(near) => {
+                format!("unknown rule `{rule}` in `{directive}` directive; did you mean `{near}`?")
+            }
+            None => format!("unknown rule `{rule}` in `{directive}` directive"),
+        }
+    }
+
     fn collect_unused_directives(
         &self,
         g: &Graph,
@@ -1629,7 +1653,7 @@ impl Engine {
                     out.push(make(
                         m,
                         None,
-                        format!("unknown rule `{rule}` in `oxcruise-ignore-file` directive"),
+                        self.unknown_directive_message(rule, "oxcruise-ignore-file"),
                     ));
                 } else if !used.file.contains(&(m, idx)) {
                     let msg = if rule == "*" {
@@ -1647,7 +1671,7 @@ impl Engine {
                         out.push(make(
                             m,
                             exp_loc,
-                            format!("unknown rule `{rule}` in `oxcruise-ignore` directive"),
+                            self.unknown_directive_message(rule, "oxcruise-ignore"),
                         ));
                     } else if !used.export.contains(&(m, ei as u32, idx)) {
                         let msg = if rule == "*" {
@@ -1665,7 +1689,7 @@ impl Engine {
                             out.push(make(
                                 m,
                                 mem_loc,
-                                format!("unknown rule `{rule}` in `oxcruise-ignore` directive"),
+                                self.unknown_directive_message(rule, "oxcruise-ignore"),
                             ));
                         } else if !used.member.contains(&(m, ei as u32, mem_i, idx)) {
                             let msg = if rule == "*" {
@@ -1687,7 +1711,7 @@ impl Engine {
                     out.push(make(
                         edge.from,
                         edge.loc,
-                        format!("unknown rule `{rule}` in `oxcruise-ignore` directive"),
+                        self.unknown_directive_message(rule, "oxcruise-ignore"),
                     ));
                 } else if !used.edge.contains(&(e, idx)) {
                     let msg = if rule == "*" {
@@ -1814,4 +1838,30 @@ fn is_suppressed(g: &Graph, v: &Violation, mut used: Option<&mut UsedDirectives>
         matched = true;
     }
     matched
+}
+
+#[cfg(test)]
+mod directive_suggestion_tests {
+    use super::*;
+    use oxcruise_config::OxcruiseConfig;
+    use oxcruise_core::{Module, ModuleKind};
+
+    #[test]
+    fn unknown_rule_in_ignore_directives_suggests_nearest_rule() {
+        let cfg = OxcruiseConfig::default();
+        let mut engine = Engine::new(&cfg, None).unwrap();
+        engine.set_report_unused_disable_directives(oxcruise_config::Level::Error);
+
+        let mut m = Module::new("src/a.ts", ModuleKind::Local);
+        m.suppressed.push("orphan-module".to_string());
+        let g = Graph::build(vec![m], vec![]);
+        let res = engine.run(&g, std::path::Path::new("/"), &[], &[], None, false);
+        assert!(
+            res.violations.iter().any(|v| v
+                .message
+                .contains("unknown rule `orphan-module` in `oxcruise-ignore-file` directive; did you mean `orphan-modules`?")),
+            "{:?}",
+            res.violations
+        );
+    }
 }

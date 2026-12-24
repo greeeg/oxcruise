@@ -268,8 +268,9 @@ impl<'a> ConfigLoader<'a> {
         }
         stack.push(canonical);
 
+        let raw = self.read_value(path)?;
         let mut own: OxcruiseConfig =
-            serde_json::from_value(self.read_value(path)?).map_err(|e| ConfigError::Invalid {
+            serde::Deserialize::deserialize(&raw).map_err(|e| ConfigError::Invalid {
                 path: path.to_path_buf(),
                 message: e.to_string(),
             })?;

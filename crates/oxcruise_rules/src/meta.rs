@@ -741,5 +741,5 @@ pub fn parse_options<T: serde::de::DeserializeOwned + Default>(
     if value.is_null() {
         return Ok(T::default());
     }
-    serde_json::from_value(value).map_err(|e| format!("invalid options for `{rule}`: {e}"))
+    T::deserialize(&value).map_err(|e| format!("invalid options for `{rule}`: {e}"))
 }

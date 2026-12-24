@@ -11,18 +11,22 @@ mod scripts;
 mod workspace;
 
 pub use classify::{
-    Resolved, Target, bare_package_name, core as classify_core, is_skipped_specifier,
-    tsconfig_paths_match,
+    Resolved, Target, bare_package_name, core as classify_core, is_custom_scheme_specifier,
+    is_skipped_specifier, tsconfig_paths_match,
 };
 pub use manifest::{InstalledMeta, Manifest, PreloadedInstalled, scan_dependency_members};
 pub use options::{ResolveConfig, ResolveMode, TsconfigMode};
 pub use overlay::OverlayFs;
 pub use oxc_resolver::TsConfig;
-pub use scripts::{ScriptUses, extract_script_uses};
-pub use workspace::{Workspace, WorkspacePackage};
+pub use scripts::{ScriptUses, extract_script_uses, extract_script_uses_with_own_scripts};
+pub use workspace::{
+    Workspace, WorkspacePackage, collect_pnpm_included_catalogs, pnpm_include_paths_from_yaml,
+    read_contained_catalog_yaml,
+};
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use oxc_resolver::{ResolveError, Resolver as OxcResolver, ResolverGeneric, ResolverImpl};
 use oxcruise_core::DepKinds;
@@ -40,11 +44,33 @@ impl OxcBackend {
             Self::Overlay(r) => r,
         }
     }
+
+    fn clone_with_options(&self, opts: oxc_resolver::ResolveOptions) -> Self {
+        match self {
+            Self::Os(r) => Self::Os(r.clone_with_options(opts)),
+            Self::Overlay(r) => Self::Overlay(r.clone_with_options(opts)),
+        }
+    }
+}
+
+/// How a dependency extracted from a stylesheet should be resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StylesheetResolveMode {
+    /// Standard stylesheet reference (`@import`, `@use`, `@forward`).
+    #[default]
+    Default,
+    /// CSS `url(...)` / `@import url(...)`: prefers `.css` before `.scss`/`.sass` and skips partials.
+    PreferCss,
+    /// `@plugin` / `@config`: resolves with the JS/TS resolver first before stylesheet fallback.
+    JsFirst,
 }
 
 pub struct Resolver {
     esm: OxcBackend,
     cjs: OxcBackend,
+    css: OnceLock<OxcBackend>,
+    sass: OnceLock<OxcBackend>,
+    less: OnceLock<OxcBackend>,
     config: ResolveConfig,
     /// `config.root` without a Windows verbatim prefix, for `relative`.
     plain_root: PathBuf,
@@ -101,6 +127,9 @@ impl Resolver {
         Self {
             esm,
             cjs,
+            css: OnceLock::new(),
+            sass: OnceLock::new(),
+            less: OnceLock::new(),
             plain_root: simplify_path(&config.root),
             config,
             manifests,
@@ -153,7 +182,14 @@ impl Resolver {
             Some(m) => classify::ManifestLookup::Known(m),
             None => classify::ManifestLookup::Uncached,
         };
-        self.resolve_inner(from_file, specifier, mode, lookup, None)
+        self.resolve_inner(
+            from_file,
+            specifier,
+            mode,
+            lookup,
+            None,
+            StylesheetResolveMode::Default,
+        )
     }
 
     /// Like [`Resolver::resolve_with_manifest`], lazily populating `from_manifest` only when the
@@ -173,7 +209,325 @@ impl Resolver {
             mode,
             classify::ManifestLookup::Lazy(from_manifest),
             from_tsconfig,
+            StylesheetResolveMode::Default,
         )
+    }
+
+    /// Resolve a dependency extracted from a stylesheet (`.css`, `.scss`, `.sass`, `.less`)
+    /// using the requested [`StylesheetResolveMode`].
+    pub fn resolve_stylesheet_with_cached_context(
+        &self,
+        from_file: &Path,
+        specifier: &str,
+        mode: ResolveMode,
+        from_manifest: &mut Option<Option<std::sync::Arc<Manifest>>>,
+        from_tsconfig: Option<Option<&TsConfig>>,
+        style_mode: StylesheetResolveMode,
+    ) -> Resolved {
+        self.resolve_inner(
+            from_file,
+            specifier,
+            mode,
+            classify::ManifestLookup::Lazy(from_manifest),
+            from_tsconfig,
+            style_mode,
+        )
+    }
+
+    fn stylesheet_oxc(&self, kind: options::StylesheetKind) -> &ResolverImpl {
+        let cell = match kind {
+            options::StylesheetKind::Css => &self.css,
+            options::StylesheetKind::Sass => &self.sass,
+            options::StylesheetKind::Less => &self.less,
+        };
+        cell.get_or_init(|| {
+            self.esm
+                .clone_with_options(options::to_oxc_stylesheet(&self.config, kind))
+        })
+        .as_impl()
+    }
+
+    fn file_exists(&self, path: &Path) -> bool {
+        match &self.config.overlay {
+            Some(ov) => ov.is_file(path),
+            None => path.is_file(),
+        }
+    }
+
+    /// Canonicalize a directly probed path through the active filesystem so symlinks match
+    /// `oxc_resolver`'s default canonicalization.
+    fn canonicalize_probed(&self, path: PathBuf) -> PathBuf {
+        let res = match &self.config.overlay {
+            Some(ov) => ov.canonicalize(&path),
+            None => std::fs::canonicalize(&path).map(|c| simplify_path(&c)),
+        };
+        res.unwrap_or(path)
+    }
+
+    fn probe_stylesheet_path(
+        &self,
+        base_dir: &Path,
+        rel: &str,
+        kind: options::StylesheetKind,
+        allow_sass_partial: bool,
+    ) -> Option<PathBuf> {
+        let found = self.probe_stylesheet_path_raw(base_dir, rel, kind, allow_sass_partial)?;
+        Some(self.canonicalize_probed(found))
+    }
+
+    fn probe_stylesheet_path_raw(
+        &self,
+        base_dir: &Path,
+        rel: &str,
+        kind: options::StylesheetKind,
+        allow_sass_partial: bool,
+    ) -> Option<PathBuf> {
+        let joined = normalize_joined(base_dir, rel)?;
+        let ext = joined.extension().and_then(|e| e.to_str());
+        if matches!(ext, Some("css" | "scss" | "sass" | "less")) {
+            if self.file_exists(&joined) {
+                return Some(joined);
+            }
+            if allow_sass_partial
+                && ext != Some("css")
+                && let Some(partial) = with_leading_underscore(&joined)
+                && self.file_exists(&partial)
+            {
+                return Some(partial);
+            }
+            return None;
+        }
+        if self.file_exists(&joined) {
+            return Some(joined);
+        }
+        let exts: &[&str] = match kind {
+            options::StylesheetKind::Css => &[".css", ".scss", ".sass", ".less"],
+            options::StylesheetKind::Sass => &[".scss", ".sass", ".css"],
+            options::StylesheetKind::Less => &[".less", ".css"],
+        };
+        let base_str = joined.to_string_lossy();
+        for e in exts {
+            let cand = PathBuf::from(format!("{base_str}{e}"));
+            if self.file_exists(&cand) {
+                return Some(cand);
+            }
+        }
+        if allow_sass_partial && let Some(partial_base) = with_leading_underscore(&joined) {
+            let p_str = partial_base.to_string_lossy();
+            for e in &[".scss", ".sass", ".css"] {
+                let cand = PathBuf::from(format!("{p_str}{e}"));
+                if self.file_exists(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        let index_names: &[&str] = if allow_sass_partial {
+            &[
+                "_index.scss",
+                "_index.sass",
+                "index.scss",
+                "index.sass",
+                "index.css",
+            ]
+        } else {
+            match kind {
+                options::StylesheetKind::Css => &["index.css"],
+                options::StylesheetKind::Sass => &["index.scss", "index.sass", "index.css"],
+                options::StylesheetKind::Less => &["index.less", "index.css"],
+            }
+        };
+        for idx in index_names {
+            let cand = joined.join(idx);
+            if self.file_exists(&cand) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_stylesheet(
+        &self,
+        from_file: &Path,
+        specifier: &str,
+        mode: ResolveMode,
+        from_manifest: classify::ManifestLookup<'_>,
+        from_tsconfig: Option<Option<&TsConfig>>,
+        style_mode: StylesheetResolveMode,
+        ext: &str,
+    ) -> Resolved {
+        // `@plugin` / `@config` reference JS/TS plugins or configs first, so a package with both
+        // `"style"` and `"main"` resolves its JS entry instead of its stylesheet.
+        if style_mode == StylesheetResolveMode::JsFirst {
+            match self.oxc(mode).resolve_file(from_file, specifier) {
+                Ok(res) => {
+                    return classify::resolved(
+                        self,
+                        from_file,
+                        from_manifest,
+                        from_tsconfig,
+                        specifier,
+                        res.into_path_buf(),
+                    );
+                }
+                Err(ResolveError::Builtin { resolved, .. }) => return classify::core(&resolved),
+                Err(_) => {}
+            }
+        }
+
+        let prefer_css = style_mode == StylesheetResolveMode::PreferCss;
+        let is_sass = matches!(ext, "scss" | "sass");
+        let is_less = ext == "less";
+        let kind = if prefer_css || ext == "css" {
+            options::StylesheetKind::Css
+        } else if is_sass {
+            options::StylesheetKind::Sass
+        } else {
+            options::StylesheetKind::Less
+        };
+        let allow_sass_partial = is_sass && !prefer_css && !specifier.ends_with(".css");
+        let from_dir = from_file.parent().unwrap_or(from_file);
+        let has_config_alias = self
+            .config
+            .alias
+            .iter()
+            .any(|(k, _)| classify::alias_matches(k, specifier));
+
+        // Vite-style root-relative `/src/...` stylesheet imports resolve from the nearest
+        // package/app root (falling back to the cruise root).
+        if !has_config_alias && let Some(root_rel) = specifier.strip_prefix('/') {
+            let mut roots: Vec<PathBuf> = vec![];
+            if let Some(m) = self.manifests.nearest(from_dir) {
+                roots.push(m.dir.clone());
+            }
+            if !roots.iter().any(|r| r == &self.plain_root) {
+                roots.push(self.plain_root.clone());
+            }
+            for root_dir in roots {
+                if let Some(found) =
+                    self.probe_stylesheet_path(&root_dir, root_rel, kind, allow_sass_partial)
+                {
+                    return classify::resolved(
+                        self,
+                        from_file,
+                        from_manifest,
+                        from_tsconfig,
+                        specifier,
+                        found,
+                    );
+                }
+            }
+        }
+
+        // Relative paths (and bare Sass `@use "tokens"` relative to the current directory).
+        if !has_config_alias
+            && (specifier.starts_with("./")
+                || specifier.starts_with("../")
+                || (allow_sass_partial
+                    && !specifier.starts_with(['/', '@', '#'])
+                    && !specifier.contains(':')))
+            && let Some(found) =
+                self.probe_stylesheet_path(from_dir, specifier, kind, allow_sass_partial)
+        {
+            return classify::resolved(
+                self,
+                from_file,
+                from_manifest,
+                from_tsconfig,
+                specifier,
+                found,
+            );
+        }
+
+        // Primary stylesheet resolver (aliases, tsconfig paths, node_modules `style`/`sass` exports).
+        let primary = self.stylesheet_oxc(kind);
+        if let Ok(res) = primary.resolve_file(from_file, specifier) {
+            return classify::resolved(
+                self,
+                from_file,
+                from_manifest,
+                from_tsconfig,
+                specifier,
+                res.into_path_buf(),
+            );
+        }
+
+        // For `@import url(...)` in Sass where `.css` didn't exist, fall back to Sass extensions.
+        if prefer_css
+            && is_sass
+            && let Ok(res) = self
+                .stylesheet_oxc(options::StylesheetKind::Sass)
+                .resolve_file(from_file, specifier)
+        {
+            return classify::resolved(
+                self,
+                from_file,
+                from_manifest,
+                from_tsconfig,
+                specifier,
+                res.into_path_buf(),
+            );
+        }
+
+        // Aliased / package Sass partials (`@/styles/tokens` -> `@/styles/_tokens`, `/_index`).
+        if allow_sass_partial {
+            let sass = self.stylesheet_oxc(options::StylesheetKind::Sass);
+            if let Some(partial_spec) = sass_partial_specifier(specifier)
+                && let Ok(res) = sass.resolve_file(from_file, &partial_spec)
+            {
+                return classify::resolved(
+                    self,
+                    from_file,
+                    from_manifest,
+                    from_tsconfig,
+                    specifier,
+                    res.into_path_buf(),
+                );
+            }
+            if !specifier.ends_with('/') {
+                let index_spec = format!("{specifier}/_index");
+                if let Ok(res) = sass.resolve_file(from_file, &index_spec) {
+                    return classify::resolved(
+                        self,
+                        from_file,
+                        from_manifest,
+                        from_tsconfig,
+                        specifier,
+                        res.into_path_buf(),
+                    );
+                }
+            }
+        }
+
+        // Fallback to JS/TS resolver for `@plugin` / `@config` (e.g. `@tailwindcss/typography`,
+        // `./tailwind.config.ts`).
+        let _ = is_less;
+        match self.oxc(mode).resolve_file(from_file, specifier) {
+            Ok(res) => classify::resolved(
+                self,
+                from_file,
+                from_manifest,
+                from_tsconfig,
+                specifier,
+                res.into_path_buf(),
+            ),
+            Err(ResolveError::Builtin { resolved, .. }) => classify::core(&resolved),
+            Err(_)
+                if classify::is_custom_scheme_specifier(specifier)
+                    && !classify::has_explicit_alias_or_tsconfig_path(
+                        self,
+                        from_file,
+                        from_tsconfig,
+                        specifier,
+                    ) =>
+            {
+                Resolved {
+                    target: Target::Skip,
+                    kinds: DepKinds::empty(),
+                }
+            }
+            Err(e) => classify::unresolved(&e),
+        }
     }
 
     fn resolve_inner(
@@ -183,6 +537,7 @@ impl Resolver {
         mode: ResolveMode,
         from_manifest: classify::ManifestLookup<'_>,
         from_tsconfig: Option<Option<&TsConfig>>,
+        style_mode: StylesheetResolveMode,
     ) -> Resolved {
         if classify::is_skipped_specifier(specifier) {
             return Resolved {
@@ -195,6 +550,19 @@ impl Resolver {
         }
         // oxc_resolver's tsconfig discovery does not recognise `\\?\` paths.
         let from_file = &*plain(from_file);
+        if let Some(ext) = from_file.extension().and_then(|e| e.to_str())
+            && matches!(ext, "css" | "scss" | "sass" | "less")
+        {
+            return self.resolve_stylesheet(
+                from_file,
+                specifier,
+                mode,
+                from_manifest,
+                from_tsconfig,
+                style_mode,
+                ext,
+            );
+        }
         match self.oxc(mode).resolve_file(from_file, specifier) {
             Ok(res) => classify::resolved(
                 self,
@@ -205,8 +573,54 @@ impl Resolver {
                 res.into_path_buf(),
             ),
             Err(ResolveError::Builtin { resolved, .. }) => classify::core(&resolved),
-            Err(e) => classify::unresolved(&e),
+            Err(e) => {
+                // Fallback for relative filenames containing a literal `?` (e.g. `./what?v.ts`)
+                // which `oxc_resolver` strips as a query string before probing disk.
+                if (specifier.starts_with("./") || specifier.starts_with("../"))
+                    && specifier.contains('?')
+                    && let Some(found) = self.probe_literal_question_mark(from_file, specifier)
+                {
+                    return classify::resolved(
+                        self,
+                        from_file,
+                        from_manifest,
+                        from_tsconfig,
+                        specifier,
+                        found,
+                    );
+                }
+                if classify::is_custom_scheme_specifier(specifier)
+                    && !classify::has_explicit_alias_or_tsconfig_path(
+                        self,
+                        from_file,
+                        from_tsconfig,
+                        specifier,
+                    )
+                {
+                    return Resolved {
+                        target: Target::Skip,
+                        kinds: DepKinds::empty(),
+                    };
+                }
+                classify::unresolved(&e)
+            }
         }
+    }
+
+    fn probe_literal_question_mark(&self, from_file: &Path, specifier: &str) -> Option<PathBuf> {
+        let from_dir = from_file.parent()?;
+        let joined = normalize_joined(from_dir, specifier)?;
+        if self.file_exists(&joined) {
+            return Some(self.canonicalize_probed(joined));
+        }
+        let base_str = joined.to_string_lossy();
+        for ext in options::DEFAULT_EXTENSIONS {
+            let cand = PathBuf::from(format!("{base_str}{ext}"));
+            if self.file_exists(&cand) {
+                return Some(self.canonicalize_probed(cand));
+            }
+        }
+        None
     }
 
     pub(crate) fn oxc(&self, mode: ResolveMode) -> &ResolverImpl {
@@ -272,6 +686,46 @@ impl Resolver {
     /// root keep their `..` segments.
     pub fn relative(&self, path: &Path) -> String {
         relative_plain(&self.plain_root, path)
+    }
+}
+
+fn normalize_joined(base: &Path, rel: &str) -> Option<PathBuf> {
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    Some(out)
+}
+
+fn with_leading_underscore(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    if name.starts_with('_') {
+        return None;
+    }
+    Some(path.with_file_name(format!("_{name}")))
+}
+
+fn sass_partial_specifier(spec: &str) -> Option<String> {
+    if spec.is_empty() || spec.ends_with('/') {
+        return None;
+    }
+    match spec.rsplit_once('/') {
+        Some((dir, base)) => {
+            if base.is_empty() || base.starts_with('_') {
+                None
+            } else {
+                Some(format!("{dir}/_{base}"))
+            }
+        }
+        None => (!spec.starts_with('_')).then(|| format!("_{spec}")),
     }
 }
 
@@ -422,5 +876,269 @@ mod path_tests {
         // Redundant slashes / curdir fall back cleanly
         assert_eq!(rel("/repo", "/repo/./src/a.ts"), "src/a.ts");
         assert_eq!(rel("/repo", "/repo//src/a.ts"), "src/a.ts");
+    }
+
+    #[test]
+    fn stylesheet_resolution_handles_sass_partials_url_preference_and_root_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("package.json", r#"{ "name": "app" }"#);
+        write("src/styles/app.scss", "");
+        write("src/styles/_tokens.scss", "");
+        write("src/styles/mixins/_index.scss", "");
+        write("src/styles/reset.css", "");
+        write("src/styles/reset.scss", "");
+        write("src/styles/_only-partial.scss", "");
+        write("src/base/theme.scss", "");
+        write("src/styles/other.less", "");
+        write("src/styles/vars.less", "");
+
+        let resolver = Resolver::new(ResolveConfig::new(&root));
+        let app_scss = root.join("src/styles/app.scss");
+        let other_less = root.join("src/styles/other.less");
+
+        // Sass partial (`./tokens` -> `_tokens.scss`) and directory `_index.scss`
+        assert_eq!(
+            resolver
+                .resolve(&app_scss, "./tokens", ResolveMode::Esm)
+                .target,
+            Target::Local(root.join("src/styles/_tokens.scss"))
+        );
+        assert_eq!(
+            resolver
+                .resolve(&app_scss, "./mixins", ResolveMode::Esm)
+                .target,
+            Target::Local(root.join("src/styles/mixins/_index.scss"))
+        );
+        // Explicit `.css` in Sass must NOT probe `_only-partial.scss` (Knip #2650)
+        assert!(matches!(
+            resolver
+                .resolve(&app_scss, "./only-partial.css", ResolveMode::Esm)
+                .target,
+            Target::Unresolved(_)
+        ));
+        // `@import url("./reset")` (`StylesheetResolveMode::PreferCss`) prefers `.css` over `.scss` (Fallow #7323)
+        let mut manifest_slot = None;
+        assert_eq!(
+            resolver
+                .resolve_stylesheet_with_cached_context(
+                    &app_scss,
+                    "./reset",
+                    ResolveMode::Esm,
+                    &mut manifest_slot,
+                    None,
+                    StylesheetResolveMode::PreferCss,
+                )
+                .target,
+            Target::Local(root.join("src/styles/reset.css"))
+        );
+        // Plain Sass `@use "./reset"` prefers `.scss` over `.css`
+        assert_eq!(
+            resolver
+                .resolve(&app_scss, "./reset", ResolveMode::Esm)
+                .target,
+            Target::Local(root.join("src/styles/reset.scss"))
+        );
+        // Vite-style root-relative `/src/base/theme`
+        assert_eq!(
+            resolver
+                .resolve(&app_scss, "/src/base/theme", ResolveMode::Esm)
+                .target,
+            Target::Local(root.join("src/base/theme.scss"))
+        );
+        // Less extensionless import
+        assert_eq!(
+            resolver
+                .resolve(&other_less, "./vars", ResolveMode::Esm)
+                .target,
+            Target::Local(root.join("src/styles/vars.less"))
+        );
+    }
+
+    #[test]
+    fn custom_scheme_specifiers_skip_unless_aliased() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.ts"), "").unwrap();
+        std::fs::write(root.join("src/virtual-mod.ts"), "").unwrap();
+
+        let mut cfg = ResolveConfig::new(&root);
+        cfg.alias.push((
+            "virtual:aliased".to_string(),
+            vec![
+                root.join("src/virtual-mod.ts")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+        ));
+        let resolver = Resolver::new(cfg);
+        let app = root.join("src/app.ts");
+
+        // Unaliased virtual schemes skip cleanly.
+        for spec in [
+            "virtual:pwa-register",
+            "uno:icons.css",
+            "cloudflare:workers",
+            "bun:sqlite",
+            "astro:content",
+            "directcss:./x",
+        ] {
+            assert_eq!(
+                resolver.resolve(&app, spec, ResolveMode::Esm).target,
+                Target::Skip,
+                "expected {spec} to skip"
+            );
+        }
+        // Configured alias for a custom scheme still resolves.
+        assert_eq!(
+            resolver
+                .resolve(&app, "virtual:aliased", ResolveMode::Esm)
+                .target,
+            Target::Local(root.join("src/virtual-mod.ts"))
+        );
+        // Broken configured alias for a custom scheme stays Unresolved instead of silently Skip.
+        let mut broken_cfg = ResolveConfig::new(&root);
+        broken_cfg.alias.push((
+            "virtual:broken".to_string(),
+            vec![
+                root.join("src/does-not-exist.ts")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+        ));
+        let broken_resolver = Resolver::new(broken_cfg);
+        assert!(matches!(
+            broken_resolver
+                .resolve(&app, "virtual:broken", ResolveMode::Esm)
+                .target,
+            Target::Unresolved(_)
+        ));
+        // `node:` stays Core; Windows drive prefixes are not treated as custom schemes.
+        assert_eq!(
+            resolver.resolve(&app, "node:fs", ResolveMode::Esm).target,
+            Target::Core("fs".to_string())
+        );
+        assert!(!is_custom_scheme_specifier("C:\\foo\\bar.ts"));
+        assert!(!is_custom_scheme_specifier("file:///tmp/a.ts"));
+        assert!(!is_custom_scheme_specifier("node:path"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_question_mark_in_relative_filename_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/index.ts"), "").unwrap();
+        std::fs::write(root.join("src/what?v.ts"), "").unwrap();
+
+        let resolver = Resolver::new(ResolveConfig::new(&root));
+        let index = root.join("src/index.ts");
+        assert_eq!(
+            resolver
+                .resolve(&index, "./what?v.ts", ResolveMode::Esm)
+                .target,
+            Target::Local(root.join("src/what?v.ts"))
+        );
+        assert_eq!(
+            resolver
+                .resolve(&index, "./what?v", ResolveMode::Esm)
+                .target,
+            Target::Local(root.join("src/what?v.ts"))
+        );
+    }
+
+    #[test]
+    fn stylesheet_plugin_resolves_js_entry_before_style_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        let write = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        write("src/app.css", "");
+        write(
+            "node_modules/dual-plugin/package.json",
+            r#"{"name":"dual-plugin","main":"./plugin.js","style":"./styles.css"}"#,
+        );
+        write("node_modules/dual-plugin/plugin.js", "module.exports = {};");
+        write("node_modules/dual-plugin/styles.css", "body {}");
+
+        let resolver = Resolver::new(ResolveConfig::new(&root));
+        let app_css = root.join("src/app.css");
+        let mut manifest_slot = None;
+
+        // `@plugin "dual-plugin"` (`JsFirst`) resolves `./plugin.js`.
+        assert_eq!(
+            resolver
+                .resolve_stylesheet_with_cached_context(
+                    &app_css,
+                    "dual-plugin",
+                    ResolveMode::Esm,
+                    &mut manifest_slot,
+                    None,
+                    StylesheetResolveMode::JsFirst,
+                )
+                .target,
+            Target::Npm {
+                path: root.join("node_modules/dual-plugin/plugin.js"),
+                package: "dual-plugin".to_string(),
+            }
+        );
+        // Normal `@import "dual-plugin"` (`Default`) still resolves `./styles.css`.
+        assert_eq!(
+            resolver
+                .resolve_stylesheet_with_cached_context(
+                    &app_css,
+                    "dual-plugin",
+                    ResolveMode::Esm,
+                    &mut manifest_slot,
+                    None,
+                    StylesheetResolveMode::Default,
+                )
+                .target,
+            Target::Npm {
+                path: root.join("node_modules/dual-plugin/styles.css"),
+                package: "dual-plugin".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn exact_dollar_alias_does_not_block_root_relative_stylesheet_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.scss"), "").unwrap();
+        std::fs::write(root.join("src/theme.scss"), "$c: red;").unwrap();
+
+        let mut cfg = ResolveConfig::new(&root);
+        cfg.alias
+            .push(("/src$".to_string(), vec!["./src/index.ts".to_string()]));
+        let resolver = Resolver::new(cfg);
+        let app_scss = root.join("src/app.scss");
+        let mut manifest_slot = None;
+
+        // `/src$` is an exact alias, so `/src/theme.scss` must still resolve via root-relative probe.
+        assert_eq!(
+            resolver
+                .resolve_stylesheet_with_cached_context(
+                    &app_scss,
+                    "/src/theme.scss",
+                    ResolveMode::Esm,
+                    &mut manifest_slot,
+                    None,
+                    StylesheetResolveMode::Default,
+                )
+                .target,
+            Target::Local(root.join("src/theme.scss"))
+        );
     }
 }

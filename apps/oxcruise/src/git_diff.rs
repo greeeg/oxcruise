@@ -156,6 +156,27 @@ pub fn resolve_git_diff(
     let mut blobs_to_read: Vec<(String, PathBuf)> = Vec::new();
     let mut has_untracked = false;
 
+    // Collect pnpm 12 `include:` catalog YAML paths from any `pnpm-workspace.yaml` at or above
+    // `plain_cwd` (up to `repo_root`) so changes to included catalog files invalidate workspace
+    // resolution and load their Base contents.
+    let mut included_catalogs: FxHashSet<PathBuf> = FxHashSet::default();
+    {
+        let mut dir = Some(plain_cwd.as_path());
+        while let Some(d) = dir {
+            for p in oxcruise_resolve::collect_pnpm_included_catalogs(d, None) {
+                included_catalogs.insert(p);
+            }
+            if d == repo_root {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    // Track diffed/untracked entries that might turn out to be referenced by a Base-only
+    // `pnpm-workspace.yaml` (or Base-only nested catalog include) once Base blobs are loaded.
+    let mut deferred_diff_entries: FxHashMap<PathBuf, (u8, String)> = FxHashMap::default();
+    let mut deferred_untracked: FxHashSet<PathBuf> = FxHashSet::default();
+
     for raw in untracked_bytes.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
@@ -166,7 +187,8 @@ pub fn resolve_git_diff(
         };
         let abs = repo_root.join(git_rel);
         let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
-        let is_res_cfg = is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs);
+        let is_res_cfg = (is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs))
+            || included_catalogs.contains(&abs);
         let is_tool_cfg = !is_res_cfg
             && is_tool_config_for_cwd(&abs, &plain_cwd, in_cwd, wants_tool_config_entries);
         if is_res_cfg {
@@ -182,6 +204,8 @@ pub fn resolve_git_diff(
             wants_file_tree,
         ) {
             overlay.absent.insert(abs);
+        } else if !is_res_cfg {
+            deferred_untracked.insert(abs);
         }
     }
 
@@ -203,7 +227,8 @@ pub fn resolve_git_diff(
         };
         let abs = repo_root.join(git_rel);
         let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
-        let is_res_cfg = is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs);
+        let is_res_cfg = (is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs))
+            || included_catalogs.contains(&abs);
         let is_tool_cfg = !is_res_cfg
             && is_tool_config_for_cwd(&abs, &plain_cwd, in_cwd, wants_tool_config_entries);
         if is_res_cfg {
@@ -218,6 +243,8 @@ pub fn resolve_git_diff(
             b'A' => {
                 if should_mark_absent(&abs, &plain_cwd, in_cwd, is_cfg, wants_file_tree) {
                     overlay.absent.insert(abs);
+                } else if !is_res_cfg {
+                    deferred_diff_entries.insert(abs, (code, git_rel.to_string()));
                 }
             }
             b'D' => {
@@ -227,11 +254,16 @@ pub fn resolve_git_diff(
                 if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
                     overlay.deleted.insert(abs.clone());
                     blobs_to_read.push((git_rel.to_string(), abs));
+                } else if !is_res_cfg {
+                    deferred_diff_entries.insert(abs, (code, git_rel.to_string()));
                 }
             }
             b'M' | b'T' | b'U' | b'C' if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) => {
                 git_modified_rel.insert(oxcruise_resolve::relative_to(&plain_cwd, &abs));
                 blobs_to_read.push((git_rel.to_string(), abs));
+            }
+            b'M' | b'T' | b'U' | b'C' if !is_res_cfg => {
+                deferred_diff_entries.insert(abs, (code, git_rel.to_string()));
             }
             _ => {}
         }
@@ -239,6 +271,60 @@ pub fn resolve_git_diff(
 
     if !blobs_to_read.is_empty() {
         load_blobs_batch(&repo_root, &base_sha_full, &blobs_to_read, &mut overlay)?;
+    }
+
+    // Also follow `include:` references inside Base blobs of `pnpm-workspace.yaml` so catalog
+    // files modified/deleted only in Base are loaded too.
+    if !deferred_diff_entries.is_empty() || !deferred_untracked.is_empty() {
+        let mut ws_roots: Vec<PathBuf> = Vec::new();
+        let mut dir = Some(plain_cwd.as_path());
+        while let Some(d) = dir {
+            if overlay.files.contains_key(&d.join("pnpm-workspace.yaml"))
+                || d.join("pnpm-workspace.yaml").is_file()
+            {
+                ws_roots.push(d.to_path_buf());
+            }
+            if d == repo_root {
+                break;
+            }
+            dir = d.parent();
+        }
+        let mut extra_blobs: Vec<(String, PathBuf)> = Vec::new();
+        for ws_root in &ws_roots {
+            let pnpm_path = ws_root.join("pnpm-workspace.yaml");
+            let Some(yaml) =
+                oxcruise_resolve::read_contained_catalog_yaml(ws_root, &pnpm_path, Some(&overlay))
+            else {
+                continue;
+            };
+            for inc in oxcruise_resolve::pnpm_include_paths_from_yaml(ws_root, &yaml) {
+                if included_catalogs.insert(inc.clone()) {
+                    if deferred_untracked.remove(&inc) {
+                        overlay.resolve_config_changed = true;
+                        overlay.absent.insert(inc);
+                    } else if let Some((code, git_rel)) = deferred_diff_entries.remove(&inc) {
+                        overlay.resolve_config_changed = true;
+                        match code {
+                            b'A' => {
+                                overlay.absent.insert(inc);
+                            }
+                            b'D' => {
+                                overlay.deleted.insert(inc.clone());
+                                extra_blobs.push((git_rel, inc));
+                            }
+                            _ => {
+                                git_modified_rel
+                                    .insert(oxcruise_resolve::relative_to(&plain_cwd, &inc));
+                                extra_blobs.push((git_rel, inc));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !extra_blobs.is_empty() {
+            load_blobs_batch(&repo_root, &base_sha_full, &extra_blobs, &mut overlay)?;
+        }
     }
     overlay.finalize_deleted(&repo_root);
 
@@ -363,7 +449,15 @@ pub(crate) fn is_tool_config_path(path: &Path) -> bool {
     }
     matches!(
         name,
-        ".babelrc" | ".eslintrc" | ".prettierrc" | ".stylelintrc" | ".commitlintrc"
+        ".babelrc"
+            | ".eslintrc"
+            | ".prettierrc"
+            | ".stylelintrc"
+            | ".commitlintrc"
+            | "vercel.json"
+            | "wrangler.json"
+            | "wrangler.jsonc"
+            | "wrangler.toml"
     ) || [
         "vite.config.",
         "vitest.config.",
@@ -1220,6 +1314,10 @@ mod tests {
             true
         ));
         assert!(is_tool_config_path(Path::new("/repo/vite.config.ts")));
+        assert!(is_tool_config_path(Path::new("/repo/vercel.json")));
+        assert!(is_tool_config_path(Path::new("/repo/wrangler.json")));
+        assert!(is_tool_config_path(Path::new("/repo/wrangler.jsonc")));
+        assert!(is_tool_config_path(Path::new("/repo/wrangler.toml")));
         // Non-HTML tool configs stay tracked even when `in_cwd` is false due to graph ignore.
         assert!(is_tool_config_for_cwd(
             Path::new("/repo/packages/app/.prettierrc"),

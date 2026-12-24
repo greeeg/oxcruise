@@ -5,7 +5,7 @@
 
 use oxcruise_core::{DepKinds, ModuleSystem, Span};
 
-use crate::facts::FactsBuilder;
+use crate::facts::{FactsBuilder, StylesheetContext};
 
 pub(crate) fn extract(source: &str, b: &mut FactsBuilder<'_>) {
     let bytes = source.as_bytes();
@@ -47,18 +47,33 @@ pub(crate) fn extract(source: &str, b: &mut FactsBuilder<'_>) {
             if let Some(&kw) = matched {
                 i += 1 + kw.len();
                 i = skip_ws(bytes, i);
+                let is_js_at_rule =
+                    kw.eq_ignore_ascii_case("plugin") || kw.eq_ignore_ascii_case("config");
                 // `@import url("...")`
                 if bytes
                     .get(i..i + 4)
                     .is_some_and(|s| s.eq_ignore_ascii_case(b"url("))
                 {
                     if let Some((spec, s, e, next)) = read_url_arg(source, i + 4) {
-                        push_css_dep(spec, s, e, stmt_start, DepKinds::IMPORT, b);
+                        push_css_dep(
+                            spec,
+                            s,
+                            e,
+                            stmt_start,
+                            DepKinds::IMPORT | DepKinds::URL,
+                            StylesheetContext::Url,
+                            b,
+                        );
                         i = next;
                         continue;
                     }
                 } else if let Some((spec, s, e, next)) = read_quoted(source, i) {
-                    push_css_dep(spec, s, e, stmt_start, DepKinds::IMPORT, b);
+                    let ctx = if is_js_at_rule {
+                        StylesheetContext::JsModule
+                    } else {
+                        StylesheetContext::Default
+                    };
+                    push_css_dep(spec, s, e, stmt_start, DepKinds::IMPORT, ctx, b);
                     i = next;
                     continue;
                 }
@@ -75,7 +90,15 @@ pub(crate) fn extract(source: &str, b: &mut FactsBuilder<'_>) {
         {
             let stmt_start = i as u32;
             if let Some((spec, s, e, next)) = read_url_arg(source, i + 4) {
-                push_css_dep(spec, s, e, stmt_start, DepKinds::URL, b);
+                push_css_dep(
+                    spec,
+                    s,
+                    e,
+                    stmt_start,
+                    DepKinds::URL,
+                    StylesheetContext::Url,
+                    b,
+                );
                 i = next;
                 continue;
             }
@@ -149,6 +172,7 @@ fn push_css_dep(
     end: usize,
     stmt_start: u32,
     kind: DepKinds,
+    ctx: StylesheetContext,
     b: &mut FactsBuilder<'_>,
 ) {
     let spec = raw.trim();
@@ -173,12 +197,13 @@ fn push_css_dep(
     if clean.is_empty() {
         return;
     }
-    b.push_dep(
+    b.push_dep_with_context(
         clean,
         kind,
         ModuleSystem::Esm,
         Span::new(start as u32, end as u32),
         stmt_start,
+        ctx,
     );
 }
 
@@ -188,7 +213,7 @@ mod tests {
 
     use oxc_allocator::Allocator;
 
-    use crate::{ExtractOptions, extract};
+    use crate::{ExtractOptions, StylesheetContext, extract};
 
     #[test]
     fn extracts_css_and_scss_references_ignoring_comments_and_external_urls() {
@@ -224,6 +249,37 @@ mod tests {
                 "./tokens",
                 "./mixins",
                 "./bg.png",
+            ]
+        );
+        let plugin = facts
+            .deps
+            .iter()
+            .find(|d| d.specifier == "@tailwindcss/typography")
+            .unwrap();
+        assert_eq!(plugin.stylesheet_ctx, StylesheetContext::JsModule);
+    }
+
+    #[test]
+    fn preserves_distinct_stylesheet_contexts_for_same_specifier() {
+        let src = "@use './theme';\n@import url('./theme');\n@plugin './theme';\n";
+        let alloc = Allocator::default();
+        let facts = extract(
+            Path::new("src/app.scss"),
+            src,
+            &ExtractOptions::default(),
+            &alloc,
+        );
+        let ctxs: Vec<(&str, StylesheetContext)> = facts
+            .deps
+            .iter()
+            .map(|d| (d.specifier.as_str(), d.stylesheet_ctx))
+            .collect();
+        assert_eq!(
+            ctxs,
+            vec![
+                ("./theme", StylesheetContext::Default),
+                ("./theme", StylesheetContext::Url),
+                ("./theme", StylesheetContext::JsModule),
             ]
         );
     }

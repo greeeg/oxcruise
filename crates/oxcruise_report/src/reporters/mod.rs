@@ -34,7 +34,7 @@ pub trait ExternalReporters: Send + Sync {
 
 /// Concrete buffered writer over `&mut dyn Write`: lets `serde_json` inline every byte write
 /// into a `Vec<u8>` and flush in 64 KB chunks instead of making vtable calls per token.
-struct ChunkedWriter<'a> {
+pub(super) struct ChunkedWriter<'a> {
     buf: Vec<u8>,
     out: &'a mut dyn Write,
 }
@@ -42,14 +42,14 @@ struct ChunkedWriter<'a> {
 impl<'a> ChunkedWriter<'a> {
     const FLUSH_AT: usize = 64 * 1024;
 
-    fn new(out: &'a mut dyn Write) -> Self {
+    pub(super) fn new(out: &'a mut dyn Write) -> Self {
         Self {
             buf: Vec::with_capacity(Self::FLUSH_AT + 4096),
             out,
         }
     }
 
-    fn finish(mut self) -> io::Result<()> {
+    pub(super) fn finish(mut self) -> io::Result<()> {
         if !self.buf.is_empty() {
             self.out.write_all(&self.buf)?;
             self.buf.clear();
@@ -101,7 +101,7 @@ pub fn render(
         OutputFormat::Long => err::render(result, opts, true, out),
         OutputFormat::Json => {
             let mut w = ChunkedWriter::new(out);
-            serde_json::to_writer_pretty(&mut w, result).map_err(io::Error::other)?;
+            serde_json::to_writer_pretty(&mut w, result).map_err(io::Error::from)?;
             w.write_all(b"\n")?;
             w.finish()
         }

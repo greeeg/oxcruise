@@ -1,15 +1,158 @@
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 use oxcruise_core::ViolationLevel;
 
 use crate::{CruiseResult, Summary, ViolationOut};
 
+#[inline]
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+fn escape_code_content(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_bidi_control(c) || c == '\r' {
+            continue;
+        }
+        match c {
+            '|' => out.push_str("\\|"),
+            '\n' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Return true if `rest` contains a backtick run of exact length `ticks` (CommonMark code span
+/// closing delimiter).
+fn has_closing_backticks(rest: &str, ticks: usize) -> bool {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == ticks {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn strip_cr_and_bidi(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(|c| c == '\r' || is_bidi_control(c)) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(
+        s.chars()
+            .filter(|&c| c != '\r' && !is_bidi_control(c))
+            .collect(),
+    )
+}
+
+/// Escape untrusted message text for a Markdown table cell:
+/// - strips Unicode bidi control characters and carriage returns before delimiter analysis
+/// - escapes `|` and collapses newlines everywhere
+/// - outside inline backtick code spans (tracking CommonMark delimiter run lengths and backslash
+///   escapes), escapes `<`, `>`, `[`, `]` and breaks `@mentions` / `#123` with a zero-width space
+///   so PR comments cannot trigger unintended pings or HTML/link injection.
 fn escape_cell(s: &str) -> String {
-    s.replace('|', "\\|").replace('\r', "").replace('\n', " ")
+    let norm = strip_cr_and_bidi(s);
+    let mut out = String::with_capacity(norm.len());
+    let mut code_ticks: usize = 0;
+    let mut chars = norm.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if code_ticks == 0 && c == '\\' {
+            match chars.peek().copied() {
+                Some((_, '\\')) => {
+                    chars.next();
+                    out.push_str("\\\\");
+                    continue;
+                }
+                Some((_, '`')) => {
+                    chars.next();
+                    out.push_str("\\`");
+                    continue;
+                }
+                Some((_, next @ ('[' | ']' | '|'))) => {
+                    chars.next();
+                    out.push_str("\\\\\\");
+                    out.push(next);
+                    continue;
+                }
+                Some((_, '<')) => {
+                    chars.next();
+                    out.push_str("\\\\&lt;");
+                    continue;
+                }
+                Some((_, '>')) => {
+                    chars.next();
+                    out.push_str("\\\\&gt;");
+                    continue;
+                }
+                Some((_, next @ ('@' | '#'))) => {
+                    chars.next();
+                    out.push_str("\\\\");
+                    out.push(next);
+                    out.push('\u{200B}');
+                    continue;
+                }
+                _ => {
+                    out.push('\\');
+                    continue;
+                }
+            }
+        }
+        if c == '`' {
+            let mut run = 1usize;
+            let mut end = idx + 1;
+            while let Some(&(next_idx, '`')) = chars.peek() {
+                chars.next();
+                run += 1;
+                end = next_idx + 1;
+            }
+            for _ in 0..run {
+                out.push('`');
+            }
+            if code_ticks == 0 {
+                if has_closing_backticks(&norm[end..], run) {
+                    code_ticks = run;
+                }
+            } else if run == code_ticks {
+                code_ticks = 0;
+            }
+            continue;
+        }
+        let in_code = code_ticks > 0;
+        match c {
+            '|' => out.push_str("\\|"),
+            '\n' => out.push(' '),
+            '<' if !in_code => out.push_str("&lt;"),
+            '>' if !in_code => out.push_str("&gt;"),
+            '[' if !in_code => out.push_str("\\["),
+            ']' if !in_code => out.push_str("\\]"),
+            '@' | '#' if !in_code => {
+                out.push(c);
+                out.push('\u{200B}');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn code_cell(s: &str) -> String {
-    let escaped = escape_cell(s);
+    let escaped = escape_code_content(s);
     if !escaped.contains('`') {
         return format!("`{escaped}`");
     }
@@ -164,5 +307,48 @@ mod tests {
             tick_text.contains("| error | ``custom`rule`` | ``src/a`b.ts:1`` | bad |"),
             "{tick_text}"
         );
+    }
+
+    #[test]
+    fn escapes_html_links_mentions_and_bidi_controls() {
+        assert_eq!(
+            escape_cell(
+                "ping @alice & #123 <img src=x> [click](https://x) `keep @ok <T>` \u{202E}spoof"
+            ),
+            "ping @\u{200B}alice & #\u{200B}123 &lt;img src=x&gt; \\[click\\](https://x) `keep @ok <T>` spoof"
+        );
+        // Multi-backtick CommonMark code spans preserve `<T>` and single inner backticks.
+        assert_eq!(
+            escape_cell("bad ``<T>`` and `` `a` `` <raw>"),
+            "bad ``<T>`` and `` `a` `` &lt;raw&gt;"
+        );
+        // Unclosed backtick is literal text, not a code span, so `<script>` is still escaped.
+        assert_eq!(escape_cell("stray ` <script>"), "stray ` &lt;script&gt;");
+        // Backslash-escaped backtick must not open a two-backtick code span.
+        assert_eq!(
+            escape_cell("cannot resolve ``x`` \\``[click](/attacker)``x``"),
+            "cannot resolve ``x`` \\``\\[click\\](/attacker)``x``"
+        );
+        // Even number of backslashes does NOT escape the following code-span opener.
+        assert_eq!(
+            escape_cell("\\\\``<T>`` [click](/x)"),
+            "\\\\``<T>`` \\[click\\](/x)"
+        );
+        // Removing `\r` or bidi controls before delimiter counting prevents merged runs from
+        // leaving links unescaped.
+        assert_eq!(
+            escape_cell("cannot resolve ``\r````[click](/attacker)``x`"),
+            "cannot resolve ``````\\[click\\](/attacker)``x`"
+        );
+        assert_eq!(
+            escape_cell("cannot resolve ``\u{202E}````[click](/attacker)``x`"),
+            "cannot resolve ``````\\[click\\](/attacker)``x`"
+        );
+        // Backslash before brackets must not collapse into `\\[` and unescape a link.
+        assert_eq!(
+            escape_cell("\\[click\\](/attacker)"),
+            "\\\\\\[click\\\\\\](/attacker)"
+        );
+        assert_eq!(code_cell("src/\u{202E}evil.ts"), "`src/evil.ts`");
     }
 }

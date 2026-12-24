@@ -3,7 +3,9 @@ use std::io::{self, Write};
 use oxcruise_core::ViolationLevel;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
+use serde::ser::{SerializeSeq, Serializer as _};
 
+use super::ChunkedWriter;
 use crate::{CruiseResult, ViolationOut};
 
 #[derive(Serialize)]
@@ -61,35 +63,39 @@ pub fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
 pub fn render_violations(violations: &[ViolationOut], out: &mut dyn Write) -> io::Result<()> {
     let mut seen: FxHashMap<(&str, &str, Option<&str>, &str), u32> =
         FxHashMap::with_capacity_and_hasher(violations.len(), Default::default());
-    let issues: Vec<GitLabIssue<'_>> = violations
-        .iter()
-        .map(|v| {
-            let key = (
-                v.rule.as_str(),
-                v.from.as_str(),
-                v.to.as_deref(),
-                v.message.as_str(),
-            );
-            let occ = *seen.entry(key).and_modify(|c| *c += 1).or_insert(0);
-            GitLabIssue {
-                description: &v.message,
-                check_name: &v.rule,
-                fingerprint: fingerprint(v, occ),
-                severity: match v.level {
-                    ViolationLevel::Error => "major",
-                    ViolationLevel::Warn => "minor",
+    let mut w = ChunkedWriter::new(out);
+    let mut ser = serde_json::Serializer::pretty(&mut w);
+    let mut seq = ser
+        .serialize_seq(Some(violations.len()))
+        .map_err(io::Error::from)?;
+    for v in violations {
+        let key = (
+            v.rule.as_str(),
+            v.from.as_str(),
+            v.to.as_deref(),
+            v.message.as_str(),
+        );
+        let occ = *seen.entry(key).and_modify(|c| *c += 1).or_insert(0);
+        let issue = GitLabIssue {
+            description: &v.message,
+            check_name: &v.rule,
+            fingerprint: fingerprint(v, occ),
+            severity: match v.level {
+                ViolationLevel::Error => "major",
+                ViolationLevel::Warn => "minor",
+            },
+            location: GitLabLocation {
+                path: &v.from,
+                lines: GitLabLines {
+                    begin: v.line.unwrap_or(1).max(1),
                 },
-                location: GitLabLocation {
-                    path: &v.from,
-                    lines: GitLabLines {
-                        begin: v.line.unwrap_or(1).max(1),
-                    },
-                },
-            }
-        })
-        .collect();
-    serde_json::to_writer_pretty(&mut *out, &issues).map_err(io::Error::other)?;
-    writeln!(out)
+            },
+        };
+        seq.serialize_element(&issue).map_err(io::Error::from)?;
+    }
+    seq.end().map_err(io::Error::from)?;
+    w.write_all(b"\n")?;
+    w.finish()
 }
 
 #[cfg(test)]

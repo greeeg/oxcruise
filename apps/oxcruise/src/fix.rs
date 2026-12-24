@@ -52,6 +52,12 @@ pub(crate) fn normalize_rel_target(file: &str) -> Option<String> {
 
 type Edits = Vec<(u32, u32, String)>;
 
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
+}
+
 /// Recompute non-overlapping JSON comma-removal byte ranges for a subset of `unused-packages`
 /// entries in `package.json`, so `--baseline --fix` produces valid JSON even when a subset of
 /// unused entries in a section is baselined.
@@ -218,14 +224,21 @@ pub fn apply_where(
     for (file, edits) in files {
         let path = root.join(&file);
         let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
+        let has_bom = bytes.starts_with(UTF8_BOM);
         let mut out = apply_edits(&bytes, &file, &edits)?;
+        if has_bom && !out.starts_with(UTF8_BOM) {
+            let mut with_bom = Vec::with_capacity(UTF8_BOM.len() + out.len());
+            with_bom.extend_from_slice(UTF8_BOM);
+            with_bom.extend_from_slice(&out);
+            out = with_bom;
+        }
         // When `--baseline --fix` filters out a subset of `unused-packages` edits in a section
         // where every dependency was unused, applying only a subset can leave a stray/missing
         // comma. Recompute comma-removal ranges from the post-baseline violation subset.
         if Path::new(&file)
             .file_name()
             .is_some_and(|n| n == "package.json")
-            && serde_json::from_slice::<serde::de::IgnoredAny>(&out).is_err()
+            && serde_json::from_slice::<serde::de::IgnoredAny>(strip_bom(&out)).is_err()
         {
             let pkg_details: Vec<&str> = fixed
                 .iter()
@@ -242,7 +255,18 @@ pub fn apply_where(
                 .ok()
                 .and_then(|text| recompute_package_json_edits(text, &pkg_details))
                 .and_then(|new_edits| apply_edits(&bytes, &file, &new_edits).ok())
-                .filter(|new_out| serde_json::from_slice::<serde::de::IgnoredAny>(new_out).is_ok());
+                .map(|mut new_out| {
+                    if has_bom && !new_out.starts_with(UTF8_BOM) {
+                        let mut with_bom = Vec::with_capacity(UTF8_BOM.len() + new_out.len());
+                        with_bom.extend_from_slice(UTF8_BOM);
+                        with_bom.extend_from_slice(&new_out);
+                        new_out = with_bom;
+                    }
+                    new_out
+                })
+                .filter(|new_out| {
+                    serde_json::from_slice::<serde::de::IgnoredAny>(strip_bom(new_out)).is_ok()
+                });
             if let Some(new_out) = recomputed {
                 out = new_out;
             } else {
@@ -491,6 +515,52 @@ mod tests {
         .err()
         .expect("must reject inverted edit");
         assert!(inv.contains("start offset 5 exceeds end offset 2"), "{inv}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn preserves_utf8_bom_on_package_json_and_source_fixes() {
+        let dir = std::env::temp_dir().join(format!("oxcruise-fix-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pkg_text = "\u{FEFF}{\n  \"dependencies\": {\n    \"keep\": \"^1\",\n    \"dead\": \"^1\"\n  }\n}\n";
+        std::fs::write(dir.join("package.json"), pkg_text).unwrap();
+        let members = oxcruise_resolve::scan_dependency_members(pkg_text);
+        assert_eq!(members.len(), 2);
+        let keep_end = members[0].3 as u32;
+        let dead_end = members[1].3 as u32;
+
+        let mut pkg_v = Violation::module(
+            "unused-packages",
+            ViolationLevel::Error,
+            ModuleId(0),
+            "unused".into(),
+        );
+        pkg_v.detail = Some(std::borrow::Cow::Borrowed("dependencies:dead"));
+        pkg_v.fix = Some(Fix::safe(
+            "package.json".into(),
+            vec![(keep_end, dead_end, String::new())],
+        ));
+
+        let ts_text = "\u{FEFF}export const x = 1;\n";
+        std::fs::write(dir.join("a.ts"), ts_text).unwrap();
+        let ts_v = violation("a.ts", &[(3, 10)]);
+
+        let applied = apply(&dir, vec![pkg_v, ts_v], FixOptions::default()).unwrap();
+        assert_eq!(applied.fixed.len(), 2);
+        assert!(applied.remaining.is_empty());
+
+        let pkg_after = std::fs::read(dir.join("package.json")).unwrap();
+        assert!(pkg_after.starts_with(UTF8_BOM));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(strip_bom(&pkg_after)).expect("valid JSON");
+        assert!(parsed["dependencies"].get("keep").is_some());
+        assert!(parsed["dependencies"].get("dead").is_none());
+
+        let ts_after = std::fs::read(dir.join("a.ts")).unwrap();
+        assert_eq!(ts_after, b"\xEF\xBB\xBFconst x = 1;\n");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

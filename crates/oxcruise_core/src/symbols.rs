@@ -166,6 +166,9 @@ pub struct ToolConfigFact {
     pub entries: Vec<String>,
     /// Package names referenced by the tool configuration.
     pub packages: Vec<String>,
+    /// Binary command names invoked by the tool configuration (for example `vercel.json` commands).
+    #[serde(default)]
+    pub bins: Vec<String>,
 }
 
 /// One `package.json` that owns modules of the graph.
