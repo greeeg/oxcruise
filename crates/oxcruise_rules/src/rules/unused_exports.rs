@@ -54,7 +54,7 @@ impl<'de> Deserialize<'de> for MemberFilter {
         use serde::de::Error;
         match serde_json::Value::deserialize(d)? {
             serde_json::Value::Bool(b) => Ok(MemberFilter::Switch(b)),
-            obj @ serde_json::Value::Object(_) => serde_json::from_value(obj)
+            obj @ serde_json::Value::Object(_) => MemberKinds::deserialize(&obj)
                 .map(MemberFilter::Kinds)
                 .map_err(D::Error::custom),
             _ => Err(D::Error::custom(
@@ -257,6 +257,9 @@ pub struct UnusedExports {
     test: Option<Arc<PathPatterns>>,
     /// Computed by the first module checked when the options change what is used.
     usage: OnceLock<(ExportUsage, Option<BitSet>)>,
+    /// Full (non-production) export usage, computed lazily only when `--production --fix` is active
+    /// so exports imported by tests/dev entries are reported but never stripped by `--fix`.
+    full_usage: OnceLock<Box<ExportUsage>>,
     /// Modules excluded in production mode (tests, convention/plugin dev entries, `devEntries`).
     non_prod: OnceLock<BitSet>,
     /// Active framework conventions that declare `exports`, indexed by manifest id.
@@ -275,6 +278,7 @@ impl UnusedExports {
             ignore: self.ignore.clone(),
             test: self.test.clone(),
             usage: OnceLock::new(),
+            full_usage: OnceLock::new(),
             non_prod: OnceLock::new(),
             framework_convs: OnceLock::new(),
         }
@@ -432,6 +436,47 @@ impl UnusedExports {
         });
         (usage, reached.as_ref())
     }
+
+    /// Full (non-production) export usage, used under `--production --fix` to avoid stripping
+    /// `export` from symbols still imported by tests or dev entries.
+    fn full_usage<'a>(&'a self, cx: &RuleCtx<'a>) -> &'a ExportUsage {
+        if self.is_plain_prod()
+            && let Some(shared) = &cx.analyses().usage
+        {
+            return shared;
+        }
+        self.full_usage
+            .get_or_init(|| {
+                let g = cx.graph();
+                let none = Captures::default();
+                let mut extra = BitSet::new(g.module_count());
+                let mut has_extra = false;
+                for patterns in [&self.entries, &self.dev_entries] {
+                    if let Some(p) = patterns
+                        && !p.is_empty()
+                    {
+                        for m in g.module_ids() {
+                            let module = g.module(m);
+                            if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
+                                extra.insert(m.idx());
+                                has_extra = true;
+                            }
+                        }
+                    }
+                }
+                Box::new(
+                    entries::compute_usage(
+                        g,
+                        cx.entries_for(&self.config.conventions),
+                        has_extra.then_some(&extra),
+                        None,
+                        self.config.include_entry_exports,
+                    )
+                    .0,
+                )
+            })
+            .as_ref()
+    }
 }
 
 impl Rule for UnusedExports {
@@ -490,6 +535,7 @@ impl Rule for UnusedExports {
             )?)),
             config,
             usage: OnceLock::new(),
+            full_usage: OnceLock::new(),
             non_prod: OnceLock::new(),
             framework_convs: OnceLock::new(),
         })
@@ -518,6 +564,9 @@ impl Rule for UnusedExports {
     fn prepare(&self, cx: &RuleCtx<'_>) {
         if self.config.production {
             let _ = self.non_prod(cx);
+            if cx.collect_fixes() {
+                let _ = self.full_usage(cx);
+            }
         }
         let _ = self.usage(cx);
         if self.config.include_entry_exports {
@@ -641,7 +690,12 @@ impl Rule for UnusedExports {
                         s.push('`');
                         s
                     };
-                    cx.report_export(m, i, None, message, None, true);
+                    // Under `--production --fix`, still report exports used only by tests/dev
+                    // entries, but omit the automatic fix so `--fix` never breaks the test suite.
+                    let fixable = !(self.config.production
+                        && cx.collect_fixes()
+                        && self.full_usage(cx).export_use(m, i).is_some());
+                    cx.report_export(m, i, None, message, None, fixable);
                 }
                 Some(Use::Whole) => {}
                 Some(Use::Members(used_members)) if self.config.members.is_any_enabled() => {

@@ -1417,8 +1417,22 @@ impl DirResolveCache {
     }
 }
 
-/// Read `path` as UTF-8 into a reusable byte buffer without `fstat` syscalls or `unsafe`.
-fn read_file_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> std::io::Result<&'a str> {
+/// Read `path` as UTF-8 into a reusable byte buffer without `unsafe`.
+///
+/// When `verify_regular` is true (for paths not already confirmed regular by the directory walk),
+/// checks `metadata().is_file()` before `File::open` so FIFOs / device nodes return
+/// `InvalidInput` instead of blocking indefinitely in `open()`.
+fn read_file_into_inner<'a>(
+    path: &Path,
+    buf: &'a mut Vec<u8>,
+    verify_regular: bool,
+) -> std::io::Result<&'a str> {
+    if verify_regular && !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     if buf.len() < INITIAL_SOURCE_BUF_CAP {
         buf.resize(INITIAL_SOURCE_BUF_CAP, 0);
     }
@@ -1438,6 +1452,12 @@ fn read_file_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> std::io::Result<&'a 
     }
     std::str::from_utf8(&buf[..len])
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Read `path` as UTF-8 into a reusable byte buffer, rejecting non-regular files (such as FIFOs).
+#[cfg(test)]
+fn read_file_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> std::io::Result<&'a str> {
+    read_file_into_inner(path, buf, true)
 }
 
 /// Append `path`'s raw bytes into `data[*used..]` without `fstat` syscalls or `unsafe`,
@@ -1497,6 +1517,7 @@ fn process_source(
     } else {
         Vec::new().into_iter()
     };
+    let is_stylesheet = oxcruise_extract::is_stylesheet_path(path);
     let from_dir = path.parent().unwrap_or(path);
     dir_cache.prepare_dir(run_id, from_dir);
     let mut file_ts: Option<Option<Arc<TsConfig>>> = None;
@@ -1507,7 +1528,8 @@ fn process_source(
             .into_iter()
             .map(|d| {
                 let used = dep_used.next().unwrap_or(UsedNames::All);
-                if let Some(idx_lookup) = local_index
+                if !is_stylesheet
+                    && let Some(idx_lookup) = local_index
                     && let Some(node_idx) =
                         idx_lookup.resolve_relative(from_dir, &d.specifier, &mut path_buf)
                 {
@@ -1537,7 +1559,16 @@ fn process_source(
                 } else {
                     ResolveMode::Esm
                 };
-                let res = if !d.specifier.starts_with(['.', '/']) {
+                let res = if is_stylesheet {
+                    DepResolution::Resolved(resolver.resolve_stylesheet_with_cached_context(
+                        path,
+                        &d.specifier,
+                        mode,
+                        &mut dir_cache.manifest,
+                        None,
+                        d.kinds.contains(DepKinds::URL),
+                    ))
+                } else if !d.specifier.starts_with(['.', '/']) {
                     dir_cache.resolve_bare(
                         resolver,
                         local_index,
@@ -1597,6 +1628,7 @@ fn process(
     reuse: Option<&CruiseReuseCache>,
     invalidation: Option<&ReuseInvalidation<'_>>,
     path: &Path,
+    verified_regular: bool,
 ) -> Processed {
     if let Some(cache) = reuse
         && overlay.is_none_or(|ov| !ov.files.contains_key(path))
@@ -1645,13 +1677,24 @@ fn process(
                     } else {
                         ResolveMode::Esm
                     };
-                    resolver.resolve_with_cached_context(
-                        path,
-                        &dep.specifier,
-                        mode,
-                        &mut dir_cache.manifest,
-                        None,
-                    )
+                    if oxcruise_extract::is_stylesheet_path(path) {
+                        resolver.resolve_stylesheet_with_cached_context(
+                            path,
+                            &dep.specifier,
+                            mode,
+                            &mut dir_cache.manifest,
+                            None,
+                            dep.kinds.contains(DepKinds::URL),
+                        )
+                    } else {
+                        resolver.resolve_with_cached_context(
+                            path,
+                            &dep.specifier,
+                            mode,
+                            &mut dir_cache.manifest,
+                            None,
+                        )
+                    }
                 };
                 let used = if extract_opts.symbols {
                     head_used.clone()
@@ -1687,7 +1730,7 @@ fn process(
     } else {
         SOURCE_BUF.with(|buf_cell| {
             let mut buf = buf_cell.borrow_mut();
-            let source_res = read_file_into(path, &mut buf);
+            let source_res = read_file_into_inner(path, &mut buf, !verified_regular);
             process_source(
                 resolver,
                 extract_opts,
@@ -2047,6 +2090,7 @@ fn discover(
                                     reuse,
                                     invalidation,
                                     path,
+                                    true,
                                 ),
                             )
                         })
@@ -2097,6 +2141,7 @@ fn discover(
                                         reuse,
                                         invalidation,
                                         &path,
+                                        false,
                                     )
                                 })
                             }));
@@ -2914,7 +2959,7 @@ fn attach_manifests(
                     preloaded.as_ref(),
                 );
                 if opts.manifest_tool_configs {
-                    decl.tool_configs = ALLOC.with(|a| {
+                    let discovered = ALLOC.with(|a| {
                         let mut alloc = a.borrow_mut();
                         crate::tool_configs::discover(
                             &m.dir,
@@ -2925,6 +2970,17 @@ fn attach_manifests(
                             &mut alloc,
                         )
                     });
+                    decl.tool_configs = discovered.facts;
+                    if !discovered.script_bins.is_empty() {
+                        decl.script_bins.extend(discovered.script_bins);
+                        decl.script_bins.sort();
+                        decl.script_bins.dedup();
+                    }
+                    if !discovered.script_packages.is_empty() {
+                        decl.script_packages.extend(discovered.script_packages);
+                        decl.script_packages.sort();
+                        decl.script_packages.dedup();
+                    }
                 }
                 decl
             })
@@ -3575,6 +3631,22 @@ mod local_index_tests {
         assert_eq!(read_file_into(&large, &mut buf).unwrap(), big_text);
         let err = read_file_into(&invalid, &mut buf).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_into_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.ts");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+
+        let mut buf = Vec::new();
+        let err = read_file_into(&fifo, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

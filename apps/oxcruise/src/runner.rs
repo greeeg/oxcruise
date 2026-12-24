@@ -401,6 +401,9 @@ impl CliRunner {
             self.external_reporters.as_deref(),
             out,
         ) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return CliRunResult::Success;
+            }
             return fail(err, e);
         }
         let report_elapsed = t_report.elapsed();
@@ -1835,5 +1838,44 @@ mod tests {
         assert!(scope.contains_path("./packages/a/package.json"));
         assert!(scope.contains_path("packages\\a\\package.json"));
         assert!(!scope.contains_path("./packages/b/package.json"));
+    }
+
+    #[test]
+    fn broken_pipe_on_stdout_exits_cleanly_without_stderr() {
+        struct BrokenPipeWriter;
+        impl std::io::Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "main": "src/index.ts" }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/index.ts"), "export const x = 1;\n").unwrap();
+
+        for fmt in ["json", "sarif", "gitlab", "markdown", "github", "text"] {
+            let mut out = BrokenPipeWriter;
+            let mut err = Vec::new();
+            let res = CliRunner::new(vec!["src".into(), "-f".into(), fmt.into()])
+                .with_cwd(dir.path().to_path_buf())
+                .run(&mut out, &mut err);
+            assert_eq!(res, CliRunResult::Success, "format={fmt}");
+            assert!(
+                err.is_empty(),
+                "expected empty stderr on BrokenPipe for {fmt}, got: {}",
+                String::from_utf8_lossy(&err)
+            );
+        }
     }
 }

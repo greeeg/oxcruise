@@ -83,6 +83,8 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
             out.non_source_files.extend(w.non_source_files);
             out.pkg_json_dirs.extend(w.pkg_json_dirs);
             out.walked_dirs.push(abs);
+        } else if std::fs::symlink_metadata(&abs).is_ok() {
+            errors.push(format!("entry `{e}` is not a regular file or directory"));
         } else {
             errors.push(format!("entry `{e}` does not exist"));
         }

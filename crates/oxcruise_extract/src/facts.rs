@@ -55,7 +55,8 @@ pub struct ExportFact {
     /// Name read from `from`: `a` in `export { a as b } from "x"`. Set with `symbols`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported: Option<String>,
-    /// Local binding of a `Local` export.
+    /// Local binding of a `Local` export when different from `name` (or when `name == "default"`).
+    /// Use [`ExportFact::local_name`] to read the effective local binding name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,6 +104,19 @@ impl ExportFact {
             tags: None,
         }
     }
+
+    /// Effective local binding name of a `Local` export (falling back to `name` when unaliased).
+    #[inline]
+    pub fn local_name(&self) -> Option<&str> {
+        if self.kind != ExportKind::Local {
+            return None;
+        }
+        match self.local.as_deref() {
+            Some(l) => Some(l),
+            None if self.name != "default" => Some(self.name.as_str()),
+            None => None,
+        }
+    }
 }
 
 /// How the file uses an imported binding.
@@ -121,15 +135,40 @@ impl UsedRefs {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ImportFact {
     pub specifier: String,
     /// `default`, `*` or the exported name.
     pub imported: String,
-    pub local: String,
+    /// Local binding name when different from `imported` (aliased, default, or namespace import).
+    /// `None` when `local == imported`, avoiding a duplicate heap allocation.
+    pub local: Option<String>,
     pub is_type: bool,
-    #[serde(skip_serializing_if = "UsedRefs::is_opaque")]
     pub refs: UsedRefs,
+}
+
+impl Serialize for ImportFact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = if self.refs.is_opaque() { 4 } else { 5 };
+        let mut s = serializer.serialize_struct("ImportFact", len)?;
+        s.serialize_field("specifier", &self.specifier)?;
+        s.serialize_field("imported", &self.imported)?;
+        s.serialize_field("local", self.local_name())?;
+        s.serialize_field("is_type", &self.is_type)?;
+        if !self.refs.is_opaque() {
+            s.serialize_field("refs", &self.refs)?;
+        }
+        s.end()
+    }
+}
+
+impl ImportFact {
+    /// Effective local binding name in the importing file.
+    #[inline]
+    pub fn local_name(&self) -> &str {
+        self.local.as_deref().unwrap_or(&self.imported)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -469,8 +508,7 @@ impl<'s> FactsBuilder<'s> {
                 fn binding_key(e: &ExportFact) -> Option<BindingKey<'_>> {
                     match e.kind {
                         ExportKind::Local => e
-                            .local
-                            .as_deref()
+                            .local_name()
                             .filter(|l| !l.starts_with('*'))
                             .map(|l| BindingKey::Local(l, e.is_type)),
                         ExportKind::Reexport => e

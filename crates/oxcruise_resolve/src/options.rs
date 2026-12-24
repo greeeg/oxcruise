@@ -48,7 +48,7 @@ impl ResolveConfig {
 
 /// Source extensions first, declaration files last: a runtime dependency graph wants
 /// `index.js` over `index.d.ts` when a package has no `main`.
-const DEFAULT_EXTENSIONS: &[&str] = &[
+pub(crate) const DEFAULT_EXTENSIONS: &[&str] = &[
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".node", ".vue",
     ".svelte", ".astro", ".mdx", ".d.ts", ".d.mts", ".d.cts",
 ];
@@ -59,6 +59,71 @@ const DEFAULT_EXTENSIONS: &[&str] = &[
 pub enum ResolveMode {
     Esm,
     Cjs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StylesheetKind {
+    Css,
+    Sass,
+    Less,
+}
+
+pub(crate) fn to_oxc_stylesheet(c: &ResolveConfig, kind: StylesheetKind) -> ResolveOptions {
+    let (extra_conds, exts, main_fields): (&[&str], &[&str], &[&str]) = match kind {
+        StylesheetKind::Css => (
+            &["style", "import", "default"],
+            &[".css", ".scss", ".sass", ".less"],
+            &["style", "module", "main"],
+        ),
+        StylesheetKind::Sass => (
+            &["sass", "style", "import", "default"],
+            &[".scss", ".sass", ".css"],
+            &["sass", "style", "module", "main"],
+        ),
+        StylesheetKind::Less => (
+            &["style", "import", "default"],
+            &[".less", ".css"],
+            &["style", "module", "main"],
+        ),
+    };
+    let mut conditions: Vec<String> = vec![];
+    for n in c
+        .conditions
+        .iter()
+        .map(String::as_str)
+        .chain(extra_conds.iter().copied())
+    {
+        if !conditions.iter().any(|existing| existing == n) {
+            conditions.push(n.to_string());
+        }
+    }
+    ResolveOptions {
+        cwd: Some(c.root.clone()),
+        tsconfig: match &c.tsconfig {
+            TsconfigMode::Auto => Some(TsconfigDiscovery::Auto),
+            TsconfigMode::File(p) => Some(TsconfigDiscovery::Manual(TsconfigOptions {
+                config_file: crate::simplify_path(p),
+                references: TsconfigReferences::Auto,
+            })),
+            TsconfigMode::None => None,
+        },
+        alias: c
+            .alias
+            .iter()
+            .map(|(k, vs)| {
+                (
+                    k.clone(),
+                    vs.iter()
+                        .map(|v| AliasValue::Path(simplify_str(v)))
+                        .collect(),
+                )
+            })
+            .collect(),
+        condition_names: conditions,
+        extensions: exts.iter().map(|s| (*s).to_string()).collect(),
+        main_fields: main_fields.iter().map(|s| (*s).to_string()).collect(),
+        ..ResolveOptions::default()
+    }
 }
 
 pub(crate) fn to_oxc(c: &ResolveConfig, mode: ResolveMode) -> ResolveOptions {

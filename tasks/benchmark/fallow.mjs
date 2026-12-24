@@ -10,7 +10,7 @@
 //      - Fallow: `dead-code -f json -q`, both cold (`--no-cache`) and warm cache
 //   2. Circular dependencies (JS):
 //      - oxcruise: circular-dependencies, `-f json`
-//      - Fallow: `architecture --cycles -f json -q`, both cold (`--no-cache`) and warm cache
+//      - Fallow: `architecture --only-rules cycles -f json -q`, both cold (`--no-cache`) and warm cache
 //
 // Wall time is measured directly around the child process; peak RSS comes from `/usr/bin/time`
 // (`-l` on macOS, `-v` on Linux). Prints Markdown tables.
@@ -114,9 +114,17 @@ function sanityCheck(cmd, args, cwd, label) {
     return parsed.violations.length;
   }
   let findings = 0;
-  for (const [key, val] of Object.entries(parsed)) {
-    if (!FALLOW_META_KEYS.has(key) && Array.isArray(val)) {
-      findings += val.length;
+  if (Array.isArray(parsed.findings)) {
+    findings = parsed.findings.length;
+  } else if (typeof parsed.total_findings === "number") {
+    findings = parsed.total_findings;
+  } else if (typeof parsed.summary?.total_findings === "number") {
+    findings = parsed.summary.total_findings;
+  } else {
+    for (const [key, val] of Object.entries(parsed)) {
+      if (!FALLOW_META_KEYS.has(key) && Array.isArray(val)) {
+        findings += val.length;
+      }
     }
   }
   if (findings === 0) {
@@ -217,8 +225,8 @@ try {
 
     const label = `synthetic ${n.toLocaleString("en")} modules (JS)`;
     const oxArgs = ["--config", oxCycleCfg, "-f", "json", "."];
-    const fwColdArgs = ["architecture", "--cycles", "--no-cache", "-f", "json", "-q"];
-    const fwWarmArgs = ["architecture", "--cycles", "-f", "json", "-q"];
+    const fwColdArgs = ["architecture", "--only-rules", "cycles", "--no-cache", "-f", "json", "-q"];
+    const fwWarmArgs = ["architecture", "--only-rules", "cycles", "-f", "json", "-q"];
 
     if (n === sizes[0]) {
       const oxCount = sanityCheck(oxcruise, oxArgs, dir, "oxcruise");

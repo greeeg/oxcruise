@@ -4,12 +4,64 @@ use oxcruise_core::ViolationLevel;
 
 use crate::{CruiseResult, Summary, ViolationOut};
 
+#[inline]
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+fn escape_code_content(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_bidi_control(c) || c == '\r' {
+            continue;
+        }
+        match c {
+            '|' => out.push_str("\\|"),
+            '\n' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape untrusted message text for a Markdown table cell:
+/// - strips Unicode bidi control characters everywhere
+/// - escapes `|` and collapses newlines everywhere
+/// - outside inline backtick code spans, escapes `<`, `>`, `[`, `]` and breaks `@mentions` / `#123`
+///   with a zero-width space so PR comments cannot trigger unintended pings or HTML/link injection.
 fn escape_cell(s: &str) -> String {
-    s.replace('|', "\\|").replace('\r', "").replace('\n', " ")
+    let mut out = String::with_capacity(s.len());
+    let mut in_code = false;
+    for c in s.chars() {
+        if is_bidi_control(c) || c == '\r' {
+            continue;
+        }
+        match c {
+            '`' => {
+                in_code = !in_code;
+                out.push('`');
+            }
+            '|' => out.push_str("\\|"),
+            '\n' => out.push(' '),
+            '<' if !in_code => out.push_str("&lt;"),
+            '>' if !in_code => out.push_str("&gt;"),
+            '[' if !in_code => out.push_str("\\["),
+            ']' if !in_code => out.push_str("\\]"),
+            '@' | '#' if !in_code => {
+                out.push(c);
+                out.push('\u{200B}');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn code_cell(s: &str) -> String {
-    let escaped = escape_cell(s);
+    let escaped = escape_code_content(s);
     if !escaped.contains('`') {
         return format!("`{escaped}`");
     }
@@ -164,5 +216,16 @@ mod tests {
             tick_text.contains("| error | ``custom`rule`` | ``src/a`b.ts:1`` | bad |"),
             "{tick_text}"
         );
+    }
+
+    #[test]
+    fn escapes_html_links_mentions_and_bidi_controls() {
+        assert_eq!(
+            escape_cell(
+                "ping @alice & #123 <img src=x> [click](https://x) `keep @ok <T>` \u{202E}spoof"
+            ),
+            "ping @\u{200B}alice & #\u{200B}123 &lt;img src=x&gt; \\[click\\](https://x) `keep @ok <T>` spoof"
+        );
+        assert_eq!(code_cell("src/\u{202E}evil.ts"), "`src/evil.ts`");
     }
 }

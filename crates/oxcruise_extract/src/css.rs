@@ -53,7 +53,7 @@ pub(crate) fn extract(source: &str, b: &mut FactsBuilder<'_>) {
                     .is_some_and(|s| s.eq_ignore_ascii_case(b"url("))
                 {
                     if let Some((spec, s, e, next)) = read_url_arg(source, i + 4) {
-                        push_css_dep(spec, s, e, stmt_start, DepKinds::IMPORT, b);
+                        push_css_dep(spec, s, e, stmt_start, DepKinds::IMPORT | DepKinds::URL, b);
                         i = next;
                         continue;
                     }

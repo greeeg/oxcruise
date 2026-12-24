@@ -67,7 +67,17 @@ pub fn extract(
 
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if matches!(ext, "vue" | "svelte" | "astro") {
-        for block in sfc::split(ext, source) {
+        let split = sfc::split(ext, source);
+        for ext_script in split.external_scripts {
+            builder.push_dep(
+                ext_script.src,
+                DepKinds::IMPORT,
+                ModuleSystem::Esm,
+                Span::new(ext_script.start as u32, ext_script.end as u32),
+                ext_script.stmt_start as u32,
+            );
+        }
+        for block in split.blocks {
             parse_block(
                 allocator,
                 &source[block.start..block.end],

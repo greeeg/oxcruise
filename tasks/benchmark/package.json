@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Isolated benchmark dependencies for oxcruise vs Knip and Fallow",
   "dependencies": {
-    "fallow": "3.59.1",
-    "knip": "6.56.2"
+    "fallow": "4.0.0",
+    "knip": "6.58.0"
   }
 }

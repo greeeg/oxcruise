@@ -436,8 +436,96 @@ fn workspace_patterns_and_catalogs(
     if let Ok(yaml) = yaml_res {
         out.extend(pnpm_packages(&yaml));
         catalogs = pnpm_catalogs(&yaml);
+        // pnpm 12 `include:` catalog files (relative YAML files inside the workspace root).
+        let mut seen = FxHashSet::default();
+        seen.insert(pnpm_path);
+        merge_included_catalogs(root, &yaml, overlay, &mut seen, &mut catalogs);
     }
     (out, catalogs)
+}
+
+fn merge_included_catalogs(
+    root: &Path,
+    yaml: &str,
+    overlay: Option<&crate::OverlayFs>,
+    seen: &mut FxHashSet<PathBuf>,
+    catalogs: &mut PnpmCatalogs,
+) {
+    let plain_root = crate::simplify_path(root);
+    for rel in pnpm_includes(yaml) {
+        if Path::new(&rel).is_absolute() {
+            continue;
+        }
+        let mut resolved = plain_root.clone();
+        let mut escaped = false;
+        for comp in Path::new(&rel).components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(p) => resolved.push(p),
+                std::path::Component::ParentDir => {
+                    if resolved == plain_root
+                        || !resolved.pop()
+                        || !resolved.starts_with(&plain_root)
+                    {
+                        escaped = true;
+                        break;
+                    }
+                }
+                _ => {
+                    escaped = true;
+                    break;
+                }
+            }
+        }
+        if escaped || !seen.insert(resolved.clone()) {
+            continue;
+        }
+        let text = match overlay {
+            Some(ov) => ov.read_to_string(&resolved),
+            None => std::fs::read_to_string(&resolved),
+        };
+        if let Ok(inc_yaml) = text {
+            let inc = pnpm_catalogs(&inc_yaml);
+            for (k, v) in inc.default {
+                catalogs.default.entry(k).or_insert(v);
+            }
+            for (cat, entries) in inc.named {
+                let dst = catalogs.named.entry(cat).or_default();
+                for (k, v) in entries {
+                    dst.entry(k).or_insert(v);
+                }
+            }
+            merge_included_catalogs(root, &inc_yaml, overlay, seen, catalogs);
+        }
+    }
+}
+
+/// The `include:` list of `pnpm-workspace.yaml` (pnpm 12 catalog includes).
+fn pnpm_includes(yaml: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut in_include = false;
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) && !trimmed.starts_with('-') {
+            in_include = trimmed.starts_with("include:");
+            continue;
+        }
+        if in_include && let Some(item) = trimmed.strip_prefix('-') {
+            let item = item
+                .split(" #")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['"', '\'']);
+            if !item.is_empty() {
+                out.push(item.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Parse `catalog:` and `catalogs:` blocks from `pnpm-workspace.yaml`.
@@ -688,5 +776,34 @@ mod tests {
         assert!(actual_names.contains(&("@acme/a-nested", "packages/a/nested")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnpm_workspace_merges_included_catalog_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("catalogs")).unwrap();
+        std::fs::write(
+            root.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\ninclude:\n  - catalogs/tools.yaml\n  - ../outside.yaml\ncatalog:\n  root-pkg: ^1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("catalogs/tools.yaml"),
+            "catalog:\n  root-pkg: ^0.1.0\n  my-tool: npm:real-tool@^2.0.0\ncatalogs:\n  react19:\n    react: ^19.0.0\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::discover(root);
+        // Root catalog wins on conflicts; included default & named catalogs are merged.
+        assert_eq!(ws.catalogs.resolve("root-pkg", "catalog:"), Some("^1.0.0"));
+        assert_eq!(
+            ws.catalogs.resolve("my-tool", "catalog:"),
+            Some("npm:real-tool@^2.0.0")
+        );
+        assert_eq!(
+            ws.catalogs.resolve("react", "catalog:react19"),
+            Some("^19.0.0")
+        );
     }
 }

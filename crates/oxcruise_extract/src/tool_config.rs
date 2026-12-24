@@ -450,6 +450,60 @@ fn eval_call(
         return Value::String(normalize_rel_path(&parts.join("/")));
     }
 
+    // ESLint `FlatCompat`: `compat.extends(...)`, `compat.plugins(...)`, `compat.config(...)`.
+    if let Expression::StaticMemberExpression(s) = &call.callee
+        && is_flat_compat_receiver(&s.object)
+    {
+        match s.property.name.as_str() {
+            "extends" => {
+                let mut items = Vec::new();
+                for arg in &call.arguments {
+                    if let Some(e) = arg.as_expression()
+                        && let Value::String(st) = eval_expr(e, env, depth + 1)
+                    {
+                        items.push(Value::String(st));
+                    }
+                }
+                if !items.is_empty() {
+                    let mut map = Map::new();
+                    map.insert("extends".to_string(), Value::Array(items));
+                    return Value::Array(vec![Value::Object(map)]);
+                }
+            }
+            "plugins" => {
+                let mut items = Vec::new();
+                for arg in &call.arguments {
+                    if let Some(e) = arg.as_expression()
+                        && let Value::String(st) = eval_expr(e, env, depth + 1)
+                    {
+                        items.push(Value::String(st));
+                    }
+                }
+                if !items.is_empty() {
+                    let mut map = Map::new();
+                    map.insert("plugins".to_string(), Value::Array(items));
+                    return Value::Array(vec![Value::Object(map)]);
+                }
+            }
+            "config" => {
+                let mut items = Vec::new();
+                for arg in &call.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        match eval_expr(e, env, depth + 1) {
+                            Value::Object(map) => items.push(Value::Object(map)),
+                            Value::Array(arr) => items.extend(arr),
+                            _ => {}
+                        }
+                    }
+                }
+                if !items.is_empty() {
+                    return Value::Array(items);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // `fileURLToPath(new URL("./...", import.meta.url))`
     let callee_name = match &call.callee {
         Expression::Identifier(id) => Some(id.name.as_str()),
@@ -491,6 +545,17 @@ fn eval_call(
         }
     }
     Value::Null
+}
+
+fn is_flat_compat_receiver(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::Identifier(id) => id.name.as_str().to_ascii_lowercase().contains("compat"),
+        Expression::NewExpression(n) => {
+            matches!(&n.callee, Expression::Identifier(id) if id.name == "FlatCompat")
+        }
+        Expression::ParenthesizedExpression(p) => is_flat_compat_receiver(&p.expression),
+        _ => false,
+    }
 }
 
 fn deep_merge(a: Value, b: Value) -> Value {
@@ -1679,6 +1744,85 @@ pub fn extract_next_config(val: &Value, imports: &[String]) -> ToolConfigFact {
     finish_fact("next", entries, packages)
 }
 
+/// Extract entry points (`main` and `env.*.main`) from `wrangler.json` / `wrangler.jsonc`.
+pub fn extract_wrangler_json(val: &Value) -> ToolConfigFact {
+    let mut entries = Vec::new();
+    if let Some(obj) = val.as_object() {
+        if let Some(main) = obj.get("main").and_then(Value::as_str) {
+            let norm = normalize_rel_path(main);
+            if !norm.is_empty() && !norm.starts_with("..") {
+                entries.push(norm);
+            }
+        }
+        if let Some(envs) = obj.get("env").and_then(Value::as_object) {
+            for env_val in envs.values() {
+                if let Some(main) = env_val.get("main").and_then(Value::as_str) {
+                    let norm = normalize_rel_path(main);
+                    if !norm.is_empty() && !norm.starts_with("..") {
+                        entries.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    finish_fact("wrangler", entries, vec![])
+}
+
+/// Extract entry points (`main` and `[env.*]` `main`) from `wrangler.toml`.
+pub fn extract_wrangler_toml(source: &str) -> ToolConfigFact {
+    let mut entries = Vec::new();
+    let mut in_allowed_section = true;
+    for raw_line in source.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let header = line.split('#').next().unwrap_or(line).trim();
+            in_allowed_section = header.starts_with("[env.") && !header.starts_with("[[");
+            continue;
+        }
+        if !in_allowed_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "main"
+        {
+            let v = v.trim();
+            let unquoted = if let Some(rest) = v.strip_prefix('"') {
+                rest.split('"').next()
+            } else if let Some(rest) = v.strip_prefix('\'') {
+                rest.split('\'').next()
+            } else {
+                None
+            };
+            if let Some(main) = unquoted {
+                let norm = normalize_rel_path(main);
+                if !norm.is_empty() && !norm.starts_with("..") {
+                    entries.push(norm);
+                }
+            }
+        }
+    }
+    finish_fact("wrangler", entries, vec![])
+}
+
+/// Extract shell commands (`buildCommand`, `installCommand`, `devCommand`) from `vercel.json`.
+pub fn extract_vercel_scripts(val: &Value) -> Vec<(String, String)> {
+    let Some(obj) = val.as_object() else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for key in ["buildCommand", "installCommand", "devCommand"] {
+        if let Some(cmd) = obj.get(key).and_then(Value::as_str)
+            && !cmd.trim().is_empty()
+        {
+            out.push((key.to_string(), cmd.to_string()));
+        }
+    }
+    out
+}
+
 pub fn extract_generic_config(
     convention: &str,
     val: &Value,
@@ -2196,5 +2340,75 @@ mod tests {
         let next_fact = extract_next_config(&next, &[]);
         assert_eq!(next_fact.entries, ["src/image-loader.ts"]);
         assert_eq!(next_fact.packages, ["@acme/ui", "next-superjson-plugin"]);
+    }
+
+    #[test]
+    fn eslint_flat_compat_wrangler_and_vercel_extractors() {
+        let alloc = Allocator::default();
+        let eslint_src = r#"
+import { FlatCompat } from "@eslint/eslintrc";
+const compat = new FlatCompat({ baseDirectory: __dirname });
+export default [
+  ...compat.extends("next/core-web-vitals", "plugin:react/recommended", "prettier"),
+  ...compat.plugins("react-hooks", "@typescript-eslint"),
+  ...compat.config({ extends: ["airbnb"], plugins: ["import"] }),
+];
+"#;
+        let eval = eval_js_config(Path::new("eslint.config.mjs"), eslint_src, &alloc);
+        let es_fact = extract_eslint_config(&eval.value, &eval.imports);
+        assert_eq!(
+            es_fact.packages,
+            [
+                "@eslint/eslintrc",
+                "@typescript-eslint/eslint-plugin",
+                "eslint-config-airbnb",
+                "eslint-config-next",
+                "eslint-config-prettier",
+                "eslint-plugin-import",
+                "eslint-plugin-react",
+                "eslint-plugin-react-hooks",
+            ]
+        );
+
+        let wrangler_json = serde_json::json!({
+            "main": "./src/worker.ts",
+            "env": {
+                "staging": { "main": "src/staging-worker.ts" }
+            }
+        });
+        assert_eq!(
+            extract_wrangler_json(&wrangler_json).entries,
+            ["src/staging-worker.ts", "src/worker.ts"]
+        );
+
+        let wrangler_toml = r#"
+name = "my-worker"
+main = "src/index.ts"
+
+[vars]
+main = "not-an-entry"
+
+[env.production]
+main = "./src/prod.ts"
+"#;
+        assert_eq!(
+            extract_wrangler_toml(wrangler_toml).entries,
+            ["src/index.ts", "src/prod.ts"]
+        );
+
+        let vercel_json = serde_json::json!({
+            "buildCommand": "turbo run build && vite build",
+            "installCommand": "pnpm install",
+            "devCommand": "next dev"
+        });
+        let vercel_scripts = extract_vercel_scripts(&vercel_json);
+        assert_eq!(vercel_scripts.len(), 3);
+        assert_eq!(
+            vercel_scripts[0],
+            (
+                "buildCommand".into(),
+                "turbo run build && vite build".into()
+            )
+        );
     }
 }

@@ -118,7 +118,8 @@ function sanityCheck(cmd, args, cwd, label) {
 const KNIP_INCLUDE = "files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers";
 
 const rows = [];
-const tmp = mkdtempSync(join(tmpdir(), "oxcruise-knip-bench-"));
+const tmpBase = process.platform === "darwin" && existsSync("/tmp") ? "/tmp" : tmpdir();
+const tmp = mkdtempSync(join(tmpBase, "oxcruise-knip-bench-"));
 try {
   const oxCfg = join(tmp, "oxcruiserc.json");
   writeFileSync(
@@ -138,9 +139,13 @@ try {
 
   for (const n of sizes) {
     const dir = join(tmp, `synthetic-unused-${n}`);
-    execFileSync("node", [join(here, "generate.mjs"), dir, String(n), "--ts", "--unused"], {
-      stdio: "ignore",
-    });
+    execFileSync(
+      process.execPath,
+      [join(here, "generate.mjs"), dir, String(n), "--ts", "--unused"],
+      {
+        stdio: "ignore",
+      },
+    );
 
     for (const production of [false, true]) {
       const label = production
@@ -167,7 +172,7 @@ try {
       // Sanity-check smallest size to ensure both tools actually find dead code.
       if (n === sizes[0]) {
         const oxCount = sanityCheck(oxcruise, oxArgs, dir, "oxcruise");
-        const knipCount = haveKnip ? sanityCheck("node", knipArgs, dir, "knip") : null;
+        const knipCount = haveKnip ? sanityCheck(process.execPath, knipArgs, dir, "knip") : null;
         console.error(
           `[sanity] ${label}: oxcruise=${oxCount} violations` +
             (knipCount !== null ? `, knip=${knipCount} issues` : ""),
@@ -175,7 +180,7 @@ try {
       }
 
       const ox = measure(oxcruise, oxArgs, dir);
-      const kn = haveKnip ? measure("node", knipArgs, dir) : null;
+      const kn = haveKnip ? measure(process.execPath, knipArgs, dir) : null;
       rows.push({ label, ox, kn });
     }
   }

@@ -11,8 +11,8 @@ use oxcruise_extract::tool_config::{
     JsConfigEval, eval_js_config, extract_babel_config, extract_cypress_config,
     extract_eslint_config, extract_generic_config, extract_html_script_entries,
     extract_jest_config, extract_next_config, extract_playwright_config, extract_storybook_config,
-    extract_tsconfig, extract_vite_config, extract_vitest_config, extract_webpack_config,
-    vite_root,
+    extract_tsconfig, extract_vercel_scripts, extract_vite_config, extract_vitest_config,
+    extract_webpack_config, extract_wrangler_json, extract_wrangler_toml, vite_root,
 };
 use oxcruise_resolve::OverlayFs;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -58,6 +58,12 @@ fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
     out
 }
 
+pub(crate) struct DiscoveredToolConfigs {
+    pub facts: Vec<ToolConfigFact>,
+    pub script_bins: Vec<String>,
+    pub script_packages: Vec<String>,
+}
+
 /// Statically discover tool config facts in `dir` (and embedded keys in `pkg_json`).
 /// When `discover_entries` is false, entry-only sources such as Vite HTML `<script src>` files
 /// are skipped.
@@ -68,8 +74,10 @@ pub(crate) fn discover(
     discover_entries: bool,
     overlay: Option<&OverlayFs>,
     alloc: &mut Allocator,
-) -> Vec<ToolConfigFact> {
+) -> DiscoveredToolConfigs {
     let mut by_conv: FxHashMap<String, (Vec<String>, Vec<String>)> = FxHashMap::default();
+    let mut extra_script_bins: Vec<String> = Vec::new();
+    let mut extra_script_packages: Vec<String> = Vec::new();
     let mut push_fact = |fact: ToolConfigFact| {
         if fact.entries.is_empty() && fact.packages.is_empty() {
             return;
@@ -98,6 +106,10 @@ pub(crate) fn discover(
         let Ok(source) = read_file_to_string(&path, overlay) else {
             continue;
         };
+        if matches!(kind, ConfigKind::WranglerToml) {
+            push_fact(extract_wrangler_toml(&source));
+            continue;
+        }
         let eval = if is_json_config(name) {
             let value = serde_json::from_str::<Value>(&strip_jsonc(&source)).unwrap_or(Value::Null);
             JsConfigEval {
@@ -109,6 +121,18 @@ pub(crate) fn discover(
             eval_js_config(&path, &source, alloc)
         };
         match kind {
+            ConfigKind::WranglerToml => unreachable!(),
+            ConfigKind::WranglerJson => {
+                push_fact(extract_wrangler_json(&eval.value));
+            }
+            ConfigKind::Vercel => {
+                let scripts = extract_vercel_scripts(&eval.value);
+                if !scripts.is_empty() {
+                    let uses = oxcruise_resolve::extract_script_uses(&scripts);
+                    extra_script_bins.extend(uses.bins);
+                    extra_script_packages.extend(uses.packages);
+                }
+            }
             ConfigKind::Vite => {
                 has_vite_config = true;
                 if detected_vite_root.is_none() {
@@ -251,7 +275,11 @@ pub(crate) fn discover(
         })
         .collect();
     out.sort_by(|a, b| a.convention.cmp(&b.convention));
-    out
+    DiscoveredToolConfigs {
+        facts: out,
+        script_bins: extra_script_bins,
+        script_packages: extra_script_packages,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -268,6 +296,9 @@ enum ConfigKind {
     Eslint,
     Cypress,
     Next,
+    WranglerJson,
+    WranglerToml,
+    Vercel,
     Generic {
         convention: &'static str,
         entry_keys: &'static [&'static str],
@@ -402,6 +433,12 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
             entry_keys: &["schema"],
             pkg_keys: &[],
         })
+    } else if name == "wrangler.json" || name == "wrangler.jsonc" {
+        Some(ConfigKind::WranglerJson)
+    } else if name == "wrangler.toml" {
+        Some(ConfigKind::WranglerToml)
+    } else if name == "vercel.json" {
+        Some(ConfigKind::Vercel)
     } else {
         None
     }
@@ -426,4 +463,5 @@ fn is_json_config(name: &str) -> bool {
         name,
         ".babelrc" | ".eslintrc" | ".prettierrc" | ".stylelintrc" | ".commitlintrc"
     ) || name.ends_with(".json")
+        || name.ends_with(".jsonc")
 }

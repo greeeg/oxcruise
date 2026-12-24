@@ -24,7 +24,7 @@ fn export<'a>(f: &'a FileFacts, name: &str) -> &'a ExportFact {
 fn refs(f: &FileFacts, local: &str) -> UsedRefs {
     f.imports
         .iter()
-        .find(|i| i.local == local)
+        .find(|i| i.local_name() == local)
         .unwrap_or_else(|| panic!("no import `{local}`"))
         .refs
         .clone()
@@ -439,4 +439,83 @@ fn type_and_value_reexports_of_same_binding_are_not_duplicates() {
     );
     assert_eq!(export(&dup, "Foo").duplicate_of, None);
     assert_eq!(export(&dup, "Bar").duplicate_of.as_deref(), Some("Foo"));
+}
+
+#[test]
+fn merged_declarations_suppress_unsafe_keyword_fix() {
+    let class_iface = facts(
+        "a.ts",
+        "export class Foo {}\nexport interface Foo { bar: string }\nexport const safe = 1;\n",
+    );
+    for e in class_iface.exports.iter().filter(|e| e.name == "Foo") {
+        assert_eq!(e.fix, None, "merged class+interface must not have a fix");
+    }
+    assert!(export(&class_iface, "safe").fix.is_some());
+
+    let fn_ns = facts(
+        "b.ts",
+        "export function f() {}\nexport namespace f { export const x = 1; }\n",
+    );
+    for e in fn_ns.exports.iter().filter(|e| e.name == "f") {
+        assert_eq!(e.fix, None, "merged function+namespace must not have a fix");
+    }
+
+    let overloads = facts(
+        "c.ts",
+        "export function g(x: number): number;\nexport function g(x: string): string;\nexport function g(x: number | string) { return x; }\n",
+    );
+    for e in overloads.exports.iter().filter(|e| e.name == "g") {
+        assert_eq!(e.fix, None, "overloaded function must not have a fix");
+    }
+}
+
+#[test]
+fn enum_initializer_sibling_references_are_not_flagged_as_unused_members() {
+    let f = facts(
+        "e.ts",
+        "export enum E { A = 1, B = A + 1, C = E.B * 2, D = 10 }\n",
+    );
+    let names: Vec<&str> = export(&f, "E")
+        .members
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(names, ["C", "D"]);
+}
+
+#[test]
+fn ts_import_equals_tracks_qualified_member_reads() {
+    let f = facts(
+        "a.ts",
+        "import * as ns from './ns';\nimport { E } from './e';\nimport T = ns.T;\nimport A = E.A;\nexport type UseT = T;\nexport const useA = A;\n",
+    );
+    assert_eq!(refs(&f, "ns"), members(&["T"]));
+    assert_eq!(refs(&f, "E"), members(&["A"]));
+}
+
+#[test]
+fn unaliased_import_and_export_facts_omit_duplicate_local_allocations() {
+    let f = facts(
+        "a.ts",
+        "import { foo, bar as baz } from './x';\nexport const alpha = foo;\nconst inner = baz;\nexport { inner as beta };\nexport default inner;\n",
+    );
+    let foo = f.imports.iter().find(|i| i.imported == "foo").unwrap();
+    assert_eq!(foo.local, None);
+    assert_eq!(foo.local_name(), "foo");
+
+    let bar = f.imports.iter().find(|i| i.imported == "bar").unwrap();
+    assert_eq!(bar.local.as_deref(), Some("baz"));
+    assert_eq!(bar.local_name(), "baz");
+
+    let alpha = export(&f, "alpha");
+    assert_eq!(alpha.local, None);
+    assert_eq!(alpha.local_name(), Some("alpha"));
+
+    let beta = export(&f, "beta");
+    assert_eq!(beta.local.as_deref(), Some("inner"));
+    assert_eq!(beta.local_name(), Some("inner"));
+
+    let def = export(&f, "default");
+    assert_eq!(def.local.as_deref(), Some("inner"));
+    assert_eq!(def.local_name(), Some("inner"));
 }

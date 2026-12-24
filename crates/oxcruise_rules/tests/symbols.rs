@@ -1270,3 +1270,99 @@ fn unused_exports_sveltekit_restricts_route_exports_to_plus_files() {
     assert!(fail.contains("src/routes/helpers.ts"), "{fail}");
     assert!(fail.contains("`load`"), "{fail}");
 }
+
+#[test]
+fn production_fix_protects_exports_imported_by_tests() {
+    use oxcruise_config::OxcruiseConfig;
+    use oxcruise_rules::Engine;
+
+    let mut graph = Tester::config(json!({})).graph(&[
+        "src/index.ts -> src/lib.ts [names=prodUsed]",
+        "src/index.ts [exports=main]",
+        "src/lib.test.ts -> src/lib.ts [names=testOnly]",
+        "src/lib.ts [exports=prodUsed,testOnly,trulyDead]",
+    ]);
+    // Attach safe fix ranges to every export on `src/lib.ts` as extraction would.
+    let lib_id = graph.find("src/lib.ts").unwrap();
+    let mut modules = graph.modules().to_vec();
+    for (idx, exp) in modules[lib_id.idx()].exports.iter_mut().enumerate() {
+        let start = (idx as u32) * 10;
+        exp.fix = Some((start, start + 7));
+    }
+    let edges = graph.edges().to_vec();
+    graph = oxcruise_core::Graph::build(modules, edges);
+
+    let cfg: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": { "level": "error", "production": true } }
+    }))
+    .unwrap();
+    let engine = Engine::new(&cfg, None).unwrap();
+    let res = engine.run(&graph, std::path::Path::new("/"), &[], &[], None, true);
+
+    let test_only = res
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`testOnly`"))
+        .expect("testOnly should still be reported under --production");
+    assert!(
+        test_only.fix.is_none(),
+        "testOnly must NOT receive a fix under --production --fix"
+    );
+
+    let truly_dead = res
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`trulyDead`"))
+        .expect("trulyDead should be reported under --production");
+    assert!(
+        truly_dead.fix.is_some(),
+        "trulyDead should still receive a safe fix under --production --fix"
+    );
+}
+
+#[test]
+fn next_nitro_and_prisma_conventions_cover_entries_and_packages() {
+    // Next.js credits `client-only` and `server-only`.
+    deps(json!({}))
+        .with_manifest(
+            "",
+            &[
+                ("dependencies", "next"),
+                ("dependencies", "client-only"),
+                ("dependencies", "server-only"),
+            ],
+        )
+        .pass(&["app/page.tsx -> next [npm]"]);
+
+    // Nitro 3 supports root `server.ts`, `server/{routes,api,...}/**`, and credits `rolldown`.
+    let nitro_manifest = [("dependencies", "nitro"), ("devDependencies", "rolldown")];
+    files(json!({ "production": true }))
+        .with_manifest("", &nitro_manifest)
+        .pass(&[
+            "server.ts -> src/shared.ts",
+            "server/routes/health.ts -> src/shared.ts",
+            "server/utils/db.ts",
+        ]);
+    let nitro_dead = files(json!({ "production": true }))
+        .with_manifest("", &nitro_manifest)
+        .fail(&["server.ts", "server/unused-helper.ts"]);
+    assert!(
+        nitro_dead.contains("server/unused-helper.ts"),
+        "{nitro_dead}"
+    );
+    deps(json!({ "sections": ["dependencies", "devDependencies"] }))
+        .with_manifest("", &nitro_manifest)
+        .pass(&["server.ts -> nitro [npm]"]);
+
+    // Prisma credits `@prisma/client` when `prisma` is active.
+    deps(json!({}))
+        .with_manifest(
+            "",
+            &[
+                ("devDependencies", "prisma"),
+                ("dependencies", "@prisma/client"),
+            ],
+        )
+        .pass(&["src/index.ts"]);
+}
