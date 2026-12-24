@@ -294,7 +294,7 @@ fn diff_detects_pnpm_included_catalog_only_change() {
     let d = project(&[
         (
             "pnpm-workspace.yaml",
-            "packages:\n  - packages/*\ninclude:\n  - catalogs/tools.yaml\n",
+            "packages:\n  - packages/*\ninclude:\n  ./catalogs/tools.yaml: [catalog]\n",
         ),
         (
             "catalogs/tools.yaml",
@@ -347,5 +347,68 @@ fn diff_detects_pnpm_included_catalog_only_change() {
     assert!(
         msgs.iter().any(|m| m.contains("cli-tool")),
         "expected newly unused `cli-tool` after included catalog change: {msgs:#?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_detects_symlinked_pnpm_included_catalog_target_change() {
+    let d = project(&[
+        (
+            "pnpm-workspace.yaml",
+            "packages:\n  - packages/*\ninclude:\n  ./catalogs/link.yaml: [catalog]\n",
+        ),
+        (
+            "catalogs/real.yaml",
+            "catalog:\n  cli-tool: npm:eslint@^9.0.0\n",
+        ),
+        (
+            "package.json",
+            r#"{
+              "name": "root",
+              "main": "src/index.ts",
+              "scripts": { "lint": "eslint ." },
+              "devDependencies": { "cli-tool": "catalog:" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-packages": { "level": "error", "sections": ["dependencies", "devDependencies"] } }
+            }"#,
+        ),
+        ("src/index.ts", "export const x = 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("real.yaml", d.path().join("catalogs/link.yaml")).unwrap();
+
+    init_git_repo(d.path());
+
+    // Change only the symlink target while leaving `catalogs/link.yaml` untouched.
+    std::fs::write(
+        d.path().join("catalogs/real.yaml"),
+        "catalog:\n  cli-tool: npm:prettier@^3.0.0\n",
+    )
+    .unwrap();
+
+    let diffed = run_in(d.path(), &["--diff=HEAD", "-f", "json"]);
+    assert_eq!(
+        diffed.result.code(),
+        1,
+        "{}\n{}",
+        diffed.stdout,
+        diffed.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&diffed.stdout).unwrap();
+    let msgs: Vec<&str> = json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("cli-tool")),
+        "expected newly unused `cli-tool` after symlinked included catalog target change: {msgs:#?}"
     );
 }

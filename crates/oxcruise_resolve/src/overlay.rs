@@ -183,13 +183,17 @@ impl OverlayFs {
         if self.absent.contains(p.as_ref()) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "absent in overlay"));
         }
-        if self.files.contains_key(p.as_ref()) || self.dirs.contains(p.as_ref()) {
-            if !self.deleted.contains(p.as_ref())
+        let in_files = self.files.contains_key(p.as_ref());
+        if in_files || self.dirs.contains(p.as_ref()) {
+            // For `self.files`, preserve the overlay file's path identity rather than following a
+            // Head-only symlink that may have replaced a Base regular file on disk.
+            if !in_files
+                && !self.deleted.contains(p.as_ref())
                 && let Ok(canon) = std::fs::canonicalize(path)
             {
                 return Ok(crate::simplify_path(&canon));
             }
-            // Virtual deleted file/dir: canonicalize the nearest existing ancestor on disk.
+            // Canonicalize the nearest existing ancestor on disk and re-append the suffix.
             let mut suffix = Vec::new();
             let mut cur = p.as_ref();
             while let Some(parent) = cur.parent() {
@@ -357,13 +361,15 @@ impl FileSystem for OverlayFsHandle {
         if self.overlay.absent.contains(p.as_ref()) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "absent in overlay"));
         }
-        if self.overlay.files.contains_key(p.as_ref()) || self.overlay.dirs.contains(p.as_ref()) {
-            if !self.overlay.deleted.contains(p.as_ref())
+        let in_files = self.overlay.files.contains_key(p.as_ref());
+        if in_files || self.overlay.dirs.contains(p.as_ref()) {
+            if !in_files
+                && !self.overlay.deleted.contains(p.as_ref())
                 && let Ok(canon) = self.os.canonicalize(path)
             {
                 return Ok(canon);
             }
-            // Virtual deleted file/dir: canonicalize the nearest existing ancestor on disk.
+            // Canonicalize the nearest existing ancestor on disk and re-append the suffix.
             let mut suffix = Vec::new();
             let mut cur = p.as_ref();
             while let Some(parent) = cur.parent() {
@@ -463,5 +469,36 @@ mod tests {
         assert!(!overlay.may_collide_with_deleted(&root.join("src/b/utils.ts")));
         assert!(!overlay.may_collide_with_deleted(&root.join("src/b/index.ts")));
         assert!(!overlay.may_collide_with_deleted(&root.join("src/b/foo.ts")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_preserves_overlay_file_identity_when_head_replaces_with_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/other.css"), ".other {}").unwrap();
+        std::fs::write(root.join("src/real.css"), ".real {}").unwrap();
+        // Head replaced Base's regular `theme.css` with a symlink to `other.css`.
+        std::os::unix::fs::symlink(root.join("src/other.css"), root.join("src/theme.css")).unwrap();
+        // Unchanged disk symlink (not in overlay).
+        std::os::unix::fs::symlink(root.join("src/real.css"), root.join("src/link.css")).unwrap();
+
+        let mut overlay = OverlayFs::default();
+        overlay.files.insert(
+            root.join("src/theme.css"),
+            Arc::from(b".base-theme {}".as_slice()),
+        );
+
+        // Overlay file preserves its original path identity instead of following Head's symlink.
+        assert_eq!(
+            overlay.canonicalize(&root.join("src/theme.css")).unwrap(),
+            root.join("src/theme.css")
+        );
+        // Unchanged disk symlink still canonicalizes to its target.
+        assert_eq!(
+            overlay.canonicalize(&root.join("src/link.css")).unwrap(),
+            root.join("src/real.css")
+        );
     }
 }

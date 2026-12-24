@@ -1504,6 +1504,7 @@ fn wrangler_main_modules_are_production_entries() {
             convention: "wrangler".to_string(),
             entries: vec!["src/worker.ts".to_string()],
             packages: vec![],
+            bins: vec![],
         }],
     }];
     let cfg: OxcruiseConfig = serde_json::from_value(json!({
@@ -1527,4 +1528,103 @@ fn wrangler_main_modules_are_production_entries() {
         "wrangler main should be a production entry; got: {:?}",
         res.violations
     );
+}
+
+#[test]
+fn vercel_tool_config_respects_unused_packages_conventions_false() {
+    use oxcruise_config::OxcruiseConfig;
+    use oxcruise_core::{
+        DeclaredDep, DeclaredManifest, DepSection, Graph, Loc, Module, ModuleKind,
+    };
+    use oxcruise_rules::Engine;
+
+    let mut m = Module::new("src/index.ts", ModuleKind::Local);
+    m.manifest = Some(0);
+    let graph = Graph::build(vec![m], vec![]);
+    let manifests = vec![DeclaredManifest {
+        rel_path: "package.json".to_string(),
+        rel_dir: String::new(),
+        name: Some("app".to_string()),
+        deps: vec![
+            DeclaredDep {
+                name: "dotenv".to_string(),
+                section: DepSection::Dependencies,
+                loc: Loc { line: 1, col: 1 },
+                range: (0, 0),
+                peers: vec![],
+                bins: vec![],
+                installed: true,
+            },
+            DeclaredDep {
+                name: "vite".to_string(),
+                section: DepSection::DevDependencies,
+                loc: Loc { line: 2, col: 1 },
+                range: (0, 0),
+                peers: vec![],
+                bins: vec!["vite".to_string()],
+                installed: true,
+            },
+        ],
+        declared: vec!["dotenv".to_string(), "vite".to_string()],
+        entry_files: vec!["src/index.ts".to_string()],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![oxcruise_core::ToolConfigFact {
+            convention: "vercel".to_string(),
+            entries: vec![],
+            packages: vec!["dotenv".to_string()],
+            bins: vec!["vite".to_string()],
+        }],
+    }];
+
+    // With conventions enabled (default), Vercel command packages and bins count as used.
+    let cfg_on: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": {
+            "unused-packages": {
+                "level": "error",
+                "sections": ["dependencies", "devDependencies"]
+            }
+        }
+    }))
+    .unwrap();
+    let res_on = Engine::new(&cfg_on, None).unwrap().run(
+        &graph,
+        std::path::Path::new("/"),
+        &[],
+        &manifests,
+        None,
+        false,
+    );
+    assert!(res_on.violations.is_empty(), "{:?}", res_on.violations);
+
+    // With conventions disabled on unused-packages, Vercel command references do NOT count as used.
+    let cfg_off: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": {
+            "unused-packages": {
+                "level": "error",
+                "conventions": false,
+                "sections": ["dependencies", "devDependencies"]
+            }
+        }
+    }))
+    .unwrap();
+    let res_off = Engine::new(&cfg_off, None).unwrap().run(
+        &graph,
+        std::path::Path::new("/"),
+        &[],
+        &manifests,
+        None,
+        false,
+    );
+    let msgs: Vec<&str> = res_off
+        .violations
+        .iter()
+        .map(|v| v.message.as_str())
+        .collect();
+    assert!(msgs.iter().any(|m| m.contains("dotenv")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("vite")), "{msgs:?}");
 }

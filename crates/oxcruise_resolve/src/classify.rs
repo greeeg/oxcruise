@@ -290,11 +290,15 @@ fn aliased_kind(
 }
 
 pub(crate) fn alias_matches(key: &str, spec: &str) -> bool {
-    let key = key.strip_suffix('$').unwrap_or(key);
-    spec == key
-        || spec
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.starts_with('/'))
+    match key.strip_suffix('$') {
+        Some(exact) => spec == exact,
+        None => {
+            spec == key
+                || spec
+                    .strip_prefix(key)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    }
 }
 
 /// Whether `spec` matches an explicitly configured `alias` or `tsconfig.paths` mapping.
@@ -364,5 +368,15 @@ mod tests {
         assert_eq!(bare_package_name("@a/b/c"), Some("@a/b"));
         assert_eq!(bare_package_name("./x"), None);
         assert_eq!(bare_package_name("#int"), None);
+    }
+
+    #[test]
+    fn alias_matches_exact_dollar_and_prefix_keys() {
+        assert!(alias_matches("/src$", "/src"));
+        assert!(!alias_matches("/src$", "/src/theme.scss"));
+        assert!(!alias_matches("/src$", "/src2"));
+        assert!(alias_matches("/src", "/src"));
+        assert!(alias_matches("/src", "/src/theme.scss"));
+        assert!(!alias_matches("/src", "/src2"));
     }
 }

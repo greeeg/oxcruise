@@ -95,22 +95,29 @@ fn script_tags<'a>(
                 None => break,
             }
         }
-        if !bytes
+        let is_script = bytes
             .get(tag_start..tag_start + "<script".len())
             .is_some_and(|s| s.eq_ignore_ascii_case(b"<script"))
-        {
-            pos = tag_start + 1;
+            && matches!(
+                bytes.get(tag_start + "<script".len()),
+                Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
+            );
+        if !is_script {
+            // Skip over non-script start tags (including quoted attribute values) so `<!--` or
+            // `<script` inside an attribute like `<div title="<!--">` is not misread as a comment
+            // or script tag.
+            if bytes
+                .get(tag_start + 1)
+                .is_some_and(u8::is_ascii_alphabetic)
+                && let Some(gt) = find_tag_end(source, tag_start + 1)
+            {
+                pos = gt + 1;
+            } else {
+                pos = tag_start + 1;
+            }
             continue;
         }
         let after_name = tag_start + "<script".len();
-        // `<scripts>` or `<script-foo>` are not script tags.
-        match bytes.get(after_name) {
-            Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') => {}
-            _ => {
-                pos = after_name;
-                continue;
-            }
-        }
         let Some(gt) = find_tag_end(source, after_name) else {
             break;
         };
@@ -419,5 +426,23 @@ import Base from '../layouts/Base.astro';
             "expected Vue external script to import default export: {:?}",
             fv.imports
         );
+
+        // `<!--` and `<script` inside quoted attribute values on non-script tags must not swallow
+        // or spoof real script tags, while real HTML comments remain excluded.
+        let vue_attr_comment = r#"<template>
+  <div title="<!--"></div>
+  <span data-x='<script>import "./decoy.ts";</script>'></span>
+  <!-- <script>import "./commented.ts";</script> -->
+</template>
+<script>import "./used.ts";</script>
+"#;
+        let f_attr = extract(
+            Path::new("src/AttrComment.vue"),
+            vue_attr_comment,
+            &ExtractOptions::default(),
+            &alloc,
+        );
+        let attr_specs: Vec<&str> = f_attr.deps.iter().map(|d| d.specifier.as_str()).collect();
+        assert_eq!(attr_specs, vec!["./used.ts"]);
     }
 }

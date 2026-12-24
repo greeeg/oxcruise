@@ -362,7 +362,10 @@ impl Rule for UnusedPackages {
             .iter()
             .map(|m| m.declared.iter().map(String::as_str).collect())
             .collect();
-        let any_script_bins = manifests.iter().any(|m| !m.script_bins.is_empty());
+        let any_script_bins = manifests.iter().any(|m| {
+            !m.script_bins.is_empty()
+                || (!self.production && m.tool_configs.iter().any(|tc| !tc.bins.is_empty()))
+        });
         let bin_maps: Vec<FxHashMap<&str, Vec<&str>>> = if any_script_bins {
             manifests
                 .iter()
@@ -410,6 +413,16 @@ impl Rule for UnusedPackages {
                 for tc in &manifest.tool_configs {
                     if !self.conventions.allows(&tc.convention) {
                         continue;
+                    }
+                    for bin in &tc.bins {
+                        for &anc in ancestors {
+                            if let Some(providers) = bin_maps[anc].get(bin.as_str()) {
+                                for &name in providers {
+                                    used[anc].insert(name);
+                                }
+                                break;
+                            }
+                        }
                     }
                     for pkg in &tc.packages {
                         mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut used);

@@ -437,36 +437,39 @@ fn workspace_patterns_and_catalogs(
         out.extend(pnpm_packages(&yaml));
         catalogs = pnpm_catalogs(&yaml);
         // pnpm 12 `include:` catalog files (relative YAML files inside the workspace root).
-        let mut seen = FxHashSet::default();
-        seen.insert(pnpm_path);
         let canon_root = std::fs::canonicalize(root).ok();
-        merge_included_catalogs(
-            root,
-            canon_root.as_deref(),
-            &yaml,
-            overlay,
-            &mut seen,
-            &mut catalogs,
-        );
+        merge_included_catalogs(root, canon_root.as_deref(), &yaml, overlay, &mut catalogs);
     }
     (out, catalogs)
 }
 
-/// Resolve lexical relative `include:` paths from a `pnpm-workspace.yaml` (or included catalog
-/// YAML) against `root`, rejecting absolute paths and `..` escapes outside `root`.
+/// Resolve lexical relative `include:` catalog paths from a `pnpm-workspace.yaml` against `root`,
+/// rejecting absolute paths and `..` escapes outside `root`. Also includes any workspace-contained
+/// symlink target so diff tracking sees target-only edits.
 pub fn pnpm_include_paths_from_yaml(root: &Path, yaml: &str) -> Vec<PathBuf> {
     let plain_root = crate::simplify_path(root);
+    let canon_root = std::fs::canonicalize(&plain_root).ok();
+    let mut seen = FxHashSet::default();
     let mut out = Vec::new();
-    for rel in pnpm_includes(yaml) {
-        if let Some(resolved) = resolve_contained_lexical(&plain_root, &rel) {
-            out.push(resolved);
+    for inc in pnpm_includes(yaml) {
+        let Some(resolved) = resolve_contained_lexical(&plain_root, &inc.path) else {
+            continue;
+        };
+        if seen.insert(resolved.clone()) {
+            out.push(resolved.clone());
+        }
+        if let Some(target) = resolve_contained_symlink_target(canon_root.as_deref(), &resolved)
+            && seen.insert(target.clone())
+        {
+            out.push(target);
         }
     }
     out
 }
 
-/// Collect all transitive catalog YAML files referenced by `include:` starting from
-/// `root/pnpm-workspace.yaml` (respecting workspace-root containment and `overlay`).
+/// Collect all catalog YAML files referenced by `include:` in `root/pnpm-workspace.yaml`
+/// (including workspace-contained symlink targets, respecting workspace-root containment and
+/// `overlay`).
 pub fn collect_pnpm_included_catalogs(
     root: &Path,
     overlay: Option<&crate::OverlayFs>,
@@ -480,19 +483,7 @@ pub fn collect_pnpm_included_catalogs(
     let Ok(yaml) = yaml_res else {
         return vec![];
     };
-    let canon_root = std::fs::canonicalize(&plain_root).ok();
-    let mut seen = FxHashSet::default();
-    seen.insert(pnpm_path);
-    let mut out = Vec::new();
-    collect_included_rec(
-        &plain_root,
-        canon_root.as_deref(),
-        &yaml,
-        overlay,
-        &mut seen,
-        &mut out,
-    );
-    out
+    pnpm_include_paths_from_yaml(&plain_root, &yaml)
 }
 
 fn resolve_contained_lexical(plain_root: &Path, rel: &str) -> Option<PathBuf> {
@@ -526,6 +517,52 @@ pub fn read_contained_catalog_yaml(
     read_contained_catalog_file(canon_root.as_deref(), path, overlay)
 }
 
+/// Resolve a symlinked catalog path to its canonical workspace-contained target (including when
+/// the target was deleted in the working tree and only exists in a git Base overlay).
+fn resolve_contained_symlink_target(canon_root: Option<&Path>, resolved: &Path) -> Option<PathBuf> {
+    let canon_root = canon_root?;
+    if let Ok(canon) = std::fs::canonicalize(resolved) {
+        if canon.starts_with(canon_root) {
+            return Some(crate::simplify_path(&canon));
+        }
+        return None;
+    }
+    resolve_dangling_symlink_contained(canon_root, resolved)
+}
+
+fn resolve_dangling_symlink_contained(canon_root: &Path, resolved: &Path) -> Option<PathBuf> {
+    let link_target = std::fs::read_link(resolved).ok()?;
+    let parent_canon = std::fs::canonicalize(resolved.parent()?).ok()?;
+    if !parent_canon.starts_with(canon_root) {
+        return None;
+    }
+    let joined = if link_target.is_absolute() {
+        crate::simplify_path(&link_target)
+    } else {
+        let mut out = parent_canon;
+        for comp in link_target.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(p) => out.push(p),
+                std::path::Component::ParentDir => {
+                    if !out.pop() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        out
+    };
+    let canon_root_plain = crate::simplify_path(canon_root);
+    let joined_plain = crate::simplify_path(&joined);
+    if joined_plain.starts_with(&canon_root_plain) {
+        Some(joined_plain)
+    } else {
+        None
+    }
+}
+
 /// Read an included catalog file from `overlay` (when present) or from disk after verifying that
 /// the canonical path stays inside `canon_root` and refers to a regular file (blocking symlinks
 /// outside the workspace and non-regular files such as FIFOs/devices).
@@ -540,37 +577,29 @@ fn read_contained_catalog_file(
         return res.ok().map(str::to_string);
     }
     let canon_root = canon_root?;
-    let canon = std::fs::canonicalize(resolved).ok()?;
-    if !canon.starts_with(canon_root) {
-        return None;
-    }
-    let meta = std::fs::metadata(&canon).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    std::fs::read_to_string(&canon).ok()
-}
-
-fn collect_included_rec(
-    plain_root: &Path,
-    canon_root: Option<&Path>,
-    yaml: &str,
-    overlay: Option<&crate::OverlayFs>,
-    seen: &mut FxHashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
-) {
-    for rel in pnpm_includes(yaml) {
-        let Some(resolved) = resolve_contained_lexical(plain_root, &rel) else {
-            continue;
-        };
-        if !seen.insert(resolved.clone()) {
-            continue;
+    if let Ok(canon) = std::fs::canonicalize(resolved) {
+        if !canon.starts_with(canon_root) {
+            return None;
         }
-        out.push(resolved.clone());
-        if let Some(inc_yaml) = read_contained_catalog_file(canon_root, &resolved, overlay) {
-            collect_included_rec(plain_root, canon_root, &inc_yaml, overlay, seen, out);
+        if let Some(ov) = overlay
+            && let Some(res) = ov.read_str(&canon)
+        {
+            return res.ok().map(str::to_string);
         }
+        let meta = std::fs::metadata(&canon).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        return std::fs::read_to_string(&canon).ok();
     }
+    // Dangling symlink on disk (e.g. target deleted in working tree but present in Base overlay).
+    if let Some(ov) = overlay
+        && let Some(target) = resolve_dangling_symlink_contained(canon_root, resolved)
+        && let Some(res) = ov.read_str(&target)
+    {
+        return res.ok().map(str::to_string);
+    }
+    None
 }
 
 fn merge_included_catalogs(
@@ -578,58 +607,141 @@ fn merge_included_catalogs(
     canon_root: Option<&Path>,
     yaml: &str,
     overlay: Option<&crate::OverlayFs>,
-    seen: &mut FxHashSet<PathBuf>,
     catalogs: &mut PnpmCatalogs,
 ) {
     let plain_root = crate::simplify_path(root);
-    for rel in pnpm_includes(yaml) {
-        let Some(resolved) = resolve_contained_lexical(&plain_root, &rel) else {
+    let pnpm_path = plain_root.join("pnpm-workspace.yaml");
+    for entry in pnpm_includes(yaml) {
+        let Some(resolved) = resolve_contained_lexical(&plain_root, &entry.path) else {
             continue;
         };
-        if !seen.insert(resolved.clone()) {
+        if resolved == pnpm_path {
             continue;
         }
         if let Some(inc_yaml) = read_contained_catalog_file(canon_root, &resolved, overlay) {
             let inc = pnpm_catalogs(&inc_yaml);
-            for (k, v) in inc.default {
-                catalogs.default.entry(k).or_insert(v);
-            }
-            for (cat, entries) in inc.named {
-                let dst = catalogs.named.entry(cat).or_default();
-                for (k, v) in entries {
-                    dst.entry(k).or_insert(v);
+            if entry.catalog {
+                for (k, v) in inc.default {
+                    catalogs.default.entry(k).or_insert(v);
                 }
             }
-            merge_included_catalogs(root, canon_root, &inc_yaml, overlay, seen, catalogs);
+            if entry.catalogs {
+                for (cat, entries) in inc.named {
+                    let dst = catalogs.named.entry(cat).or_default();
+                    for (k, v) in entries {
+                        dst.entry(k).or_insert(v);
+                    }
+                }
+            }
         }
     }
 }
 
-/// The `include:` list of `pnpm-workspace.yaml` (pnpm 12 catalog includes).
-fn pnpm_includes(yaml: &str) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PnpmInclude {
+    path: String,
+    catalog: bool,
+    catalogs: bool,
+}
+
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    if trimmed.starts_with('#') {
+        return "";
+    }
+    trimmed.split(" #").next().unwrap_or(trimmed).trim()
+}
+
+fn split_yaml_mapping_key_val(line: &str) -> Option<(String, &str)> {
+    let line = line.trim();
+    if let Some(q @ ('"' | '\'')) = line.chars().next() {
+        let rest = &line[1..];
+        let close = rest.find(q)?;
+        let key = &rest[..close];
+        let after = rest[close + 1..].trim_start();
+        let val = after.strip_prefix(':')?;
+        return Some((key.to_string(), val));
+    }
+    let (k, v) = line.split_once(':')?;
+    Some((k.trim().to_string(), v))
+}
+
+fn record_include_section(inc: &mut PnpmInclude, section: &str) {
+    match section.trim().trim_matches(['"', '\'']) {
+        "catalog" => inc.catalog = true,
+        "catalogs" => inc.catalogs = true,
+        _ => {}
+    }
+}
+
+/// The `include:` mapping of `pnpm-workspace.yaml` (pnpm 12.15+ catalog includes):
+/// ```yaml
+/// include:
+///   ./catalogs/tools.yaml: [catalog, catalogs]
+///   ./catalogs/block.yaml:
+///     - catalog
+/// ```
+/// Only entries selecting `catalog` and/or `catalogs` are returned.
+fn pnpm_includes(yaml: &str) -> Vec<PnpmInclude> {
     let mut out = vec![];
     let mut in_include = false;
-    for line in yaml.lines() {
-        let trimmed = line.trim();
+    let mut current: Option<PnpmInclude> = None;
+
+    let flush = |cur: &mut Option<PnpmInclude>, out: &mut Vec<PnpmInclude>| {
+        if let Some(inc) = cur.take()
+            && !inc.path.is_empty()
+            && (inc.catalog || inc.catalogs)
+        {
+            out.push(inc);
+        }
+    };
+
+    for raw_line in yaml.lines() {
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if !line.starts_with(char::is_whitespace) && !trimmed.starts_with('-') {
-            in_include = trimmed.starts_with("include:");
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if indent == 0 {
+            flush(&mut current, &mut out);
+            in_include = strip_yaml_inline_comment(trimmed) == "include:";
             continue;
         }
-        if in_include && let Some(item) = trimmed.strip_prefix('-') {
-            let item = item
-                .split(" #")
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(['"', '\'']);
-            if !item.is_empty() {
-                out.push(item.to_string());
+        if !in_include {
+            continue;
+        }
+        if let Some(item) = trimmed.strip_prefix('-') {
+            if let Some(cur) = current.as_mut() {
+                let sec = strip_yaml_inline_comment(item);
+                record_include_section(cur, sec);
+            }
+            continue;
+        }
+        flush(&mut current, &mut out);
+        if let Some((path, raw_val)) = split_yaml_mapping_key_val(trimmed) {
+            let val = strip_yaml_inline_comment(raw_val);
+            if val.is_empty() {
+                current = Some(PnpmInclude {
+                    path,
+                    catalog: false,
+                    catalogs: false,
+                });
+            } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let mut inc = PnpmInclude {
+                    path,
+                    catalog: false,
+                    catalogs: false,
+                };
+                for part in inner.split(',') {
+                    record_include_section(&mut inc, part);
+                }
+                if !inc.path.is_empty() && (inc.catalog || inc.catalogs) {
+                    out.push(inc);
+                }
             }
         }
     }
+    flush(&mut current, &mut out);
     out
 }
 
@@ -890,26 +1002,50 @@ mod tests {
         std::fs::create_dir_all(root.join("catalogs")).unwrap();
         std::fs::write(
             root.join("pnpm-workspace.yaml"),
-            "packages:\n  - packages/*\ninclude:\n  - catalogs/tools.yaml\n  - ../outside.yaml\ncatalog:\n  root-pkg: ^1.0.0\n",
+            concat!(
+                "packages:\n",
+                "  - packages/*\n",
+                "include:\n",
+                "  ./catalogs/tools.yaml: [catalog]\n",
+                "  './catalogs/named.yaml':\n",
+                "    - catalogs # named catalogs only\n",
+                "  ./catalogs/ignored.yaml: [patchedDependencies]\n",
+                "  ../outside.yaml: [catalog]\n",
+                "catalog:\n",
+                "  root-pkg: ^1.0.0\n",
+            ),
         )
         .unwrap();
         std::fs::write(
             root.join("catalogs/tools.yaml"),
-            "catalog:\n  root-pkg: ^0.1.0\n  my-tool: npm:real-tool@^2.0.0\ncatalogs:\n  react19:\n    react: ^19.0.0\n",
+            "catalog:\n  root-pkg: ^0.1.0\n  my-tool: npm:real-tool@^2.0.0\ncatalogs:\n  unselected:\n    vue: ^3.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("catalogs/named.yaml"),
+            "catalog:\n  unselected-default: ^1.0.0\ncatalogs:\n  react19:\n    react: ^19.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("catalogs/ignored.yaml"),
+            "catalog:\n  should-not-load: ^1.0.0\n",
         )
         .unwrap();
 
         let ws = Workspace::discover(root);
-        // Root catalog wins on conflicts; included default & named catalogs are merged.
+        // Root catalog wins on conflicts; only selected sections from included files are merged.
         assert_eq!(ws.catalogs.resolve("root-pkg", "catalog:"), Some("^1.0.0"));
         assert_eq!(
             ws.catalogs.resolve("my-tool", "catalog:"),
             Some("npm:real-tool@^2.0.0")
         );
+        assert_eq!(ws.catalogs.resolve("vue", "catalog:unselected"), None);
+        assert_eq!(ws.catalogs.resolve("unselected-default", "catalog:"), None);
         assert_eq!(
             ws.catalogs.resolve("react", "catalog:react19"),
             Some("^19.0.0")
         );
+        assert_eq!(ws.catalogs.resolve("should-not-load", "catalog:"), None);
     }
 
     #[cfg(unix)]
@@ -929,23 +1065,59 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            ws_root.join("catalogs/real.yaml"),
+            "catalog:\n  target-pkg: ^3.0.0\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            ws_root.join("catalogs/real.yaml"),
+            ws_root.join("catalogs/internal-link.yaml"),
+        )
+        .unwrap();
+        std::fs::write(
             ws_root.join("pnpm-workspace.yaml"),
-            "packages:\n  - packages/*\ninclude:\n  - catalogs/link.yaml\n  - catalogs/overlay-only.yaml\n",
+            concat!(
+                "packages:\n",
+                "  - packages/*\n",
+                "include:\n",
+                "  ./catalogs/link.yaml: [catalog]\n",
+                "  ./catalogs/internal-link.yaml: [catalog]\n",
+                "  ./catalogs/overlay-only.yaml: [catalog]\n",
+            ),
         )
         .unwrap();
 
         let ws = Workspace::discover(&ws_root);
         assert_eq!(ws.catalogs.resolve("leaked", "catalog:"), None);
+        assert_eq!(
+            ws.catalogs.resolve("target-pkg", "catalog:"),
+            Some("^3.0.0")
+        );
 
-        // Overlay-only included catalog still resolves even when not on disk.
+        // Overlay-only included catalog still resolves even when not on disk, and overlay bytes
+        // keyed by the canonical target of an internal symlink override disk bytes.
         let mut overlay = crate::OverlayFs::default();
         let plain_root = crate::simplify_path(&ws_root);
+        let canon_real = crate::simplify_path(
+            &std::fs::canonicalize(ws_root.join("catalogs/real.yaml")).unwrap(),
+        );
         overlay.files.insert(
             plain_root.join("catalogs/overlay-only.yaml"),
             std::sync::Arc::from(b"catalog:\n  base-only: ^2.0.0\n".as_slice()),
         );
+        overlay.files.insert(
+            canon_real.clone(),
+            std::sync::Arc::from(b"catalog:\n  target-pkg: ^1.0.0\n".as_slice()),
+        );
         let (_, catalogs_ov) = workspace_patterns_and_catalogs(&ws_root, None, Some(&overlay));
         assert_eq!(catalogs_ov.resolve("leaked", "catalog:"), None);
         assert_eq!(catalogs_ov.resolve("base-only", "catalog:"), Some("^2.0.0"));
+        assert_eq!(
+            catalogs_ov.resolve("target-pkg", "catalog:"),
+            Some("^1.0.0")
+        );
+
+        let collected = collect_pnpm_included_catalogs(&ws_root, None);
+        assert!(collected.contains(&canon_real), "{collected:?}");
     }
 }

@@ -2853,6 +2853,7 @@ fn merge_same_target_edges(edges: &mut Vec<Edge>, start: usize) {
             let src_kinds = edges[read].kinds;
             let src_loc = edges[read].loc;
             let src_supp = std::mem::take(&mut edges[read].suppressed);
+            let src_used = std::mem::replace(&mut edges[read].used, UsedNames::none());
             let dst = &mut edges[write];
             dst.kinds |= src_kinds;
             match (dst.loc, src_loc) {
@@ -2861,6 +2862,7 @@ fn merge_same_target_edges(edges: &mut Vec<Edge>, start: usize) {
                 _ => {}
             }
             dst.suppressed = intersect_edge_suppressions(&dst.suppressed, &src_supp);
+            merge_used_names(&mut dst.used, src_used);
         } else {
             write += 1;
             if write != read {
@@ -2869,6 +2871,28 @@ fn merge_same_target_edges(edges: &mut Vec<Edge>, start: usize) {
         }
     }
     edges.truncate(write + 1);
+}
+
+fn merge_used_names(dst: &mut UsedNames, src: UsedNames) {
+    match (&mut *dst, src) {
+        (UsedNames::All, _) => {}
+        (_, UsedNames::All) => *dst = UsedNames::All,
+        (UsedNames::Names(a), UsedNames::Names(b)) => {
+            if b.is_empty() {
+                return;
+            }
+            if a.is_empty() {
+                *a = b;
+                return;
+            }
+            let mut merged = Vec::with_capacity(a.len() + b.len());
+            merged.extend(std::mem::take(a).into_vec());
+            merged.extend(b.into_vec());
+            merged.sort_unstable();
+            merged.dedup();
+            *a = merged.into_boxed_slice();
+        }
+    }
 }
 
 fn intersect_edge_suppressions(a: &[String], b: &[String]) -> Vec<String> {
@@ -3036,9 +3060,10 @@ fn attach_manifests(
                     preloaded.as_ref(),
                 );
                 if opts.manifest_tool_configs {
-                    let discovered = ALLOC.with(|a| {
+                    decl.tool_configs = ALLOC.with(|a| {
                         let mut alloc = a.borrow_mut();
                         crate::tool_configs::discover(
+                            &opts.root,
                             &m.dir,
                             &decl,
                             pkg_json.as_ref(),
@@ -3047,17 +3072,6 @@ fn attach_manifests(
                             &mut alloc,
                         )
                     });
-                    decl.tool_configs = discovered.facts;
-                    if !discovered.script_bins.is_empty() {
-                        decl.script_bins.extend(discovered.script_bins);
-                        decl.script_bins.sort();
-                        decl.script_bins.dedup();
-                    }
-                    if !discovered.script_packages.is_empty() {
-                        decl.script_packages.extend(discovered.script_packages);
-                        decl.script_packages.sort();
-                        decl.script_packages.dedup();
-                    }
                 }
                 decl
             })
@@ -4344,5 +4358,43 @@ mod local_index_tests {
         assert_eq!(targets[2].0, "src/theme.scss");
         assert!(targets[2].1.contains(DepKinds::IMPORT));
         assert!(!targets[2].1.contains(DepKinds::URL));
+    }
+
+    #[test]
+    fn merge_same_target_edges_unions_used_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/index.ts"), "import './app.css';\n").unwrap();
+        std::fs::write(
+            root.join("src/app.css"),
+            "@plugin './plugin.js';\n.hero { background: url('./plugin.js'); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/plugin.js"), "export const run = () => 1;\n").unwrap();
+
+        let mut opts = CruiseOptions::new(&root, vec!["src/index.ts".to_string()]);
+        opts.extract.symbols = true;
+        let out = cruise(&opts).unwrap();
+        let g = &out.graph;
+        let app = g
+            .module_ids()
+            .find(|&m| g.module(m).path == "src/app.css")
+            .unwrap();
+        let edges = g.out_edges(app);
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        assert_eq!(g.module(edges[0].to).path, "src/plugin.js");
+        assert!(edges[0].kinds.contains(DepKinds::IMPORT | DepKinds::URL));
+        assert_eq!(edges[0].used, UsedNames::All);
+
+        // Also check direct union of named sets.
+        let mut a = UsedNames::Names(["b".into(), "a".into()].into());
+        merge_used_names(&mut a, UsedNames::Names(["b".into(), "c".into()].into()));
+        assert_eq!(
+            a,
+            UsedNames::Names(["a".into(), "b".into(), "c".into()].into())
+        );
+        merge_used_names(&mut a, UsedNames::All);
+        assert_eq!(a, UsedNames::All);
     }
 }

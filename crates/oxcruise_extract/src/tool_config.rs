@@ -618,6 +618,7 @@ pub fn extract_vite_config(val: &Value, imports: &[String]) -> ToolConfigFact {
         convention: "vite".to_string(),
         entries,
         packages,
+        bins: vec![],
     }
 }
 
@@ -630,6 +631,7 @@ pub fn extract_jest_config(val: &Value, imports: &[String]) -> ToolConfigFact {
         convention: "jest".to_string(),
         entries: normalize_and_dedup_entries(entries),
         packages: dedup_sorted(packages),
+        bins: vec![],
     }
 }
 
@@ -780,6 +782,7 @@ pub fn extract_vitest_config(val: &Value, imports: &[String]) -> ToolConfigFact 
         convention: "vitest".to_string(),
         entries: normalize_and_dedup_entries(entries),
         packages: dedup_sorted(packages),
+        bins: vec![],
     }
 }
 
@@ -1009,6 +1012,7 @@ pub fn extract_playwright_config(val: &Value, imports: &[String]) -> ToolConfigF
         convention: "playwright".to_string(),
         entries: normalize_and_dedup_entries(entries),
         packages: dedup_sorted(packages),
+        bins: vec![],
     }
 }
 
@@ -1085,6 +1089,7 @@ pub fn extract_storybook_config(val: &Value, imports: &[String]) -> ToolConfigFa
         convention: "storybook".to_string(),
         entries: normalize_and_dedup_entries(entries),
         packages: dedup_sorted(packages),
+        bins: vec![],
     }
 }
 
@@ -1145,6 +1150,7 @@ pub fn extract_babel_config(val: &Value, imports: &[String]) -> ToolConfigFact {
         convention: "babel".to_string(),
         entries: normalize_and_dedup_entries(entries),
         packages: dedup_sorted(packages),
+        bins: vec![],
     }
 }
 
@@ -1426,6 +1432,7 @@ pub fn extract_tsconfig(val: &Value) -> ToolConfigFact {
         convention: "typescript".to_string(),
         entries: vec![],
         packages,
+        bins: vec![],
     }
 }
 
@@ -1444,6 +1451,7 @@ fn finish_fact(
         convention: convention.to_string(),
         entries,
         packages,
+        bins: vec![],
     }
 }
 
@@ -1930,6 +1938,7 @@ pub fn extract_generic_config(
         convention: convention.to_string(),
         entries,
         packages,
+        bins: vec![],
     }
 }
 

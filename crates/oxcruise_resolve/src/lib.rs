@@ -1110,4 +1110,35 @@ mod path_tests {
             }
         );
     }
+
+    #[test]
+    fn exact_dollar_alias_does_not_block_root_relative_stylesheet_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.scss"), "").unwrap();
+        std::fs::write(root.join("src/theme.scss"), "$c: red;").unwrap();
+
+        let mut cfg = ResolveConfig::new(&root);
+        cfg.alias
+            .push(("/src$".to_string(), vec!["./src/index.ts".to_string()]));
+        let resolver = Resolver::new(cfg);
+        let app_scss = root.join("src/app.scss");
+        let mut manifest_slot = None;
+
+        // `/src$` is an exact alias, so `/src/theme.scss` must still resolve via root-relative probe.
+        assert_eq!(
+            resolver
+                .resolve_stylesheet_with_cached_context(
+                    &app_scss,
+                    "/src/theme.scss",
+                    ResolveMode::Esm,
+                    &mut manifest_slot,
+                    None,
+                    StylesheetResolveMode::Default,
+                )
+                .target,
+            Target::Local(root.join("src/theme.scss"))
+        );
+    }
 }

@@ -273,8 +273,8 @@ pub fn resolve_git_diff(
         load_blobs_batch(&repo_root, &base_sha_full, &blobs_to_read, &mut overlay)?;
     }
 
-    // Also follow `include:` references inside Base blobs of `pnpm-workspace.yaml` (and nested
-    // included catalogs) so catalog files modified/deleted only in Base are loaded too.
+    // Also follow `include:` references inside Base blobs of `pnpm-workspace.yaml` so catalog
+    // files modified/deleted only in Base are loaded too.
     if !deferred_diff_entries.is_empty() || !deferred_untracked.is_empty() {
         let mut ws_roots: Vec<PathBuf> = Vec::new();
         let mut dir = Some(plain_cwd.as_path());
@@ -289,65 +289,41 @@ pub fn resolve_git_diff(
             }
             dir = d.parent();
         }
-        let mut inspected: FxHashSet<PathBuf> = FxHashSet::default();
-        loop {
-            let mut extra_blobs: Vec<(String, PathBuf)> = Vec::new();
-            let mut found_new = false;
-            for ws_root in &ws_roots {
-                let mut queue: Vec<PathBuf> = Vec::new();
-                let pnpm_path = ws_root.join("pnpm-workspace.yaml");
-                if inspected.insert(pnpm_path.clone()) {
-                    queue.push(pnpm_path);
-                }
-                for p in &included_catalogs {
-                    if p.starts_with(ws_root) && inspected.insert(p.clone()) {
-                        queue.push(p.clone());
-                    }
-                }
-                while let Some(yaml_path) = queue.pop() {
-                    let Some(yaml) = oxcruise_resolve::read_contained_catalog_yaml(
-                        ws_root,
-                        &yaml_path,
-                        Some(&overlay),
-                    ) else {
-                        continue;
-                    };
-                    for inc in oxcruise_resolve::pnpm_include_paths_from_yaml(ws_root, &yaml) {
-                        if included_catalogs.insert(inc.clone()) {
-                            found_new = true;
-                            if deferred_untracked.remove(&inc) {
-                                overlay.resolve_config_changed = true;
-                                overlay.absent.insert(inc.clone());
-                            } else if let Some((code, git_rel)) = deferred_diff_entries.remove(&inc)
-                            {
-                                overlay.resolve_config_changed = true;
-                                match code {
-                                    b'A' => {
-                                        overlay.absent.insert(inc.clone());
-                                    }
-                                    b'D' => {
-                                        overlay.deleted.insert(inc.clone());
-                                        extra_blobs.push((git_rel, inc.clone()));
-                                    }
-                                    _ => {
-                                        git_modified_rel.insert(oxcruise_resolve::relative_to(
-                                            &plain_cwd, &inc,
-                                        ));
-                                        extra_blobs.push((git_rel, inc.clone()));
-                                    }
-                                }
-                            } else if inspected.insert(inc.clone()) {
-                                queue.push(inc);
+        let mut extra_blobs: Vec<(String, PathBuf)> = Vec::new();
+        for ws_root in &ws_roots {
+            let pnpm_path = ws_root.join("pnpm-workspace.yaml");
+            let Some(yaml) =
+                oxcruise_resolve::read_contained_catalog_yaml(ws_root, &pnpm_path, Some(&overlay))
+            else {
+                continue;
+            };
+            for inc in oxcruise_resolve::pnpm_include_paths_from_yaml(ws_root, &yaml) {
+                if included_catalogs.insert(inc.clone()) {
+                    if deferred_untracked.remove(&inc) {
+                        overlay.resolve_config_changed = true;
+                        overlay.absent.insert(inc);
+                    } else if let Some((code, git_rel)) = deferred_diff_entries.remove(&inc) {
+                        overlay.resolve_config_changed = true;
+                        match code {
+                            b'A' => {
+                                overlay.absent.insert(inc);
+                            }
+                            b'D' => {
+                                overlay.deleted.insert(inc.clone());
+                                extra_blobs.push((git_rel, inc));
+                            }
+                            _ => {
+                                git_modified_rel
+                                    .insert(oxcruise_resolve::relative_to(&plain_cwd, &inc));
+                                extra_blobs.push((git_rel, inc));
                             }
                         }
                     }
                 }
             }
-            if !extra_blobs.is_empty() {
-                load_blobs_batch(&repo_root, &base_sha_full, &extra_blobs, &mut overlay)?;
-            } else if !found_new {
-                break;
-            }
+        }
+        if !extra_blobs.is_empty() {
+            load_blobs_batch(&repo_root, &base_sha_full, &extra_blobs, &mut overlay)?;
         }
     }
     overlay.finalize_deleted(&repo_root);
