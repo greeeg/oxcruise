@@ -27,7 +27,7 @@ This page compares Oxcruise with [Fallow](https://fallow.tools) in features, per
 ## Performance
 
 Both tools parse JS and TS with oxc, process modules in parallel with Rayon, and store the graph in flat contiguous arrays.
-The tables below show direct runs on an 11-core Apple M3 Pro (macOS) with `target/release/oxcruise` and native `fallow 3.59.1` on deterministic synthetic repositories.
+The tables below show direct runs on an 11-core Apple M3 Pro (macOS) with `target/release/oxcruise` and native `fallow 4.0.0` on deterministic synthetic repositories.
 Values show the best wall time of 3 runs and peak RSS memory, with JSON output discarded.
 
 ### Dead code (TypeScript)
@@ -38,24 +38,24 @@ At 1,000 modules, Oxcruise reports 1,318 violations (1,365 in `--production`) an
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| 1,000 modules (TS) | 0.013 s / 26 MB | 0.046 s / 58 MB | 0.060 s / 55 MB | 3.5x |
-| 1,000 modules (TS, `--production`) | 0.013 s / 25 MB | 0.076 s / 72 MB | 0.097 s / 67 MB | 6.0x |
-| 5,000 modules (TS) | 0.041 s / 62 MB | 0.184 s / 145 MB | 0.219 s / 137 MB | 4.5x |
-| 5,000 modules (TS, `--production`) | 0.044 s / 62 MB | 0.313 s / 190 MB | 0.316 s / 180 MB | 7.1x |
-| 20,000 modules (TS) | 0.157 s / 156 MB | 0.858 s / 417 MB | 0.862 s / 404 MB | 5.5x |
-| 20,000 modules (TS, `--production`) | 0.156 s / 148 MB | 1.371 s / 548 MB | 1.355 s / 565 MB | 8.8x |
+| 1,000 modules (TS) | 0.015 s / 25 MB | 0.045 s / 55 MB | 0.050 s / 50 MB | 3.1x |
+| 1,000 modules (TS, `--production`) | 0.013 s / 26 MB | 0.071 s / 67 MB | 0.094 s / 62 MB | 5.6x |
+| 5,000 modules (TS) | 0.055 s / 64 MB | 0.193 s / 130 MB | 0.178 s / 121 MB | 3.5x |
+| 5,000 modules (TS, `--production`) | 0.041 s / 63 MB | 0.281 s / 165 MB | 0.276 s / 160 MB | 6.9x |
+| 20,000 modules (TS) | 0.161 s / 155 MB | 0.769 s / 371 MB | 0.743 s / 355 MB | 4.8x |
+| 20,000 modules (TS, `--production`) | 0.161 s / 147 MB | 1.309 s / 504 MB | 1.201 s / 532 MB | 8.1x |
 
 ### Circular dependencies (JavaScript)
 
 Oxcruise runs `circular-dependencies` only.
-Fallow runs `architecture --cycles -f json -q`.
+Fallow runs `architecture --only-rules cycles -f json -q`.
 At 1,000 modules, Oxcruise reports 65 cycles and Fallow reports 70 cycles.
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| 1,000 modules (JS) | 0.010 s / 20 MB | 0.037 s / 47 MB | 0.046 s / 44 MB | 3.5x |
-| 5,000 modules (JS) | 0.035 s / 48 MB | 0.121 s / 94 MB | 0.147 s / 90 MB | 3.4x |
-| 20,000 modules (JS) | 0.143 s / 98 MB | 0.555 s / 239 MB | 0.585 s / 237 MB | 3.9x |
+| 1,000 modules (JS) | 0.011 s / 19 MB | 0.032 s / 46 MB | 0.045 s / 42 MB | 3.0x |
+| 5,000 modules (JS) | 0.041 s / 48 MB | 0.105 s / 89 MB | 0.133 s / 83 MB | 2.5x |
+| 20,000 modules (JS) | 0.150 s / 97 MB | 0.457 s / 225 MB | 0.466 s / 216 MB | 3.0x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
@@ -64,7 +64,7 @@ See [Performance](/features/performance) for architecture details and micro-benc
 * **Architecture enforcement depth.** Oxcruise models custom architecture constraints with `forbid` rules (`{name}` captures, `!` negation, `to.reachable`, `to.dynamic`, `to.typeOnly`), `layers`, `visibility`, and `folder-structure`. Fallow focuses on zone boundaries and architecture presets.
 * **Custom extensibility.** Oxcruise lets you write custom rules and reporters in TypeScript with `definePlugin`, and query the graph in tests with `cruise()`. Fallow ships a wide set of built-in analyses instead of a user-authored rule plugin API.
 * **Scope of analysis.** Oxcruise focuses on the module dependency graph and dead-code liveness. Fallow adds duplication, complexity hotspots, git-churn metrics, feature flags, security candidates, and mutation testing.
-* **Opt-in analyses and memory.** Oxcruise skips symbol extraction when no enabled rule requests it. This keeps cold runs lean and lowers peak RSS by 2.0x to 3.7x on the synthetic benchmarks.
+* **Opt-in analyses and memory.** Oxcruise skips symbol extraction when no enabled rule requests it. This keeps cold runs lean and lowers peak RSS by 1.9x to 3.4x on the synthetic benchmarks.
 * **Caching and editor tooling.** Fallow includes an incremental disk cache, `fallow watch`, an LSP server, a VS Code extension, and an MCP server. Oxcruise runs statelessly on each CLI invocation.
 
 ## What Oxcruise does not implement
@@ -82,7 +82,7 @@ Oxcruise intentionally leaves out several Fallow features to stay focused on the
 | --- | --- |
 | `.fallowrc.json` / `fallow.toml` | `oxcruise.config.ts` or `.oxcruiserc.json` |
 | `fallow dead-code` | Default `suspicious` category (`unused-modules`, `unused-exports`, `unused-packages`) and `type-only-dependencies` |
-| `fallow architecture --cycles` | `circular-dependencies` (`correctness` category) |
+| `fallow architecture --only-rules cycles` | `circular-dependencies` (`correctness` category) |
 | `boundaries` (`zones` and `rules`) | `layers` (`default: "strict"`), `visibility`, and `forbid` rules |
 | `entry` | Top-level `entries`, plus `entries` and `devEntries` on unused-code rules |
 | `--production` | `--production` |

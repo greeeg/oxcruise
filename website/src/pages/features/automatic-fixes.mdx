@@ -55,4 +55,5 @@ Combine it with `--fix-dry-run` to list the files that Oxcruise plans to delete 
 * Oxcruise refuses `--fix`, `--fix-dry-run` and `--fix-dangerously` together with `--init`, `--migrate`, `--rules`, `--print-config`, `--visualize` and `--prune-baseline`.
 * `--fix` works with `--baseline` (fixes only new violations), `--workspace` (fixes only matching workspaces) and `--write-baseline` (fixes first, then writes the remaining violations). `--write-baseline` refuses `--fix-dry-run`.
 * `unused-exports` does not fix unused enum or namespace members, or duplicate exports.
+* Under `--production --fix`, `unused-exports` reports exports used only by tests or dev entries, but skips fixing them so tests keep working.
 * In `.mdx` files, `unused-exports` skips local exports, because a declaration without `export` becomes Markdown text. It still fixes re-exports in `.mdx` files.

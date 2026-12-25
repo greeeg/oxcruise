@@ -242,6 +242,7 @@ declare_rule! {
     ///
     /// This rule is fixable for top-level exports. `oxcruise --fix` removes the `export` keyword, or removes the name from an export list.
     /// It does not fix unused enum or namespace members, or duplicate exports.
+    /// Under `--production --fix`, the rule reports exports used only by tests or dev entries, but it does not fix them.
     /// In `.mdx` files, it fixes re-exports and skips local exports.
     UnusedExports, category = suspicious, version = "0.1.0", config = UnusedExportsConfig
 }

@@ -22,7 +22,7 @@ Oxcruise avoids lock contention and unnecessary allocations across every stage o
 
 ## Benchmark results
 
-Measured on an 11-core Apple M3 Pro (macOS), release build (`cargo build --release -p oxcruise`), dependency-cruiser 18.9.1, Knip 6.56.2, and Fallow 3.59.1.
+Measured on an 11-core Apple M3 Pro (macOS), release build (`cargo build --release -p oxcruise`), dependency-cruiser 18.9.1, Knip 6.58.0, and Fallow 4.0.0.
 All end-to-end tests use deterministic synthetic repositories.
 
 ### Against dependency-cruiser
@@ -47,14 +47,14 @@ Oxcruise runs `unused-modules`, `unused-exports`, and `unused-packages` across a
 Knip runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
 Values show the best wall time of 3 runs and peak RSS memory.
 
-| Target | Oxcruise (time / peak RSS) | Knip 6.56.2 | Speedup |
+| Target | Oxcruise (time / peak RSS) | Knip 6.58.0 | Speedup |
 | --- | --- | --- | --- |
-| 1,000 modules (TS) | 0.02 s / 26 MB | 0.26 s / 122 MB | 15x |
-| 1,000 modules (TS, `--production`) | 0.02 s / 26 MB | 0.26 s / 117 MB | 15x |
-| 5,000 modules (TS) | 0.05 s / 64 MB | 0.60 s / 224 MB | 12x |
-| 5,000 modules (TS, `--production`) | 0.05 s / 65 MB | 0.55 s / 224 MB | 11x |
-| 20,000 modules (TS) | 0.20 s / 149 MB | 1.75 s / 544 MB | 9x |
-| 20,000 modules (TS, `--production`) | 0.19 s / 156 MB | 1.66 s / 525 MB | 9x |
+| 1,000 modules (TS) | 0.02 s / 25 MB | 0.27 s / 135 MB | 15x |
+| 1,000 modules (TS, `--production`) | 0.02 s / 27 MB | 0.27 s / 139 MB | 18x |
+| 5,000 modules (TS) | 0.05 s / 64 MB | 0.55 s / 324 MB | 12x |
+| 5,000 modules (TS, `--production`) | 0.05 s / 65 MB | 0.54 s / 328 MB | 12x |
+| 20,000 modules (TS) | 0.19 s / 153 MB | 1.65 s / 636 MB | 9x |
+| 20,000 modules (TS, `--production`) | 0.17 s / 151 MB | 1.64 s / 628 MB | 10x |
 
 See [Compare with Knip](/compare/knip) for design and feature differences.
 
@@ -63,17 +63,17 @@ See [Compare with Knip](/compare/knip) for design and feature differences.
 Both tools run as native Rust binaries on the same deterministic synthetic repositories, with JSON output discarded.
 Values show the best wall time of 3 runs and peak RSS memory.
 
-| Target | Oxcruise (cold) | Fallow 3.59.1 (cold `--no-cache`) | Fallow 3.59.1 (warm cache) | Speedup (vs cold) |
+| Target | Oxcruise (cold) | Fallow 4.0.0 (cold `--no-cache`) | Fallow 4.0.0 (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| 1,000 modules (TS, dead code) | 0.013 s / 26 MB | 0.046 s / 58 MB | 0.060 s / 55 MB | 3.5x |
-| 1,000 modules (TS, `--production`) | 0.013 s / 25 MB | 0.076 s / 72 MB | 0.097 s / 67 MB | 6.0x |
-| 5,000 modules (TS, dead code) | 0.041 s / 62 MB | 0.184 s / 145 MB | 0.219 s / 137 MB | 4.5x |
-| 5,000 modules (TS, `--production`) | 0.044 s / 62 MB | 0.313 s / 190 MB | 0.316 s / 180 MB | 7.1x |
-| 20,000 modules (TS, dead code) | 0.157 s / 156 MB | 0.858 s / 417 MB | 0.862 s / 404 MB | 5.5x |
-| 20,000 modules (TS, `--production`) | 0.156 s / 148 MB | 1.371 s / 548 MB | 1.355 s / 565 MB | 8.8x |
-| 1,000 modules (JS, cycles) | 0.010 s / 20 MB | 0.037 s / 47 MB | 0.046 s / 44 MB | 3.5x |
-| 5,000 modules (JS, cycles) | 0.035 s / 48 MB | 0.121 s / 94 MB | 0.147 s / 90 MB | 3.4x |
-| 20,000 modules (JS, cycles) | 0.143 s / 98 MB | 0.555 s / 239 MB | 0.585 s / 237 MB | 3.9x |
+| 1,000 modules (TS, dead code) | 0.015 s / 25 MB | 0.045 s / 55 MB | 0.050 s / 50 MB | 3.1x |
+| 1,000 modules (TS, `--production`) | 0.013 s / 26 MB | 0.071 s / 67 MB | 0.094 s / 62 MB | 5.6x |
+| 5,000 modules (TS, dead code) | 0.055 s / 64 MB | 0.193 s / 130 MB | 0.178 s / 121 MB | 3.5x |
+| 5,000 modules (TS, `--production`) | 0.041 s / 63 MB | 0.281 s / 165 MB | 0.276 s / 160 MB | 6.9x |
+| 20,000 modules (TS, dead code) | 0.161 s / 155 MB | 0.769 s / 371 MB | 0.743 s / 355 MB | 4.8x |
+| 20,000 modules (TS, `--production`) | 0.161 s / 147 MB | 1.309 s / 504 MB | 1.201 s / 532 MB | 8.1x |
+| 1,000 modules (JS, cycles) | 0.011 s / 19 MB | 0.032 s / 46 MB | 0.045 s / 42 MB | 3.0x |
+| 5,000 modules (JS, cycles) | 0.041 s / 48 MB | 0.105 s / 89 MB | 0.133 s / 83 MB | 2.5x |
+| 20,000 modules (JS, cycles) | 0.150 s / 97 MB | 0.457 s / 225 MB | 0.466 s / 216 MB | 3.0x |
 
 See [Compare with Fallow](/compare/fallow) for design and feature differences.
 

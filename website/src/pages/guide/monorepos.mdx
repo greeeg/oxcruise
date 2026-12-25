@@ -10,6 +10,7 @@ Oxcruise reads one config file for each run. This page shows how to share one co
 ## What Oxcruise does for monorepos
 
 * Oxcruise finds workspace packages from the `workspaces` key of `package.json` (npm, Yarn and Bun) and from `pnpm-workspace.yaml`.
+* Oxcruise resolves `npm:` package aliases through `pnpm-workspace.yaml` `catalog:` and `catalogs:` entries, including pnpm 12 `include:` catalog files.
 * Each module records its workspace package.
 * Each module uses the `tsconfig.json` that is nearest to it, so `paths` and `baseUrl` work in each package.
 * Oxcruise classifies each dependency with the nearest `package.json` of the importing module.

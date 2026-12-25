@@ -25,17 +25,17 @@ This page compares Oxcruise with [Knip](https://knip.dev) in features, performan
 
 Both tools run aligned dead-code rules on deterministic synthetic TypeScript repositories on an 11-core Apple M3 Pro (macOS), with JSON output discarded.
 Oxcruise runs `unused-modules`, `unused-exports`, and `unused-packages` across all four dependency sections.
-Knip 6.56.2 runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
+Knip 6.58.0 runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
 Values show the best wall time of 3 runs and peak RSS memory.
 
-| Target | Oxcruise (time / peak RSS) | Knip 6.56.2 | Speedup |
+| Target | Oxcruise (time / peak RSS) | Knip 6.58.0 | Speedup |
 | --- | --- | --- | --- |
-| 1,000 modules (TS) | 0.02 s / 26 MB | 0.26 s / 122 MB | 15x |
-| 1,000 modules (TS, `--production`) | 0.02 s / 26 MB | 0.26 s / 117 MB | 15x |
-| 5,000 modules (TS) | 0.05 s / 64 MB | 0.60 s / 224 MB | 12x |
-| 5,000 modules (TS, `--production`) | 0.05 s / 65 MB | 0.55 s / 224 MB | 11x |
-| 20,000 modules (TS) | 0.20 s / 149 MB | 1.75 s / 544 MB | 9x |
-| 20,000 modules (TS, `--production`) | 0.19 s / 156 MB | 1.66 s / 525 MB | 9x |
+| 1,000 modules (TS) | 0.02 s / 25 MB | 0.27 s / 135 MB | 15x |
+| 1,000 modules (TS, `--production`) | 0.02 s / 27 MB | 0.27 s / 139 MB | 18x |
+| 5,000 modules (TS) | 0.05 s / 64 MB | 0.55 s / 324 MB | 12x |
+| 5,000 modules (TS, `--production`) | 0.05 s / 65 MB | 0.54 s / 328 MB | 12x |
+| 20,000 modules (TS) | 0.19 s / 153 MB | 1.65 s / 636 MB | 9x |
+| 20,000 modules (TS, `--production`) | 0.17 s / 151 MB | 1.64 s / 628 MB | 10x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
@@ -53,7 +53,7 @@ Oxcruise intentionally leaves out several Knip features to stay fast and side-ef
 
 * **Class members.** Oxcruise tracks top-level exports, enum members, and namespace members, not unused methods or properties on classes.
 * **Executing JS tool configs.** Oxcruise evaluates supported config files statically from their AST and never runs arbitrary project code during analysis.
-* **Package manager catalogs.** Oxcruise does not track package manager catalogs.
+* **Unused catalog entries.** Oxcruise resolves `pnpm-workspace.yaml` catalog aliases, but it does not report unused catalog entries.
 
 ## Config and concept mapping
 
