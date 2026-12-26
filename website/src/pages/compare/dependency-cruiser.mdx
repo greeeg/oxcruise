@@ -83,112 +83,94 @@ Two of the rules default to `off`: `optional-dependencies` and `peer-dependencie
 
 ### Config and rule options
 
-| dependency-cruiser | Oxcruise | If dropped, use instead |
+| dependency-cruiser | Oxcruise | Notes |
 | --- | --- | --- |
 | `forbidden[]` | `forbid[]`. `comment` becomes `message`. | |
 | `from.path`, `pathNot` (regex) | `from`: a glob or a list. `pathNot` becomes a `!glob` in the same list. | |
 | `to.path`, `pathNot` (regex) | `to`: a glob or a list, or `to.path` | |
-| `$1` back-references | `{c1}` captures: `from: "src/{c1}/**"` and `to: ["src/**", "!src/{c1}/**"]` | Write `{name}` yourself. |
+| `$1` back-references | `{name}` captures: `from: "src/{feature}/**"` and `to: ["src/**", "!src/{feature}/**"]` | |
 | `to.dynamic`, `to.preCompilationOnly` | `to.dynamic`, `to.typeOnly` | |
 | `to.couldNotResolve: true` | `to.kind: "unresolved"`, or the `unresolved-dependencies` rule | |
 | `to.reachable: true` | `to.reachable: true` | |
-| `severity` | `level`: `error`, `warn` or `off`. `info` becomes `warn`, with a warning. | |
-| `allowed[]`, `allowedSeverity` | Dropped. | The `layers` rule, or `forbid` rules. |
-| `required[]` | Dropped. | The `require` option of `folder-structure` for a file that a folder must have. Otherwise a JS plugin rule. |
-| `from.orphan`, `to.orphan` | Dropped. | The `orphan-modules` rule. |
-| `numberOfDependents{Less,More}Than` | Dropped. | A JS plugin rule. |
-| `to.dependencyTypes`, `dependencyTypesNot` | `to.kind` (`local`, `npm` -> `package`, `core` -> `builtin`, `unknown` -> `unresolved`) and `to.typeOnly` (`type-only`). Other values drop the rule. | The rules `undeclared-packages`, `dev-dependencies-in-production`, `duplicate-packages`, `optional-dependencies`, `peer-dependencies` and `deprecated-dependencies`. |
-| `to.moreThanOneDependencyType` | Dropped. | The `duplicate-packages` rule. |
-| `to.circular`, `via`, `viaOnly` | Dropped. | The `circular-dependencies` rule with `ignore` and `includeTypeOnly`. Use `overrides.files` to limit it. |
-| `to.exoticallyRequired`, `license`, `moreUnstable`, `ancestor` | Dropped. | A JS plugin rule. |
-| `scope: "folder"` | Dropped. | The `folders` option of `circular-dependencies` for cycles between folders, or the `visibility` rule for folder boundaries. Otherwise a JS plugin rule. |
-| `options.doNotFollow` | `doNotFollow`. Files in `node_modules` are always leaves. | |
+| `severity` | `level`: `error`, `warn` or `off` | Map `info` to `warn`. |
+| `allowed[]`, `allowedSeverity` | The `layers` rule, or `forbid` rules | |
+| `required[]` | The `require` option of `folder-structure` for required files in a folder | Use a JS plugin rule for other checks. |
+| `from.orphan`, `to.orphan` | The `orphan-modules` rule | |
+| `numberOfDependents{Less,More}Than` | A JS plugin rule | |
+| `to.dependencyTypes`, `dependencyTypesNot` | `to.kind` (`local`, `npm` -> `package`, `core` -> `builtin`, `unknown` -> `unresolved`) and `to.typeOnly` (`type-only`) | Use `undeclared-packages`, `dev-dependencies-in-production`, `duplicate-packages`, `optional-dependencies`, `peer-dependencies` and `deprecated-dependencies` for package checks. |
+| `to.moreThanOneDependencyType` | The `duplicate-packages` rule | |
+| `to.circular`, `via`, `viaOnly` | The `circular-dependencies` rule with `ignore` and `includeTypeOnly` | Use `overrides.files` to limit scope. |
+| `to.exoticallyRequired`, `license`, `moreUnstable`, `ancestor` | A JS plugin rule | |
+| `scope: "folder"` | The `folders` option of `circular-dependencies`, or the `visibility` rule | Use a JS plugin rule for other folder rules. |
+| `options.doNotFollow` | `doNotFollow`. Modules in `node_modules` are always leaves. | |
 | `options.exclude` | `ignorePatterns` | |
-| `options.includeOnly` | Dropped. | Start from the right `entries` and list the rest in `ignorePatterns`. |
-| `options.maxDepth` | Dropped. | The `--max-depth` flag. |
+| `options.includeOnly` | Start from the right `entries` and list the rest in `ignorePatterns`. | |
+| `options.maxDepth` | The `--max-depth` flag | |
 | `options.tsConfig.fileName` | `resolve.tsconfig` | |
 | `enhancedResolveOptions.conditionNames` | `resolve.conditions`. Oxcruise always tries `import`, `require`, `node` and `default`. | |
-| `enhancedResolveOptions.extensions`, `mainFields` | Dropped. | The resolver defaults. |
+| `enhancedResolveOptions.extensions`, `mainFields` | The resolver defaults | |
 | `options.exoticRequireStrings` | `calls` | |
-| `options.detectJSDocImports`, `tsPreCompilationDeps` | Always on. | |
-| `extends: "dependency-cruiser/configs/recommended"` | The default categories. | |
+| `options.detectJSDocImports`, `tsPreCompilationDeps` | Always on | |
+| `extends: "dependency-cruiser/configs/recommended"` | The default categories | |
 | `extends: ".../recommended-strict"` | `categories: { suspicious: "error" }` | |
 | `extends: ".../recommended-warn-only"` | `categories: { correctness: "warn" }` | |
-| `extends: "./other.json"` | Oxcruise converts the other file too and merges it into the output. | |
-| `webpackConfig`, `babelConfig` | Dropped. | `resolve.alias` |
-| `knownViolations`, `--ignore-known` | Dropped. | The `--baseline`, `--write-baseline` and `--fail-on-stale-baseline` flags. See [Baseline](/features/ignore#baseline). |
-| `cache`, `combinedDependencies`, `moduleSystems` | Dropped. | |
+| `extends: "./other.json"` | `extends` | |
+| `webpackConfig`, `babelConfig` | `resolve.alias` | |
+| `knownViolations`, `--ignore-known` | The `--baseline`, `--write-baseline` and `--fail-on-stale-baseline` flags | See [Baseline](/features/ignore#baseline). |
+| `cache`, `combinedDependencies`, `moduleSystems` | Not needed | |
 
 ### Regex to glob
 
 | Regex | Glob |
 | --- | --- |
 | `^src/` | `src/**` |
-| `^src` | `src**`. A regex without `$` matches `src2/`, and the glob does too. |
+| `^src` | `src**` |
 | `[.]spec[.]ts$` | `**/*.spec.ts` |
 | `(^\|/)x/` | `**/x/**` |
 | `^(src\|lib)/` | `{src,lib}/**` |
-| `^src/([^/]+)/` | `src/{c1}/**` |
-| `a\|b` at the top level | Two globs. |
-| `^src/(?!legacy/\|shared/)` | `["src/**", "!src/legacy/**", "!src/shared/**"]` (one top-level negative lookahead). |
-| `\.[tj]s$` | `**/*.[tj]s` (unquantified character class without `/` or `\`). |
+| `^src/([^/]+)/` | `src/{name}/**` |
+| `a\|b` | `["a", "b"]` |
+| `^src/(?!legacy/\|shared/)` | `["src/**", "!src/legacy/**", "!src/shared/**"]` |
+| `\.[tj]s$` | `**/*.[tj]s` |
 
-Other regexes do not convert. Examples include `\d`, quantified classes such as `[a-z]+`, positive look-around, and quantified groups.
-Oxcruise drops the rule or the entry and names the regex.
+Rewrite complex regexes (such as `\d`, quantified classes, or positive look-arounds) as globs or as a JS plugin rule.
 
 ## Migration
 
-Oxcruise does not read `.dependency-cruiser.*` files in a check.
-The `oxcruise --migrate` command converts an existing config file and lists what it could not convert.
-
-### Run the migration
+Oxcruise does not read `.dependency-cruiser.*` files and does not include an automatic migrator.
+Start with a zero-config run, or ask a coding agent to convert your `.dependency-cruiser.*` file to `oxcruise.config.ts` with the mapping tables above:
 
 ```sh
-npx oxcruise --migrate
-npx oxcruise --migrate -c .oxcruiserc.json
-npx oxcruise --migrate=config/.dependency-cruiser.cjs -c config/oxcruise.config.ts
+npx oxcruise --init
+npx oxcruise
 ```
 
-* The first command reads `.dependency-cruiser.json`, `.js`, `.cjs`, or `.mjs`. It writes `oxcruise.config.ts`.
-* `-c` names the file to write. A `.json` name writes a JSON file.
-* `--migrate=FILE` names the file to read.
-
-`--migrate` never overwrites a file. When the target exists, the command stops with "already exists".
-Delete the file or choose another name with `-c`.
-
-### How the conversion works
-
-The conversion is conservative:
-
-* A path regex becomes a glob only when it has a common shape. See [Regex to glob](#regex-to-glob).
-* Oxcruise drops a whole rule that uses an unsupported condition, with a named warning.
-  Dropping only the condition would make the rule broader than you wrote it.
-* A regex that does not convert drops its rule, with a named warning.
-* When the target is a TypeScript file, every warning also appears as a `// TODO:` comment. A `.json` target has no comments, so warnings print to stderr only.
-* Oxcruise drops `allowed` and `required` sections with a warning.
+1. Rely on the built-in `correctness` and `suspicious` categories instead of porting standard dependency-cruiser recommended rules.
+2. Convert custom `forbidden` rules into `layers`, `visibility`, `folder-structure`, or `forbid` rules with globs and `{name}` captures.
+3. Move `options.exclude` to `ignorePatterns`, `options.doNotFollow` to `doNotFollow`, and `options.exoticRequireStrings` to `calls`.
+4. Replace `knownViolations` with `npx oxcruise --write-baseline .oxcruise-baseline.json`, or use `--diff=origin/main` to gate pull requests.
 
 ### Check your migration
 
 ```sh
-npx oxcruise --migrate -c .oxcruiserc.json
 npx depcruise src -T json > before.json
 npx oxcruise src -f json > after.json
 ```
 
 Compare the modules and the dependencies in the two files.
-The `tasks/conformance` folder of the repository does this against dependency-cruiser 18.7. See [Conformance with dependency-cruiser](#conformance-with-dependency-cruiser).
+The `tasks/conformance` folder of the repository does this against dependency-cruiser 18.9. See [Conformance with dependency-cruiser](#conformance-with-dependency-cruiser).
 
 ### Conformance with dependency-cruiser
 
-The repository has a conformance task that compares Oxcruise with dependency-cruiser 18.7.
+The repository has a conformance task that compares Oxcruise with dependency-cruiser 18.9.
 This section explains what the task checks, the current result, and the intentional differences.
 
 #### What the task does
 
 Run `just conformance` (`tasks/conformance/run.ts`). For each target, the task:
 
-1. Generates a dependency-cruiser config and runs dependency-cruiser 18.7.0 with it.
-2. Runs `oxcruise --migrate` on that config to a `.json` file, and then runs `oxcruise -f json` with the migrated config. A script maps the output to the shape of dependency-cruiser. For `depcruise-src` and `depcruise-tools`, the script replaces `ignorePatterns` by hand because their `exclude` regexes do not convert to globs.
+1. Generates a dependency-cruiser config and runs dependency-cruiser 18.9.1 with it.
+2. Generates an equivalent Oxcruise config and runs `oxcruise -f json` with it. A script maps the output to the shape of dependency-cruiser.
 
 Then it compares:
 
@@ -199,7 +181,6 @@ Then it compares:
 * the module system of each dependency
 
 The task does **not** compare violations. The rule language of Oxcruise is much smaller.
-`migrate` drops the rules that use unsupported conditions such as `circular`, `orphan`, and fine-grained `dependencyTypes`, with a warning.
 The test suite of Oxcruise covers rule behavior.
 
 A difference outside `tasks/conformance/deviations.json` fails the run.
@@ -246,4 +227,4 @@ The run found these bugs. Each one now has a regression test.
 
 * The task skips the `ts`, `ts-types`, and `vue` fixtures. dependency-cruiser needs `typescript` and `@vue/compiler-sfc` to parse them, and the task does not install them.
 * Large third-party repositories, such as typescript-eslint and date-fns, do not run in the task because they need separate clones and installs.
-* The task does not compare the migrated `.dependency-cruiser.mjs` config of dependency-cruiser with its own run. Most of its rules use conditions that Oxcruise drops on purpose.
+* The task does not compare the `.dependency-cruiser.mjs` config of dependency-cruiser with its own run. Most of its rules use conditions that Oxcruise omits on purpose.

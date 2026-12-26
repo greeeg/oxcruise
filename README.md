@@ -147,9 +147,9 @@ expect(g.module("src/ui/page.ts")?.dependsOn("src/db/**")).toBe(false);
 
 See [JS plugins](website/src/pages/features/js-plugins.mdx) and the [programmatic API](website/src/pages/features/programmatic-api.mdx).
 
-## Coming from dependency-cruiser?
+## Coming from dependency-cruiser, Knip, or Fallow?
 
-Run `npx oxcruise --migrate` to convert your `.dependency-cruiser.*` file to `oxcruise.config.ts` and report anything that could not be mapped. See [Compare with dependency-cruiser](website/src/pages/compare/dependency-cruiser.mdx#migration).
+Oxcruise does not ship an automatic config migrator. Start with `npx oxcruise --init`, or ask a coding agent to convert your existing config file using the mapping guides: [dependency-cruiser](website/src/pages/compare/dependency-cruiser.mdx#migration) · [Knip](website/src/pages/compare/knip.mdx#migration) · [Fallow](website/src/pages/compare/fallow.mdx#migration).
 
 ## Documentation
 

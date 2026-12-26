@@ -221,7 +221,7 @@ pub fn write_new(target: &Path, json: serde_json::Value, header: &[String]) -> R
     std::fs::write(target, body).map_err(|e| format!("cannot write {}: {e}", target.display()))
 }
 
-/// `-c FILE` (relative to `cwd`), or `oxcruise.config.ts`: where `--init` and `--migrate` write.
+/// `-c FILE` (relative to `cwd`), or `oxcruise.config.ts`: where `--init` writes.
 pub fn write_target(cwd: &Path, config: Option<&Path>) -> std::path::PathBuf {
     match config {
         Some(p) if p.is_absolute() => p.to_path_buf(),

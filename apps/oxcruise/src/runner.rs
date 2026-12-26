@@ -21,7 +21,7 @@ use oxcruise_rules::{
 use crate::args::{Cli, Mode};
 use crate::baseline::{self, Baseline};
 use crate::result::CliRunResult;
-use crate::{config_io, init, migrate, options, rules_list};
+use crate::{config_io, init, options, rules_list};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DiffTimings {
@@ -158,18 +158,6 @@ impl CliRunner {
                 let cwd = self.resolve_cwd(cli.cwd.as_deref());
                 init::run(cli.config.as_deref(), &cwd, out, err)
             }
-            Mode::Migrate => {
-                let cwd = self.resolve_cwd(cli.cwd.as_deref());
-                let source = cli.migrate.as_ref().and_then(|s| s.as_deref());
-                migrate::run(
-                    source,
-                    cli.config.as_deref(),
-                    &cwd,
-                    self.js_loader.as_ref(),
-                    out,
-                    err,
-                )
-            }
             Mode::Rules => self.list_rules(&cli, out, err),
             Mode::PrintConfig => self.print_config(&cli, out, err),
             Mode::Visualize => self.visualize(&cli, err),
@@ -186,7 +174,6 @@ impl CliRunner {
         let not_a_cruise = match cli.mode() {
             Mode::Check => return self.analyze(&cli, true, true, true, err),
             Mode::Init => "--init",
-            Mode::Migrate => "--migrate",
             Mode::Rules => "--rules",
             Mode::PrintConfig => "--print-config",
             Mode::Visualize => "--visualize",

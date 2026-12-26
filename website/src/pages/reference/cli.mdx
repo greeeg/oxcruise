@@ -54,7 +54,6 @@ The exit code is:
 | Flag | Description |
 |---|---|
 | `--init` | Write a starter config file. The default is `oxcruise.config.ts`. Use `-c` to choose the file and its format |
-| `--migrate[=<FILE>]` | Convert a dependency-cruiser config (found automatically, or FILE) to the `-c` file. The default target is `oxcruise.config.ts` |
 | `--visualize[=<FILE>]` | Write a self-contained HTML architecture report (graph, insights and violations) to FILE. The default is `oxcruise-report.html` |
 | `--open` | Open the generated report in the default browser. Requires `--visualize` |
 | `--rules` | List the built-in rules by category. Use `-f json` to print them as JSON |
@@ -64,7 +63,7 @@ The exit code is:
 
 | Flag | Description |
 |---|---|
-| `-c, --config <FILE>` |  The config file to read. With `--init` or `--migrate`, the file to write |
+| `-c, --config <FILE>` |  The config file to read. With `--init`, the file to write |
 | `--disable-nested-config` |  Opt out of automatic per-package nested config discovery in monorepos |
 | `--rule <SPEC>` |  Override a rule level (`<rule>=<level>`) or option (`<rule>:<option>=<value>`). Level overrides apply across all per-file `overrides`. Option values accept bare values or JSON (`{"enum":false}`), and rules that are `off` stay `off`. Repeat the flag for more rules |
 | `--report-unused-disable-directives [<LEVEL>]` |  Report unused or unknown `oxcruise-ignore-*` directives (`off`, `warn`, or `error`; default `warn` when passed without a value) |

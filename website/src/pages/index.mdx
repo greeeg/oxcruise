@@ -48,7 +48,6 @@ npx oxcruise --visualize
 - **Monorepo aware.** Each module uses its nearest `tsconfig.json`. Oxcruise resolves workspace packages and `#imports`, supports nested configs, and scopes checks and fixes with `--workspace`.
 - **Incremental adoption.** In-memory git-diff PR gating (`--diff=origin/main`), ratcheting baselines (`--write-baseline`, `--baseline`, `--prune-baseline`, and `--fail-on-stale-baseline`), and inline ignore comments let you enable rules without blocking on existing violations. See [Ignore code](/features/ignore).
 - **Plugins and programmatic API.** TypeScript plugins inspect the finished graph to add custom rules or reporters, and `cruise()` exposes the graph for architecture tests.
-- **Migration from dependency-cruiser.** Run `npx oxcruise --migrate` to convert an existing `.dependency-cruiser.*` config file. See [Compare with dependency-cruiser](/compare/dependency-cruiser#migration).
 
 ## Where to go next
 

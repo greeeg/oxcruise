@@ -72,8 +72,9 @@ Oxcruise intentionally leaves out several Knip features to stay fast and side-ef
 
 ## Migration
 
+Oxcruise does not include an automatic migrator for Knip config files.
 The `suspicious` category enables `unused-modules`, `unused-exports`, and `unused-packages` as warnings by default.
-Start with a zero-config run, then refine entries or rule options in `oxcruise.config.ts`:
+Start with a zero-config run, or ask a coding agent to convert your Knip config file to `oxcruise.config.ts` with the mapping table above:
 
 ```sh
 npx oxcruise

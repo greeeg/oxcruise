@@ -99,7 +99,6 @@ const NOT_FOR_RULES: &[&str] = &[
         ArgGroup::new("mode")
             .args([
                 "init",
-                "migrate",
                 "rules",
                 "print_config",
                 "visualize",
@@ -116,16 +115,6 @@ pub struct Cli {
     /// Write a starter config file. The default is `oxcruise.config.ts`. Use `-c` to choose the file and its format
     #[arg(long, help_heading = "Mode Options", conflicts_with_all = CHECK_ONLY)]
     pub init: bool,
-    /// Convert a dependency-cruiser config (found automatically, or FILE) to the `-c` file. The default target is `oxcruise.config.ts`
-    #[arg(
-        long,
-        value_name = "FILE",
-        num_args = 0..=1,
-        require_equals = true,
-        help_heading = "Mode Options",
-        conflicts_with_all = CHECK_ONLY
-    )]
-    pub migrate: Option<Option<PathBuf>>,
     /// Write a self-contained HTML architecture report (graph, insights and violations) to FILE. The default is `oxcruise-report.html`
     #[arg(
         long,
@@ -146,7 +135,7 @@ pub struct Cli {
     #[arg(long, help_heading = "Mode Options", conflicts_with_all = CHECK_ONLY)]
     pub print_config: bool,
 
-    /// The config file to read. With `--init` or `--migrate`, the file to write
+    /// The config file to read. With `--init`, the file to write
     #[arg(short, long, value_name = "FILE", help_heading = "Config Options")]
     pub config: Option<PathBuf>,
     /// Opt out of automatic per-package nested config discovery in monorepos
@@ -299,7 +288,6 @@ fn parse_level_arg(s: &str) -> Result<Level, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Init,
-    Migrate,
     Rules,
     PrintConfig,
     Visualize,
@@ -316,8 +304,6 @@ impl Cli {
     pub fn mode(&self) -> Mode {
         if self.init {
             Mode::Init
-        } else if self.migrate.is_some() {
-            Mode::Migrate
         } else if self.rules {
             Mode::Rules
         } else if self.print_config {

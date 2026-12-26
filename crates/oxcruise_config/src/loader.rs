@@ -204,42 +204,6 @@ impl<'a> ConfigLoader<'a> {
         })
     }
 
-    /// Read a dependency-cruiser config (`.json`, or `.js`/`.cjs`/`.mjs` through Node) and
-    /// convert it. Relative `extends` files are converted and layered underneath.
-    pub fn import_depcruise(&self, path: &Path) -> Result<LoadedConfig, ConfigError> {
-        let mut warnings = vec![];
-        let mut stack = vec![];
-        let config = self.import_depcruise_rec(path, &mut stack, &mut warnings)?;
-        Ok(LoadedConfig {
-            config,
-            path: Some(path.to_path_buf()),
-            warnings,
-        })
-    }
-
-    fn import_depcruise_rec(
-        &self,
-        path: &Path,
-        stack: &mut Vec<PathBuf>,
-        warnings: &mut Vec<String>,
-    ) -> Result<OxcruiseConfig, ConfigError> {
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if stack.contains(&canonical) {
-            return Err(ConfigError::ExtendsCycle(canonical));
-        }
-        stack.push(canonical);
-        let (own, w) = crate::depcruise::import(&self.read_value(path)?);
-        warnings.extend(w.into_iter().map(|w| format!("{}: {w}", path.display())));
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let mut merged = OxcruiseConfig::default();
-        for ext in &own.extends {
-            let base = self.import_depcruise_rec(&dir.join(ext), stack, warnings)?;
-            merged = merged.layered(&base);
-        }
-        stack.pop();
-        Ok(merged.layered(&own))
-    }
-
     fn read_value(&self, path: &Path) -> Result<serde_json::Value, ConfigError> {
         match path.extension().and_then(|e| e.to_str()) {
             Some("json" | "jsonc") | None => {

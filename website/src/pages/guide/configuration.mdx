@@ -11,17 +11,15 @@ This page explains the config file. For a list of all keys, see the [config refe
 
 Oxcruise looks in the working directory for one of these files:
 
-| File | Format |
-|---|---|
-| `oxcruise.config.ts` | TypeScript, with `defineConfig` |
-| `.oxcruiserc.json` | JSON, with comments and trailing commas allowed |
+| File                 | Format                                          |
+| -------------------- | ----------------------------------------------- |
+| `oxcruise.config.ts` | TypeScript, with `defineConfig`                 |
+| `.oxcruiserc.json`   | JSON, with comments and trailing commas allowed |
 
 Oxcruise searches only the working directory, not the folders above it. If both files exist, it reads `oxcruise.config.ts` and ignores `.oxcruiserc.json`.
 
 Use `--config <FILE>` to read another file. Use `--cwd <DIR>` to run as if the command started in another folder.
 Without a config file, Oxcruise uses the defaults.
-
-Oxcruise does not read `.dependency-cruiser.*` files in a check. Use [`--migrate`](/compare/dependency-cruiser#migration) to convert one.
 
 :::note
 Oxcruise runs a TypeScript config file with the native type stripping of Node.js. This needs Node.js 22.18 or later.
@@ -65,20 +63,20 @@ export default defineConfig({
 
 ## The main keys
 
-| Key | What it does |
-|---|---|
-| `extends` | Paths to base config files. See [Monorepos](/guide/monorepos#share-a-config-with-extends). |
-| `entries` | Files, directories or globs where the graph starts. The default is the current folder. |
-| `ignorePatterns` | Globs of modules to leave out of the graph. See [Ignore code](/features/ignore#ignore-modules). |
-| `doNotFollow` | Globs of modules that stay in the graph. Oxcruise does not parse their imports. |
-| `categories` | The level of each category of built-in rules. See [Rules and categories](/features/rules-and-categories). |
-| `rules` | The level and options of single rules. A rule here wins over its category. |
-| `forbid` | Your own rules for forbidden dependencies. See the [`forbid` reference](/reference/config#forbid). |
-| `overrides` | Changes to rules for some modules. See [Monorepos](/guide/monorepos). |
-| `resolve` | How Oxcruise resolves imports: the `tsconfig`, export conditions and aliases. |
-| `calls` | Names of functions whose first string argument is a dependency, such as `jest.mock`. |
-| `jsPlugins` | Plugins that add rules and reporters. See [JS plugins](/features/js-plugins). |
-| `symbols` | Extract exports and the names that each import uses. See the [`symbols` reference](/reference/config#symbols). |
+| Key              | What it does                                                                                                   |
+| ---------------- | -------------------------------------------------------------------------------------------------------------- |
+| `extends`        | Paths to base config files. See [Monorepos](/guide/monorepos#share-a-config-with-extends).                     |
+| `entries`        | Files, directories or globs where the graph starts. The default is the current folder.                         |
+| `ignorePatterns` | Globs of modules to leave out of the graph. See [Ignore code](/features/ignore#ignore-modules).                |
+| `doNotFollow`    | Globs of modules that stay in the graph. Oxcruise does not parse their imports.                                |
+| `categories`     | The level of each category of built-in rules. See [Rules and categories](/features/rules-and-categories).      |
+| `rules`          | The level and options of single rules. A rule here wins over its category.                                     |
+| `forbid`         | Your own rules for forbidden dependencies. See the [`forbid` reference](/reference/config#forbid).             |
+| `overrides`      | Changes to rules for some modules. See [Monorepos](/guide/monorepos).                                          |
+| `resolve`        | How Oxcruise resolves imports: the `tsconfig`, export conditions and aliases.                                  |
+| `calls`          | Names of functions whose first string argument is a dependency, such as `jest.mock`.                           |
+| `jsPlugins`      | Plugins that add rules and reporters. See [JS plugins](/features/js-plugins).                                  |
+| `symbols`        | Extract exports and the names that each import uses. See the [`symbols` reference](/reference/config#symbols). |
 
 Every key that takes globs accepts one string or a list of strings.
 A `!` at the start of a glob negates it.
@@ -100,9 +98,9 @@ Add `"source"` to resolve workspace packages to their source files and not to th
 
 These dependencies need no setting:
 
-* JSDoc imports: `@import` tags and `import("x")` types
-* Triple-slash directives
-* `new URL("./x", import.meta.url)` and `new Worker(new URL(...))`
+- JSDoc imports: `@import` tags and `import("x")` types
+- Triple-slash directives
+- `new URL("./x", import.meta.url)` and `new Worker(new URL(...))`
 
 ## Architecture templates (`oxcruise/presets`)
 
@@ -121,14 +119,14 @@ export default defineConfig({
 });
 ```
 
-| Helper | Rules configured | Key options |
-|---|---|---|
-| `layeredPreset` | Custom `layers` hierarchy | `layers`, `allow`, `level`, `default`, `ignore` |
-| `hexagonalPreset` | `domain` ← `application` ← `adapters` / `infrastructure` | `root`, `level`, `default`, `ignore` |
-| `featureSlicedPreset` | FSD layers (`app` through `shared`) with slice isolation | `root`, `level`, `default`, `ignore` |
-| `bulletproofPreset` | `app` → `features` (isolated) → `shared` | `root`, `level`, `default`, `ignore` |
-| `deepModulesPreset` | `circular-dependencies`, `barrel-files`, `coupling` | `level`, `maxFanOut` |
-| `monorepoStrictPreset` | Strict correctness and workspace hygiene categories and rules | `level` |
+| Helper                 | Rules configured                                              | Key options                                     |
+| ---------------------- | ------------------------------------------------------------- | ----------------------------------------------- |
+| `layeredPreset`        | Custom `layers` hierarchy                                     | `layers`, `allow`, `level`, `default`, `ignore` |
+| `hexagonalPreset`      | `domain` ← `application` ← `adapters` / `infrastructure`      | `root`, `level`, `default`, `ignore`            |
+| `featureSlicedPreset`  | FSD layers (`app` through `shared`) with slice isolation      | `root`, `level`, `default`, `ignore`            |
+| `bulletproofPreset`    | `app` → `features` (isolated) → `shared`                      | `root`, `level`, `default`, `ignore`            |
+| `deepModulesPreset`    | `circular-dependencies`, `barrel-files`, `coupling`           | `level`, `maxFanOut`                            |
+| `monorepoStrictPreset` | Strict correctness and workspace hygiene categories and rules | `level`                                         |
 
 ## Check the result
 

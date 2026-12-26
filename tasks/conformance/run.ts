@@ -2,15 +2,14 @@
 //
 //   node --experimental-strip-types tasks/conformance/run.ts [--only name] [--bin path] [--verbose]
 //
-// dependency-cruiser reads a generated dependency-cruiser config; oxcruise reads what
-// `oxcruise migrate --json` makes of that same config, so this checks migration as well as parity.
-// oxcruise's native `json` output is mapped to dependency-cruiser's shape here and compared on
-// modules, edges and dependency types. Violations are not compared: oxcruise's rule language is
-// much smaller, and the rules that cannot be migrated are dropped with a warning.
+// dependency-cruiser reads a generated dependency-cruiser config; oxcruise reads an equivalent
+// generated oxcruise config. oxcruise's native `json` output is mapped to dependency-cruiser's
+// shape here and compared on modules, edges and dependency types. Violations are not compared:
+// oxcruise's rule language is much smaller.
 // Known, intentional differences live in deviations.json.
 
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -35,13 +34,15 @@ if (!existsSync(repo)) {
 type Target = {
   needs?: string[];
   exclude?: string;
-  /** Hand-written globs for an `exclude` regex that `migrate` cannot convert. */
+  /** Hand-written globs equivalent to `exclude` for oxcruise. */
   excludeGlobs?: string[];
   name: string;
   dir: string;
   entries: string[];
   exoticRequireStrings?: string[];
   doNotFollow?: string;
+  /** Hand-written globs equivalent to `doNotFollow` for oxcruise. */
+  doNotFollowGlobs?: string[];
   maxDepth?: number;
 };
 type Deviation = { target?: string; kind: string; match: string; reason: string };
@@ -117,6 +118,16 @@ function config(t: Target) {
     ],
     options,
   };
+}
+
+function oxcruiseConfig(t: Target) {
+  const cfg: Record<string, unknown> = {};
+  if (t.doNotFollowGlobs?.length) cfg.doNotFollow = t.doNotFollowGlobs;
+  if (t.excludeGlobs?.length) cfg.ignorePatterns = t.excludeGlobs;
+  if (t.exoticRequireStrings?.length) cfg.calls = t.exoticRequireStrings;
+  const dir = join(repo, t.dir);
+  if (existsSync(join(dir, "tsconfig.json"))) cfg.resolve = { tsconfig: "tsconfig.json" };
+  return cfg;
 }
 
 type Dep = {
@@ -239,20 +250,8 @@ for (const t of targets.filter((t) => !only || t.name === only)) {
   writeFileSync(cfgPath, JSON.stringify(config(t), null, 2));
   const cwd = join(repo, t.dir);
 
-  // oxcruise gets what `migrate` makes of the very same config
   const oxCfgPath = join(cache, "configs", `${t.name}.oxcruiserc.json`);
-  rmSync(oxCfgPath, { force: true }); // --migrate never overwrites
-  const migrated = spawnSync(oxcruiseBin, [`--migrate=${cfgPath}`, "-c", oxCfgPath, "--cwd", cwd], {
-    encoding: "utf8",
-  });
-  if (migrated.status !== 0) throw new Error(`migrate failed for ${t.name}:\n${migrated.stderr}`);
-  const warnings = migrated.stderr.split("\n").filter((l) => l.startsWith("warning:"));
-  if (t.excludeGlobs) {
-    // an `exclude` regex that does not convert to a glob is written by hand
-    const oxCfg = JSON.parse(readFileSync(oxCfgPath, "utf8"));
-    oxCfg.ignorePatterns = t.excludeGlobs;
-    writeFileSync(oxCfgPath, JSON.stringify(oxCfg, null, 2));
-  }
+  writeFileSync(oxCfgPath, JSON.stringify(oxcruiseConfig(t), null, 2));
 
   const dc: Result = JSON.parse(
     run("node", [depcruiseBin, "--config", cfgPath, "--output-type", "json", ...t.entries], cwd),
@@ -362,12 +361,11 @@ for (const t of targets.filter((t) => !only || t.name === only)) {
   report[t.name] = {
     modules: [a.modules.size, b.modules.size],
     edges: [a.edges.size, b.edges.size],
-    migrationWarnings: warnings,
     diffs,
   };
   const explained = diffs.length - bad.length;
   console.log(
-    `${bad.length === 0 ? "ok  " : "FAIL"} ${t.name.padEnd(16)} modules ${a.modules.size}/${b.modules.size}  edges ${a.edges.size}/${b.edges.size}  migrate warnings ${warnings.length}  diffs ${bad.length}${explained ? ` (+${explained} documented)` : ""}`,
+    `${bad.length === 0 ? "ok  " : "FAIL"} ${t.name.padEnd(16)} modules ${a.modules.size}/${b.modules.size}  edges ${a.edges.size}/${b.edges.size}  diffs ${bad.length}${explained ? ` (+${explained} documented)` : ""}`,
   );
   for (const d of bad.slice(0, verbose ? 1000 : 8))
     console.log(`       ${d.kind}: ${d.key}${d.detail ? `\n         ${d.detail}` : ""}`);

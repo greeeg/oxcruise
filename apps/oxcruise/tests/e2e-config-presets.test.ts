@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { defineConfig } from "../src-js/package/define.ts";
@@ -66,7 +65,7 @@ describe("configs evaluated by the host Node", () => {
     expect(cfg.entries).toEqual(["src"]);
   });
 
-  test("a dependency-cruiser config is only read by `migrate`", async () => {
+  test("a dependency-cruiser config is ignored by discovery and rejected by -c", async () => {
     const dir = project({
       "package.json": '{ "main": "src/a.ts" }',
       "src/a.ts": "export {};\n",
@@ -81,14 +80,6 @@ describe("configs evaluated by the host Node", () => {
     const explicit = await runCli(dir, ["src", "-c", ".dependency-cruiser.cjs"]);
     expect(explicit.code).toBe(2);
     expect(explicit.stderr).toContain("unknown field");
-    // `--migrate` evaluates the CJS file in the host Node and writes the new shape
-    const migrate = await runCli(dir, ["--migrate"]);
-    expect(migrate.stderr).toBe("");
-    expect(migrate.code).toBe(0);
-    const written = readFileSync(join(dir, "oxcruise.config.ts"), "utf8");
-    expect(written).toContain('"name": "no-lib"');
-    expect(written).toContain('"from": "src**"');
-    expect(written).toContain('"to": "lib**"');
   });
 });
 

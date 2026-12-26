@@ -1269,7 +1269,6 @@ dependencies = [
  "insta",
  "oxc_resolver",
  "oxcruise_core",
- "regex",
  "schemars",
  "serde",
  "serde_json",

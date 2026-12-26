@@ -3,7 +3,7 @@ name = "oxcruise_config"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Configuration model, loading, presets and the dependency-cruiser importer for oxcruise"
+description = "Configuration model, loading and presets for oxcruise"
 
 [lints]
 workspace = true
@@ -15,7 +15,6 @@ schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-regex = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

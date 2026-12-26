@@ -68,7 +68,8 @@
     "entries": [
       "."
     ],
-    "doNotFollow": "donotfollow/node_modules|node_modules"
+    "doNotFollow": "donotfollow/node_modules|node_modules",
+    "doNotFollowGlobs": ["**/donotfollow/node_modules/**", "**/node_modules/**"]
   },
   {
     "name": "max-depth-1",

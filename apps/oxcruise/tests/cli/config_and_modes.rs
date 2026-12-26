@@ -66,6 +66,7 @@ fn removed_flags_and_formats_are_rejected() {
         &["--color", "never"],
         &["--no-config"],
         &["--force"],
+        &["--migrate"],
         &["migrate", "--json"],
     ] {
         assert_eq!(run(args).result, CliRunResult::InvalidOptions, "{args:?}");
@@ -109,7 +110,7 @@ fn config_errors_are_reported_together() {
 
 #[test]
 fn dependency_cruiser_config_is_not_discovered() {
-    // only `oxcruise --migrate` reads these; a check runs with the defaults and says nothing
+    // a check ignores `.dependency-cruiser.*` files and runs with defaults
     let d = project(&[
         ("src/a.ts", "import './b';\n"),
         ("src/b.ts", "export {};\n"),
@@ -198,68 +199,6 @@ fn js_plugins_need_the_npm_package() {
 }
 
 #[test]
-fn migrate_writes_a_typescript_config() {
-    let d = project(&[(
-        ".dependency-cruiser.json",
-        r#"{
-            "forbidden": [
-              { "name": "no-circular", "severity": "warn", "from": {}, "to": { "circular": true } },
-              { "name": "needs-license", "severity": "error", "from": {}, "to": { "license": "GPL" } },
-              { "name": "feature-isolation", "severity": "error", "comment": "features stay apart",
-                "from": { "path": "^src/features/([^/]+)/" },
-                "to": { "path": "^src/features/", "pathNot": "^src/features/$1/" } },
-              { "name": "not-in-prod", "severity": "info", "from": { "path": "^src" }, "to": { "path": "[.]spec[.]ts$" } }
-            ],
-            "options": { "doNotFollow": { "path": "node_modules" }, "webpackConfig": { "fileName": "webpack.config.js" } }
-          }"#,
-    )]);
-    let p = d.path();
-    let o = run_in(p, &["--migrate"]);
-    assert_eq!(o.result, CliRunResult::Success, "{}", o.stderr);
-    let written = std::fs::read_to_string(p.join("oxcruise.config.ts")).unwrap();
-    assert_cli_snapshot("migrate_ts", written);
-    assert_cli_snapshot("migrate_stderr", o.stderr);
-
-    // refuses to clobber; -c with a .json name writes JSON with a $schema
-    let again = run_in(p, &["--migrate"]);
-    assert_eq!(again.result, CliRunResult::InvalidOptions);
-    assert!(again.stderr.contains("already exists"), "{}", again.stderr);
-    assert_eq!(
-        run_in(p, &["--migrate", "-c", ".oxcruiserc.json"]).result,
-        CliRunResult::Success
-    );
-    let json = std::fs::read_to_string(p.join(".oxcruiserc.json")).unwrap();
-    assert!(json.contains("\"$schema\""), "{json}");
-    // the migrated JSON config loads and runs
-    std::fs::remove_file(p.join("oxcruise.config.ts")).unwrap();
-    std::fs::remove_file(p.join(".dependency-cruiser.json")).unwrap();
-    std::fs::create_dir_all(p.join("src")).unwrap();
-    std::fs::write(p.join("src/a.ts"), "export {};\n").unwrap();
-    let again = run_in(p, &["src"]);
-    assert!(
-        matches!(
-            again.result,
-            CliRunResult::Success | CliRunResult::FoundErrors { .. }
-        ),
-        "{}",
-        again.stderr
-    );
-
-    let none = run_in(tempfile::tempdir().unwrap().path(), &["--migrate"]);
-    assert_eq!(none.result, CliRunResult::InvalidOptions);
-    assert!(none.stderr.contains("--migrate=FILE"), "{}", none.stderr);
-
-    // an explicit source, anywhere
-    let q = project(&[(
-        "legacy/dc.json",
-        r#"{ "forbidden": [{ "name": "no-b", "severity": "error", "from": {}, "to": { "path": "b" } }] }"#,
-    )]);
-    let o = run_in(q.path(), &["--migrate=legacy/dc.json"]);
-    assert_eq!(o.result, CliRunResult::Success, "{}", o.stderr);
-    assert!(q.path().join("oxcruise.config.ts").is_file());
-}
-
-#[test]
 fn init_writes_a_config_that_loads() {
     let d = project(&[("src/a.ts", "export {};\n")]);
     let p = d.path();
@@ -327,10 +266,8 @@ fn print_config_fills_categories() {
 fn modes_conflict() {
     for args in [
         &["--init", "--rules"][..],
-        &["--init", "--migrate"],
         &["--rules", "--print-config"],
         &["--init", "src"],
-        &["--migrate", "--quiet"],
         &["--rules", "--fix"],
         &["--rules", "--threads", "2"],
         &["--print-config", "--production"],

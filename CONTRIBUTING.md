@@ -66,7 +66,7 @@ oxcruise validates and visualises JS/TS module graphs on the oxc toolchain.
 | `crates/oxcruise_extract` | Parses one file into `FileFacts` (imports, exports, suppressions, SFC/MDX blocks, static tool configs). Drops the oxc arena immediately after extraction. |
 | `crates/oxcruise_resolve` | Shared ESM/CJS `oxc_resolver` instances, dependency classification (`core`, `local`, `npm-*`, `aliased-*`), `package.json` & script lookup, workspace discovery. |
 | `crates/oxcruise_graph` | Parallel file walker and graph builder, glob path matcher, and opt-in analyses (Tarjan SCC, shortest cycles, reachability, export liveness, metrics). |
-| `crates/oxcruise_config` | `OxcruiseConfig` schema (`serde` + `schemars`), JSONC, `extends` layering, JS/TS config loading, and `--migrate` from dependency-cruiser. |
+| `crates/oxcruise_config` | `OxcruiseConfig` schema (`serde` + `schemars`), JSONC, `extends` layering, and JS/TS config loading. |
 | `crates/oxcruise_macros` | `declare_rule!` macro for rule metadata, options, and doc-comment extraction. |
 | `crates/oxcruise_rules` | `Rule` trait, built-in rules, registry, declarative `forbid` compiler, and rule engine (overrides, suppressions, ordering). |
 | `crates/oxcruise_report` | `CruiseResult` JSON model and built-in reporters (streaming JSON, human, GitHub, GitLab, Markdown, SARIF, text). |
