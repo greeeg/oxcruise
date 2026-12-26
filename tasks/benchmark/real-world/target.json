@@ -1,0 +1,7 @@
+{
+  "name": "twenty",
+  "repo": "https://github.com/twentyhq/twenty.git",
+  "ref": "v2.9.0",
+  "commit": "b53f1832d80f87be2cfd88990b855c0e5f3cc926",
+  "entries": ["packages"]
+}

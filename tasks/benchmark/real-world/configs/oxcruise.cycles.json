@@ -1,0 +1,16 @@
+{
+  "categories": {
+    "correctness": "off",
+    "suspicious": "off"
+  },
+  "ignorePatterns": [
+    "packages/twenty-apps/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/.next/**",
+    "**/coverage/**"
+  ],
+  "rules": {
+    "circular-dependencies": "error"
+  }
+}

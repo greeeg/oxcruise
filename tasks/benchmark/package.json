@@ -2,9 +2,11 @@
   "name": "oxcruise-benchmark",
   "private": true,
   "type": "module",
-  "description": "Isolated benchmark dependencies for oxcruise vs Knip and Fallow",
+  "description": "Isolated benchmark dependencies for oxcruise vs dependency-cruiser, Knip, and Fallow",
   "dependencies": {
+    "dependency-cruiser": "18.9.1",
     "fallow": "4.0.0",
-    "knip": "6.58.0"
+    "knip": "6.58.0",
+    "typescript": "5.8.3"
   }
 }

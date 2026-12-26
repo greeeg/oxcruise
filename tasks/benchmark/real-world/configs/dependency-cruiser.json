@@ -1,0 +1,24 @@
+{
+  "forbidden": [
+    {
+      "name": "no-circular",
+      "severity": "error",
+      "from": {},
+      "to": {
+        "circular": true
+      }
+    }
+  ],
+  "options": {
+    "doNotFollow": {
+      "path": "node_modules"
+    },
+    "exclude": {
+      "path": "^packages/twenty-apps/|/(dist|build|\\.next|coverage)/"
+    },
+    "tsPreCompilationDeps": false,
+    "tsConfig": {
+      "fileName": "tsconfig.base.json"
+    }
+  }
+}

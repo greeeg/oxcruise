@@ -82,6 +82,11 @@ conformance:
 bench:
     cargo bench --workspace
 
+# Real-world monorepo benchmark (oxcruise vs Knip, dependency-cruiser, and Fallow)
+bench-real-world:
+    cargo build --release -p oxcruise
+    node tasks/benchmark/real-world.mjs
+
 # Copy README.md and LICENSE into npm/oxcruise/ with absolute links (the pre-commit hook does this too)
 sync-readme:
     node tasks/npm/sync-readme.mjs

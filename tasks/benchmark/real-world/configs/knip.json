@@ -1,0 +1,16 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignore": [
+    "packages/twenty-apps/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/.next/**",
+    "**/coverage/**"
+  ],
+  "jest": false,
+  "vite": false,
+  "vitest": false,
+  "storybook": false,
+  "playwright": false,
+  "electron-forge": false
+}

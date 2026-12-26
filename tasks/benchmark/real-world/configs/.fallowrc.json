@@ -1,0 +1,9 @@
+{
+  "ignorePatterns": [
+    "packages/twenty-apps/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/.next/**",
+    "**/coverage/**"
+  ]
+}

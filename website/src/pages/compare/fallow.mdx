@@ -27,35 +27,39 @@ This page compares Oxcruise with [Fallow](https://fallow.tools) in features, per
 ## Performance
 
 Both tools parse JS and TS with oxc, process modules in parallel with Rayon, and store the graph in flat contiguous arrays.
-The tables below show direct runs on an 11-core Apple M3 Pro (macOS) with `target/release/oxcruise` and native `fallow 4.0.0` on deterministic synthetic repositories.
+The tables below show direct runs on an 11-core Apple M3 Pro (macOS) with `target/release/oxcruise` and native `fallow 4.0.0`.
+Benchmarks cover a real-world TypeScript monorepo ([`twentyhq/twenty`](https://github.com/twentyhq/twenty) `v2.9.0`) and deterministic synthetic repositories.
 Values show the best wall time of 3 runs and peak RSS memory, with JSON output discarded.
 
 ### Dead code (TypeScript)
 
 Oxcruise runs `unused-modules`, `unused-exports`, and `unused-packages` across all four dependency sections.
 Fallow runs `dead-code -f json -q` both cold (`--no-cache`) and with a warm incremental cache.
-At 1,000 modules, Oxcruise reports 1,318 violations (1,365 in `--production`) and Fallow reports 1,317 findings (1,365 in `--production`).
+At 1,000 synthetic modules, Oxcruise reports 1,318 violations (1,365 in `--production`) and Fallow reports 1,317 findings (1,365 in `--production`).
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| 1,000 modules (TS) | 0.015 s / 25 MB | 0.045 s / 55 MB | 0.050 s / 50 MB | 3.1x |
-| 1,000 modules (TS, `--production`) | 0.013 s / 26 MB | 0.071 s / 67 MB | 0.094 s / 62 MB | 5.6x |
-| 5,000 modules (TS) | 0.055 s / 64 MB | 0.193 s / 130 MB | 0.178 s / 121 MB | 3.5x |
-| 5,000 modules (TS, `--production`) | 0.041 s / 63 MB | 0.281 s / 165 MB | 0.276 s / 160 MB | 6.9x |
-| 20,000 modules (TS) | 0.161 s / 155 MB | 0.769 s / 371 MB | 0.743 s / 355 MB | 4.8x |
-| 20,000 modules (TS, `--production`) | 0.161 s / 147 MB | 1.309 s / 504 MB | 1.201 s / 532 MB | 8.1x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.51 s / 270 MB | 1.73 s / 526 MB | 1.46 s / 558 MB | 3.4x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.50 s / 281 MB | 3.23 s / 806 MB | 2.90 s / 844 MB | 6.4x |
+| 1,000 modules (synthetic TS) | 0.015 s / 25 MB | 0.045 s / 55 MB | 0.050 s / 50 MB | 3.1x |
+| 1,000 modules (synthetic TS, `--production`) | 0.013 s / 26 MB | 0.071 s / 67 MB | 0.094 s / 62 MB | 5.6x |
+| 5,000 modules (synthetic TS) | 0.055 s / 64 MB | 0.193 s / 130 MB | 0.178 s / 121 MB | 3.5x |
+| 5,000 modules (synthetic TS, `--production`) | 0.041 s / 63 MB | 0.281 s / 165 MB | 0.276 s / 160 MB | 6.9x |
+| 20,000 modules (synthetic TS) | 0.161 s / 155 MB | 0.769 s / 371 MB | 0.743 s / 355 MB | 4.8x |
+| 20,000 modules (synthetic TS, `--production`) | 0.161 s / 147 MB | 1.309 s / 504 MB | 1.201 s / 532 MB | 8.1x |
 
-### Circular dependencies (JavaScript)
+### Circular dependencies
 
 Oxcruise runs `circular-dependencies` only.
 Fallow runs `architecture --only-rules cycles -f json -q`.
-At 1,000 modules, Oxcruise reports 65 cycles and Fallow reports 70 cycles.
+At 1,000 synthetic modules, Oxcruise reports 65 cycles and Fallow reports 70 cycles.
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| 1,000 modules (JS) | 0.011 s / 19 MB | 0.032 s / 46 MB | 0.045 s / 42 MB | 3.0x |
-| 5,000 modules (JS) | 0.041 s / 48 MB | 0.105 s / 89 MB | 0.133 s / 83 MB | 2.5x |
-| 20,000 modules (JS) | 0.150 s / 97 MB | 0.457 s / 225 MB | 0.466 s / 216 MB | 3.0x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.43 s / 240 MB | 1.65 s / 541 MB | 1.43 s / 551 MB | 3.8x |
+| 1,000 modules (synthetic JS) | 0.011 s / 19 MB | 0.032 s / 46 MB | 0.045 s / 42 MB | 3.0x |
+| 5,000 modules (synthetic JS) | 0.041 s / 48 MB | 0.105 s / 89 MB | 0.133 s / 83 MB | 2.5x |
+| 20,000 modules (synthetic JS) | 0.150 s / 97 MB | 0.457 s / 225 MB | 0.466 s / 216 MB | 3.0x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 

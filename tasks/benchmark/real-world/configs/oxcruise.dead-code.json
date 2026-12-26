@@ -1,0 +1,26 @@
+{
+  "categories": {
+    "correctness": "off",
+    "suspicious": "off"
+  },
+  "ignorePatterns": [
+    "packages/twenty-apps/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/.next/**",
+    "**/coverage/**"
+  ],
+  "rules": {
+    "unused-modules": "error",
+    "unused-exports": "error",
+    "unused-packages": {
+      "level": "error",
+      "sections": [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies"
+      ]
+    }
+  }
+}

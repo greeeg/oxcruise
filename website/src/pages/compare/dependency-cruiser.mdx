@@ -23,16 +23,18 @@ This page compares Oxcruise with [dependency-cruiser](https://github.com/sverwei
 
 ## Performance
 
-Both tools run one cycle rule (`circular-dependencies` / `no-circular`, runtime cycles only) on deterministic synthetic JS repositories on an 11-core Apple M3 Pro (macOS), with JSON output discarded.
+Both tools run one cycle rule (`circular-dependencies` / `no-circular`, runtime cycles only) on an 11-core Apple M3 Pro (macOS), with JSON output discarded.
+The table includes a real-world TypeScript monorepo ([`twentyhq/twenty`](https://github.com/twentyhq/twenty) `v2.9.0`) and deterministic synthetic JS repositories.
 Values show the best wall time of 3 runs (1 run at 50,000 modules and above) and peak RSS memory.
 
 | Target | Oxcruise (time / peak RSS) | dependency-cruiser 18.9.1 | Speedup |
 | --- | --- | --- | --- |
-| 1,000 modules (JS) | 0.02 s / 20 MB | 0.35 s / 147 MB | 22x |
-| 5,000 modules (JS) | 0.04 s / 48 MB | 1.14 s / 334 MB | 27x |
-| 20,000 modules (JS) | 0.17 s / 101 MB | 3.89 s / 966 MB | 22x |
-| 50,000 modules (JS, 1 run) | 0.54 s / 202 MB | not run | |
-| 100,000 modules (JS, 1 run) | 1.20 s / 360 MB | not run | |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.43 s / 240 MB | 51.30 s / 1592 MB | 119.3x |
+| 1,000 modules (synthetic JS) | 0.02 s / 20 MB | 0.35 s / 147 MB | 22x |
+| 5,000 modules (synthetic JS) | 0.04 s / 48 MB | 1.14 s / 334 MB | 27x |
+| 20,000 modules (synthetic JS) | 0.17 s / 101 MB | 3.89 s / 966 MB | 22x |
+| 50,000 modules (synthetic JS, 1 run) | 0.54 s / 202 MB | not run | |
+| 100,000 modules (synthetic JS, 1 run) | 1.20 s / 360 MB | not run | |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 

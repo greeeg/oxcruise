@@ -23,19 +23,22 @@ This page compares Oxcruise with [Knip](https://knip.dev) in features, performan
 
 ## Performance
 
-Both tools run aligned dead-code rules on deterministic synthetic TypeScript repositories on an 11-core Apple M3 Pro (macOS), with JSON output discarded.
+Both tools run aligned dead-code rules on an 11-core Apple M3 Pro (macOS), with JSON output discarded.
+The table includes a real-world TypeScript monorepo ([`twentyhq/twenty`](https://github.com/twentyhq/twenty) `v2.9.0`) and deterministic synthetic TypeScript repositories.
 Oxcruise runs `unused-modules`, `unused-exports`, and `unused-packages` across all four dependency sections.
 Knip 6.58.0 runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
 Values show the best wall time of 3 runs and peak RSS memory.
 
 | Target | Oxcruise (time / peak RSS) | Knip 6.58.0 | Speedup |
 | --- | --- | --- | --- |
-| 1,000 modules (TS) | 0.02 s / 25 MB | 0.27 s / 135 MB | 15x |
-| 1,000 modules (TS, `--production`) | 0.02 s / 27 MB | 0.27 s / 139 MB | 18x |
-| 5,000 modules (TS) | 0.05 s / 64 MB | 0.55 s / 324 MB | 12x |
-| 5,000 modules (TS, `--production`) | 0.05 s / 65 MB | 0.54 s / 328 MB | 12x |
-| 20,000 modules (TS) | 0.19 s / 153 MB | 1.65 s / 636 MB | 9x |
-| 20,000 modules (TS, `--production`) | 0.17 s / 151 MB | 1.64 s / 628 MB | 10x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.51 s / 270 MB | 3.98 s / 680 MB | 7.9x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.50 s / 281 MB | 3.71 s / 596 MB | 7.4x |
+| 1,000 modules (synthetic TS) | 0.02 s / 25 MB | 0.27 s / 135 MB | 15x |
+| 1,000 modules (synthetic TS, `--production`) | 0.02 s / 27 MB | 0.27 s / 139 MB | 18x |
+| 5,000 modules (synthetic TS) | 0.05 s / 64 MB | 0.55 s / 324 MB | 12x |
+| 5,000 modules (synthetic TS, `--production`) | 0.05 s / 65 MB | 0.54 s / 328 MB | 12x |
+| 20,000 modules (synthetic TS) | 0.19 s / 153 MB | 1.65 s / 636 MB | 9x |
+| 20,000 modules (synthetic TS, `--production`) | 0.17 s / 151 MB | 1.64 s / 628 MB | 10x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
