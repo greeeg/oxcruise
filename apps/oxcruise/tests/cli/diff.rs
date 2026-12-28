@@ -412,3 +412,105 @@ fn diff_detects_symlinked_pnpm_included_catalog_target_change() {
         "expected newly unused `cli-tool` after symlinked included catalog target change: {msgs:#?}"
     );
 }
+
+#[test]
+fn diff_named_ref_uses_merge_base_when_base_branch_moves_ahead() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        (
+            "src/lib.ts",
+            "export const used = 1;\nexport const preExistingDead = 2;\n",
+        ),
+    ]);
+    init_git_repo(d.path());
+
+    // Remember the base branch name, fork a feature branch, and advance the base branch
+    // by fixing `preExistingDead` there.
+    let base_branch = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(d.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    git(d.path(), &["checkout", "-b", "feature"]);
+    std::fs::write(
+        d.path().join("src/index.ts"),
+        "import { used } from './lib';\nconsole.log(used, 'feature edit');\n",
+    )
+    .unwrap();
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-m", "feature edit"]);
+
+    git(d.path(), &["checkout", &base_branch]);
+    std::fs::write(d.path().join("src/lib.ts"), "export const used = 1;\n").unwrap();
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-m", "fix preExistingDead on base"]);
+
+    git(d.path(), &["checkout", "feature"]);
+
+    // `--diff=<base_branch>` must compare against the merge base, so the untouched
+    // `preExistingDead` export is NOT falsely flagged as newly introduced by `feature`.
+    let diff_arg = format!("--diff={base_branch}");
+    let clean = run_in(d.path(), &[&diff_arg, "-f", "json"]);
+    assert_eq!(
+        clean.result.code(),
+        0,
+        "diverged base fix must not fail feature PR gate:\n{}\n{}",
+        clean.stdout,
+        clean.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&clean.stdout).unwrap();
+    assert!(
+        json["violations"].as_array().unwrap().is_empty(),
+        "{}",
+        clean.stdout
+    );
+
+    // Adding a genuinely new unused export on `feature` IS still caught.
+    std::fs::write(
+        d.path().join("src/lib.ts"),
+        "export const used = 1;\nexport const preExistingDead = 2;\nexport const brandNewDead = 3;\n",
+    )
+    .unwrap();
+    let failed = run_in(d.path(), &[&diff_arg, "-f", "json"]);
+    assert_eq!(
+        failed.result.code(),
+        1,
+        "{}\n{}",
+        failed.stdout,
+        failed.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&failed.stdout).unwrap();
+    let msgs: Vec<&str> = json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert!(msgs.iter().any(|m| m.contains("brandNewDead")), "{msgs:#?}");
+    assert!(
+        !msgs.iter().any(|m| m.contains("preExistingDead")),
+        "{msgs:#?}"
+    );
+}

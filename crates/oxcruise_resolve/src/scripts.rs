@@ -1494,6 +1494,10 @@ fn is_pnpm_subcommand(sub: &str) -> bool {
             | "server"
             | "create"
             | "approve-builds"
+            | "change"
+            | "deprecate"
+            | "dist-tag"
+            | "undeprecate"
             | "help"
     )
 }
@@ -1611,6 +1615,9 @@ fn is_builtin_or_system(cmd: &str) -> bool {
             | "chmod"
             | "chown"
             | "chgrp"
+            | "chflags"
+            | "file"
+            | "xattr"
             | "which"
             | "whereis"
             | "find"
@@ -2042,5 +2049,19 @@ mod tests {
         let vu = extract_script_uses_with_own_scripts(&vercel, ["eslint"]);
         assert!(!vu.bins.contains(&"eslint".to_string()), "{:?}", vu.bins);
         assert!(vu.bins.contains(&"vite".to_string()), "{:?}", vu.bins);
+
+        // Newer pnpm subcommands, bun lint, cd && chains, and macOS/POSIX global binaries.
+        let extra = uses(&[
+            (
+                "release",
+                "pnpm change && pnpm deprecate && pnpm dist-tag ls && pnpm undeprecate",
+            ),
+            (
+                "lint",
+                "bun lint && chflags hidden out && file out && xattr -c out",
+            ),
+            ("sub", "cd packages/app && vitest run"),
+        ]);
+        assert_eq!(extra.bins, ["vitest"]);
     }
 }

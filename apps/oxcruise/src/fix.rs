@@ -1,9 +1,73 @@
 //! `--fix`, `--fix-dry-run`, and `--fix-dangerously`: apply the repairs that rules attach to their violations.
 
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use oxcruise_core::{DepSection, FixKind, Violation};
 use rustc_hash::{FxHashMap, FxHashSet};
+
+static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write `bytes` to `path` by writing to a sibling temporary file in the same
+/// directory and renaming it into place, preserving existing permissions when possible.
+/// If writing or renaming fails, any temporary file is cleaned up and any existing file at
+/// `path` remains intact.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let pid = std::process::id();
+    let mut last_err = None;
+    let mut tmp_path = PathBuf::new();
+    let mut file = None;
+    for _ in 0..64 {
+        let seq = TMP_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".oxcruise-tmp-{pid}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = candidate;
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut file = match file {
+        Some(f) => f,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "could not allocate temporary file",
+                )
+            }));
+        }
+    };
+    let res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        if let Some(perms) = existing_perms {
+            let _ = file.set_permissions(perms);
+        }
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
+}
 
 /// Maximum number of analyze + fix passes before stopping.
 pub const MAX_FIX_PASSES: usize = 5;
@@ -101,10 +165,175 @@ fn recompute_package_json_edits(text: &str, details: &[&str]) -> Option<Edits> {
     Some(edits)
 }
 
+fn is_js_ts_file(file: &str) -> bool {
+    matches!(
+        Path::new(file).extension().and_then(|e| e.to_str()),
+        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts")
+    )
+}
+
+/// Last significant (non-whitespace, non-comment) byte in `slice`, scanning backwards.
+/// Handles trailing whitespace, `/* ... */` block comments, and `// ...` line comments.
+fn prev_significant_byte(slice: &[u8]) -> Option<u8> {
+    let mut i = slice.len();
+    while i > 0 {
+        // Skip whitespace.
+        while i > 0 && slice[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i == 0 {
+            return None;
+        }
+        // Skip block comment ending at `i`.
+        if i >= 2 && slice[i - 2] == b'*' && slice[i - 1] == b'/' {
+            let mut j = i - 2;
+            let mut found = None;
+            while j >= 2 {
+                if slice[j - 2] == b'/' && slice[j - 1] == b'*' {
+                    found = Some(j - 2);
+                    break;
+                }
+                j -= 1;
+            }
+            if let Some(open) = found {
+                i = open;
+                continue;
+            }
+            return None;
+        }
+        // Check if `i - 1` lies inside a `//` line comment on its line.
+        let line_start = slice[..i]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |nl| nl + 1);
+        if let Some(comment_pos) = find_line_comment_start(&slice[line_start..i]) {
+            i = line_start + comment_pos;
+            continue;
+        }
+        return Some(slice[i - 1]);
+    }
+    None
+}
+
+/// Find the byte offset of an unquoted `//` on a single line slice, if any.
+fn find_line_comment_start(line: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut quote: u8 = 0;
+    while i < line.len() {
+        let b = line[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < line.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                quote = b;
+                i += 1;
+            }
+            b'/' if line.get(i + 1) == Some(&b'/') => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// First significant (non-whitespace, non-comment) byte in the kept text starting at `from`,
+/// skipping any subsequent empty-replacement edits.
+fn next_significant_byte_after(
+    bytes: &[u8],
+    from: usize,
+    remaining_edits: &[(u32, u32, String)],
+) -> Option<u8> {
+    let mut pos = from;
+    let mut edit_idx = 0usize;
+    loop {
+        while edit_idx < remaining_edits.len()
+            && remaining_edits[edit_idx].2.is_empty()
+            && (remaining_edits[edit_idx].0 as usize) <= pos
+        {
+            pos = pos.max(remaining_edits[edit_idx].1 as usize);
+            edit_idx += 1;
+        }
+        let limit = remaining_edits
+            .get(edit_idx)
+            .map_or(bytes.len(), |&(s, _, _)| (s as usize).min(bytes.len()));
+        while pos < limit {
+            let b = bytes[pos];
+            if b.is_ascii_whitespace() {
+                pos += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+                pos += 2;
+                while pos < limit && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                pos += 2;
+                while pos + 1 < limit && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                    pos += 1;
+                }
+                pos = (pos + 2).min(limit);
+                continue;
+            }
+            return Some(b);
+        }
+        if edit_idx < remaining_edits.len() {
+            if !remaining_edits[edit_idx].2.is_empty() {
+                return remaining_edits[edit_idx]
+                    .2
+                    .bytes()
+                    .find(|b| !b.is_ascii_whitespace());
+            }
+            pos = remaining_edits[edit_idx].1 as usize;
+            edit_idx += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn needs_asi_semicolon(
+    removed: &[u8],
+    out_so_far: &[u8],
+    bytes: &[u8],
+    edit_end: usize,
+    remaining_edits: &[(u32, u32, String)],
+) -> bool {
+    let trimmed = removed.trim_ascii_start();
+    if !trimmed.starts_with(b"export")
+        || trimmed
+            .get(6)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+    {
+        return false;
+    }
+    let Some(prev) = prev_significant_byte(out_so_far) else {
+        return false;
+    };
+    if matches!(prev, b';' | b'{') {
+        return false;
+    }
+    let Some(next) = next_significant_byte_after(bytes, edit_end, remaining_edits) else {
+        return false;
+    };
+    matches!(next, b'(' | b'[' | b'`' | b'/' | b'+' | b'-')
+}
+
 fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result<Vec<u8>, String> {
+    let check_asi = is_js_ts_file(file);
     let mut out = Vec::with_capacity(bytes.len());
     let mut cursor = 0usize;
-    for (s, e, replacement) in edits {
+    for (idx, (s, e, replacement)) in edits.iter().enumerate() {
         let (s, e) = (*s as usize, *e as usize);
         if s > e {
             return Err(format!(
@@ -120,7 +349,14 @@ fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result
             return Err(format!("{file} changed since it was read; run again"));
         }
         out.extend_from_slice(&bytes[cursor..s]);
-        out.extend_from_slice(replacement.as_bytes());
+        if replacement.is_empty()
+            && check_asi
+            && needs_asi_semicolon(&bytes[s..e], &out, bytes, e, &edits[idx + 1..])
+        {
+            out.push(b';');
+        } else {
+            out.extend_from_slice(replacement.as_bytes());
+        }
         cursor = e;
     }
     out.extend_from_slice(&bytes[cursor..]);
@@ -221,6 +457,9 @@ pub fn apply_where(
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut modified_files: FxHashSet<String> = FxHashSet::default();
     let mut skipped_files: FxHashSet<String> = FxHashSet::default();
+    // Phase 1: read and compute all modified file buffers in memory before touching disk.
+    let mut staged_writes: Vec<(String, PathBuf, Vec<u8>, Vec<u8>)> =
+        Vec::with_capacity(files.len());
     for (file, edits) in files {
         let path = root.join(&file);
         let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
@@ -274,18 +513,46 @@ pub fn apply_where(
                 continue;
             }
         }
+        modified_files.insert(file.clone());
         if !opts.dry_run {
-            std::fs::write(&path, out).map_err(|e| format!("cannot write {file}: {e}"))?;
+            staged_writes.push((file, path, bytes, out));
         }
-        modified_files.insert(file);
     }
+
+    // Phase 2: persist staged edits atomically and perform deletions with stateless rollback
+    // if any write or deletion fails mid-batch.
     if !opts.dry_run {
+        let mut written_indices: Vec<usize> = Vec::with_capacity(staged_writes.len());
+        for (idx, (file, path, _, new_bytes)) in staged_writes.iter().enumerate() {
+            if let Err(e) = write_atomic(path, new_bytes) {
+                for &prev in written_indices.iter().rev() {
+                    let (_, prev_path, prev_orig, _) = &staged_writes[prev];
+                    let _ = write_atomic(prev_path, prev_orig);
+                }
+                return Err(format!("cannot write {file}: {e}"));
+            }
+            written_indices.push(idx);
+        }
         let mut to_delete: Vec<&String> = deleted.iter().collect();
         to_delete.sort();
+        let mut deleted_backups: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(to_delete.len());
         for file in to_delete {
             let path = root.join(file);
             if path.exists() {
-                std::fs::remove_file(&path).map_err(|e| format!("cannot remove {file}: {e}"))?;
+                let backup = std::fs::read(&path).ok();
+                if let Err(e) = std::fs::remove_file(&path) {
+                    for (del_path, orig) in deleted_backups.iter().rev() {
+                        let _ = write_atomic(del_path, orig);
+                    }
+                    for &prev in written_indices.iter().rev() {
+                        let (_, prev_path, prev_orig, _) = &staged_writes[prev];
+                        let _ = write_atomic(prev_path, prev_orig);
+                    }
+                    return Err(format!("cannot remove {file}: {e}"));
+                }
+                if let Some(orig) = backup {
+                    deleted_backups.push((path, orig));
+                }
             }
         }
     }
@@ -563,5 +830,91 @@ mod tests {
         assert_eq!(ts_after, b"\xEF\xBB\xBFconst x = 1;\n");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn asi_semicolon_keeps_statements_separate_when_removing_export_statement() {
+        let src = "const a = 1\nconst x = foo\nexport { a }\n(bar).forEach(fn)\n";
+        let start = src.find("export { a }").unwrap() as u32;
+        let end = start + "export { a }".len() as u32;
+        let out = apply_edits(src.as_bytes(), "a.ts", &[(start, end, String::new())]).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "const a = 1\nconst x = foo\n;\n(bar).forEach(fn)\n"
+        );
+
+        // Consecutive removed export statements emit only one `;`.
+        let src2 = "const a = 1\nconst b = 2\nconst x = foo\nexport { a }\nexport { b }\n[1].forEach(fn)\n";
+        let s1 = src2.find("export { a }").unwrap() as u32;
+        let e1 = s1 + "export { a }".len() as u32;
+        let s2 = src2.find("export { b }").unwrap() as u32;
+        let e2 = s2 + "export { b }".len() as u32;
+        let out2 = apply_edits(
+            src2.as_bytes(),
+            "a.ts",
+            &[(s1, e1, String::new()), (s2, e2, String::new())],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out2).unwrap(),
+            "const a = 1\nconst b = 2\nconst x = foo\n;\n\n[1].forEach(fn)\n"
+        );
+
+        // Semicolon-terminated predecessor needs no extra `;`.
+        let src3 = "const a = 1;\nconst x = foo;\nexport { a }\n(bar)()\n";
+        let s3 = src3.find("export { a }").unwrap() as u32;
+        let e3 = s3 + "export { a }".len() as u32;
+        let out3 = apply_edits(src3.as_bytes(), "a.ts", &[(s3, e3, String::new())]).unwrap();
+        assert_eq!(
+            String::from_utf8(out3).unwrap(),
+            "const a = 1;\nconst x = foo;\n\n(bar)()\n"
+        );
+
+        // Keyword-only `export ` strip never inserts `;`.
+        let src4 = "const x = foo\nexport const a = 1\n";
+        let s4 = src4.find("export ").unwrap() as u32;
+        let e4 = s4 + "export ".len() as u32;
+        let out4 = apply_edits(src4.as_bytes(), "a.ts", &[(s4, e4, String::new())]).unwrap();
+        assert_eq!(
+            String::from_utf8(out4).unwrap(),
+            "const x = foo\nconst a = 1\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_rollback_restores_previous_files_when_a_later_write_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(locked.join("b.ts"), "export const b = 2;\n").unwrap();
+        // Make `locked` read-only so creating the atomic temp file next to `locked/b.ts` fails
+        // after `a.ts` has already been written.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let res = apply(
+            dir.path(),
+            vec![
+                violation("a.ts", &[(0, 7)]),
+                violation("locked/b.ts", &[(0, 7)]),
+            ],
+            FixOptions::default(),
+        );
+        // Restore directory permissions before assertions/cleanup.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(res.is_err(), "expected write to read-only dir to fail");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.ts")).unwrap(),
+            "export const a = 1;\n",
+            "a.ts must be rolled back to its original contents"
+        );
+        assert_eq!(
+            std::fs::read_to_string(locked.join("b.ts")).unwrap(),
+            "export const b = 2;\n"
+        );
     }
 }

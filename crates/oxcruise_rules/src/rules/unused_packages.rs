@@ -340,6 +340,11 @@ impl Rule for UnusedPackages {
                     continue;
                 }
             }
+            if module.path.ends_with(".less") {
+                used[i as usize].insert("less");
+            } else if module.path.ends_with(".styl") || module.path.ends_with(".stylus") {
+                used[i as usize].insert("stylus");
+            }
             for id in g.out_edge_ids(m) {
                 let e = g.edge(id);
                 let bare = !e.specifier.starts_with(['.', '/']);

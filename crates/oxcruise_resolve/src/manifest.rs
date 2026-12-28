@@ -1,9 +1,32 @@
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use oxcruise_core::{DeclaredDep, DeclaredManifest, DepKinds, DepSection, LineIndex, strip_jsonc};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
+
+/// Maximum manifest or tsconfig size read from disk (16 MiB), guarding against oversized files.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Open `path`, verify the open file handle refers to a regular file within [`MAX_MANIFEST_BYTES`],
+/// and read its bytes. Avoids stalling on FIFOs/devices or OOMing on giant manifests.
+fn read_regular_bytes_capped(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() as u64 <= MAX_MANIFEST_BYTES).then_some(buf)
+}
+
+fn read_regular_to_string_capped(path: &Path) -> Option<String> {
+    String::from_utf8(read_regular_bytes_capped(path)?).ok()
+}
 
 /// Dependency names from a `package.json` map section, ignoring version values during parsing.
 #[derive(Debug, Default, Clone)]
@@ -79,7 +102,7 @@ impl Manifest {
         let path = dir.join("package.json");
         let text = match overlay {
             Some(ov) => ov.read_to_string(&path).ok()?,
-            None => std::fs::read_to_string(&path).ok()?,
+            None => read_regular_to_string_capped(&path)?,
         };
         let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
         let mut m: Manifest = serde_json::from_str(clean).ok()?;
@@ -118,7 +141,7 @@ impl Manifest {
         let path = self.dir.join("package.json");
         let text = match cache.and_then(|c| c.overlay()) {
             Some(ov) => ov.read_to_string(&path).unwrap_or_default(),
-            None => std::fs::read_to_string(&path).unwrap_or_default(),
+            None => read_regular_to_string_capped(&path).unwrap_or_default(),
         };
         self.declared_from_text(&text, root, peers, need_doc, workspace, cache, preloaded)
     }
@@ -183,9 +206,16 @@ impl Manifest {
         declared.dedup();
 
         let json_text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-        let (entry_files, script_uses, doc) = if need_doc {
+        let (entry_files, mut script_uses, extra_pkgs, doc) = if need_doc {
             let doc = serde_json::from_str::<serde_json::Value>(json_text).ok();
             let entry_files = doc.as_ref().map(entry_files_from_doc).unwrap_or_default();
+            let extra_pkgs = if peers {
+                doc.as_ref()
+                    .map(install_override_packages_from_doc)
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
             let script_uses = if peers {
                 doc.as_ref()
                     .map(scripts_from_doc)
@@ -194,10 +224,14 @@ impl Manifest {
             } else {
                 Default::default()
             };
-            (entry_files, script_uses, doc)
+            (entry_files, script_uses, extra_pkgs, doc)
         } else {
             let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
-            let entry_files = extras.into_entry_files();
+            let (entry_files, extra_pkgs) = if peers {
+                extras.into_entry_files_and_packages()
+            } else {
+                (extras.into_entry_files(), vec![])
+            };
             let script_uses = if peers {
                 let scripts = serde_json::from_str::<PkgScripts>(json_text)
                     .map(|s| s.scripts.0)
@@ -210,8 +244,27 @@ impl Manifest {
             } else {
                 Default::default()
             };
-            (entry_files, script_uses, None)
+            (entry_files, script_uses, extra_pkgs, None)
         };
+        if peers {
+            if !extra_pkgs.is_empty() {
+                script_uses.packages.extend(extra_pkgs);
+            }
+            // Root manifest also credits packages named in `pnpm-workspace.yaml`
+            // `overrides:` and `patchedDependencies:`.
+            if let Some(ws) = workspace
+                && !ws.install_packages.is_empty()
+                && crate::plain(&self.dir).as_ref() == crate::plain(root).as_ref()
+            {
+                script_uses
+                    .packages
+                    .extend(ws.install_packages.iter().cloned());
+            }
+            if script_uses.packages.len() > 1 {
+                script_uses.packages.sort();
+                script_uses.packages.dedup();
+            }
+        }
 
         let (out_dir, root_dir) = if entry_files.is_empty() {
             (None, None)
@@ -326,9 +379,8 @@ impl PreloadedInstalled {
 
     /// Read and parse a single candidate `package.json` (lock-free, suitable for rayon).
     pub fn read_candidate(pkg_json: PathBuf, name: &str) -> (PathBuf, Option<InstalledMeta>) {
-        let meta = std::fs::read_to_string(&pkg_json)
-            .ok()
-            .map(|text| parse_installed_meta(&text, name));
+        let meta =
+            read_regular_to_string_capped(&pkg_json).map(|text| parse_installed_meta(&text, name));
         (pkg_json, meta)
     }
 
@@ -459,9 +511,8 @@ impl ManifestCache {
                     #[serde(default)]
                     deprecated: Option<serde_json::Value>,
                 }
-                let found = std::fs::read(dir.join("package.json"))
-                    .ok()
-                    .is_some_and(|bytes| {
+                let found =
+                    read_regular_bytes_capped(&dir.join("package.json")).is_some_and(|bytes| {
                         memchr::memmem::find(&bytes, b"\"deprecated\"").is_some()
                             && serde_json::from_slice::<DepOnly>(&bytes)
                                 .ok()
@@ -629,6 +680,8 @@ struct PkgExtras {
     #[serde(default)]
     module: EntryStrings,
     #[serde(default)]
+    browser: EntryStrings,
+    #[serde(default)]
     types: EntryStrings,
     #[serde(default)]
     typings: EntryStrings,
@@ -638,15 +691,49 @@ struct PkgExtras {
     bin: EntryStrings,
     #[serde(default)]
     exports: EntryStrings,
+    #[serde(default)]
+    overrides: Option<serde_json::Value>,
+    #[serde(default)]
+    resolutions: Option<serde_json::Value>,
+    #[serde(default)]
+    pnpm: Option<serde_json::Value>,
 }
 
 impl PkgExtras {
     fn into_entry_files(self) -> Vec<String> {
+        self.into_entry_files_and_packages().0
+    }
+
+    fn into_entry_files_and_packages(self) -> (Vec<String>, Vec<String>) {
+        let mut pkgs: Vec<String> = Vec::new();
+        for s in &self.browser.0 {
+            if !s.starts_with(['.', '/'])
+                && let Some(pkg) = oxcruise_core::bare_package_name(s)
+                && !looks_like_file_name(&pkg)
+            {
+                pkgs.push(pkg);
+            }
+        }
+        if let Some(ref ov) = self.overrides {
+            collect_override_packages(ov, &mut pkgs);
+        }
+        if let Some(ref res) = self.resolutions {
+            collect_override_packages(res, &mut pkgs);
+        }
+        if let Some(ref pnpm) = self.pnpm {
+            if let Some(ov) = pnpm.get("overrides") {
+                collect_override_packages(ov, &mut pkgs);
+            }
+            if let Some(patched) = pnpm.get("patchedDependencies") {
+                collect_override_packages(patched, &mut pkgs);
+            }
+        }
         let mut out: Vec<String> = self
             .main
             .0
             .into_iter()
             .chain(self.module.0)
+            .chain(self.browser.0)
             .chain(self.types.0)
             .chain(self.typings.0)
             .chain(self.source.0)
@@ -657,8 +744,109 @@ impl PkgExtras {
             .collect();
         out.sort();
         out.dedup();
-        out
+        pkgs.sort();
+        pkgs.dedup();
+        (out, pkgs)
     }
+}
+
+fn looks_like_file_name(s: &str) -> bool {
+    matches!(
+        Path::new(s).extension().and_then(|e| e.to_str()),
+        Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "json")
+    )
+}
+
+/// Extract package names referenced by `overrides`, `resolutions`, `pnpm.overrides`, or
+/// `pnpm.patchedDependencies` (keys like `pkg@1.0.0`, `a>b@^2`, `**/c`, `@scope/pkg@1.2.3`, and
+/// `$dep` self-reference values).
+pub(crate) fn extract_override_key_package(key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.is_empty() || key == "." || key.starts_with('$') {
+        return None;
+    }
+    // pnpm uses `>` chains (`parent>child@1`); yarn uses `/` chains (`**/child@1` or `a/b@1`).
+    let segment = key.rsplit('>').next().unwrap_or(key).trim();
+    let segment = if let Some(rest) = segment.strip_prefix("**/") {
+        rest
+    } else if !segment.starts_with('@') && segment.contains('/') {
+        // Yarn nested selector like `parent/child@1` or `parent/@scope/child@1`.
+        if let Some(at_pos) = segment.rfind("/@") {
+            &segment[at_pos + 1..]
+        } else {
+            segment.rsplit('/').next().unwrap_or(segment)
+        }
+    } else {
+        segment
+    };
+    let name = if let Some(rest) = segment.strip_prefix('@') {
+        let (scope, after_scope) = rest.split_once('/')?;
+        let pkg = after_scope.split('@').next().unwrap_or(after_scope);
+        if scope.is_empty() || pkg.is_empty() {
+            return None;
+        }
+        format!("@{scope}/{pkg}")
+    } else {
+        let pkg = segment.split('@').next().unwrap_or(segment);
+        if pkg.is_empty() || pkg == "*" || pkg == "**" {
+            return None;
+        }
+        pkg.to_string()
+    };
+    oxcruise_core::bare_package_name(&name)
+}
+
+fn collect_override_packages(val: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(map) = val.as_object() else {
+        return;
+    };
+    for (k, v) in map {
+        if let Some(pkg) = extract_override_key_package(k) {
+            out.push(pkg);
+        }
+        match v {
+            serde_json::Value::String(s) => {
+                if let Some(dep_ref) = s.strip_prefix('$')
+                    && let Some(pkg) = oxcruise_core::bare_package_name(dep_ref)
+                {
+                    out.push(pkg);
+                }
+            }
+            serde_json::Value::Object(_) => collect_override_packages(v, out),
+            _ => {}
+        }
+    }
+}
+
+fn install_override_packages_from_doc(doc: &serde_json::Value) -> Vec<String> {
+    let mut pkgs = Vec::new();
+    if let Some(serde_json::Value::Object(map)) = doc.get("browser") {
+        for v in map.values() {
+            if let Some(s) = v.as_str()
+                && !s.starts_with(['.', '/'])
+                && let Some(pkg) = oxcruise_core::bare_package_name(s)
+                && !looks_like_file_name(&pkg)
+            {
+                pkgs.push(pkg);
+            }
+        }
+    }
+    for key in ["overrides", "resolutions"] {
+        if let Some(v) = doc.get(key) {
+            collect_override_packages(v, &mut pkgs);
+        }
+    }
+    if let Some(pnpm) = doc.get("pnpm") {
+        if let Some(ov) = pnpm.get("overrides") {
+            collect_override_packages(ov, &mut pkgs);
+        }
+        if let Some(patched) = pnpm.get("patchedDependencies") {
+            collect_override_packages(patched, &mut pkgs);
+        }
+    }
+    pkgs.sort();
+    pkgs.dedup();
+    pkgs
 }
 
 #[derive(Default)]
@@ -769,7 +957,7 @@ fn entry_files_from_doc(doc: &serde_json::Value) -> Vec<String> {
     }
     let mut raw = vec![];
     for key in [
-        "main", "module", "types", "typings", "source", "bin", "exports",
+        "main", "module", "browser", "types", "typings", "source", "bin", "exports",
     ] {
         if let Some(v) = doc.get(key) {
             collect(v, &mut raw);
@@ -828,10 +1016,10 @@ fn tsconfig_options(
     }
     let overlay = cache.and_then(|c| c.overlay());
     let text_res = match overlay {
-        Some(ov) => ov.read_to_string(&key),
-        None => std::fs::read_to_string(&key),
+        Some(ov) => ov.read_to_string(&key).ok(),
+        None => read_regular_to_string_capped(&key),
     };
-    let Ok(text) = text_res else {
+    let Some(text) = text_res else {
         if let Some(cache) = cache {
             cache
                 .tsconfigs
@@ -963,8 +1151,7 @@ fn read_installed_meta(
     {
         return hit.clone();
     }
-    let meta = std::fs::read_to_string(pkg_json)
-        .ok()
+    let meta = read_regular_to_string_capped(pkg_json)
         .map(|text| Arc::new(parse_installed_meta(&text, name)));
     if let Some(cache) = cache {
         cache
@@ -1535,5 +1722,79 @@ mod tests {
             by_name("installed-alias").bins,
             ["installed-alias", "installed-real"]
         );
+    }
+
+    #[test]
+    fn browser_field_and_install_overrides_are_extracted() {
+        let d = tree(&[
+            (
+                "pnpm-workspace.yaml",
+                concat!(
+                    "packages:\n",
+                    "  - packages/*\n",
+                    "overrides:\n",
+                    "  unused: warn\n",
+                    "  rules:\n",
+                    "    react-dom>scheduler: '^0.23.0'\n",
+                    "    csstype: '$csstype'\n",
+                    "patchedDependencies:\n",
+                    "  'left-pad@1.3.0': patches/left-pad@1.3.0.patch\n",
+                ),
+            ),
+            (
+                "package.json",
+                r#"{
+                  "browser": {
+                    "./lib/node.js": "./lib/browser.js",
+                    "fs": false,
+                    "node-fetch": "whatwg-fetch"
+                  },
+                  "overrides": {
+                    "foo@1.0.0": "^1.2.0",
+                    "parent": { "child": "$pinned-dep" }
+                  },
+                  "resolutions": {
+                    "**/bar": "2.0.0",
+                    "a/@scope/baz@1": "1.0.0"
+                  },
+                  "pnpm": {
+                    "patchedDependencies": {
+                      "@acme/patched@2.0.0": "patches/acme.patch"
+                    }
+                  }
+                }"#,
+            ),
+        ]);
+        let ws = crate::Workspace::discover(d.path());
+        let cache = ManifestCache::default();
+        let m = Manifest::read(d.path()).unwrap();
+        for need_doc in [false, true] {
+            let (decl, _) =
+                m.declared_inner(d.path(), true, need_doc, Some(&ws), Some(&cache), None);
+            assert!(
+                decl.entry_files.contains(&"lib/browser.js".to_string()),
+                "need_doc={need_doc}: {:?}",
+                decl.entry_files
+            );
+            for expected in [
+                "@acme/patched",
+                "@scope/baz",
+                "bar",
+                "child",
+                "csstype",
+                "foo",
+                "left-pad",
+                "parent",
+                "pinned-dep",
+                "scheduler",
+                "whatwg-fetch",
+            ] {
+                assert!(
+                    decl.script_packages.iter().any(|p| p == expected),
+                    "need_doc={need_doc}: expected {expected} in {:?}",
+                    decl.script_packages
+                );
+            }
+        }
     }
 }

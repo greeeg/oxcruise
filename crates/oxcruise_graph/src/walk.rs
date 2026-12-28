@@ -357,7 +357,33 @@ fn is_path_allowed(path: &Path, is_dir: bool, root: &Path, ignore: &PathMatcher)
     if ignore.is_empty() {
         return true;
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let root_bytes = root.as_os_str().as_encoded_bytes();
+        let root_trimmed = if root_bytes.len() > 1 {
+            root_bytes.strip_suffix(b"/").unwrap_or(root_bytes)
+        } else {
+            root_bytes
+        };
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+        if let Some(rest) = path_bytes.strip_prefix(root_trimmed) {
+            let rel_bytes = if root_trimmed == b"/" || rest.is_empty() {
+                Some(rest)
+            } else {
+                rest.strip_prefix(b"/")
+            };
+            if let Some(rel_bytes) = rel_bytes
+                && let Ok(rel) = std::str::from_utf8(rel_bytes)
+            {
+                return if is_dir {
+                    !ignore.prunes_dir(rel)
+                } else {
+                    !ignore.is_match(rel)
+                };
+            }
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
     if let Ok(stripped) = path.strip_prefix(root)
         && let Some(rel) = stripped.to_str()
     {

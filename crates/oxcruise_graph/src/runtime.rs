@@ -1530,7 +1530,9 @@ fn process_source(
             .into_iter()
             .map(|d| {
                 let used = dep_used.next().unwrap_or(UsedNames::All);
+                let sfc_style = sfc_stylesheet_resolve(d.stylesheet_ctx);
                 if !is_stylesheet
+                    && sfc_style.is_none()
                     && let Some(idx_lookup) = local_index
                     && let Some(node_idx) =
                         idx_lookup.resolve_relative(from_dir, &d.specifier, &mut path_buf)
@@ -1569,6 +1571,16 @@ fn process_source(
                         &mut dir_cache.manifest,
                         None,
                         stylesheet_resolve_mode(d.stylesheet_ctx),
+                    ))
+                } else if let Some((ext, sm)) = sfc_style {
+                    DepResolution::Resolved(resolver.resolve_stylesheet_as(
+                        path,
+                        &d.specifier,
+                        mode,
+                        &mut dir_cache.manifest,
+                        None,
+                        sm,
+                        ext,
                     ))
                 } else if !d.specifier.starts_with(['.', '/']) {
                     dir_cache.resolve_bare(
@@ -1687,6 +1699,16 @@ fn process(
                             &mut dir_cache.manifest,
                             None,
                             stylesheet_resolve_mode(dep.stylesheet_ctx),
+                        )
+                    } else if let Some((ext, sm)) = sfc_stylesheet_resolve(dep.stylesheet_ctx) {
+                        resolver.resolve_stylesheet_as(
+                            path,
+                            &dep.specifier,
+                            mode,
+                            &mut dir_cache.manifest,
+                            None,
+                            sm,
+                            ext,
                         )
                     } else {
                         resolver.resolve_with_cached_context(
@@ -1980,16 +2002,17 @@ fn used_names_for_deps(deps: &[RawDependency], imports: Vec<ImportFact>) -> Vec<
     }
 }
 
-/// Whether a dependency can only be a static ES `import`/`export` statement, the one form whose
-/// used names are known.
+/// Whether a dependency can only be a static ES `import`/`export` or TypeScript `import()`
+/// type expression, the forms whose used names are tracked individually.
 fn is_static_es(dep: &RawDependency) -> bool {
+    let tracked = DepKinds::IMPORT | DepKinds::EXPORT | DepKinds::TYPE_IMPORT;
     let other = DepKinds::SYNTAX_ANY
-        .difference(DepKinds::IMPORT | DepKinds::EXPORT)
+        .difference(tracked)
         .union(DepKinds::JSDOC)
         .union(DepKinds::JSDOC_BRACKET_IMPORT)
         .union(DepKinds::JSDOC_IMPORT_TAG);
     dep.module_system == ModuleSystem::Esm
-        && dep.kinds.intersects(DepKinds::IMPORT | DepKinds::EXPORT)
+        && dep.kinds.intersects(tracked)
         && !dep.kinds.intersects(other)
 }
 
@@ -2819,9 +2842,22 @@ fn freeze(
 
 fn stylesheet_resolve_mode(ctx: StylesheetContext) -> StylesheetResolveMode {
     match ctx {
-        StylesheetContext::Default => StylesheetResolveMode::Default,
-        StylesheetContext::Url => StylesheetResolveMode::PreferCss,
-        StylesheetContext::JsModule => StylesheetResolveMode::JsFirst,
+        StylesheetContext::Default | StylesheetContext::Sfc(_) => StylesheetResolveMode::Default,
+        StylesheetContext::Url | StylesheetContext::SfcUrl(_) => StylesheetResolveMode::PreferCss,
+        StylesheetContext::JsModule | StylesheetContext::SfcJsModule(_) => {
+            StylesheetResolveMode::JsFirst
+        }
+    }
+}
+
+fn sfc_stylesheet_resolve(ctx: StylesheetContext) -> Option<(&'static str, StylesheetResolveMode)> {
+    match ctx {
+        StylesheetContext::Sfc(lang) => Some((lang.as_ext(), StylesheetResolveMode::Default)),
+        StylesheetContext::SfcUrl(lang) => Some((lang.as_ext(), StylesheetResolveMode::PreferCss)),
+        StylesheetContext::SfcJsModule(lang) => {
+            Some((lang.as_ext(), StylesheetResolveMode::JsFirst))
+        }
+        StylesheetContext::Default | StylesheetContext::Url | StylesheetContext::JsModule => None,
     }
 }
 

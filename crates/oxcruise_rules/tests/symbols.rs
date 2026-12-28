@@ -1628,3 +1628,21 @@ fn vercel_tool_config_respects_unused_packages_conventions_false() {
     assert!(msgs.iter().any(|m| m.contains("dotenv")), "{msgs:?}");
     assert!(msgs.iter().any(|m| m.contains("vite")), "{msgs:?}");
 }
+
+#[test]
+fn unused_packages_credits_less_and_stylus_from_stylesheet_modules() {
+    deps(json!({ "sections": ["dependencies", "devDependencies"] }))
+        .with_manifest(
+            "",
+            &[
+                ("devDependencies", "less"),
+                ("devDependencies", "stylus"),
+                ("devDependencies", "unused-pkg"),
+            ],
+        )
+        .fail(&["src/index.ts", "src/theme.less", "src/extra.styl"]);
+
+    deps(json!({ "sections": ["dependencies", "devDependencies"] }))
+        .with_manifest("", &[("devDependencies", "less")])
+        .pass(&["src/index.ts", "src/theme.less"]);
+}

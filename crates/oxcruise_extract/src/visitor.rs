@@ -326,6 +326,9 @@ struct Symbols<'a> {
     /// Specifier or statement of a listed export, by exported name; `None` when two exports
     /// of the file share the name, which makes the match unsafe.
     listed_fixes: FxHashMap<&'a str, Option<(u32, u32)>>,
+    /// Synthetic `ImportFact`s collected during AST traversal (e.g. `TSImportType` qualifiers),
+    /// appended after `ModuleRecord` import slots are finalized.
+    extra_imports: Vec<ImportFact>,
 }
 
 impl<'a> Symbols<'a> {
@@ -379,6 +382,7 @@ impl<'a> Symbols<'a> {
             referenced: SmallBitSet::default(),
             keyword_fixes: vec![],
             listed_fixes: FxHashMap::default(),
+            extra_imports: vec![],
         }
     }
 
@@ -416,6 +420,9 @@ impl<'a> Symbols<'a> {
                 m.dedup();
                 list.extend(m.iter().map(|s| (*s).to_string()));
             }
+        }
+        if !self.extra_imports.is_empty() {
+            b.imports.extend(self.extra_imports);
         }
         let export_pos = &b.export_pos[exports..];
         let per_statement: Option<FxHashMap<u32, usize>> =
@@ -777,6 +784,18 @@ fn visit_call_deps(
         }
         return;
     }
+    if let Some((spec, span)) = inline_create_require_arg(it) {
+        push_dep_at(
+            b,
+            offset,
+            stmt_start,
+            spec,
+            DepKinds::REQUIRE,
+            ModuleSystem::Cjs,
+            span,
+        );
+        return;
+    }
     let opts = b.opts;
     if !opts.calls.is_empty() {
         let first = it.arguments.first().and_then(|a| a.as_expression());
@@ -894,6 +913,80 @@ impl AstVisitor<'_, '_, '_> {
             shift(span, self.offset),
             stmt + self.offset,
         );
+    }
+}
+
+/// Matches `createRequire(...)("spec")` or `createRequire(...).resolve("spec")` (including
+/// `module.createRequire(...)` / `Module.createRequire(...)`).
+fn inline_create_require_arg<'a>(
+    call: &'a CallExpression<'a>,
+) -> Option<(&'a str, oxc_span::Span)> {
+    let first = call.arguments.first()?.as_expression()?;
+    let spec = static_string(first)?;
+    let is_create_require_call = |expr: &Expression<'_>| -> bool {
+        let Expression::CallExpression(inner) = expr.without_parentheses() else {
+            return false;
+        };
+        match inner.callee.without_parentheses() {
+            Expression::Identifier(id) => id.name == "createRequire",
+            Expression::StaticMemberExpression(m) => m.property.name == "createRequire",
+            _ => false,
+        }
+    };
+    match call.callee.without_parentheses() {
+        e if is_create_require_call(e) => Some((spec, first.span())),
+        Expression::StaticMemberExpression(m)
+            if m.property.name == "resolve" && is_create_require_call(&m.object) =>
+        {
+            Some((spec, first.span()))
+        }
+        _ => None,
+    }
+}
+
+/// Extract `(imported_name, refs)` from a `TSImportTypeQualifier` (`import("./a").Foo` or
+/// `import("./a").Ns.Bar`).
+fn import_type_qualifier_parts(q: &TSImportTypeQualifier<'_>) -> (String, UsedRefs) {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cur = q;
+    loop {
+        match cur {
+            TSImportTypeQualifier::Identifier(id) => {
+                parts.push(id.name.as_str());
+                break;
+            }
+            TSImportTypeQualifier::QualifiedName(qn) => {
+                parts.push(qn.right.name.as_str());
+                cur = &qn.left;
+            }
+        }
+    }
+    parts.reverse();
+    match parts.as_slice() {
+        [] => ("*".to_string(), UsedRefs::Opaque),
+        [head] => ((*head).to_string(), UsedRefs::Opaque),
+        [head, member, ..] => (
+            (*head).to_string(),
+            UsedRefs::Members(vec![(*member).to_string()]),
+        ),
+    }
+}
+
+fn unwrap_ts_parens<'b, 'a>(mut ty: &'b TSType<'a>) -> &'b TSType<'a> {
+    while let TSType::TSParenthesizedType(p) = ty {
+        ty = &p.type_annotation;
+    }
+    ty
+}
+
+fn unwrap_ts_import_type<'b, 'a>(ty: &'b TSType<'a>) -> Option<&'b TSImportType<'a>> {
+    match unwrap_ts_parens(ty) {
+        TSType::TSImportType(imp) => Some(imp),
+        TSType::TSTypeQuery(q) => match &q.expr_name {
+            TSTypeQueryExprName::TSImportType(imp) => Some(imp),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1109,6 +1202,36 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
         walk::walk_ts_import_equals_declaration(self, it);
     }
 
+    fn visit_ts_indexed_access_type(&mut self, it: &TSIndexedAccessType<'a>) {
+        // `(typeof import("./a"))["v3"]` or `import("./a")["v3"]` credits only `"v3"`.
+        if let Some(imp) = unwrap_ts_import_type(&it.object_type)
+            && imp.qualifier.is_none()
+            && let TSType::TSLiteralType(lit) = unwrap_ts_parens(&it.index_type)
+            && let TSLiteral::StringLiteral(key) = &lit.literal
+            && let Some(spec) = imp.source.value.as_str()
+            && let Some(member) = key.value.as_str()
+        {
+            self.push(
+                spec,
+                DepKinds::TYPE_IMPORT | DepKinds::TYPE_ONLY,
+                ModuleSystem::Esm,
+                imp.source.span,
+            );
+            self.symbols.extra_imports.push(ImportFact {
+                specifier: spec.to_string(),
+                imported: member.to_string(),
+                local: None,
+                is_type: true,
+                refs: UsedRefs::Opaque,
+            });
+            if let Some(args) = &imp.type_arguments {
+                self.visit_ts_type_parameter_instantiation(args);
+            }
+            return;
+        }
+        walk::walk_ts_indexed_access_type(self, it);
+    }
+
     fn visit_ts_import_type(&mut self, it: &TSImportType<'a>) {
         if let Some(v) = it.source.value.as_str() {
             self.push(
@@ -1117,6 +1240,17 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
                 ModuleSystem::Esm,
                 it.source.span,
             );
+            let (imported, refs) = match &it.qualifier {
+                Some(q) => import_type_qualifier_parts(q),
+                None => ("*".to_string(), UsedRefs::Opaque),
+            };
+            self.symbols.extra_imports.push(ImportFact {
+                specifier: v.to_string(),
+                imported,
+                local: None,
+                is_type: true,
+                refs,
+            });
         }
         walk::walk_ts_import_type(self, it);
     }

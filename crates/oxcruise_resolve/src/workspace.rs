@@ -42,7 +42,15 @@ pub struct Workspace {
     pub packages: Vec<WorkspacePackage>,
     by_name: FxHashMap<String, usize>,
     by_dir: FxHashMap<PathBuf, usize>,
+    /// Minimum encoded byte length among `by_dir` keys (`usize::MAX` when empty).
+    min_dir_len: usize,
+    /// Bitmask of encoded byte lengths `< 128` present in `by_dir`.
+    dir_len_mask: u128,
+    /// Whether any `by_dir` key has encoded byte length `>= 128`.
+    has_long_dir: bool,
     pub catalogs: PnpmCatalogs,
+    /// Package names referenced in `pnpm-workspace.yaml` `overrides:` or `patchedDependencies:`.
+    pub install_packages: Vec<String>,
 }
 
 impl Workspace {
@@ -66,10 +74,12 @@ impl Workspace {
         pkg_json_dirs: Option<&[PathBuf]>,
     ) -> Workspace {
         let overlay = cache.and_then(|c| c.overlay());
-        let (patterns, catalogs) = workspace_patterns_and_catalogs(root, cache, overlay);
+        let (patterns, catalogs, install_packages) =
+            workspace_patterns_and_catalogs(root, cache, overlay);
         if patterns.is_empty() {
             return Workspace {
                 catalogs,
+                install_packages,
                 ..Workspace::default()
             };
         }
@@ -129,15 +139,31 @@ impl Workspace {
         packages.sort_by(|a, b| a.rel_dir.cmp(&b.rel_dir));
         let mut by_name = FxHashMap::default();
         let mut by_dir = FxHashMap::default();
+        let mut min_dir_len = usize::MAX;
+        let mut dir_len_mask = 0u128;
+        let mut has_long_dir = false;
         for (i, p) in packages.iter().enumerate() {
             by_name.entry(p.name.clone()).or_insert(i);
+            let len = p.dir.as_os_str().as_encoded_bytes().len();
+            if len < min_dir_len {
+                min_dir_len = len;
+            }
+            if len < 128 {
+                dir_len_mask |= 1u128 << len;
+            } else {
+                has_long_dir = true;
+            }
             by_dir.insert(p.dir.clone(), i);
         }
         Workspace {
             packages,
             by_name,
             by_dir,
+            min_dir_len,
+            dir_len_mask,
+            has_long_dir,
             catalogs,
+            install_packages,
         }
     }
 
@@ -152,6 +178,17 @@ impl Workspace {
         }
         let path = crate::plain(path);
         for ancestor in path.ancestors() {
+            let len = ancestor.as_os_str().as_encoded_bytes().len();
+            if len < self.min_dir_len {
+                break;
+            }
+            if len < 128 {
+                if (self.dir_len_mask & (1u128 << len)) == 0 {
+                    continue;
+                }
+            } else if !self.has_long_dir {
+                continue;
+            }
             if let Some(&idx) = self.by_dir.get(ancestor) {
                 return Some(idx);
             }
@@ -409,9 +446,10 @@ fn workspace_patterns_and_catalogs(
     root: &Path,
     cache: Option<&crate::manifest::ManifestCache>,
     overlay: Option<&crate::OverlayFs>,
-) -> (Vec<String>, PnpmCatalogs) {
+) -> (Vec<String>, PnpmCatalogs, Vec<String>) {
     let mut out = vec![];
     let mut catalogs = PnpmCatalogs::default();
+    let mut install_packages = vec![];
     if let Some(m) = Manifest::read_with_overlay(root, overlay) {
         match &m.workspaces {
             Some(serde_json::Value::Array(a)) => {
@@ -436,11 +474,12 @@ fn workspace_patterns_and_catalogs(
     if let Ok(yaml) = yaml_res {
         out.extend(pnpm_packages(&yaml));
         catalogs = pnpm_catalogs(&yaml);
+        install_packages = pnpm_install_override_packages(&yaml);
         // pnpm 12 `include:` catalog files (relative YAML files inside the workspace root).
         let canon_root = std::fs::canonicalize(root).ok();
         merge_included_catalogs(root, canon_root.as_deref(), &yaml, overlay, &mut catalogs);
     }
-    (out, catalogs)
+    (out, catalogs, install_packages)
 }
 
 /// Resolve lexical relative `include:` catalog paths from a `pnpm-workspace.yaml` against `root`,
@@ -745,7 +784,7 @@ fn pnpm_includes(yaml: &str) -> Vec<PnpmInclude> {
     out
 }
 
-/// Parse `catalog:` and `catalogs:` blocks from `pnpm-workspace.yaml`.
+/// Parse `catalog:` (flat or grouped `entries:`) and `catalogs:` blocks from `pnpm-workspace.yaml`.
 fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
     enum Section {
         None,
@@ -755,6 +794,9 @@ fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
     let mut out = PnpmCatalogs::default();
     let mut section = Section::None;
     let mut current_catalog: Option<String> = None;
+    let mut grouped_default_entries: Option<FxHashMap<String, String>> = None;
+    let mut in_default_entries = false;
+    let mut default_entries_indent: usize = 0;
 
     for raw_line in yaml.lines() {
         let trimmed = raw_line.trim();
@@ -764,9 +806,10 @@ fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
         let indent = raw_line.len() - raw_line.trim_start().len();
         if indent == 0 {
             current_catalog = None;
-            section = if trimmed == "catalog:" {
+            in_default_entries = false;
+            section = if strip_yaml_inline_comment(trimmed) == "catalog:" {
                 Section::DefaultCatalog
-            } else if trimmed == "catalogs:" {
+            } else if strip_yaml_inline_comment(trimmed) == "catalogs:" {
                 Section::NamedCatalogs
             } else {
                 Section::None
@@ -776,7 +819,20 @@ fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
         match section {
             Section::None => {}
             Section::DefaultCatalog => {
-                if let Some((k, v)) = parse_yaml_kv(trimmed) {
+                if in_default_entries && indent <= default_entries_indent {
+                    in_default_entries = false;
+                }
+                if !in_default_entries && strip_yaml_inline_comment(trimmed) == "entries:" {
+                    in_default_entries = true;
+                    default_entries_indent = indent;
+                    grouped_default_entries.get_or_insert_with(FxHashMap::default);
+                } else if in_default_entries {
+                    if let Some((k, v)) = parse_yaml_kv(trimmed)
+                        && let Some(entries) = grouped_default_entries.as_mut()
+                    {
+                        entries.insert(k, v);
+                    }
+                } else if let Some((k, v)) = parse_yaml_kv(trimmed) {
                     out.default.insert(k, v);
                 }
             }
@@ -796,6 +852,81 @@ fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
             }
         }
     }
+    if let Some(entries) = grouped_default_entries {
+        out.default = entries;
+    }
+    out
+}
+
+/// Extract package names referenced by `overrides:` (flat or grouped `rules:`) and
+/// `patchedDependencies:` in `pnpm-workspace.yaml`.
+fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
+    enum Section {
+        None,
+        Overrides,
+        PatchedDependencies,
+    }
+    let mut section = Section::None;
+    let mut in_override_rules = false;
+    let mut override_rules_indent = 0usize;
+    let mut flat_overrides = Vec::new();
+    let mut grouped_overrides: Option<Vec<String>> = None;
+    let mut patched = Vec::new();
+
+    for raw_line in yaml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if indent == 0 {
+            in_override_rules = false;
+            section = match strip_yaml_inline_comment(trimmed) {
+                "overrides:" => Section::Overrides,
+                "patchedDependencies:" => Section::PatchedDependencies,
+                _ => Section::None,
+            };
+            continue;
+        }
+        match section {
+            Section::None => {}
+            Section::Overrides => {
+                if in_override_rules && indent <= override_rules_indent {
+                    in_override_rules = false;
+                }
+                if !in_override_rules && strip_yaml_inline_comment(trimmed) == "rules:" {
+                    in_override_rules = true;
+                    override_rules_indent = indent;
+                    grouped_overrides.get_or_insert_with(Vec::new);
+                } else if let Some((k, v)) = parse_yaml_kv(trimmed) {
+                    let dst = if in_override_rules {
+                        grouped_overrides.as_mut().unwrap()
+                    } else {
+                        &mut flat_overrides
+                    };
+                    if let Some(pkg) = crate::manifest::extract_override_key_package(&k) {
+                        dst.push(pkg);
+                    }
+                    if let Some(dep_ref) = v.strip_prefix('$')
+                        && let Some(pkg) = oxcruise_core::bare_package_name(dep_ref)
+                    {
+                        dst.push(pkg);
+                    }
+                }
+            }
+            Section::PatchedDependencies => {
+                if let Some((k, _)) = parse_yaml_kv(trimmed)
+                    && let Some(pkg) = crate::manifest::extract_override_key_package(&k)
+                {
+                    patched.push(pkg);
+                }
+            }
+        }
+    }
+    let mut out = grouped_overrides.unwrap_or(flat_overrides);
+    out.extend(patched);
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -1109,7 +1240,7 @@ mod tests {
             canon_real.clone(),
             std::sync::Arc::from(b"catalog:\n  target-pkg: ^1.0.0\n".as_slice()),
         );
-        let (_, catalogs_ov) = workspace_patterns_and_catalogs(&ws_root, None, Some(&overlay));
+        let (_, catalogs_ov, _) = workspace_patterns_and_catalogs(&ws_root, None, Some(&overlay));
         assert_eq!(catalogs_ov.resolve("leaked", "catalog:"), None);
         assert_eq!(catalogs_ov.resolve("base-only", "catalog:"), Some("^2.0.0"));
         assert_eq!(
@@ -1119,5 +1250,71 @@ mod tests {
 
         let collected = collect_pnpm_included_catalogs(&ws_root, None);
         assert!(collected.contains(&canon_real), "{collected:?}");
+    }
+
+    #[test]
+    fn parses_grouped_pnpm_catalog_and_overrides() {
+        let yaml = concat!(
+            "packages:\n",
+            "  - packages/*\n",
+            "catalog:\n",
+            "  unused: prune\n",
+            "  mode: strict\n",
+            "  defaultSaveTarget: default\n",
+            "  entries:\n",
+            "    react: ^18.0.0\n",
+            "    lodash: ^4.17.21\n",
+            "catalogs:\n",
+            "  frontend:\n",
+            "    vue: ^3.0.0\n",
+            "overrides:\n",
+            "  unused: warn\n",
+            "  rules:\n",
+            "    react-dom>scheduler: 'catalog:'\n",
+            "    csstype: 'catalog:'\n",
+            "patchedDependencies:\n",
+            "  '@scope/pkg@1.0.0': patches/pkg.patch\n",
+        );
+        let catalogs = pnpm_catalogs(yaml);
+        assert_eq!(catalogs.resolve("react", "catalog:"), Some("^18.0.0"));
+        assert_eq!(catalogs.resolve("lodash", "catalog:"), Some("^4.17.21"));
+        assert_eq!(catalogs.resolve("unused", "catalog:"), None);
+        assert_eq!(catalogs.resolve("mode", "catalog:"), None);
+        assert_eq!(catalogs.resolve("vue", "catalog:frontend"), Some("^3.0.0"));
+
+        let install_pkgs = pnpm_install_override_packages(yaml);
+        assert_eq!(install_pkgs, vec!["@scope/pkg", "csstype", "scheduler"]);
+    }
+
+    #[test]
+    fn package_of_length_filter_matches_short_nested_and_long_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let long_rel = format!("packages/{}", "a".repeat(120));
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"workspaces": ["packages/*"]}"#,
+        )
+        .unwrap();
+        for (rel, name) in [("packages/short", "@acme/short"), (&long_rel, "@acme/long")] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.join("src/deep")).unwrap();
+            std::fs::write(p.join("package.json"), format!(r#"{{"name": "{name}"}}"#)).unwrap();
+        }
+        let ws = Workspace::discover(root);
+        let short_idx = ws.by_name("@acme/short").unwrap();
+        let long_idx = ws.by_name("@acme/long").unwrap();
+
+        assert_eq!(
+            ws.package_of(&root.join("packages/short/src/deep/file.ts")),
+            Some(short_idx)
+        );
+        assert_eq!(
+            ws.package_of(&root.join(&long_rel).join("src/deep/file.ts")),
+            Some(long_idx)
+        );
+        assert_eq!(ws.package_of(&root.join("packages/short")), Some(short_idx));
+        assert_eq!(ws.package_of(root), None);
+        assert_eq!(ws.package_of(Path::new("/")), None);
     }
 }

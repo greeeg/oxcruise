@@ -26,19 +26,19 @@ This page compares Oxcruise with [Knip](https://knip.dev) in features, performan
 Both tools run aligned dead-code rules on an 11-core Apple M3 Pro (macOS), with JSON output discarded.
 The table includes a real-world TypeScript monorepo ([`twentyhq/twenty`](https://github.com/twentyhq/twenty) `v2.9.0`) and deterministic synthetic TypeScript repositories.
 Oxcruise runs `unused-modules`, `unused-exports`, and `unused-packages` across all four dependency sections.
-Knip 6.58.0 runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
+Knip 6.59.0 runs with `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`.
 Values show the best wall time of 3 runs and peak RSS memory.
 
-| Target | Oxcruise (time / peak RSS) | Knip 6.58.0 | Speedup |
+| Target | Oxcruise (time / peak RSS) | Knip 6.59.0 | Speedup |
 | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.51 s / 270 MB | 3.98 s / 680 MB | 7.9x |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.50 s / 281 MB | 3.71 s / 596 MB | 7.4x |
-| 1,000 modules (synthetic TS) | 0.02 s / 25 MB | 0.27 s / 135 MB | 15x |
-| 1,000 modules (synthetic TS, `--production`) | 0.02 s / 27 MB | 0.27 s / 139 MB | 18x |
-| 5,000 modules (synthetic TS) | 0.05 s / 64 MB | 0.55 s / 324 MB | 12x |
-| 5,000 modules (synthetic TS, `--production`) | 0.05 s / 65 MB | 0.54 s / 328 MB | 12x |
-| 20,000 modules (synthetic TS) | 0.19 s / 153 MB | 1.65 s / 636 MB | 9x |
-| 20,000 modules (synthetic TS, `--production`) | 0.17 s / 151 MB | 1.64 s / 628 MB | 10x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.39 s / 264 MB | 2.59 s / 868 MB | 6.7x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.39 s / 289 MB | 2.47 s / 599 MB | 6.3x |
+| 1,000 modules (synthetic TS) | 0.02 s / 26 MB | 0.26 s / 117 MB | 17x |
+| 1,000 modules (synthetic TS, `--production`) | 0.02 s / 27 MB | 0.26 s / 117 MB | 16x |
+| 5,000 modules (synthetic TS) | 0.04 s / 63 MB | 0.54 s / 220 MB | 12x |
+| 5,000 modules (synthetic TS, `--production`) | 0.05 s / 63 MB | 0.53 s / 222 MB | 12x |
+| 20,000 modules (synthetic TS) | 0.18 s / 148 MB | 1.65 s / 521 MB | 9x |
+| 20,000 modules (synthetic TS, `--production`) | 0.17 s / 150 MB | 1.66 s / 520 MB | 10x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 

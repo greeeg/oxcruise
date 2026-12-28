@@ -891,7 +891,7 @@ impl CliRunner {
             None => None,
         };
 
-        let loaded = match config_io::load(
+        let mut loaded = match config_io::load(
             &cwd,
             args.config.as_deref(),
             args.disable_nested_config,
@@ -1037,8 +1037,9 @@ impl CliRunner {
                 diff_wants_file_tree,
                 diff_wants_tool_config_entries,
             ) {
-                Ok(g) => {
+                Ok(mut g) => {
                     initial_git_diff_elapsed = t.elapsed();
+                    loaded.warnings.append(&mut g.warnings);
                     initial_git_diff = Some(g);
                 }
                 Err(e) => {
@@ -1141,6 +1142,11 @@ impl CliRunner {
             ) {
                 Ok(g) => {
                     diff_timings.git_diff = t.elapsed();
+                    if emit_warnings && !args.quiet {
+                        for w in &g.warnings {
+                            let _ = writeln!(err, "warning: {w}");
+                        }
+                    }
                     Some(g)
                 }
                 Err(e) => return Err(fail(err, e)),

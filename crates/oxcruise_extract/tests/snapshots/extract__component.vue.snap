@@ -1,5 +1,6 @@
 ---
 source: crates/oxcruise_extract/tests/extract.rs
+assertion_line: 34
 expression: "run(\"component.vue\")"
 ---
 {
@@ -66,6 +67,22 @@ expression: "run(\"component.vue\")"
       "loc": {
         "line": 8,
         "col": 27
+      },
+      "suppressed": []
+    },
+    {
+      "specifier": "./not-handled.css",
+      "kinds": [
+        "import"
+      ],
+      "module_system": "esm",
+      "span": {
+        "start": 237,
+        "end": 254
+      },
+      "loc": {
+        "line": 11,
+        "col": 10
       },
       "suppressed": []
     }
