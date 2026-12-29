@@ -9,16 +9,53 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut cur = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&cur)?;
+                cur = if link.is_absolute() {
+                    link
+                } else {
+                    cur.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link)
+                };
+            }
+            Ok(_) => return Ok(cur),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cur),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "too many levels of symbolic links",
+    ))
+}
+
 /// Atomically write `bytes` to `path` by writing to a sibling temporary file in the same
-/// directory and renaming it into place, preserving existing permissions when possible.
+/// directory and renaming it into place, preserving existing permissions and symlink targets.
 /// If writing or renaming fails, any temporary file is cleaned up and any existing file at
 /// `path` remains intact.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    let parent = path
+    write_atomic_with_perms(path, bytes, None)
+}
+
+fn write_atomic_with_perms(
+    path: &Path,
+    bytes: &[u8],
+    explicit_perms: Option<std::fs::Permissions>,
+) -> Result<(), std::io::Error> {
+    let target = resolve_write_target(path)?;
+    let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let target_perms =
+        explicit_perms.or_else(|| std::fs::metadata(&target).ok().map(|m| m.permissions()));
     let pid = std::process::id();
     let mut last_err = None;
     let mut tmp_path = PathBuf::new();
@@ -26,11 +63,14 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Err
     for _ in 0..64 {
         let seq = TMP_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".oxcruise-tmp-{pid}-{seq}"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if target_perms.is_some() {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(f) => {
                 tmp_path = candidate;
                 file = Some(f);
@@ -56,11 +96,14 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Err
     let res = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
-        if let Some(perms) = existing_perms {
+        if let Some(perms) = target_perms {
+            #[cfg(unix)]
+            file.set_permissions(perms)?;
+            #[cfg(not(unix))]
             let _ = file.set_permissions(perms);
         }
         drop(file);
-        std::fs::rename(&tmp_path, path)?;
+        std::fs::rename(&tmp_path, &target)?;
         Ok(())
     })();
     if res.is_err() {
@@ -317,16 +360,16 @@ fn needs_asi_semicolon(
     {
         return false;
     }
-    let Some(prev) = prev_significant_byte(out_so_far) else {
-        return false;
-    };
-    if matches!(prev, b';' | b'{') {
-        return false;
-    }
     let Some(next) = next_significant_byte_after(bytes, edit_end, remaining_edits) else {
         return false;
     };
-    matches!(next, b'(' | b'[' | b'`' | b'/' | b'+' | b'-')
+    if !matches!(next, b'(' | b'[' | b'`' | b'/' | b'+' | b'-') {
+        return false;
+    }
+    let Some(prev) = prev_significant_byte(out_so_far) else {
+        return false;
+    };
+    !matches!(prev, b';' | b'{')
 }
 
 fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result<Vec<u8>, String> {
@@ -522,37 +565,104 @@ pub fn apply_where(
     // Phase 2: persist staged edits atomically and perform deletions with stateless rollback
     // if any write or deletion fails mid-batch.
     if !opts.dry_run {
+        enum DeletedBackup {
+            File {
+                path: PathBuf,
+                bytes: Vec<u8>,
+                perms: Option<std::fs::Permissions>,
+            },
+            #[cfg(unix)]
+            Symlink { path: PathBuf, target: PathBuf },
+        }
+
+        let rollback_writes = |written: &[usize]| {
+            for &prev in written.iter().rev() {
+                let (_, prev_path, prev_orig, prev_new) = &staged_writes[prev];
+                if std::fs::read(prev_path).ok().as_deref() == Some(prev_new.as_slice()) {
+                    let _ = write_atomic(prev_path, prev_orig);
+                }
+            }
+        };
+
+        let rollback_deletes = |backups: &[DeletedBackup]| {
+            for backup in backups.iter().rev() {
+                match backup {
+                    DeletedBackup::File {
+                        path: del_path,
+                        bytes: orig,
+                        perms,
+                    } => {
+                        if std::fs::symlink_metadata(del_path).is_err() {
+                            let _ = write_atomic_with_perms(del_path, orig, perms.clone());
+                        }
+                    }
+                    #[cfg(unix)]
+                    DeletedBackup::Symlink {
+                        path: del_path,
+                        target,
+                    } => {
+                        if std::fs::symlink_metadata(del_path).is_err() {
+                            let _ = std::os::unix::fs::symlink(target, del_path);
+                        }
+                    }
+                }
+            }
+        };
+
         let mut written_indices: Vec<usize> = Vec::with_capacity(staged_writes.len());
         for (idx, (file, path, _, new_bytes)) in staged_writes.iter().enumerate() {
             if let Err(e) = write_atomic(path, new_bytes) {
-                for &prev in written_indices.iter().rev() {
-                    let (_, prev_path, prev_orig, _) = &staged_writes[prev];
-                    let _ = write_atomic(prev_path, prev_orig);
-                }
+                rollback_writes(&written_indices);
                 return Err(format!("cannot write {file}: {e}"));
             }
             written_indices.push(idx);
         }
         let mut to_delete: Vec<&String> = deleted.iter().collect();
         to_delete.sort();
-        let mut deleted_backups: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(to_delete.len());
+        let mut deleted_backups: Vec<DeletedBackup> = Vec::with_capacity(to_delete.len());
         for file in to_delete {
             let path = root.join(file);
-            if path.exists() {
-                let backup = std::fs::read(&path).ok();
-                if let Err(e) = std::fs::remove_file(&path) {
-                    for (del_path, orig) in deleted_backups.iter().rev() {
-                        let _ = write_atomic(del_path, orig);
-                    }
-                    for &prev in written_indices.iter().rev() {
-                        let (_, prev_path, prev_orig, _) = &staged_writes[prev];
-                        let _ = write_atomic(prev_path, prev_orig);
-                    }
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    rollback_deletes(&deleted_backups);
+                    rollback_writes(&written_indices);
                     return Err(format!("cannot remove {file}: {e}"));
                 }
-                if let Some(orig) = backup {
-                    deleted_backups.push((path, orig));
+            };
+            let backup = {
+                #[cfg(unix)]
+                if meta.file_type().is_symlink() {
+                    std::fs::read_link(&path)
+                        .ok()
+                        .map(|target| DeletedBackup::Symlink {
+                            path: path.clone(),
+                            target,
+                        })
+                } else {
+                    std::fs::read(&path).ok().map(|bytes| DeletedBackup::File {
+                        path: path.clone(),
+                        bytes,
+                        perms: Some(meta.permissions()),
+                    })
                 }
+                #[cfg(not(unix))]
+                {
+                    std::fs::read(&path).ok().map(|bytes| DeletedBackup::File {
+                        path: path.clone(),
+                        bytes,
+                        perms: Some(meta.permissions()),
+                    })
+                }
+            };
+            if let Err(e) = std::fs::remove_file(&path) {
+                rollback_deletes(&deleted_backups);
+                rollback_writes(&written_indices);
+                return Err(format!("cannot remove {file}: {e}"));
+            }
+            if let Some(b) = backup {
+                deleted_backups.push(b);
             }
         }
     }
@@ -915,6 +1025,93 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(locked.join("b.ts")).unwrap(),
             "export const b = 2;\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_symlinks_and_delete_rollback_preserves_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Symlink destination: write_atomic updates the target and keeps the symlink intact.
+        let target = dir.path().join("real-baseline.json");
+        let link = dir.path().join("baseline.json");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_atomic(&link, b"new").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must remain a symlink"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // 2. Delete rollback restores file permissions and symlink type.
+        let private = dir.path().join("a-private.ts");
+        std::fs::write(&private, "export const secret = 1;\n").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let sym_del = dir.path().join("b-link.ts");
+        std::os::unix::fs::symlink("a-private.ts", &sym_del).unwrap();
+
+        let locked = dir.path().join("z-locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("cant-del.ts"), "export const z = 1;\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let make_del = |f: &str| {
+            let mut v = Violation::module(
+                "unused-modules",
+                ViolationLevel::Warn,
+                ModuleId(0),
+                "unused".into(),
+            );
+            v.fix = Some(Fix::delete_file(f.into()));
+            v
+        };
+        let res = apply(
+            dir.path(),
+            vec![
+                make_del("a-private.ts"),
+                make_del("b-link.ts"),
+                make_del("z-locked/cant-del.ts"),
+            ],
+            FixOptions {
+                dry_run: false,
+                dangerous: true,
+            },
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(res.is_err(), "expected delete in read-only dir to fail");
+        assert_eq!(
+            std::fs::read_to_string(&private).unwrap(),
+            "export const secret = 1;\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "restored private file must keep 0600 permissions"
+        );
+        assert!(
+            std::fs::symlink_metadata(&sym_del)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "restored symlink must stay a symlink"
+        );
+        assert_eq!(
+            std::fs::read_link(&sym_del).unwrap(),
+            PathBuf::from("a-private.ts")
         );
     }
 }

@@ -514,3 +514,79 @@ fn diff_named_ref_uses_merge_base_when_base_branch_moves_ahead() {
         "{msgs:#?}"
     );
 }
+
+#[test]
+fn diff_unrelated_history_emits_fallback_warning_in_human_and_json_output() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        ("src/index.ts", "export const main = 1;\n"),
+    ]);
+    init_git_repo(d.path());
+
+    let orig_branch = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(d.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // Create an unrelated orphan branch so `git merge-base` fails.
+    git(d.path(), &["checkout", "--orphan", "orphan-base"]);
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-q", "-m", "orphan"]);
+
+    // Return to the original branch (unrelated to `orphan-base`).
+    git(d.path(), &["checkout", &orig_branch]);
+
+    let human = run_in(d.path(), &["--diff=orphan-base"]);
+    assert_eq!(human.result, CliRunResult::Success, "{}", human.stderr);
+    assert!(
+        human
+            .stderr
+            .contains("could not find a merge-base with HEAD"),
+        "expected fallback warning on stderr in default human output: {}",
+        human.stderr
+    );
+
+    let quiet = run_in(d.path(), &["--diff=orphan-base", "--quiet"]);
+    assert_eq!(quiet.result, CliRunResult::Success, "{}", quiet.stderr);
+    assert!(
+        !quiet
+            .stderr
+            .contains("could not find a merge-base with HEAD"),
+        "--quiet must suppress fallback warning on stderr: {}",
+        quiet.stderr
+    );
+
+    let json_run = run_in(d.path(), &["--diff=orphan-base", "-f", "json"]);
+    assert_eq!(
+        json_run.result,
+        CliRunResult::Success,
+        "{}",
+        json_run.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&json_run.stdout).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("merge-base"))),
+        "expected fallback warning in JSON warnings: {warnings:#?}"
+    );
+}

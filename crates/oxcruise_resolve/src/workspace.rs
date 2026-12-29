@@ -48,6 +48,9 @@ pub struct Workspace {
     dir_len_mask: u128,
     /// Whether any `by_dir` key has encoded byte length `>= 128`.
     has_long_dir: bool,
+    /// True when every `by_dir` key is already path-normalized (no redundant separators or `.`),
+    /// allowing raw byte-length filtering on normalized query paths.
+    use_len_filter: bool,
     pub catalogs: PnpmCatalogs,
     /// Package names referenced in `pnpm-workspace.yaml` `overrides:` or `patchedDependencies:`.
     pub install_packages: Vec<String>,
@@ -142,9 +145,14 @@ impl Workspace {
         let mut min_dir_len = usize::MAX;
         let mut dir_len_mask = 0u128;
         let mut has_long_dir = false;
+        let mut use_len_filter = true;
         for (i, p) in packages.iter().enumerate() {
             by_name.entry(p.name.clone()).or_insert(i);
-            let len = p.dir.as_os_str().as_encoded_bytes().len();
+            let dir_bytes = p.dir.as_os_str().as_encoded_bytes();
+            if !is_plain_normalized_bytes(dir_bytes) {
+                use_len_filter = false;
+            }
+            let len = dir_bytes.len();
             if len < min_dir_len {
                 min_dir_len = len;
             }
@@ -162,6 +170,7 @@ impl Workspace {
             min_dir_len,
             dir_len_mask,
             has_long_dir,
+            use_len_filter,
             catalogs,
             install_packages,
         }
@@ -177,23 +186,78 @@ impl Workspace {
             return None;
         }
         let path = crate::plain(path);
+        let filter =
+            self.use_len_filter && is_plain_normalized_bytes(path.as_os_str().as_encoded_bytes());
         for ancestor in path.ancestors() {
-            let len = ancestor.as_os_str().as_encoded_bytes().len();
-            if len < self.min_dir_len {
-                break;
-            }
-            if len < 128 {
-                if (self.dir_len_mask & (1u128 << len)) == 0 {
+            if filter {
+                let len = ancestor.as_os_str().as_encoded_bytes().len();
+                if len < self.min_dir_len {
+                    break;
+                }
+                if len < 128 {
+                    if (self.dir_len_mask & (1u128 << len)) == 0 {
+                        continue;
+                    }
+                } else if !self.has_long_dir {
                     continue;
                 }
-            } else if !self.has_long_dir {
-                continue;
             }
             if let Some(&idx) = self.by_dir.get(ancestor) {
                 return Some(idx);
             }
         }
         None
+    }
+}
+
+/// Whether raw encoded path bytes contain no redundant separators or `.` components so
+/// `Path::ancestors` byte lengths agree with Rust `Path` equality.
+#[inline]
+fn is_plain_normalized_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if bytes.len() > 1 && bytes.ends_with(b"/") {
+            return false;
+        }
+        if bytes == b"." || bytes.starts_with(b"./") {
+            return false;
+        }
+        for i in 0..bytes.len() {
+            if bytes[i] == b'/' {
+                match bytes.get(i + 1) {
+                    Some(b'/') => return false,
+                    Some(b'.') if matches!(bytes.get(i + 2), None | Some(b'/')) => {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        if bytes.contains(&b'/') {
+            return false;
+        }
+        if bytes == b"." || bytes.starts_with(b".\\") {
+            return false;
+        }
+        for i in 0..bytes.len() {
+            if bytes[i] == b'\\' {
+                match bytes.get(i + 1) {
+                    Some(b'\\') => return false,
+                    Some(b'.') if matches!(bytes.get(i + 2), None | Some(b'\\')) => {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1314,6 +1378,18 @@ mod tests {
             Some(long_idx)
         );
         assert_eq!(ws.package_of(&root.join("packages/short")), Some(short_idx));
+        #[cfg(unix)]
+        {
+            let root_str = root.to_string_lossy();
+            assert_eq!(
+                ws.package_of(Path::new(&format!("{root_str}/packages//short/x.ts"))),
+                Some(short_idx)
+            );
+            assert_eq!(
+                ws.package_of(Path::new(&format!("{root_str}/packages/./short/x.ts"))),
+                Some(short_idx)
+            );
+        }
         assert_eq!(ws.package_of(root), None);
         assert_eq!(ws.package_of(Path::new("/")), None);
     }

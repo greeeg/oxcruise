@@ -105,8 +105,8 @@ fn find_ascii_ci(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 }
 
 /// Skip a balanced Svelte `{ ... }` template expression starting at the opening `{`,
-/// respecting strings, template literals, and JS comments so `<script>` / `<style>` inside
-/// expressions such as `{@html "<script>...</script>"}` are ignored.
+/// respecting strings, template literals, regex literals, and JS comments so `<script>` / `<style>`
+/// inside expressions such as `{@html "<script>...</script>"}` or `{/\{/.test(x)}` are ignored.
 fn skip_svelte_expr(bytes: &[u8], start: usize) -> usize {
     let len = bytes.len();
     let mut i = start + 1;
@@ -114,6 +114,7 @@ fn skip_svelte_expr(bytes: &[u8], start: usize) -> usize {
     let mut quote: u8 = 0;
     let mut in_template = false;
     let mut tpl_depths: Vec<u32> = Vec::new();
+    let mut prev_allows_regex = true;
     while i < len {
         let b = bytes[i];
         if quote != 0 {
@@ -134,6 +135,7 @@ fn skip_svelte_expr(bytes: &[u8], start: usize) -> usize {
             }
             if b == b'`' {
                 in_template = false;
+                prev_allows_regex = false;
                 i += 1;
                 continue;
             }
@@ -141,6 +143,7 @@ fn skip_svelte_expr(bytes: &[u8], start: usize) -> usize {
                 tpl_depths.push(depth);
                 depth += 1;
                 in_template = false;
+                prev_allows_regex = true;
                 i += 2;
                 continue;
             }
@@ -161,16 +164,63 @@ fn skip_svelte_expr(bytes: &[u8], start: usize) -> usize {
                 }
                 i = (i + 2).min(len);
             }
+            b'/' if prev_allows_regex => {
+                let mut j = i + 1;
+                let mut in_class = false;
+                let mut closed = None;
+                while j < len {
+                    let rb = bytes[j];
+                    if rb == b'\\' && j + 1 < len && bytes[j + 1] != b'\n' && bytes[j + 1] != b'\r'
+                    {
+                        j += 2;
+                        continue;
+                    }
+                    if rb == b'\n' || rb == b'\r' {
+                        break;
+                    }
+                    if in_class {
+                        if rb == b']' {
+                            in_class = false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if rb == b'[' {
+                        in_class = true;
+                        j += 1;
+                        continue;
+                    }
+                    if rb == b'/' {
+                        closed = Some(j + 1);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end) = closed {
+                    i = end;
+                    prev_allows_regex = false;
+                } else {
+                    i += 1;
+                    prev_allows_regex = true;
+                }
+            }
+            b'/' => {
+                i += 1;
+                prev_allows_regex = true;
+            }
             b'\'' | b'"' => {
                 quote = b;
+                prev_allows_regex = false;
                 i += 1;
             }
             b'`' => {
                 in_template = true;
+                prev_allows_regex = false;
                 i += 1;
             }
             b'{' => {
                 depth += 1;
+                prev_allows_regex = true;
                 i += 1;
             }
             b'}' => {
@@ -180,16 +230,76 @@ fn skip_svelte_expr(bytes: &[u8], start: usize) -> usize {
                     tpl_depths.pop();
                     depth = saved;
                     in_template = true;
+                    prev_allows_regex = false;
                     i += 1;
                     continue;
                 }
                 depth -= 1;
+                prev_allows_regex = false;
                 i += 1;
                 if depth == 0 {
                     return i;
                 }
             }
-            _ => i += 1,
+            b if b.is_ascii_whitespace() => {
+                i += 1;
+            }
+            b'#' | b'@'
+                if (i == 0 || bytes[i - 1] != b'.')
+                    && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) =>
+            {
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                prev_allows_regex = true;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {
+                let ident_start = i;
+                i += 1;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                prev_allows_regex = matches!(
+                    &bytes[ident_start..i],
+                    b"return"
+                        | b"case"
+                        | b"throw"
+                        | b"in"
+                        | b"instanceof"
+                        | b"typeof"
+                        | b"void"
+                        | b"delete"
+                        | b"new"
+                        | b"of"
+                        | b"await"
+                        | b"yield"
+                        | b"else"
+                        | b"if"
+                );
+            }
+            b if b.is_ascii_digit() => {
+                i += 1;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                }
+                prev_allows_regex = false;
+            }
+            b'+' | b'-' if bytes.get(i + 1) == Some(&b) => {
+                i += 2;
+            }
+            b')' | b']' => {
+                prev_allows_regex = false;
+                i += 1;
+            }
+            _ => {
+                prev_allows_regex = true;
+                i += 1;
+            }
         }
     }
     len
@@ -667,6 +777,10 @@ import Base from "../layouts/Base.astro";
         let svelte = r#"<script lang="ts">
 import { real } from "./real";
 </script>
+<p>{/\{/.test(value)}</p>
+<p>{value.replace(/[{}]/g, "")}</p>
+<p>{a / b + c / d}</p>
+{#if /\{/.test(value)}<span>ok</span>{/if}
 {@html `<script>import "./fake-script";</script><style>@import "./fake-style.css";</style>`}
 <style>
 @import "./real-style.css";

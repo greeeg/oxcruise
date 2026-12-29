@@ -1631,7 +1631,7 @@ fn vercel_tool_config_respects_unused_packages_conventions_false() {
 
 #[test]
 fn unused_packages_credits_less_and_stylus_from_stylesheet_modules() {
-    deps(json!({ "sections": ["dependencies", "devDependencies"] }))
+    let report = deps(json!({ "sections": ["dependencies", "devDependencies"] }))
         .with_manifest(
             "",
             &[
@@ -1641,8 +1641,31 @@ fn unused_packages_credits_less_and_stylus_from_stylesheet_modules() {
             ],
         )
         .fail(&["src/index.ts", "src/theme.less", "src/extra.styl"]);
+    assert!(report.contains("unused-pkg"), "{report}");
+    assert!(!report.contains("`less`"), "{report}");
+    assert!(!report.contains("`stylus`"), "{report}");
 
     deps(json!({ "sections": ["dependencies", "devDependencies"] }))
         .with_manifest("", &[("devDependencies", "less")])
         .pass(&["src/index.ts", "src/theme.less"]);
+
+    // Hoisted preprocessors declared in the root manifest are credited by child workspace stylesheets.
+    let hoisted = deps(json!({ "sections": ["dependencies", "devDependencies"] }))
+        .with_manifest(
+            "",
+            &[
+                ("devDependencies", "less"),
+                ("devDependencies", "stylus"),
+                ("devDependencies", "unused-root"),
+            ],
+        )
+        .with_manifest("packages/web", &[])
+        .fail(&[
+            "src/index.ts",
+            "packages/web/src/theme.less",
+            "packages/web/src/extra.stylus",
+        ]);
+    assert!(hoisted.contains("unused-root"), "{hoisted}");
+    assert!(!hoisted.contains("`less`"), "{hoisted}");
+    assert!(!hoisted.contains("`stylus`"), "{hoisted}");
 }

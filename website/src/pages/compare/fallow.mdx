@@ -68,7 +68,7 @@ See [Performance](/features/performance) for architecture details and micro-benc
 * **Architecture enforcement depth.** Oxcruise models custom architecture constraints with `forbid` rules (`{name}` captures, `!` negation, `to.reachable`, `to.dynamic`, `to.typeOnly`), `layers`, `visibility`, and `folder-structure`. Fallow focuses on zone boundaries and architecture presets.
 * **Custom extensibility.** Oxcruise loads TypeScript configs and custom plugins (`definePlugin`) with custom rules and reporters over a batched binary graph buffer, and offers a programmatic `cruise()` API for tests. Fallow adds opt-in JS/TS code configs (`--code-config allow`) with `defineRule` custom graph rules alongside its built-in analyses.
 * **Scope of analysis.** Oxcruise focuses on the module dependency graph and dead-code liveness. Fallow adds duplication, complexity hotspots, git-churn metrics, feature flags, security candidates, and mutation testing.
-* **Opt-in analyses and memory.** Oxcruise skips symbol extraction when no enabled rule requests it. This keeps cold runs lean and lowers peak RSS by 1.9x to 3.4x on the synthetic benchmarks.
+* **Opt-in analyses and memory.** Oxcruise skips symbol extraction when no enabled rule requests it. This keeps cold runs lean and lowers peak RSS by 1.9x to 3.5x on the synthetic benchmarks.
 * **Caching and editor tooling.** Fallow includes an incremental disk cache, `fallow watch`, an LSP server, a VS Code extension, and an MCP server. Oxcruise runs statelessly on each CLI invocation.
 
 ## What Oxcruise does not implement

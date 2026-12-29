@@ -1028,6 +1028,7 @@ impl CliRunner {
             });
         let mut initial_git_diff = None;
         let mut initial_git_diff_elapsed = Duration::ZERO;
+        let mut diff_warnings = Vec::new();
         if let (Some(git_ref), Some(o)) = (args.diff.as_deref(), opts.as_ref()) {
             let t = Instant::now();
             match crate::git_diff::resolve_git_diff(
@@ -1039,7 +1040,7 @@ impl CliRunner {
             ) {
                 Ok(mut g) => {
                     initial_git_diff_elapsed = t.elapsed();
-                    loaded.warnings.append(&mut g.warnings);
+                    diff_warnings.append(&mut g.warnings);
                     initial_git_diff = Some(g);
                 }
                 Err(e) => {
@@ -1052,6 +1053,14 @@ impl CliRunner {
                 let _ = writeln!(err, "error: {msg}");
             }
             return Err(CliRunResult::InvalidOptions);
+        }
+        if !diff_warnings.is_empty() {
+            if !args.quiet {
+                for w in &diff_warnings {
+                    let _ = writeln!(err, "warning: {w}");
+                }
+            }
+            loaded.warnings.append(&mut diff_warnings);
         }
         let engine = engine.expect("no errors implies engine");
         let mut opts = opts.expect("no errors implies opts");

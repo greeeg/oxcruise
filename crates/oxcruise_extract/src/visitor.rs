@@ -916,8 +916,32 @@ impl AstVisitor<'_, '_, '_> {
     }
 }
 
-/// Matches `createRequire(...)("spec")` or `createRequire(...).resolve("spec")` (including
-/// `module.createRequire(...)` / `Module.createRequire(...)`).
+/// Whether `e` identifies the current module for `createRequire(e)` so resolving specifiers
+/// relative to the host module is sound.
+fn is_current_module_require_base(e: &Expression<'_>) -> bool {
+    match e.without_parentheses() {
+        Expression::Identifier(id) => id.name == "__filename",
+        Expression::StaticMemberExpression(m) => {
+            matches!(m.property.name.as_str(), "url" | "filename")
+                && matches!(m.object.without_parentheses(), Expression::ImportMeta(_))
+        }
+        Expression::CallExpression(call) if call.arguments.len() == 1 => {
+            let is_file_url_to_path = match call.callee.without_parentheses() {
+                Expression::Identifier(id) => id.name == "fileURLToPath",
+                Expression::StaticMemberExpression(m) => m.property.name == "fileURLToPath",
+                _ => false,
+            };
+            is_file_url_to_path
+                && call.arguments[0]
+                    .as_expression()
+                    .is_some_and(is_import_meta_url)
+        }
+        _ => false,
+    }
+}
+
+/// Matches `createRequire(<current-module>)("spec")` or `createRequire(<current-module>).resolve("spec")`
+/// (including `module.createRequire(...)` / `Module.createRequire(...)`).
 fn inline_create_require_arg<'a>(
     call: &'a CallExpression<'a>,
 ) -> Option<(&'a str, oxc_span::Span)> {
@@ -927,6 +951,13 @@ fn inline_create_require_arg<'a>(
         let Expression::CallExpression(inner) = expr.without_parentheses() else {
             return false;
         };
+        if inner.arguments.len() != 1
+            || !inner.arguments[0]
+                .as_expression()
+                .is_some_and(is_current_module_require_base)
+        {
+            return false;
+        }
         match inner.callee.without_parentheses() {
             Expression::Identifier(id) => id.name == "createRequire",
             Expression::StaticMemberExpression(m) => m.property.name == "createRequire",
@@ -1217,9 +1248,16 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
                 ModuleSystem::Esm,
                 imp.source.span,
             );
+            // Dotted export names (e.g. `export { v as "a.b" }`) collide with `exports.rs`'s
+            // `export.member` encoding, so fall back to an opaque namespace reference.
+            let imported = if member.is_empty() || member.contains('.') {
+                "*".to_string()
+            } else {
+                member.to_string()
+            };
             self.symbols.extra_imports.push(ImportFact {
                 specifier: spec.to_string(),
-                imported: member.to_string(),
+                imported,
                 local: None,
                 is_type: true,
                 refs: UsedRefs::Opaque,

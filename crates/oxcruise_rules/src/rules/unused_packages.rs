@@ -299,6 +299,7 @@ impl Rule for UnusedPackages {
         let g = cx.graph();
         let manifests = cx.manifests();
         let mut used: Vec<FxHashSet<&str>> = vec![FxHashSet::default(); manifests.len()];
+        let mut stylesheet_preprocessors: Vec<u8> = vec![0; manifests.len()];
         let mut owner: Vec<Option<ModuleId>> = vec![None; manifests.len()];
         for m in g.module_ids() {
             let module = g.module(m);
@@ -341,9 +342,9 @@ impl Rule for UnusedPackages {
                 }
             }
             if module.path.ends_with(".less") {
-                used[i as usize].insert("less");
+                stylesheet_preprocessors[i as usize] |= 1;
             } else if module.path.ends_with(".styl") || module.path.ends_with(".stylus") {
-                used[i as usize].insert("stylus");
+                stylesheet_preprocessors[i as usize] |= 2;
             }
             for id in g.out_edge_ids(m) {
                 let e = g.edge(id);
@@ -396,11 +397,18 @@ impl Rule for UnusedPackages {
         for (i, manifest) in manifests.iter().enumerate() {
             if manifest.script_bins.is_empty()
                 && manifest.script_packages.is_empty()
+                && stylesheet_preprocessors[i] == 0
                 && (self.production || manifest.tool_configs.is_empty())
             {
                 continue;
             }
             let ancestors = &ancestors_by_manifest[i];
+            if (stylesheet_preprocessors[i] & 1) != 0 {
+                mark_package_in_ancestors(&declared_sets, ancestors, "less", &mut used);
+            }
+            if (stylesheet_preprocessors[i] & 2) != 0 {
+                mark_package_in_ancestors(&declared_sets, ancestors, "stylus", &mut used);
+            }
             for bin in &manifest.script_bins {
                 for &anc in ancestors {
                     if let Some(providers) = bin_maps[anc].get(bin.as_str()) {

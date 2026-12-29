@@ -548,11 +548,13 @@ fn ts_import_type_and_inline_create_require_credit_exports_and_deps() {
 type A = import("./a").Foo;
 type B = import("./b").Ns.Bar;
 type C = (typeof import("./c"))["v3"];
+type Dotted = (typeof import("./dotted"))["a.b"];
 let d: typeof import("./d");
 import { createRequire } from "node:module";
 const pkg = createRequire(import.meta.url)("my-pkg");
 const resolved = createRequire(import.meta.url).resolve("./local-cjs");
-export { pkg, resolved, d };
+const foreign = createRequire(new URL("../package.json", import.meta.url)).resolve("./config.cjs");
+export { pkg, resolved, foreign, d };
 "#,
     );
     let imp_a = f.imports.iter().find(|i| i.specifier == "./a").unwrap();
@@ -568,6 +570,14 @@ export { pkg, resolved, d };
     assert_eq!(imp_c.imported, "v3");
     assert_eq!(imp_c.refs, UsedRefs::Opaque);
 
+    let imp_dotted = f
+        .imports
+        .iter()
+        .find(|i| i.specifier == "./dotted")
+        .unwrap();
+    assert_eq!(imp_dotted.imported, "*");
+    assert_eq!(imp_dotted.refs, UsedRefs::Opaque);
+
     let imp_d = f.imports.iter().find(|i| i.specifier == "./d").unwrap();
     assert_eq!(imp_d.imported, "*");
     assert_eq!(imp_d.refs, UsedRefs::Opaque);
@@ -575,11 +585,16 @@ export { pkg, resolved, d };
     let dep_specs: Vec<&str> = f.deps.iter().map(|d| d.specifier.as_str()).collect();
     assert!(dep_specs.contains(&"my-pkg"), "{dep_specs:?}");
     assert!(dep_specs.contains(&"./local-cjs"), "{dep_specs:?}");
+    assert!(
+        !dep_specs.contains(&"./config.cjs"),
+        "foreign createRequire base must not resolve against host module: {dep_specs:?}"
+    );
 
-    // Also verify fast-path (symbols: false) does not skip inline createRequire().
+    // Also verify fast-path (symbols: false) does not skip inline createRequire() even without
+    // `import.meta` (which exercises `FIND_CREATE_REQUIRE` directly).
     let fast = extract(
         Path::new("a.ts"),
-        "import { createRequire } from 'node:module';\nexport const x = createRequire(import.meta.url)('my-pkg');\n",
+        "import { createRequire } from 'node:module';\nexport const x = createRequire(__filename)('my-pkg');\n",
         &ExtractOptions {
             symbols: false,
             skip_bindings: true,

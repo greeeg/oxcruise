@@ -106,15 +106,15 @@ impl Ctx<'_> {
         let rest = &tokens[i + 1..];
 
         // Handle `./node_modules/.bin/<cmd>` or `node_modules/.bin/<cmd>`.
-        let cmd = if let Some(bin) = strip_node_modules_bin(raw_cmd) {
-            bin
+        let (cmd, explicit_bin) = if let Some(bin) = strip_node_modules_bin(raw_cmd) {
+            (bin, true)
         } else if raw_cmd.ends_with("/env") {
-            "env"
+            ("env", false)
         } else if raw_cmd.contains('/') || raw_cmd.contains('\\') {
             // Local script path or absolute binary path, not an npm package binary.
             return;
         } else {
-            raw_cmd
+            (raw_cmd, false)
         };
 
         if cmd.is_empty() || cmd.starts_with(['$', '-', '`']) || cmd.contains(char::is_whitespace) {
@@ -200,7 +200,7 @@ impl Ctx<'_> {
                 self.bins.insert(cmd.to_string());
                 self.handle_vp(rest, depth);
             }
-            _ if is_builtin_or_system(cmd) => {}
+            _ if !explicit_bin && is_builtin_or_system(cmd) => {}
             _ => {
                 self.bins.insert(cmd.to_string());
             }
@@ -2061,7 +2061,8 @@ mod tests {
                 "bun lint && chflags hidden out && file out && xattr -c out",
             ),
             ("sub", "cd packages/app && vitest run"),
+            ("explicit", "./node_modules/.bin/file src/index.ts"),
         ]);
-        assert_eq!(extra.bins, ["vitest"]);
+        assert_eq!(extra.bins, ["file", "vitest"]);
     }
 }

@@ -59,6 +59,12 @@ fn extract_inner(
             }
             continue;
         }
+        // Skip CSS escape sequences (e.g. `\"` in `.foo\"`) so an escaped quote is not treated
+        // as the start of a string literal.
+        if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] != b'\n' {
+            i += 2;
+            continue;
+        }
         // Skip standalone quoted strings so `//` or `/*` inside `content: "http://..."` is not
         // misread as a comment starter.
         if bytes[i] == b'"' || bytes[i] == b'\'' {
@@ -383,6 +389,7 @@ mod tests {
 @import "./a.scss", "./b.scss", url("./c.css");
 @import (reference, optional) "./mixins.less";
 .a { content: "https://example.com"; } @import "./after-string.css";
+.foo\" { color: red; } @import "./after-escaped-quote.css";
 "#;
         let alloc = Allocator::default();
         let facts = extract(
@@ -401,6 +408,7 @@ mod tests {
                 "./c.css",
                 "./mixins.less",
                 "./after-string.css",
+                "./after-escaped-quote.css",
             ]
         );
     }

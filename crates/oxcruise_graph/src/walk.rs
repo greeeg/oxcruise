@@ -373,6 +373,9 @@ fn is_path_allowed(path: &Path, is_dir: bool, root: &Path, ignore: &PathMatcher)
                 rest.strip_prefix(b"/")
             };
             if let Some(rel_bytes) = rel_bytes
+                && !rel_bytes.starts_with(b"/")
+                && rel_bytes != b"."
+                && !rel_bytes.starts_with(b"./")
                 && let Ok(rel) = std::str::from_utf8(rel_bytes)
             {
                 return if is_dir {
@@ -1000,5 +1003,29 @@ mod tests {
         assert!(!expanded.sources.contains(&sub.join("secret.ts")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_path_allowed_handles_double_slash_root() {
+        let ignore = PathMatcher::new(&["tmp".to_string()]).unwrap();
+        assert!(!is_path_allowed(
+            Path::new("//tmp"),
+            true,
+            Path::new("//"),
+            &ignore
+        ));
+        assert!(!is_path_allowed(
+            Path::new("/tmp"),
+            true,
+            Path::new("/"),
+            &ignore
+        ));
+        assert!(is_path_allowed(
+            Path::new("//src"),
+            true,
+            Path::new("//"),
+            &ignore
+        ));
     }
 }
