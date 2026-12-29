@@ -860,6 +860,7 @@ fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
     let mut current_catalog: Option<String> = None;
     let mut grouped_default_entries: Option<FxHashMap<String, String>> = None;
     let mut in_default_entries = false;
+    let mut in_default_entries_flow = false;
     let mut default_entries_indent: usize = 0;
 
     for raw_line in yaml.lines() {
@@ -871,6 +872,7 @@ fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
         if indent == 0 {
             current_catalog = None;
             in_default_entries = false;
+            in_default_entries_flow = false;
             section = if strip_yaml_inline_comment(trimmed) == "catalog:" {
                 Section::DefaultCatalog
             } else if strip_yaml_inline_comment(trimmed) == "catalogs:" {
@@ -883,14 +885,49 @@ fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
         match section {
             Section::None => {}
             Section::DefaultCatalog => {
+                let line = strip_yaml_inline_comment(trimmed);
+                if in_default_entries_flow {
+                    let entries = grouped_default_entries.get_or_insert_with(FxHashMap::default);
+                    let (chunk, closed) = split_before_flow_close(line);
+                    for entry in split_yaml_flow_entries(chunk) {
+                        if let Some((k, v)) = parse_yaml_kv(entry) {
+                            entries.insert(k, v);
+                        }
+                    }
+                    if closed {
+                        in_default_entries_flow = false;
+                    }
+                    continue;
+                }
                 if in_default_entries && indent <= default_entries_indent {
                     in_default_entries = false;
                 }
-                if !in_default_entries && strip_yaml_inline_comment(trimmed) == "entries:" {
-                    in_default_entries = true;
-                    default_entries_indent = indent;
-                    grouped_default_entries.get_or_insert_with(FxHashMap::default);
-                } else if in_default_entries {
+                if !in_default_entries
+                    && let Some(rest) = line.strip_prefix("entries:")
+                    && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                {
+                    let val = rest.trim();
+                    if val.is_empty() {
+                        in_default_entries = true;
+                        default_entries_indent = indent;
+                        grouped_default_entries.get_or_insert_with(FxHashMap::default);
+                        continue;
+                    } else if let Some(after_brace) = val.strip_prefix('{') {
+                        let entries =
+                            grouped_default_entries.get_or_insert_with(FxHashMap::default);
+                        let (chunk, closed) = split_before_flow_close(after_brace);
+                        for entry in split_yaml_flow_entries(chunk) {
+                            if let Some((k, v)) = parse_yaml_kv(entry) {
+                                entries.insert(k, v);
+                            }
+                        }
+                        if !closed {
+                            in_default_entries_flow = true;
+                        }
+                        continue;
+                    }
+                }
+                if in_default_entries {
                     if let Some((k, v)) = parse_yaml_kv(trimmed)
                         && let Some(entries) = grouped_default_entries.as_mut()
                     {
@@ -922,6 +959,87 @@ fn pnpm_catalogs(yaml: &str) -> PnpmCatalogs {
     out
 }
 
+fn push_override_kv(k: &str, v: &str, dst: &mut Vec<String>) {
+    if let Some(pkg) = crate::manifest::extract_override_key_package(k) {
+        dst.push(pkg);
+    }
+    if let Some(dep_ref) = v.strip_prefix('$')
+        && let Some(pkg) = oxcruise_core::bare_package_name(dep_ref)
+    {
+        dst.push(pkg);
+    }
+}
+
+/// Split a YAML flow mapping line at the first unquoted `}`, returning the slice before it and
+/// whether a closing `}` was found.
+fn split_before_flow_close(s: &str) -> (&str, bool) {
+    let bytes = s.as_bytes();
+    let mut quote: u8 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = b,
+            b'}' => return (&s[..i], true),
+            _ => {}
+        }
+        i += 1;
+    }
+    (s, false)
+}
+
+/// Split comma-separated entries inside a YAML flow mapping (`{ a: "1", b: "2" }`), ignoring
+/// commas inside single or double quotes.
+fn split_yaml_flow_entries(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut quote: u8 = 0;
+    let mut start = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = b,
+            b',' => {
+                let part = inner[start..i].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 /// Extract package names referenced by `overrides:` (flat or grouped `rules:`) and
 /// `patchedDependencies:` in `pnpm-workspace.yaml`.
 fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
@@ -932,6 +1050,7 @@ fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
     }
     let mut section = Section::None;
     let mut in_override_rules = false;
+    let mut in_override_rules_flow = false;
     let mut override_rules_indent = 0usize;
     let mut flat_overrides = Vec::new();
     let mut grouped_overrides: Option<Vec<String>> = None;
@@ -945,6 +1064,7 @@ fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
         let indent = raw_line.len() - raw_line.trim_start().len();
         if indent == 0 {
             in_override_rules = false;
+            in_override_rules_flow = false;
             section = match strip_yaml_inline_comment(trimmed) {
                 "overrides:" => Section::Overrides,
                 "patchedDependencies:" => Section::PatchedDependencies,
@@ -955,27 +1075,54 @@ fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
         match section {
             Section::None => {}
             Section::Overrides => {
+                let line = strip_yaml_inline_comment(trimmed);
+                if in_override_rules_flow {
+                    let dst = grouped_overrides.get_or_insert_with(Vec::new);
+                    let (chunk, closed) = split_before_flow_close(line);
+                    for entry in split_yaml_flow_entries(chunk) {
+                        if let Some((k, v)) = parse_yaml_kv(entry) {
+                            push_override_kv(&k, &v, dst);
+                        }
+                    }
+                    if closed {
+                        in_override_rules_flow = false;
+                    }
+                    continue;
+                }
                 if in_override_rules && indent <= override_rules_indent {
                     in_override_rules = false;
                 }
-                if !in_override_rules && strip_yaml_inline_comment(trimmed) == "rules:" {
-                    in_override_rules = true;
-                    override_rules_indent = indent;
-                    grouped_overrides.get_or_insert_with(Vec::new);
-                } else if let Some((k, v)) = parse_yaml_kv(trimmed) {
+                if !in_override_rules
+                    && let Some(rest) = line.strip_prefix("rules:")
+                    && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                {
+                    let val = rest.trim();
+                    if val.is_empty() {
+                        in_override_rules = true;
+                        override_rules_indent = indent;
+                        grouped_overrides.get_or_insert_with(Vec::new);
+                        continue;
+                    } else if let Some(after_brace) = val.strip_prefix('{') {
+                        let dst = grouped_overrides.get_or_insert_with(Vec::new);
+                        let (chunk, closed) = split_before_flow_close(after_brace);
+                        for entry in split_yaml_flow_entries(chunk) {
+                            if let Some((k, v)) = parse_yaml_kv(entry) {
+                                push_override_kv(&k, &v, dst);
+                            }
+                        }
+                        if !closed {
+                            in_override_rules_flow = true;
+                        }
+                        continue;
+                    }
+                }
+                if let Some((k, v)) = parse_yaml_kv(trimmed) {
                     let dst = if in_override_rules {
                         grouped_overrides.as_mut().unwrap()
                     } else {
                         &mut flat_overrides
                     };
-                    if let Some(pkg) = crate::manifest::extract_override_key_package(&k) {
-                        dst.push(pkg);
-                    }
-                    if let Some(dep_ref) = v.strip_prefix('$')
-                        && let Some(pkg) = oxcruise_core::bare_package_name(dep_ref)
-                    {
-                        dst.push(pkg);
-                    }
+                    push_override_kv(&k, &v, dst);
                 }
             }
             Section::PatchedDependencies => {
@@ -1348,6 +1495,45 @@ mod tests {
 
         let install_pkgs = pnpm_install_override_packages(yaml);
         assert_eq!(install_pkgs, vec!["@scope/pkg", "csstype", "scheduler"]);
+
+        // Empty flow grouped `rules: {}` / `entries: {}` must still be recognized as grouped
+        // so sibling metadata keys like `unused` never receive package credit.
+        let empty_flow = concat!(
+            "catalog:\n",
+            "  unused: prune\n",
+            "  entries: {}\n",
+            "overrides:\n",
+            "  unused: warn\n",
+            "  rules: {}\n",
+        );
+        let empty_catalogs = pnpm_catalogs(empty_flow);
+        assert_eq!(empty_catalogs.resolve("unused", "catalog:"), None);
+        assert_eq!(empty_catalogs.resolve("entries", "catalog:"), None);
+        assert!(pnpm_install_override_packages(empty_flow).is_empty());
+
+        // Non-empty flow grouped `rules: { ... }` and `entries: { ... }` credit only their items.
+        let flow = concat!(
+            "catalog:\n",
+            "  unused: prune\n",
+            "  entries: { react: '^19.0.0' }\n",
+            "overrides:\n",
+            "  unused: warn\n",
+            "  rules: { 'foo@>=1': '^1.2.0', bar: '$baz' }\n",
+        );
+        let flow_catalogs = pnpm_catalogs(flow);
+        assert_eq!(flow_catalogs.resolve("react", "catalog:"), Some("^19.0.0"));
+        assert_eq!(flow_catalogs.resolve("unused", "catalog:"), None);
+        assert_eq!(
+            pnpm_install_override_packages(flow),
+            vec!["bar", "baz", "foo"]
+        );
+
+        // Flat override for a package literally named `rules` is still credited.
+        let flat_rules_pkg = "overrides:\n  rules: '^1.0.0'\n";
+        assert_eq!(
+            pnpm_install_override_packages(flat_rules_pkg),
+            vec!["rules"]
+        );
     }
 
     #[test]

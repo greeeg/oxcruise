@@ -835,8 +835,76 @@ fn looks_like_file_name(s: &str) -> bool {
     )
 }
 
+/// Return the final `>`-separated segment of a pnpm/npm/yarn override selector without
+/// splitting on `>` / `>=` semver comparators inside a `@version` suffix (e.g. `foo@>=1`,
+/// `**/foo@>=1`, `parent@>=1>child@>=2`).
+fn last_override_chain_segment(key: &str) -> &str {
+    let bytes = key.as_bytes();
+    let mut last_sep: Option<usize> = None;
+    let mut at_comp_start = true;
+    let mut in_scope = false;
+    let mut in_version = false;
+    let mut ver_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'>' => {
+                let is_comparator = in_version && {
+                    let next = bytes.get(i + 1).copied();
+                    let prev_non_ws = bytes[ver_start.saturating_sub(1)..i]
+                        .iter()
+                        .rev()
+                        .find(|c| !c.is_ascii_whitespace())
+                        .copied();
+                    let prev_is_ws = i > 0 && bytes[i - 1].is_ascii_whitespace();
+                    let next_non_ws = bytes[i + 1..]
+                        .iter()
+                        .find(|c| !c.is_ascii_whitespace())
+                        .copied();
+                    next == Some(b'=')
+                        || matches!(prev_non_ws, Some(b'@' | b'|'))
+                        || (prev_is_ws && next_non_ws.is_some_and(|c| c.is_ascii_digit()))
+                };
+                if !is_comparator {
+                    last_sep = Some(i);
+                    at_comp_start = true;
+                    in_scope = false;
+                    in_version = false;
+                }
+            }
+            b'@' => {
+                if at_comp_start {
+                    in_scope = true;
+                    at_comp_start = false;
+                } else if !in_scope && !in_version {
+                    in_version = true;
+                    ver_start = i + 1;
+                }
+            }
+            b'/' => {
+                if in_scope {
+                    in_scope = false;
+                } else if !in_version
+                    || (!bytes[ver_start..i].contains(&b':')
+                        && !bytes.get(ver_start).is_some_and(|&c| c == b'.'))
+                {
+                    at_comp_start = true;
+                    in_version = false;
+                }
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => {
+                at_comp_start = false;
+            }
+        }
+    }
+    match last_sep {
+        Some(idx) => key[idx + 1..].trim(),
+        None => key,
+    }
+}
+
 /// Extract package names referenced by `overrides`, `resolutions`, `pnpm.overrides`, or
-/// `pnpm.patchedDependencies` (keys like `pkg@1.0.0`, `a>b@^2`, `**/c`, `**/a/b@1`,
+/// `pnpm.patchedDependencies` (keys like `pkg@1.0.0`, `pkg@>=1`, `a>b@^2`, `**/c`, `**/a/b@1`,
 /// `@scope/a/b@1`, `@scope/pkg@1.2.3`, and `$dep` self-reference values).
 pub(crate) fn extract_override_key_package(key: &str) -> Option<String> {
     let key = key.trim();
@@ -844,9 +912,9 @@ pub(crate) fn extract_override_key_package(key: &str) -> Option<String> {
         return None;
     }
     // pnpm uses `>` chains (`parent>child@1`); yarn uses `/` chains (`**/child@1`, `a/b@1`,
-    // `@scope/parent/child@1`). Parse each `/`-separated selector component while preserving
-    // `@scope/name` pairs, then return the final package.
-    let segment = key.rsplit('>').next().unwrap_or(key).trim();
+    // `@scope/parent/child@1`). Split `>` outside `@version` ranges, then parse each `/`-separated
+    // selector component while preserving `@scope/name` pairs and return the final package.
+    let segment = last_override_chain_segment(key);
     let mut last_pkg: Option<String> = None;
     let mut parts = segment.split('/');
     while let Some(raw_part) = parts.next() {
@@ -1945,5 +2013,42 @@ mod tests {
             Some("@other/child")
         );
         assert_eq!(extract_override_key_package("parent/*"), None);
+        // Version ranges containing `>` / `>=` must not be split as pnpm `>` parent chains.
+        assert_eq!(
+            extract_override_key_package("foo@>=1").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            extract_override_key_package("foo@>1.0.0 <2.0.0").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            extract_override_key_package("**/foo@>=1").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            extract_override_key_package("parent/foo@>=1").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            extract_override_key_package("@scope/foo@>=1").as_deref(),
+            Some("@scope/foo")
+        );
+        assert_eq!(
+            extract_override_key_package("parent>child@>=1").as_deref(),
+            Some("child")
+        );
+        assert_eq!(
+            extract_override_key_package("parent@>=1>child@>=2").as_deref(),
+            Some("child")
+        );
+        assert_eq!(
+            extract_override_key_package("parent@>=1 <2 > @scope/child@>=3").as_deref(),
+            Some("@scope/child")
+        );
+        assert_eq!(
+            extract_override_key_package("foo@<2 >1").as_deref(),
+            Some("foo")
+        );
     }
 }

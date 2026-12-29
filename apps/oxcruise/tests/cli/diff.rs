@@ -439,19 +439,10 @@ fn diff_named_ref_uses_merge_base_when_base_branch_moves_ahead() {
     ]);
     init_git_repo(d.path());
 
-    // Remember the base branch name, fork a feature branch, and advance the base branch
-    // by fixing `preExistingDead` there.
-    let base_branch = String::from_utf8(
-        std::process::Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(d.path())
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    // Rename the initial branch explicitly so fixture setup is independent of `init.defaultBranch`,
+    // fork a feature branch, and advance the base branch by fixing `preExistingDead` there.
+    let base_branch = "base-branch";
+    git(d.path(), &["branch", "-M", base_branch]);
 
     git(d.path(), &["checkout", "-b", "feature"]);
     std::fs::write(
@@ -462,7 +453,7 @@ fn diff_named_ref_uses_merge_base_when_base_branch_moves_ahead() {
     git(d.path(), &["add", "."]);
     git(d.path(), &["commit", "-m", "feature edit"]);
 
-    git(d.path(), &["checkout", &base_branch]);
+    git(d.path(), &["checkout", base_branch]);
     std::fs::write(d.path().join("src/lib.ts"), "export const used = 1;\n").unwrap();
     git(d.path(), &["add", "."]);
     git(d.path(), &["commit", "-m", "fix preExistingDead on base"]);
@@ -534,17 +525,8 @@ fn diff_unrelated_history_emits_fallback_warning_in_human_and_json_output() {
     ]);
     init_git_repo(d.path());
 
-    let orig_branch = String::from_utf8(
-        std::process::Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(d.path())
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let orig_branch = "orig-branch";
+    git(d.path(), &["branch", "-M", orig_branch]);
 
     // Create an unrelated orphan branch so `git merge-base` fails.
     git(d.path(), &["checkout", "--orphan", "orphan-base"]);
@@ -552,7 +534,7 @@ fn diff_unrelated_history_emits_fallback_warning_in_human_and_json_output() {
     git(d.path(), &["commit", "-q", "-m", "orphan"]);
 
     // Return to the original branch (unrelated to `orphan-base`).
-    git(d.path(), &["checkout", &orig_branch]);
+    git(d.path(), &["checkout", orig_branch]);
 
     let human = run_in(d.path(), &["--diff=orphan-base"]);
     assert_eq!(human.result, CliRunResult::Success, "{}", human.stderr);

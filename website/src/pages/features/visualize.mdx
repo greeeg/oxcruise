@@ -14,10 +14,12 @@ npx oxcruise --visualize --open
 Oxcruise writes the report to `oxcruise-report.html` in the working directory. To choose another file, write `--visualize=FILE`. If you pass an existing directory, Oxcruise writes `<DIR>/index.html`.
 Add `--open` to open the HTML file in the default browser. The report needs no server and no network.
 
-Add `--diff` to compare the working tree against a git ref and highlight the blast radius. It defaults to `HEAD` and accepts any branch, tag, commit SHA, or `A...B` merge-base range:
+Add `--diff` to compare the working tree against a git ref and highlight the blast radius.
+It defaults to `HEAD` and accepts any branch, tag, commit SHA, or `A...B` range.
+For a named ref that differs from `HEAD`, Oxcruise resolves the merge base with `HEAD` automatically, or warns and compares against the ref directly in shallow clones:
 
 ```sh
-npx oxcruise --visualize=pr-diff.html --diff=origin/main...HEAD
+npx oxcruise --visualize=pr-diff.html --diff=origin/main
 ```
 
 To see an output before you run the mode, open the [example site](https://cal-diy-visualizer.oxcruise.dev/). It shows the architecture of [Cal.com](https://github.com/calcom/cal.com).

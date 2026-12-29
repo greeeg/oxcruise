@@ -23,8 +23,8 @@ It also hides the real interface of a module.
 
 ## How it works
 
-Each static import marks the names that it uses.
-For example `import { a }`, `ns.a` of a namespace import, and `E.X` of an enum.
+Each static import and TypeScript `import()` type expression marks the names that it uses.
+For example `import { a }`, `ns.a` of a namespace import, `E.X` of an enum, and `import("./a").T`.
 A mark travels through `export { a } from` and `export *` to the module that defines the name.
 Any other use counts as use of everything.
 Examples are a `require`, a dynamic `import()`, and a namespace that code passes around as a value.

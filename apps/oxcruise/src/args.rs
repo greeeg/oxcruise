@@ -175,7 +175,7 @@ pub struct Cli {
     /// Only report violations in these changed files and their transitive dependents (for non-git CI). Repeat the flag for more files
     #[arg(long, value_name = "FILE", help_heading = "Input Options")]
     pub affected_files: Vec<String>,
-    /// Compare against GIT_REF (default: `HEAD`). In check mode, report only newly introduced violations; with `--visualize`, highlight the diff and blast radius
+    /// Compare against GIT_REF (default: `HEAD`; resolves the merge base with `HEAD` for a named ref). In check mode, report only newly introduced violations; with `--visualize`, highlight the diff and blast radius
     #[arg(
         long,
         value_name = "GIT_REF",

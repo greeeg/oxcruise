@@ -57,7 +57,7 @@ declare_rule! {
     ///
     /// The rule finds the entry points by itself:
     ///
-    /// * the files that `package.json` publishes (`main`, `module`, `types`, `bin` and `exports`)
+    /// * the files that `package.json` publishes (`main`, `module`, `browser`, `types`, `bin` and `exports`)
     /// * `index`, `main` and `cli` files
     /// * the files that the tools in `package.json` load by [convention](/reference/rules#conventions) or through [tool configuration files](/reference/rules#tool-configuration-files)
     /// * the entry points of plugins

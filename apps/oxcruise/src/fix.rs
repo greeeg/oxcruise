@@ -36,26 +36,49 @@ fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
-/// Atomically write `bytes` to `path` by writing to a sibling temporary file in the same
-/// directory and renaming it into place, preserving existing permissions and symlink targets.
-/// If writing or renaming fails, any temporary file is cleaned up and any existing file at
-/// `path` remains intact.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    write_atomic_with_perms(path, bytes, None)
+#[derive(Clone, Default)]
+struct FileMeta {
+    perms: Option<std::fs::Permissions>,
+    #[cfg(unix)]
+    owner: Option<(u32, u32)>,
 }
 
-fn write_atomic_with_perms(
+impl FileMeta {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            perms: Some(meta.permissions()),
+            #[cfg(unix)]
+            owner: {
+                use std::os::unix::fs::MetadataExt as _;
+                Some((meta.uid(), meta.gid()))
+            },
+        }
+    }
+}
+
+/// Atomically write `bytes` to `path` by writing to a sibling temporary file in the same
+/// directory and renaming it into place, preserving existing permissions, ownership, and symlink
+/// targets. If writing or renaming fails, any temporary file is cleaned up and any existing file
+/// at `path` remains intact.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    write_atomic_with_meta(path, bytes, None)
+}
+
+fn write_atomic_with_meta(
     path: &Path,
     bytes: &[u8],
-    explicit_perms: Option<std::fs::Permissions>,
+    explicit_meta: Option<FileMeta>,
 ) -> Result<(), std::io::Error> {
     let target = resolve_write_target(path)?;
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let target_perms =
-        explicit_perms.or_else(|| std::fs::metadata(&target).ok().map(|m| m.permissions()));
+    let target_meta = explicit_meta.or_else(|| {
+        std::fs::metadata(&target)
+            .ok()
+            .map(|m| FileMeta::from_metadata(&m))
+    });
     let pid = std::process::id();
     let mut last_err = None;
     let mut tmp_path = PathBuf::new();
@@ -66,7 +89,7 @@ fn write_atomic_with_perms(
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        if target_perms.is_some() {
+        if target_meta.is_some() {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
@@ -96,11 +119,23 @@ fn write_atomic_with_perms(
     let res = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
-        if let Some(perms) = target_perms {
+        if let Some(meta) = target_meta {
             #[cfg(unix)]
-            file.set_permissions(perms)?;
-            #[cfg(not(unix))]
-            let _ = file.set_permissions(perms);
+            if let Some((target_uid, target_gid)) = meta.owner {
+                use std::os::unix::fs::MetadataExt as _;
+                let tmp_meta = file.metadata()?;
+                let uid = (target_uid != tmp_meta.uid()).then_some(target_uid);
+                let gid = (target_gid != tmp_meta.gid()).then_some(target_gid);
+                if uid.is_some() || gid.is_some() {
+                    std::os::unix::fs::fchown(&file, uid, gid)?;
+                }
+            }
+            if let Some(perms) = meta.perms {
+                #[cfg(unix)]
+                file.set_permissions(perms)?;
+                #[cfg(not(unix))]
+                let _ = file.set_permissions(perms);
+            }
         }
         drop(file);
         std::fs::rename(&tmp_path, &target)?;
@@ -288,12 +323,14 @@ fn find_line_comment_start(line: &[u8]) -> Option<usize> {
 }
 
 /// First significant (non-whitespace, non-comment) byte in the kept text starting at `from`,
-/// skipping any subsequent empty-replacement edits.
+/// skipping any subsequent empty-replacement edits. Also returns the number of leading entries in
+/// `remaining_edits` skipped before reaching that byte (or EOF) so consecutive empty edits can
+/// reuse the lookahead result in O(1) amortized time.
 fn next_significant_byte_after(
     bytes: &[u8],
     from: usize,
     remaining_edits: &[(u32, u32, String)],
-) -> Option<u8> {
+) -> (Option<u8>, usize) {
     let mut pos = from;
     let mut edit_idx = 0usize;
     loop {
@@ -328,29 +365,36 @@ fn next_significant_byte_after(
                 pos = (pos + 2).min(limit);
                 continue;
             }
-            return Some(b);
+            return (Some(b), edit_idx);
         }
         if edit_idx < remaining_edits.len() {
             if !remaining_edits[edit_idx].2.is_empty() {
-                return remaining_edits[edit_idx]
+                let byte = remaining_edits[edit_idx]
                     .2
                     .bytes()
                     .find(|b| !b.is_ascii_whitespace());
+                return (byte, edit_idx);
             }
             pos = remaining_edits[edit_idx].1 as usize;
             edit_idx += 1;
         } else {
-            return None;
+            return (None, edit_idx);
         }
     }
+}
+
+fn is_asi_continuation_byte(b: u8) -> bool {
+    matches!(b, b'(' | b'[' | b'`' | b'/' | b'+' | b'-')
 }
 
 fn needs_asi_semicolon(
     removed: &[u8],
     out_so_far: &[u8],
     bytes: &[u8],
+    edit_idx: usize,
     edit_end: usize,
-    remaining_edits: &[(u32, u32, String)],
+    edits: &[(u32, u32, String)],
+    lookahead_cache: &mut (usize, Option<u8>),
 ) -> bool {
     let trimmed = removed.trim_ascii_start();
     if !trimmed.starts_with(b"export")
@@ -360,22 +404,40 @@ fn needs_asi_semicolon(
     {
         return false;
     }
-    let Some(next) = next_significant_byte_after(bytes, edit_end, remaining_edits) else {
-        return false;
-    };
-    if !matches!(next, b'(' | b'[' | b'`' | b'/' | b'+' | b'-') {
-        return false;
+    let remaining_edits = &edits[edit_idx + 1..];
+    // Fast reject for keyword-only removals (e.g. `export ` before `const`/`function`/`class`)
+    // where the next kept byte cannot start an ASI continuation.
+    let next_limit = remaining_edits
+        .first()
+        .map_or(bytes.len(), |&(s, _, _)| (s as usize).min(bytes.len()));
+    if edit_end < next_limit {
+        let b = bytes[edit_end];
+        if !b.is_ascii_whitespace() && !is_asi_continuation_byte(b) {
+            return false;
+        }
     }
+    // Check the kept predecessor before scanning ahead across remaining edits.
     let Some(prev) = prev_significant_byte(out_so_far) else {
         return false;
     };
-    !matches!(prev, b';' | b'{')
+    if matches!(prev, b';' | b'{') {
+        return false;
+    }
+    let next = if edit_idx < lookahead_cache.0 {
+        lookahead_cache.1
+    } else {
+        let (byte, skipped) = next_significant_byte_after(bytes, edit_end, remaining_edits);
+        *lookahead_cache = (edit_idx + 1 + skipped, byte);
+        byte
+    };
+    next.is_some_and(is_asi_continuation_byte)
 }
 
 fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result<Vec<u8>, String> {
     let check_asi = is_js_ts_file(file);
     let mut out = Vec::with_capacity(bytes.len());
     let mut cursor = 0usize;
+    let mut lookahead_cache: (usize, Option<u8>) = (0, None);
     for (idx, (s, e, replacement)) in edits.iter().enumerate() {
         let (s, e) = (*s as usize, *e as usize);
         if s > e {
@@ -394,7 +456,15 @@ fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result
         out.extend_from_slice(&bytes[cursor..s]);
         if replacement.is_empty()
             && check_asi
-            && needs_asi_semicolon(&bytes[s..e], &out, bytes, e, &edits[idx + 1..])
+            && needs_asi_semicolon(
+                &bytes[s..e],
+                &out,
+                bytes,
+                idx,
+                e,
+                edits,
+                &mut lookahead_cache,
+            )
         {
             out.push(b';');
         } else {
@@ -569,7 +639,7 @@ pub fn apply_where(
             File {
                 path: PathBuf,
                 bytes: Vec<u8>,
-                perms: Option<std::fs::Permissions>,
+                meta: Option<FileMeta>,
             },
             #[cfg(unix)]
             Symlink { path: PathBuf, target: PathBuf },
@@ -590,10 +660,10 @@ pub fn apply_where(
                     DeletedBackup::File {
                         path: del_path,
                         bytes: orig,
-                        perms,
+                        meta,
                     } => {
                         if std::fs::symlink_metadata(del_path).is_err() {
-                            let _ = write_atomic_with_perms(del_path, orig, perms.clone());
+                            let _ = write_atomic_with_meta(del_path, orig, meta.clone());
                         }
                     }
                     #[cfg(unix)]
@@ -644,7 +714,7 @@ pub fn apply_where(
                     std::fs::read(&path).ok().map(|bytes| DeletedBackup::File {
                         path: path.clone(),
                         bytes,
-                        perms: Some(meta.permissions()),
+                        meta: Some(FileMeta::from_metadata(&meta)),
                     })
                 }
                 #[cfg(not(unix))]
@@ -652,7 +722,7 @@ pub fn apply_where(
                     std::fs::read(&path).ok().map(|bytes| DeletedBackup::File {
                         path: path.clone(),
                         bytes,
-                        perms: Some(meta.permissions()),
+                        meta: Some(FileMeta::from_metadata(&meta)),
                     })
                 }
             };
@@ -989,6 +1059,28 @@ mod tests {
             String::from_utf8(out4).unwrap(),
             "const x = foo\nconst a = 1\n"
         );
+
+        // Many consecutive removed export statements stay O(n) and preserve exact output both
+        // when the predecessor ends with `;` and when it does not.
+        for (prefix, expect_semi) in [("const a = foo;\n", false), ("const a = foo\n", true)] {
+            let mut src = String::from(prefix);
+            let mut edits = Vec::new();
+            for i in 0..200 {
+                let s = src.len() as u32;
+                src.push_str(&format!("export {{ a as a{i} }};\n"));
+                let e = (src.len() - 1) as u32;
+                edits.push((s, e, String::new()));
+            }
+            src.push_str("(bar)()\n");
+            let out =
+                String::from_utf8(apply_edits(src.as_bytes(), "a.ts", &edits).unwrap()).unwrap();
+            let expected = format!(
+                "{prefix}{}{}(bar)()\n",
+                if expect_semi { ";" } else { "" },
+                "\n".repeat(200),
+            );
+            assert_eq!(out, expected);
+        }
     }
 
     #[cfg(unix)]

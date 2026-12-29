@@ -26,7 +26,9 @@ The subpath of the import does not matter. These packages also count as used:
 * Packages whose binaries run in `package.json` `scripts`, or that runtime flags preload (`node -r`, `--require`, `--import`, `--loader`).
   The parser handles `&&`, `||`, `;`, `|`, subshells, env prefixes, and wrappers such as `npx`, `pnpm exec`, `cross-env`, and `dotenv`.
 * Packages that [tool configuration files](/reference/rules#tool-configuration-files) reference, when `conventions` allows that tool.
-* Packages that a workspace package uses from a hoisted ancestor `package.json` through `scripts` or tool configuration files.
+* Packages that `package.json` references in `browser` maps, `overrides`, `resolutions`, `pnpm.overrides`, or `pnpm.patchedDependencies`, and packages in root `pnpm-workspace.yaml` `overrides` or `patchedDependencies`.
+* `less` when the project has `.less` modules, and `stylus` when it has `.styl` or `.stylus` modules.
+* Packages that a workspace package uses from a hoisted ancestor `package.json` through `scripts`, tool configuration files, or `.less` and `.styl` stylesheets.
 * `@types/x` follows `x`.
 * `@types/node` follows any built-in module.
 * The peer dependencies of a used package.
