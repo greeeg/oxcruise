@@ -39,14 +39,14 @@ At 1,000 synthetic modules, Oxcruise reports 1,318 violations (1,365 in `--produ
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.39 s / 264 MB | 1.21 s / 531 MB | 0.99 s / 541 MB | 3.1x |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.39 s / 289 MB | 2.42 s / 806 MB | 2.01 s / 878 MB | 6.1x |
-| 1,000 modules (synthetic TS) | 0.012 s / 26 MB | 0.044 s / 56 MB | 0.055 s / 50 MB | 3.5x |
-| 1,000 modules (synthetic TS, `--production`) | 0.012 s / 27 MB | 0.069 s / 65 MB | 0.092 s / 63 MB | 5.5x |
-| 5,000 modules (synthetic TS) | 0.047 s / 63 MB | 0.161 s / 124 MB | 0.185 s / 121 MB | 3.5x |
-| 5,000 modules (synthetic TS, `--production`) | 0.039 s / 63 MB | 0.269 s / 165 MB | 0.275 s / 166 MB | 6.8x |
-| 20,000 modules (synthetic TS) | 0.161 s / 145 MB | 0.778 s / 373 MB | 0.779 s / 352 MB | 4.8x |
-| 20,000 modules (synthetic TS, `--production`) | 0.184 s / 147 MB | 1.313 s / 516 MB | 1.397 s / 538 MB | 7.1x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.39 s / 276 MB | 1.24 s / 520 MB | 1.04 s / 548 MB | 3.1x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.40 s / 289 MB | 2.46 s / 826 MB | 1.98 s / 893 MB | 6.2x |
+| 1,000 modules (synthetic TS) | 0.014 s / 26 MB | 0.046 s / 56 MB | 0.064 s / 52 MB | 3.3x |
+| 1,000 modules (synthetic TS, `--production`) | 0.017 s / 28 MB | 0.081 s / 68 MB | 0.103 s / 62 MB | 4.8x |
+| 5,000 modules (synthetic TS) | 0.047 s / 64 MB | 0.172 s / 127 MB | 0.252 s / 127 MB | 3.7x |
+| 5,000 modules (synthetic TS, `--production`) | 0.048 s / 63 MB | 0.310 s / 159 MB | 0.311 s / 164 MB | 6.4x |
+| 20,000 modules (synthetic TS) | 0.406 s / 153 MB | 1.145 s / 360 MB | 0.843 s / 344 MB | 2.8x |
+| 20,000 modules (synthetic TS, `--production`) | 0.239 s / 146 MB | 1.398 s / 509 MB | 1.347 s / 522 MB | 5.9x |
 
 ### Circular dependencies
 
@@ -56,10 +56,10 @@ At 1,000 synthetic modules, Oxcruise reports 65 cycles and Fallow reports 70 cyc
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.34 s / 228 MB | 1.22 s / 536 MB | 0.99 s / 523 MB | 3.6x |
-| 1,000 modules (synthetic JS) | 0.010 s / 19 MB | 0.031 s / 47 MB | 0.044 s / 42 MB | 3.0x |
-| 5,000 modules (synthetic JS) | 0.036 s / 47 MB | 0.098 s / 87 MB | 0.120 s / 84 MB | 2.7x |
-| 20,000 modules (synthetic JS) | 0.144 s / 98 MB | 0.484 s / 220 MB | 0.554 s / 214 MB | 3.4x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.34 s / 230 MB | 1.21 s / 521 MB | 1.00 s / 552 MB | 3.6x |
+| 1,000 modules (synthetic JS) | 0.010 s / 19 MB | 0.032 s / 47 MB | 0.044 s / 42 MB | 3.1x |
+| 5,000 modules (synthetic JS) | 0.039 s / 47 MB | 0.101 s / 88 MB | 0.127 s / 90 MB | 2.6x |
+| 20,000 modules (synthetic JS) | 0.152 s / 100 MB | 0.490 s / 228 MB | 0.540 s / 212 MB | 3.2x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
