@@ -63,9 +63,10 @@ impl GitDiffInput {
 /// Resolve `git_ref` (branch, tag, SHA, `HEAD`, or `A...B` merge-base range) and build an
 /// in-memory [`OverlayFs`] containing only the base blobs needed for module-graph discovery.
 ///
-/// For a named ref (such as `origin/main`) that differs from `HEAD`, resolves the merge base
-/// with `HEAD` so commits landing on the base branch after the fork do not cause false positives,
-/// falling back to the ref itself if no common ancestor exists (for example in a shallow clone).
+/// For a branch, tag, or commit SHA (such as `origin/main`) that differs from `HEAD`, resolves the
+/// merge base with `HEAD` so commits landing on the base branch after the fork do not cause false
+/// positives, falling back to the ref itself if no common ancestor exists (for example in a
+/// shallow clone).
 pub fn resolve_git_diff(
     cwd: &Path,
     git_ref: &str,

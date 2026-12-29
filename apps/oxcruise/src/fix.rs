@@ -262,7 +262,8 @@ fn prev_significant_byte(slice: &[u8]) -> Option<u8> {
         if i == 0 {
             return None;
         }
-        // Skip block comment ending at `i`.
+        // Skip block comment ending at `i`. Block comments do not nest in JS, so stop if an
+        // earlier `*/` appears before `/*` (e.g. a regex literal like `/foo*/` after a comment).
         if i >= 2 && slice[i - 2] == b'*' && slice[i - 1] == b'/' {
             let mut j = i - 2;
             let mut found = None;
@@ -271,13 +272,15 @@ fn prev_significant_byte(slice: &[u8]) -> Option<u8> {
                     found = Some(j - 2);
                     break;
                 }
+                if slice[j - 2] == b'*' && slice[j - 1] == b'/' {
+                    break;
+                }
                 j -= 1;
             }
             if let Some(open) = found {
                 i = open;
                 continue;
             }
-            return None;
         }
         // Check if `i - 1` lies inside a `//` line comment on its line.
         let line_start = slice[..i]
@@ -476,6 +479,88 @@ fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result
     Ok(out)
 }
 
+enum DeletedBackup {
+    File {
+        file: String,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        meta: Option<FileMeta>,
+    },
+    #[cfg(unix)]
+    Symlink {
+        file: String,
+        path: PathBuf,
+        target: PathBuf,
+    },
+}
+
+fn rollback_writes(
+    staged_writes: &[(String, PathBuf, Vec<u8>, Vec<u8>)],
+    written: &[usize],
+    errors: &mut Vec<String>,
+) {
+    for &prev in written.iter().rev() {
+        let (prev_file, prev_path, prev_orig, prev_new) = &staged_writes[prev];
+        match std::fs::read(prev_path) {
+            Ok(current) if current == *prev_new => {
+                if let Err(e) = write_atomic(prev_path, prev_orig) {
+                    errors.push(format!("{prev_file} ({e})"));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                errors.push(format!("{prev_file} (cannot verify before restore: {e})"));
+            }
+        }
+    }
+}
+
+fn rollback_deletes(backups: &[DeletedBackup], errors: &mut Vec<String>) {
+    for backup in backups.iter().rev() {
+        match backup {
+            DeletedBackup::File {
+                file,
+                path: del_path,
+                bytes: orig,
+                meta,
+            } => match std::fs::symlink_metadata(del_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Err(e) = write_atomic_with_meta(del_path, orig, meta.clone()) {
+                        errors.push(format!("{file} ({e})"));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => errors.push(format!("{file} ({e})")),
+            },
+            #[cfg(unix)]
+            DeletedBackup::Symlink {
+                file,
+                path: del_path,
+                target,
+            } => match std::fs::symlink_metadata(del_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Err(e) = std::os::unix::fs::symlink(target, del_path) {
+                        errors.push(format!("{file} ({e})"));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => errors.push(format!("{file} ({e})")),
+            },
+        }
+    }
+}
+
+fn format_batch_error(primary: String, rollback_errs: &[String]) -> String {
+    if rollback_errs.is_empty() {
+        primary
+    } else {
+        format!(
+            "{primary}; rollback failed for {}",
+            rollback_errs.join("; ")
+        )
+    }
+}
+
 /// Apply the eligible fixes of `violations`, in order. A fix is applied whole or not at all: when
 /// one of its edits overlaps an edit already accepted, its violation stays and the next pass
 /// repairs it. Each file is written (or deleted) at most once.
@@ -633,57 +718,17 @@ pub fn apply_where(
     }
 
     // Phase 2: persist staged edits atomically and perform deletions with stateless rollback
-    // if any write or deletion fails mid-batch.
+    // if any write, backup, or deletion fails mid-batch.
     if !opts.dry_run {
-        enum DeletedBackup {
-            File {
-                path: PathBuf,
-                bytes: Vec<u8>,
-                meta: Option<FileMeta>,
-            },
-            #[cfg(unix)]
-            Symlink { path: PathBuf, target: PathBuf },
-        }
-
-        let rollback_writes = |written: &[usize]| {
-            for &prev in written.iter().rev() {
-                let (_, prev_path, prev_orig, prev_new) = &staged_writes[prev];
-                if std::fs::read(prev_path).ok().as_deref() == Some(prev_new.as_slice()) {
-                    let _ = write_atomic(prev_path, prev_orig);
-                }
-            }
-        };
-
-        let rollback_deletes = |backups: &[DeletedBackup]| {
-            for backup in backups.iter().rev() {
-                match backup {
-                    DeletedBackup::File {
-                        path: del_path,
-                        bytes: orig,
-                        meta,
-                    } => {
-                        if std::fs::symlink_metadata(del_path).is_err() {
-                            let _ = write_atomic_with_meta(del_path, orig, meta.clone());
-                        }
-                    }
-                    #[cfg(unix)]
-                    DeletedBackup::Symlink {
-                        path: del_path,
-                        target,
-                    } => {
-                        if std::fs::symlink_metadata(del_path).is_err() {
-                            let _ = std::os::unix::fs::symlink(target, del_path);
-                        }
-                    }
-                }
-            }
-        };
-
         let mut written_indices: Vec<usize> = Vec::with_capacity(staged_writes.len());
         for (idx, (file, path, _, new_bytes)) in staged_writes.iter().enumerate() {
             if let Err(e) = write_atomic(path, new_bytes) {
-                rollback_writes(&written_indices);
-                return Err(format!("cannot write {file}: {e}"));
+                let mut rollback_errs = Vec::new();
+                rollback_writes(&staged_writes, &written_indices, &mut rollback_errs);
+                return Err(format_batch_error(
+                    format!("cannot write {file}: {e}"),
+                    &rollback_errs,
+                ));
             }
             written_indices.push(idx);
         }
@@ -696,22 +741,26 @@ pub fn apply_where(
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    rollback_deletes(&deleted_backups);
-                    rollback_writes(&written_indices);
-                    return Err(format!("cannot remove {file}: {e}"));
+                    let mut rollback_errs = Vec::new();
+                    rollback_deletes(&deleted_backups, &mut rollback_errs);
+                    rollback_writes(&staged_writes, &written_indices, &mut rollback_errs);
+                    return Err(format_batch_error(
+                        format!("cannot remove {file}: {e}"),
+                        &rollback_errs,
+                    ));
                 }
             };
-            let backup = {
+            let backup_res = {
                 #[cfg(unix)]
                 if meta.file_type().is_symlink() {
-                    std::fs::read_link(&path)
-                        .ok()
-                        .map(|target| DeletedBackup::Symlink {
-                            path: path.clone(),
-                            target,
-                        })
+                    std::fs::read_link(&path).map(|target| DeletedBackup::Symlink {
+                        file: file.clone(),
+                        path: path.clone(),
+                        target,
+                    })
                 } else {
-                    std::fs::read(&path).ok().map(|bytes| DeletedBackup::File {
+                    std::fs::read(&path).map(|bytes| DeletedBackup::File {
+                        file: file.clone(),
                         path: path.clone(),
                         bytes,
                         meta: Some(FileMeta::from_metadata(&meta)),
@@ -719,21 +768,37 @@ pub fn apply_where(
                 }
                 #[cfg(not(unix))]
                 {
-                    std::fs::read(&path).ok().map(|bytes| DeletedBackup::File {
+                    std::fs::read(&path).map(|bytes| DeletedBackup::File {
+                        file: file.clone(),
                         path: path.clone(),
                         bytes,
                         meta: Some(FileMeta::from_metadata(&meta)),
                     })
                 }
             };
+            let backup = match backup_res {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let mut rollback_errs = Vec::new();
+                    rollback_deletes(&deleted_backups, &mut rollback_errs);
+                    rollback_writes(&staged_writes, &written_indices, &mut rollback_errs);
+                    return Err(format_batch_error(
+                        format!("cannot back up {file} before removal: {e}"),
+                        &rollback_errs,
+                    ));
+                }
+            };
             if let Err(e) = std::fs::remove_file(&path) {
-                rollback_deletes(&deleted_backups);
-                rollback_writes(&written_indices);
-                return Err(format!("cannot remove {file}: {e}"));
+                let mut rollback_errs = Vec::new();
+                rollback_deletes(&deleted_backups, &mut rollback_errs);
+                rollback_writes(&staged_writes, &written_indices, &mut rollback_errs);
+                return Err(format_batch_error(
+                    format!("cannot remove {file}: {e}"),
+                    &rollback_errs,
+                ));
             }
-            if let Some(b) = backup {
-                deleted_backups.push(b);
-            }
+            deleted_backups.push(backup);
         }
     }
     if !skipped_files.is_empty() {
@@ -1060,6 +1125,32 @@ mod tests {
             "const x = foo\nconst a = 1\n"
         );
 
+        // Regex literal ending in `*/` (with or without an earlier block comment) is not mistaken
+        // for a block-comment close, so `;` is still inserted before `(() => {})()`.
+        for prefix in [
+            "const a = 1;\nconst x = /foo*/\n",
+            "/* header */\nconst a = 1;\nconst x = /foo*/\n",
+        ] {
+            let src = format!("{prefix}export {{ a }}\n(() => {{}})()\n");
+            let s = src.find("export { a }").unwrap() as u32;
+            let e = s + "export { a }".len() as u32;
+            let out = String::from_utf8(
+                apply_edits(src.as_bytes(), "a.ts", &[(s, e, String::new())]).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(out, format!("{prefix};\n(() => {{}})()\n"));
+        }
+
+        // Line comment ending with `*/` does not skip back across the preceding semicolon.
+        let src5 = "const a = 1; // note */\nexport { a }\n(bar)()\n";
+        let s5 = src5.find("export { a }").unwrap() as u32;
+        let e5 = s5 + "export { a }".len() as u32;
+        let out5 = apply_edits(src5.as_bytes(), "a.ts", &[(s5, e5, String::new())]).unwrap();
+        assert_eq!(
+            String::from_utf8(out5).unwrap(),
+            "const a = 1; // note */\n\n(bar)()\n"
+        );
+
         // Many consecutive removed export statements stay O(n) and preserve exact output both
         // when the predecessor ends with `;` and when it does not.
         for (prefix, expect_semi) in [("const a = foo;\n", false), ("const a = foo\n", true)] {
@@ -1205,5 +1296,95 @@ mod tests {
             std::fs::read_link(&sym_del).unwrap(),
             PathBuf::from("a-private.ts")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_delete_target_aborts_before_removal_and_rolls_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let edited = dir.path().join("a.ts");
+        let unreadable = dir.path().join("b-unreadable.ts");
+        std::fs::write(&edited, "export const a = 1;\n").unwrap();
+        std::fs::write(&unreadable, "export const secret = 2;\n").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let mut del = Violation::module(
+            "unused-modules",
+            ViolationLevel::Warn,
+            ModuleId(1),
+            "unused".into(),
+        );
+        del.fix = Some(Fix::delete_file("b-unreadable.ts".into()));
+
+        let res = apply(
+            dir.path(),
+            vec![violation("a.ts", &[(0, 7)]), del],
+            FixOptions {
+                dry_run: false,
+                dangerous: true,
+            },
+        );
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let err = res
+            .err()
+            .expect("expected unreadable deletion target to fail backup");
+        assert!(err.contains("cannot back up b-unreadable.ts"), "{err}");
+        assert!(
+            unreadable.exists(),
+            "unreadable file must not be deleted when backup fails"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&edited).unwrap(),
+            "export const a = 1;\n",
+            "earlier write must be rolled back when delete backup fails"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_reports_failed_restores_with_affected_paths() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ro = dir.path().join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        let written_path = ro.join("a.ts");
+        let deleted_path = ro.join("b.ts");
+        let symlink_path = ro.join("c.ts");
+        std::fs::write(&written_path, b"new").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let staged = vec![(
+            "ro/a.ts".to_string(),
+            written_path,
+            b"orig".to_vec(),
+            b"new".to_vec(),
+        )];
+        let backups = vec![
+            DeletedBackup::File {
+                file: "ro/b.ts".to_string(),
+                path: deleted_path,
+                bytes: b"deleted-orig".to_vec(),
+                meta: None,
+            },
+            DeletedBackup::Symlink {
+                file: "ro/c.ts".to_string(),
+                path: symlink_path,
+                target: PathBuf::from("a.ts"),
+            },
+        ];
+        let mut errs = Vec::new();
+        rollback_deletes(&backups, &mut errs);
+        rollback_writes(&staged, &[0], &mut errs);
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let msg = format_batch_error("cannot remove z.ts: boom".into(), &errs);
+        assert!(msg.contains("rollback failed for"), "{msg}");
+        assert!(msg.contains("ro/a.ts"), "{msg}");
+        assert!(msg.contains("ro/b.ts"), "{msg}");
+        assert!(msg.contains("ro/c.ts"), "{msg}");
     }
 }

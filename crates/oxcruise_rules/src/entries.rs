@@ -121,6 +121,18 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
             &mut package_entries,
             Some(&mut declared),
         );
+        // Local replacement targets from a `"browser"` map stay reachable for dead-code rules
+        // without becoming public package interface entries (`package_entries` / `package-exports`).
+        for entry in &manifest.browser_entries {
+            for path in source_candidates(manifest, entry) {
+                if let Some(m) = graph.find(&path)
+                    && graph.module(m).kind == ModuleKind::Local
+                {
+                    declared.insert(m.idx());
+                    break;
+                }
+            }
+        }
         // what the tools of the package load (pre-compiled patterns), and files named like programs
         let active: Vec<_> = conventions::active(manifest, inputs.conventions).collect();
         let prod_convs: Vec<_> = active
@@ -613,6 +625,7 @@ mod tests {
             deps: vec![],
             declared: vec![],
             entry_files: entries.iter().map(|s| s.to_string()).collect(),
+            browser_entries: vec![],
             out_dir: dirs.0.map(Into::into),
             root_dir: dirs.1.map(Into::into),
             script_bins: vec![],

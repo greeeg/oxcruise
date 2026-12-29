@@ -526,6 +526,7 @@ mod tests {
             deps: vec![],
             declared: vec![],
             entry_files: vec![],
+            browser_entries: vec![],
             out_dir: None,
             root_dir: None,
             script_bins: vec![],

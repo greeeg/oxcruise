@@ -1172,6 +1172,80 @@ fn package_exports_enforces_workspace_public_api_boundaries() {
 }
 
 #[test]
+fn browser_map_target_stays_reachable_without_bypassing_package_exports() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{
+              "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                  "@acme/lib": ["./packages/lib/src/index.ts"],
+                  "@acme/lib/*": ["./packages/lib/src/*"]
+                }
+              }
+            }"#,
+        ),
+        (
+            "packages/lib/package.json",
+            r#"{
+              "name": "@acme/lib",
+              "exports": "./src/index.ts",
+              "browser": {
+                "./src/node-internal.ts": "./src/browser-internal.ts"
+              }
+            }"#,
+        ),
+        (
+            "packages/lib/src/index.ts",
+            "export { impl } from './node-internal';\n",
+        ),
+        (
+            "packages/lib/src/node-internal.ts",
+            "export const impl = 'node';\n",
+        ),
+        (
+            "packages/lib/src/browser-internal.ts",
+            "export const impl = 'browser';\n",
+        ),
+        (
+            "packages/app/package.json",
+            r#"{ "name": "@acme/app", "main": "src/index.ts" }"#,
+        ),
+        (
+            "packages/app/src/index.ts",
+            "import { impl } from '@acme/lib';\nimport { impl as browserImpl } from '@acme/lib/browser-internal';\nexport const out = impl + browserImpl;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["packages"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-modules": "error",
+                "package-exports": "error"
+              }
+            }"#,
+        ),
+    ]);
+
+    let out = run_in(d.path(), &["-f", "json", "--threads", "1"]);
+    assert_eq!(out.result.code(), 1, "{}\n{}", out.stdout, out.stderr);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let viols = v["violations"].as_array().unwrap();
+    // `browser-internal.ts` is kept reachable for `unused-modules`, yet `package-exports`
+    // must still reject the cross-package deep import of it.
+    assert_eq!(viols.len(), 1, "{viols:#?}");
+    assert_eq!(viols[0]["rule"], "package-exports");
+    assert_eq!(viols[0]["from"], "packages/app/src/index.ts");
+    assert_eq!(viols[0]["to"], "packages/lib/src/browser-internal.ts");
+}
+
+#[test]
 fn remaining_builtin_package_and_dependency_rules_smoke_e2e() {
     let d = project(&[
         (

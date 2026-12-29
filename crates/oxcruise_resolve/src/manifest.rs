@@ -206,9 +206,12 @@ impl Manifest {
         declared.dedup();
 
         let json_text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-        let (entry_files, mut script_uses, extra_pkgs, doc) = if need_doc {
+        let (entry_files, browser_entries, mut script_uses, extra_pkgs, doc) = if need_doc {
             let doc = serde_json::from_str::<serde_json::Value>(json_text).ok();
-            let entry_files = doc.as_ref().map(entry_files_from_doc).unwrap_or_default();
+            let (entry_files, browser_entries) = doc
+                .as_ref()
+                .map(manifest_entries_from_doc)
+                .unwrap_or_default();
             let extra_pkgs = if peers {
                 doc.as_ref()
                     .map(install_override_packages_from_doc)
@@ -224,10 +227,10 @@ impl Manifest {
             } else {
                 Default::default()
             };
-            (entry_files, script_uses, extra_pkgs, doc)
+            (entry_files, browser_entries, script_uses, extra_pkgs, doc)
         } else if peers {
             let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
-            let (entry_files, extra_pkgs) = extras.into_entry_files_and_packages();
+            let (entry_files, browser_entries, extra_pkgs) = extras.into_entries_and_packages();
             let script_uses = {
                 let scripts = serde_json::from_str::<PkgScripts>(json_text)
                     .map(|s| s.scripts.0)
@@ -238,10 +241,17 @@ impl Manifest {
                     crate::scripts::extract_script_uses(&scripts)
                 }
             };
-            (entry_files, script_uses, extra_pkgs, None)
+            (entry_files, browser_entries, script_uses, extra_pkgs, None)
         } else {
             let entries = serde_json::from_str::<PkgEntries>(json_text).unwrap_or_default();
-            (entries.into_entry_files(), Default::default(), vec![], None)
+            let (entry_files, browser_entries) = entries.into_entries();
+            (
+                entry_files,
+                browser_entries,
+                Default::default(),
+                vec![],
+                None,
+            )
         };
         if peers {
             if !extra_pkgs.is_empty() {
@@ -263,7 +273,7 @@ impl Manifest {
             }
         }
 
-        let (out_dir, root_dir) = if entry_files.is_empty() {
+        let (out_dir, root_dir) = if entry_files.is_empty() && browser_entries.is_empty() {
             (None, None)
         } else {
             tsconfig_dirs(&self.dir, cache)
@@ -276,6 +286,7 @@ impl Manifest {
             deps,
             declared,
             entry_files,
+            browser_entries,
             out_dir,
             root_dir,
             script_bins: script_uses.bins,
@@ -671,11 +682,12 @@ impl<'de> Deserialize<'de> for EntryStrings {
 }
 
 /// Deserializes `package.json`'s `"browser"` field, preserving the distinction between a scalar
-/// entry path (`"browser": "dist/browser.js"`) and a replacement map
+/// public entry path (`"browser": "dist/browser.js"`) and a replacement map
 /// (`"browser": { "./a.js": "./b.js", "fs": "stream-browserify" }`).
 #[derive(Default)]
 struct BrowserField {
-    entries: Vec<String>,
+    scalar_entry: Option<String>,
+    map_entries: Vec<String>,
     packages: Vec<String>,
 }
 
@@ -689,13 +701,15 @@ impl<'de> Deserialize<'de> for BrowserField {
             }
             fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(BrowserField {
-                    entries: vec![v.to_string()],
+                    scalar_entry: Some(v.to_string()),
+                    map_entries: vec![],
                     packages: vec![],
                 })
             }
             fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
                 Ok(BrowserField {
-                    entries: vec![v],
+                    scalar_entry: Some(v),
+                    map_entries: vec![],
                     packages: vec![],
                 })
             }
@@ -703,22 +717,24 @@ impl<'de> Deserialize<'de> for BrowserField {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut entries = vec![];
+                let mut map_entries = vec![];
                 let mut packages = vec![];
                 while let Some((_, val)) =
                     map.next_entry::<serde::de::IgnoredAny, StringOrIgnore>()?
                 {
                     if let Some(s) = val.0 {
                         if s.starts_with(['.', '/']) {
-                            entries.push(s);
-                        } else if let Some(pkg) = oxcruise_core::bare_package_name(&s)
-                            && !looks_like_file_name(&pkg)
-                        {
+                            map_entries.push(s);
+                        } else if let Some(pkg) = oxcruise_core::bare_package_name(&s) {
                             packages.push(pkg);
                         }
                     }
                 }
-                Ok(BrowserField { entries, packages })
+                Ok(BrowserField {
+                    scalar_entry: None,
+                    map_entries,
+                    packages,
+                })
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
@@ -770,25 +786,33 @@ struct PkgEntries {
     exports: EntryStrings,
 }
 
+fn normalize_manifest_entries(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .into_iter()
+        .filter(|s| !s.is_empty() && !s.contains("://") && !s.starts_with("../"))
+        .map(|s| s.trim_start_matches("./").to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 impl PkgEntries {
-    fn into_entry_files(self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .main
-            .0
-            .into_iter()
-            .chain(self.module.0)
-            .chain(self.browser.entries)
-            .chain(self.types.0)
-            .chain(self.typings.0)
-            .chain(self.source.0)
-            .chain(self.bin.0)
-            .chain(self.exports.0)
-            .filter(|s| !s.is_empty() && !s.contains("://") && !s.starts_with("../"))
-            .map(|s| s.trim_start_matches("./").to_string())
-            .collect();
-        out.sort();
-        out.dedup();
-        out
+    fn into_entries(self) -> (Vec<String>, Vec<String>) {
+        let entry_files = normalize_manifest_entries(
+            self.main
+                .0
+                .into_iter()
+                .chain(self.module.0)
+                .chain(self.browser.scalar_entry)
+                .chain(self.types.0)
+                .chain(self.typings.0)
+                .chain(self.source.0)
+                .chain(self.bin.0)
+                .chain(self.exports.0),
+        );
+        let browser_entries = normalize_manifest_entries(self.browser.map_entries);
+        (entry_files, browser_entries)
     }
 }
 
@@ -805,7 +829,7 @@ struct PkgExtras {
 }
 
 impl PkgExtras {
-    fn into_entry_files_and_packages(mut self) -> (Vec<String>, Vec<String>) {
+    fn into_entries_and_packages(mut self) -> (Vec<String>, Vec<String>, Vec<String>) {
         let mut pkgs = std::mem::take(&mut self.entries.browser.packages);
         if let Some(ref ov) = self.overrides {
             collect_override_packages(ov, &mut pkgs);
@@ -821,18 +845,11 @@ impl PkgExtras {
                 collect_override_packages(patched, &mut pkgs);
             }
         }
-        let out = self.entries.into_entry_files();
+        let (entry_files, browser_entries) = self.entries.into_entries();
         pkgs.sort();
         pkgs.dedup();
-        (out, pkgs)
+        (entry_files, browser_entries, pkgs)
     }
-}
-
-fn looks_like_file_name(s: &str) -> bool {
-    matches!(
-        Path::new(s).extension().and_then(|e| e.to_str()),
-        Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "json")
-    )
 }
 
 /// Return the final `>`-separated segment of a pnpm/npm/yarn override selector without
@@ -986,7 +1003,6 @@ fn install_override_packages_from_doc(doc: &serde_json::Value) -> Vec<String> {
             if let Some(s) = v.as_str()
                 && !s.starts_with(['.', '/'])
                 && let Some(pkg) = oxcruise_core::bare_package_name(s)
-                && !looks_like_file_name(&pkg)
             {
                 pkgs.push(pkg);
             }
@@ -1106,8 +1122,9 @@ struct PkgScripts {
     scripts: ScriptsMap,
 }
 
-/// The files a package.json publishes: `main`, `module`, `types`, `bin`, `exports`, ...
-fn entry_files_from_doc(doc: &serde_json::Value) -> Vec<String> {
+/// The files a package.json publishes (`main`, `module`, scalar `browser`, `types`, `bin`,
+/// `exports`) separated from local replacement targets in an object `"browser"` map.
+fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<String>) {
     fn collect(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) => out.push(s.clone()),
@@ -1117,6 +1134,7 @@ fn entry_files_from_doc(doc: &serde_json::Value) -> Vec<String> {
         }
     }
     let mut raw = vec![];
+    let mut raw_browser = vec![];
     for key in [
         "main", "module", "types", "typings", "source", "bin", "exports",
     ] {
@@ -1132,21 +1150,17 @@ fn entry_files_from_doc(doc: &serde_json::Value) -> Vec<String> {
                     if let Some(s) = v.as_str()
                         && s.starts_with(['.', '/'])
                     {
-                        raw.push(s.to_string());
+                        raw_browser.push(s.to_string());
                     }
                 }
             }
             _ => {}
         }
     }
-    let mut out: Vec<String> = raw
-        .into_iter()
-        .filter(|s| !s.is_empty() && !s.contains("://") && !s.starts_with("../"))
-        .map(|s| s.trim_start_matches("./").to_string())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+    (
+        normalize_manifest_entries(raw),
+        normalize_manifest_entries(raw_browser),
+    )
 }
 
 fn scripts_from_doc(doc: &serde_json::Value) -> Vec<(String, String)> {
@@ -1923,7 +1937,8 @@ mod tests {
                   "browser": {
                     "./lib/node.js": "./lib/browser.js",
                     "fs": false,
-                    "node-fetch": "whatwg-fetch"
+                    "node-fetch": "whatwg-fetch",
+                    "big.js": "decimal.js"
                   },
                   "overrides": {
                     "foo@1.0.0": "^1.2.0",
@@ -1948,21 +1963,31 @@ mod tests {
             let (decl, _) =
                 m.declared_inner(d.path(), true, need_doc, Some(&ws), Some(&cache), None);
             assert!(
-                decl.entry_files.contains(&"lib/browser.js".to_string()),
+                decl.browser_entries.contains(&"lib/browser.js".to_string()),
                 "need_doc={need_doc}: {:?}",
-                decl.entry_files
+                decl.browser_entries
             );
             assert!(
-                !decl.entry_files.contains(&"whatwg-fetch".to_string()),
-                "browser package replacement must not become a local entry file (need_doc={need_doc}): {:?}",
+                !decl.entry_files.contains(&"lib/browser.js".to_string()),
+                "browser-map target must stay out of public entry_files (need_doc={need_doc}): {:?}",
                 decl.entry_files
             );
+            for pkg_name in ["whatwg-fetch", "decimal.js"] {
+                assert!(
+                    !decl.entry_files.contains(&pkg_name.to_string())
+                        && !decl.browser_entries.contains(&pkg_name.to_string()),
+                    "browser package replacement {pkg_name} must not become a local entry file (need_doc={need_doc}): entries={:?}, browser={:?}",
+                    decl.entry_files,
+                    decl.browser_entries
+                );
+            }
             for expected in [
                 "@acme/patched",
                 "@scope/baz",
                 "bar",
                 "child",
                 "csstype",
+                "decimal.js",
                 "foo",
                 "left-pad",
                 "parent",
@@ -1988,6 +2013,7 @@ mod tests {
             let (decl, _) =
                 sm.declared_inner(scalar.path(), true, need_doc, None, Some(&cache), None);
             assert_eq!(decl.entry_files, vec!["dist/browser.js"]);
+            assert!(decl.browser_entries.is_empty());
             assert!(
                 !decl.script_packages.iter().any(|p| p == "dist"),
                 "scalar browser entry must not credit package `dist` (need_doc={need_doc}): {:?}",

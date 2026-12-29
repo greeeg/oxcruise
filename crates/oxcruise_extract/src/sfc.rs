@@ -104,6 +104,11 @@ fn find_ascii_ci(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     None
 }
 
+#[inline]
+fn is_js_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || ch == '\u{FEFF}'
+}
+
 /// Skip a balanced Svelte `{ ... }` template expression starting at the opening `{`,
 /// respecting strings, template literals, regex literals, and JS comments so `<script>` / `<style>`
 /// inside expressions such as `{@html "<script>...</script>"}` or `{/\{/.test(x)}` are ignored.
@@ -311,7 +316,7 @@ fn skip_svelte_expr(source: &str, start: usize) -> usize {
                         i += 1;
                     } else if nb >= 0x80 {
                         let nch = source[i..].chars().next().unwrap();
-                        if nch.is_whitespace() {
+                        if is_js_whitespace(nch) {
                             break;
                         }
                         i += nch.len_utf8();
@@ -339,7 +344,7 @@ fn skip_svelte_expr(source: &str, start: usize) -> usize {
                         i += 1;
                     } else if nb >= 0x80 {
                         let nch = source[i..].chars().next().unwrap();
-                        if nch.is_whitespace() {
+                        if is_js_whitespace(nch) {
                             break;
                         }
                         i += nch.len_utf8();
@@ -370,14 +375,14 @@ fn skip_svelte_expr(source: &str, start: usize) -> usize {
             b if b >= 0x80 => {
                 let ch = source[i..].chars().next().unwrap();
                 i += ch.len_utf8();
-                if !ch.is_whitespace() {
+                if !is_js_whitespace(ch) {
                     while i < len {
                         let nb = bytes[i];
                         if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' {
                             i += 1;
                         } else if nb >= 0x80 {
                             let nch = source[i..].chars().next().unwrap();
-                            if nch.is_whitespace() {
+                            if is_js_whitespace(nch) {
                                 break;
                             }
                             i += nch.len_utf8();
@@ -918,6 +923,7 @@ import { real } from "./real";
             r#"{π / 2}<style>@import "./theme.css";</style>"#,
             r#"{ifπ / 2}<style>@import "./theme.css";</style>"#,
             r#"{/if/.test(x)}<style>@import "./theme.css";</style>"#,
+            "{typeof\u{FEFF}/\\{/.test(x)}<style>@import \"./theme.css\";</style>",
         ] {
             let f = extract(
                 Path::new("src/Edge.svelte"),

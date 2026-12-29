@@ -16,7 +16,8 @@ Oxcruise parses files with the oxc parser. You do not install `typescript` or a 
 * Stylesheets: `.css`, `.scss`, `.sass`, `.less`
 
 For `.vue`, `.svelte` and `.astro` files, Oxcruise reads `<script>` and `<style>` blocks (including `lang="scss"`, `lang="sass"` and `lang="less"`), external `src` references, and Astro frontmatter.
-It skips Astro `is:inline` tags, parses each block alone, and maps the positions back to the file.
+For Astro `is:inline` tags, Oxcruise skips external `src` references and `<style is:inline>` bodies, and still reads `<script is:inline>` bodies.
+Oxcruise parses each block alone and maps the positions back to the file.
 
 For `.mdx` files, Oxcruise reads column-0 `import` and `export` statements outside YAML (`---`) or TOML (`+++`) frontmatter and backtick or tilde fenced code blocks.
 It parses them as TSX and maps the positions back to the file.

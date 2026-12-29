@@ -16,7 +16,7 @@ Add `--open` to open the HTML file in the default browser. The report needs no s
 
 Add `--diff` to compare the working tree against a git ref and highlight the blast radius.
 It defaults to `HEAD` and accepts any branch, tag, commit SHA, or `A...B` range.
-For a named ref that differs from `HEAD`, Oxcruise resolves the merge base with `HEAD` automatically, or warns and compares against the ref directly in shallow clones:
+For a branch, tag, or commit SHA that differs from `HEAD`, Oxcruise resolves the merge base with `HEAD` automatically, or warns and compares against the ref directly in shallow clones:
 
 ```sh
 npx oxcruise --visualize=pr-diff.html --diff=origin/main
