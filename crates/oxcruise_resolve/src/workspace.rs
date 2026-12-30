@@ -533,7 +533,7 @@ fn workspace_patterns_and_catalogs(
     let pnpm_path = root.join("pnpm-workspace.yaml");
     let yaml_res = match overlay {
         Some(ov) => ov.read_to_string(&pnpm_path),
-        None => std::fs::read_to_string(&pnpm_path),
+        None => crate::manifest::read_regular_to_string_capped_io(&pnpm_path),
     };
     if let Ok(yaml) = yaml_res {
         out.extend(pnpm_packages(&yaml));
@@ -581,7 +581,7 @@ pub fn collect_pnpm_included_catalogs(
     let pnpm_path = plain_root.join("pnpm-workspace.yaml");
     let yaml_res = match overlay {
         Some(ov) => ov.read_to_string(&pnpm_path),
-        None => std::fs::read_to_string(&pnpm_path),
+        None => crate::manifest::read_regular_to_string_capped_io(&pnpm_path),
     };
     let Ok(yaml) = yaml_res else {
         return vec![];
@@ -689,11 +689,7 @@ fn read_contained_catalog_file(
         {
             return res.ok().map(str::to_string);
         }
-        let meta = std::fs::metadata(&canon).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        return std::fs::read_to_string(&canon).ok();
+        return crate::manifest::read_regular_to_string_capped_io(&canon).ok();
     }
     // Dangling symlink on disk (e.g. target deleted in working tree but present in Base overlay).
     if let Some(ov) = overlay

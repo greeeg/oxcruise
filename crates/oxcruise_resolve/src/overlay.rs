@@ -161,7 +161,7 @@ impl OverlayFs {
             return String::from_utf8(bytes.to_vec())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
         }
-        std::fs::read_to_string(path)
+        crate::manifest::read_regular_to_string_capped_io(path)
     }
 
     pub fn is_file(&self, path: &Path) -> bool {
@@ -500,5 +500,52 @@ mod tests {
             overlay.canonicalize(&root.join("src/link.css")).unwrap(),
             root.join("src/real.css")
         );
+    }
+
+    #[test]
+    fn read_to_string_disk_fallback_enforces_manifest_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        let big_pkg = root.join("package.json");
+        let f = std::fs::File::create(&big_pkg).unwrap();
+        f.set_len(16 * 1024 * 1024 + 1).unwrap();
+        drop(f);
+
+        let overlay = OverlayFs::default();
+        assert!(
+            overlay.read_to_string(&big_pkg).is_err(),
+            "overlay disk fallback must reject files larger than 16 MiB"
+        );
+        assert!(
+            crate::Manifest::read_with_overlay(&root, Some(&overlay)).is_none(),
+            "Manifest::read_with_overlay must match Manifest::read on oversized disk files"
+        );
+        assert!(crate::Manifest::read(&root).is_none());
+
+        // In-memory overlay entries still take precedence over disk.
+        let mut with_mem = OverlayFs::default();
+        with_mem
+            .files
+            .insert(big_pkg.clone(), Arc::from(br#"{"name":"mem"}"#.as_slice()));
+        let m = crate::Manifest::read_with_overlay(&root, Some(&with_mem)).unwrap();
+        assert_eq!(m.name.as_deref(), Some("mem"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_to_string_disk_fallback_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        let fifo = root.join("package.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should be available on unix");
+        assert!(status.success(), "mkfifo failed");
+
+        let overlay = OverlayFs::default();
+        assert!(overlay.read_to_string(&fifo).is_err());
+        assert!(crate::Manifest::read(&root).is_none());
+        assert!(crate::Manifest::read_with_overlay(&root, Some(&overlay)).is_none());
     }
 }

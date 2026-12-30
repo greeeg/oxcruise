@@ -192,7 +192,14 @@ pub(crate) fn normalize_rel_target(file: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-type Edits = Vec<(u32, u32, String)>;
+struct StagedEdit {
+    start: u32,
+    end: u32,
+    replacement: String,
+    check_asi: bool,
+}
+
+type Edits = Vec<StagedEdit>;
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
@@ -235,11 +242,16 @@ fn recompute_package_json_edits(text: &str, details: &[&str]) -> Option<Edits> {
                 (_, None) => (members[i].2, members[i].3),
             };
             if e > s {
-                edits.push((s as u32, e as u32, String::new()));
+                edits.push(StagedEdit {
+                    start: s as u32,
+                    end: e as u32,
+                    replacement: String::new(),
+                    check_asi: false,
+                });
             }
         }
     }
-    edits.sort_unstable_by_key(|&(s, _, _)| s);
+    edits.sort_unstable_by_key(|e| e.start);
     Some(edits)
 }
 
@@ -332,21 +344,21 @@ fn find_line_comment_start(line: &[u8]) -> Option<usize> {
 fn next_significant_byte_after(
     bytes: &[u8],
     from: usize,
-    remaining_edits: &[(u32, u32, String)],
+    remaining_edits: &[StagedEdit],
 ) -> (Option<u8>, usize) {
     let mut pos = from;
     let mut edit_idx = 0usize;
     loop {
         while edit_idx < remaining_edits.len()
-            && remaining_edits[edit_idx].2.is_empty()
-            && (remaining_edits[edit_idx].0 as usize) <= pos
+            && remaining_edits[edit_idx].replacement.is_empty()
+            && (remaining_edits[edit_idx].start as usize) <= pos
         {
-            pos = pos.max(remaining_edits[edit_idx].1 as usize);
+            pos = pos.max(remaining_edits[edit_idx].end as usize);
             edit_idx += 1;
         }
         let limit = remaining_edits
             .get(edit_idx)
-            .map_or(bytes.len(), |&(s, _, _)| (s as usize).min(bytes.len()));
+            .map_or(bytes.len(), |e| (e.start as usize).min(bytes.len()));
         while pos < limit {
             let b = bytes[pos];
             if b.is_ascii_whitespace() {
@@ -371,14 +383,14 @@ fn next_significant_byte_after(
             return (Some(b), edit_idx);
         }
         if edit_idx < remaining_edits.len() {
-            if !remaining_edits[edit_idx].2.is_empty() {
+            if !remaining_edits[edit_idx].replacement.is_empty() {
                 let byte = remaining_edits[edit_idx]
-                    .2
+                    .replacement
                     .bytes()
                     .find(|b| !b.is_ascii_whitespace());
                 return (byte, edit_idx);
             }
-            pos = remaining_edits[edit_idx].1 as usize;
+            pos = remaining_edits[edit_idx].end as usize;
             edit_idx += 1;
         } else {
             return (None, edit_idx);
@@ -390,20 +402,23 @@ fn is_asi_continuation_byte(b: u8) -> bool {
     matches!(b, b'(' | b'[' | b'`' | b'/' | b'+' | b'-')
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
 fn needs_asi_semicolon(
     removed: &[u8],
     out_so_far: &[u8],
     bytes: &[u8],
     edit_idx: usize,
     edit_end: usize,
-    edits: &[(u32, u32, String)],
+    edits: &[StagedEdit],
     lookahead_cache: &mut (usize, Option<u8>),
 ) -> bool {
     let trimmed = removed.trim_ascii_start();
     if !trimmed.starts_with(b"export")
-        || trimmed
-            .get(6)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+        || trimmed.get(6).is_some_and(|&b| is_ident_byte(b))
+        || (removed.len() == trimmed.len() && out_so_far.last().is_some_and(|&b| is_ident_byte(b)))
     {
         return false;
     }
@@ -412,7 +427,7 @@ fn needs_asi_semicolon(
     // where the next kept byte cannot start an ASI continuation.
     let next_limit = remaining_edits
         .first()
-        .map_or(bytes.len(), |&(s, _, _)| (s as usize).min(bytes.len()));
+        .map_or(bytes.len(), |e| (e.start as usize).min(bytes.len()));
     if edit_end < next_limit {
         let b = bytes[edit_end];
         if !b.is_ascii_whitespace() && !is_asi_continuation_byte(b) {
@@ -436,13 +451,13 @@ fn needs_asi_semicolon(
     next.is_some_and(is_asi_continuation_byte)
 }
 
-fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result<Vec<u8>, String> {
+fn apply_edits(bytes: &[u8], file: &str, edits: &[StagedEdit]) -> Result<Vec<u8>, String> {
     let check_asi = is_js_ts_file(file);
     let mut out = Vec::with_capacity(bytes.len());
     let mut cursor = 0usize;
     let mut lookahead_cache: (usize, Option<u8>) = (0, None);
-    for (idx, (s, e, replacement)) in edits.iter().enumerate() {
-        let (s, e) = (*s as usize, *e as usize);
+    for (idx, edit) in edits.iter().enumerate() {
+        let (s, e) = (edit.start as usize, edit.end as usize);
         if s > e {
             return Err(format!(
                 "invalid fix edit on {file}: start offset {s} exceeds end offset {e}"
@@ -457,7 +472,8 @@ fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result
             return Err(format!("{file} changed since it was read; run again"));
         }
         out.extend_from_slice(&bytes[cursor..s]);
-        if replacement.is_empty()
+        if edit.check_asi
+            && edit.replacement.is_empty()
             && check_asi
             && needs_asi_semicolon(
                 &bytes[s..e],
@@ -471,7 +487,7 @@ fn apply_edits(bytes: &[u8], file: &str, edits: &[(u32, u32, String)]) -> Result
         {
             out.push(b';');
         } else {
-            out.extend_from_slice(replacement.as_bytes());
+            out.extend_from_slice(edit.replacement.as_bytes());
         }
         cursor = e;
     }
@@ -629,8 +645,8 @@ pub fn apply_where(
         let taken = accepted.get(&norm);
         let clashes = fix.edits.iter().enumerate().any(|(i, &(s, e, _))| {
             let overlaps_taken = taken.is_some_and(|t| {
-                let pos = t.partition_point(|&(s2, _, _)| s2 < e);
-                pos > 0 && s < t[pos - 1].1
+                let pos = t.partition_point(|e2| e2.start < e);
+                pos > 0 && s < t[pos - 1].end
             });
             overlaps_taken
                 || fix
@@ -642,10 +658,19 @@ pub fn apply_where(
         if clashes {
             remaining.push((idx, v));
         } else {
+            let check_asi = v.rule == "unused-exports";
             let entry = accepted.entry(norm).or_default();
             for edit in &fix.edits {
-                let pos = entry.partition_point(|&(s2, _, _)| s2 < edit.0);
-                entry.insert(pos, edit.clone());
+                let pos = entry.partition_point(|e2| e2.start < edit.0);
+                entry.insert(
+                    pos,
+                    StagedEdit {
+                        start: edit.0,
+                        end: edit.1,
+                        replacement: edit.2.clone(),
+                        check_asi,
+                    },
+                );
             }
             fixed.push((idx, v));
         }
@@ -750,6 +775,16 @@ pub fn apply_where(
                     ));
                 }
             };
+            let file_type = meta.file_type();
+            if !file_type.is_file() && !file_type.is_symlink() {
+                let mut rollback_errs = Vec::new();
+                rollback_deletes(&deleted_backups, &mut rollback_errs);
+                rollback_writes(&staged_writes, &written_indices, &mut rollback_errs);
+                return Err(format_batch_error(
+                    format!("cannot remove {file}: not a regular file or symlink"),
+                    &rollback_errs,
+                ));
+            }
             let backup_res = {
                 #[cfg(unix)]
                 if meta.file_type().is_symlink() {
@@ -1079,10 +1114,17 @@ mod tests {
 
     #[test]
     fn asi_semicolon_keeps_statements_separate_when_removing_export_statement() {
+        let export_edit = |start: u32, end: u32| StagedEdit {
+            start,
+            end,
+            replacement: String::new(),
+            check_asi: true,
+        };
+
         let src = "const a = 1\nconst x = foo\nexport { a }\n(bar).forEach(fn)\n";
         let start = src.find("export { a }").unwrap() as u32;
         let end = start + "export { a }".len() as u32;
-        let out = apply_edits(src.as_bytes(), "a.ts", &[(start, end, String::new())]).unwrap();
+        let out = apply_edits(src.as_bytes(), "a.ts", &[export_edit(start, end)]).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "const a = 1\nconst x = foo\n;\n(bar).forEach(fn)\n"
@@ -1097,7 +1139,7 @@ mod tests {
         let out2 = apply_edits(
             src2.as_bytes(),
             "a.ts",
-            &[(s1, e1, String::new()), (s2, e2, String::new())],
+            &[export_edit(s1, e1), export_edit(s2, e2)],
         )
         .unwrap();
         assert_eq!(
@@ -1109,7 +1151,7 @@ mod tests {
         let src3 = "const a = 1;\nconst x = foo;\nexport { a }\n(bar)()\n";
         let s3 = src3.find("export { a }").unwrap() as u32;
         let e3 = s3 + "export { a }".len() as u32;
-        let out3 = apply_edits(src3.as_bytes(), "a.ts", &[(s3, e3, String::new())]).unwrap();
+        let out3 = apply_edits(src3.as_bytes(), "a.ts", &[export_edit(s3, e3)]).unwrap();
         assert_eq!(
             String::from_utf8(out3).unwrap(),
             "const a = 1;\nconst x = foo;\n\n(bar)()\n"
@@ -1119,7 +1161,7 @@ mod tests {
         let src4 = "const x = foo\nexport const a = 1\n";
         let s4 = src4.find("export ").unwrap() as u32;
         let e4 = s4 + "export ".len() as u32;
-        let out4 = apply_edits(src4.as_bytes(), "a.ts", &[(s4, e4, String::new())]).unwrap();
+        let out4 = apply_edits(src4.as_bytes(), "a.ts", &[export_edit(s4, e4)]).unwrap();
         assert_eq!(
             String::from_utf8(out4).unwrap(),
             "const x = foo\nconst a = 1\n"
@@ -1135,7 +1177,7 @@ mod tests {
             let s = src.find("export { a }").unwrap() as u32;
             let e = s + "export { a }".len() as u32;
             let out = String::from_utf8(
-                apply_edits(src.as_bytes(), "a.ts", &[(s, e, String::new())]).unwrap(),
+                apply_edits(src.as_bytes(), "a.ts", &[export_edit(s, e)]).unwrap(),
             )
             .unwrap();
             assert_eq!(out, format!("{prefix};\n(() => {{}})()\n"));
@@ -1145,7 +1187,7 @@ mod tests {
         let src5 = "const a = 1; // note */\nexport { a }\n(bar)()\n";
         let s5 = src5.find("export { a }").unwrap() as u32;
         let e5 = s5 + "export { a }".len() as u32;
-        let out5 = apply_edits(src5.as_bytes(), "a.ts", &[(s5, e5, String::new())]).unwrap();
+        let out5 = apply_edits(src5.as_bytes(), "a.ts", &[export_edit(s5, e5)]).unwrap();
         assert_eq!(
             String::from_utf8(out5).unwrap(),
             "const a = 1; // note */\n\n(bar)()\n"
@@ -1160,7 +1202,7 @@ mod tests {
                 let s = src.len() as u32;
                 src.push_str(&format!("export {{ a as a{i} }};\n"));
                 let e = (src.len() - 1) as u32;
-                edits.push((s, e, String::new()));
+                edits.push(export_edit(s, e));
             }
             src.push_str("(bar)()\n");
             let out =
@@ -1172,6 +1214,76 @@ mod tests {
             );
             assert_eq!(out, expected);
         }
+
+        // Substring `export` inside an identifier never triggers ASI insertion even with check_asi.
+        let ident_src = "reexport(value);\n";
+        let out_ident = apply_edits(ident_src.as_bytes(), "a.ts", &[export_edit(2, 8)]).unwrap();
+        assert_eq!(String::from_utf8(out_ident).unwrap(), "re(value);\n");
+    }
+
+    #[test]
+    fn asi_semicolon_only_applies_to_unused_exports_not_plugin_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plugin.ts"), "reexport(value);\n").unwrap();
+        let src_export = "const a = 1\nconst x = foo\nexport { a }\n(bar)()\n";
+        std::fs::write(dir.path().join("plugin_export.ts"), src_export).unwrap();
+        std::fs::write(dir.path().join("builtin_export.ts"), src_export).unwrap();
+
+        let s = src_export.find("export { a }").unwrap() as u32;
+        let e = s + "export { a }".len() as u32;
+
+        let mut plugin_ident = Violation::module(
+            "acme/rename",
+            ViolationLevel::Warn,
+            ModuleId(0),
+            "rename".into(),
+        );
+        plugin_ident.fix = Some(Fix::safe("plugin.ts".into(), vec![(2, 8, String::new())]));
+
+        let mut plugin_export = Violation::module(
+            "acme/custom",
+            ViolationLevel::Warn,
+            ModuleId(1),
+            "custom".into(),
+        );
+        plugin_export.fix = Some(Fix::safe(
+            "plugin_export.ts".into(),
+            vec![(s, e, String::new())],
+        ));
+
+        let mut builtin_export = Violation::module(
+            "unused-exports",
+            ViolationLevel::Warn,
+            ModuleId(2),
+            "unused".into(),
+        );
+        builtin_export.fix = Some(Fix::safe(
+            "builtin_export.ts".into(),
+            vec![(s, e, String::new())],
+        ));
+
+        let applied = apply(
+            dir.path(),
+            vec![plugin_ident, plugin_export, builtin_export],
+            FixOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(applied.fixed.len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("plugin.ts")).unwrap(),
+            "re(value);\n",
+            "plugin identifier edit must preserve literal replacement semantics"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("plugin_export.ts")).unwrap(),
+            "const a = 1\nconst x = foo\n\n(bar)()\n",
+            "unrelated plugin edits must not have `;` injected"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("builtin_export.ts")).unwrap(),
+            "const a = 1\nconst x = foo\n;\n(bar)()\n",
+            "unused-exports removals still receive ASI semicolon protection"
+        );
     }
 
     #[cfg(unix)]
@@ -1386,5 +1498,66 @@ mod tests {
         assert!(msg.contains("ro/a.ts"), "{msg}");
         assert!(msg.contains("ro/b.ts"), "{msg}");
         assert!(msg.contains("ro/c.ts"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_delete_target_is_rejected_without_blocking_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let edited = dir.path().join("a.ts");
+        let deleted_first = dir.path().join("b-del.ts");
+        let fifo = dir.path().join("c-pipe");
+        std::fs::write(&edited, "export const a = 1;\n").unwrap();
+        std::fs::write(&deleted_first, "export const b = 2;\n").unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should be available on unix");
+        assert!(status.success(), "mkfifo failed");
+
+        let make_del = |f: &str| {
+            let mut v = Violation::module(
+                "acme/del",
+                ViolationLevel::Warn,
+                ModuleId(1),
+                "unused".into(),
+            );
+            v.fix = Some(Fix::delete_file(f.into()));
+            v
+        };
+
+        let res = apply(
+            dir.path(),
+            vec![
+                violation("a.ts", &[(0, 7)]),
+                make_del("b-del.ts"),
+                make_del("c-pipe"),
+            ],
+            FixOptions {
+                dry_run: false,
+                dangerous: true,
+            },
+        );
+        let err = res
+            .err()
+            .expect("expected FIFO deletion target to fail without blocking");
+        assert!(
+            err.contains("cannot remove c-pipe: not a regular file or symlink"),
+            "{err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fifo).is_ok(),
+            "FIFO must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&edited).unwrap(),
+            "export const a = 1;\n",
+            "earlier write must be rolled back"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&deleted_first).unwrap(),
+            "export const b = 2;\n",
+            "earlier deletion must be rolled back"
+        );
     }
 }

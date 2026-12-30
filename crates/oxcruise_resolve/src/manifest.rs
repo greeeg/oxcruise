@@ -9,23 +9,47 @@ use serde::Deserialize;
 /// Maximum manifest or tsconfig size read from disk (16 MiB), guarding against oversized files.
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Open `path`, verify the open file handle refers to a regular file within [`MAX_MANIFEST_BYTES`],
-/// and read its bytes. Avoids stalling on FIFOs/devices or OOMing on giant manifests.
-fn read_regular_bytes_capped(path: &Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
+/// Open `path`, verify it refers to a regular file within [`MAX_MANIFEST_BYTES`], and read its
+/// bytes. Checks `metadata` before opening so FIFOs/devices do not block on `open()`, then
+/// re-checks `file.metadata()` on the open handle to guard against TOCTOU swaps.
+pub(crate) fn read_regular_bytes_capped_io(path: &Path) -> std::io::Result<Vec<u8>> {
+    let pre = std::fs::metadata(path)?;
+    if !pre.is_file() || pre.len() > MAX_MANIFEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file is not a regular file or exceeds size limit",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return None;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file is not a regular file or exceeds size limit",
+        ));
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    (buf.len() as u64 <= MAX_MANIFEST_BYTES).then_some(buf)
+    file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_regular_bytes_capped(path: &Path) -> Option<Vec<u8>> {
+    read_regular_bytes_capped_io(path).ok()
+}
+
+pub(crate) fn read_regular_to_string_capped_io(path: &Path) -> std::io::Result<String> {
+    let bytes = read_regular_bytes_capped_io(path)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn read_regular_to_string_capped(path: &Path) -> Option<String> {
-    String::from_utf8(read_regular_bytes_capped(path)?).ok()
+    read_regular_to_string_capped_io(path).ok()
 }
 
 /// Dependency names from a `package.json` map section, ignoring version values during parsing.

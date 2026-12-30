@@ -1218,7 +1218,7 @@ fn browser_map_target_stays_reachable_without_bypassing_package_exports() {
         ),
         (
             "packages/app/src/index.ts",
-            "import { impl } from '@acme/lib';\nimport { impl as browserImpl } from '@acme/lib/browser-internal';\nexport const out = impl + browserImpl;\n",
+            "import { impl } from '@acme/lib';\nexport const out = impl;\n",
         ),
         (
             ".oxcruiserc.json",
@@ -1233,12 +1233,30 @@ fn browser_map_target_stays_reachable_without_bypassing_package_exports() {
         ),
     ]);
 
+    // 1. Importing only the public `@acme/lib` entry leaves `browser-internal.ts` with no direct
+    // importer, yet `browser` reachability keeps `unused-modules` quiet.
+    let public_out = run_in(d.path(), &["-f", "json", "--threads", "1"]);
+    assert_eq!(
+        public_out.result.code(),
+        0,
+        "{}\n{}",
+        public_out.stdout,
+        public_out.stderr
+    );
+    let public_v: serde_json::Value = serde_json::from_str(&public_out.stdout).unwrap();
+    let public_viols = public_v["violations"].as_array().unwrap();
+    assert!(public_viols.is_empty(), "{public_viols:#?}");
+
+    // 2. Deep-importing `browser-internal.ts` across packages must still violate `package-exports`.
+    std::fs::write(
+        d.path().join("packages/app/src/index.ts"),
+        "import { impl } from '@acme/lib';\nimport { impl as browserImpl } from '@acme/lib/browser-internal';\nexport const out = impl + browserImpl;\n",
+    )
+    .unwrap();
     let out = run_in(d.path(), &["-f", "json", "--threads", "1"]);
     assert_eq!(out.result.code(), 1, "{}\n{}", out.stdout, out.stderr);
     let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
     let viols = v["violations"].as_array().unwrap();
-    // `browser-internal.ts` is kept reachable for `unused-modules`, yet `package-exports`
-    // must still reject the cross-package deep import of it.
     assert_eq!(viols.len(), 1, "{viols:#?}");
     assert_eq!(viols[0]["rule"], "package-exports");
     assert_eq!(viols[0]["from"], "packages/app/src/index.ts");
