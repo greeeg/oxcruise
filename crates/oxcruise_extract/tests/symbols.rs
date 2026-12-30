@@ -539,3 +539,72 @@ fn namespace_local_export_does_not_suppress_module_level_fix() {
         "module-level `export const x` should stay fixable when a nested namespace also exports `x`"
     );
 }
+
+#[test]
+fn ts_import_type_and_inline_create_require_credit_exports_and_deps() {
+    let f = facts(
+        "a.ts",
+        r#"
+type A = import("./a").Foo;
+type B = import("./b").Ns.Bar;
+type C = (typeof import("./c"))["v3"];
+type Dotted = (typeof import("./dotted"))["a.b"];
+let d: typeof import("./d");
+import { createRequire } from "node:module";
+const pkg = createRequire(import.meta.url)("my-pkg");
+const resolved = createRequire(import.meta.url).resolve("./local-cjs");
+const foreign = createRequire(new URL("../package.json", import.meta.url)).resolve("./config.cjs");
+export { pkg, resolved, foreign, d };
+"#,
+    );
+    let imp_a = f.imports.iter().find(|i| i.specifier == "./a").unwrap();
+    assert_eq!(imp_a.imported, "Foo");
+    assert!(imp_a.is_type);
+    assert_eq!(imp_a.refs, UsedRefs::Opaque);
+
+    let imp_b = f.imports.iter().find(|i| i.specifier == "./b").unwrap();
+    assert_eq!(imp_b.imported, "Ns");
+    assert_eq!(imp_b.refs, members(&["Bar"]));
+
+    let imp_c = f.imports.iter().find(|i| i.specifier == "./c").unwrap();
+    assert_eq!(imp_c.imported, "v3");
+    assert_eq!(imp_c.refs, UsedRefs::Opaque);
+
+    let imp_dotted = f
+        .imports
+        .iter()
+        .find(|i| i.specifier == "./dotted")
+        .unwrap();
+    assert_eq!(imp_dotted.imported, "*");
+    assert_eq!(imp_dotted.refs, UsedRefs::Opaque);
+
+    let imp_d = f.imports.iter().find(|i| i.specifier == "./d").unwrap();
+    assert_eq!(imp_d.imported, "*");
+    assert_eq!(imp_d.refs, UsedRefs::Opaque);
+
+    let dep_specs: Vec<&str> = f.deps.iter().map(|d| d.specifier.as_str()).collect();
+    assert!(dep_specs.contains(&"my-pkg"), "{dep_specs:?}");
+    assert!(dep_specs.contains(&"./local-cjs"), "{dep_specs:?}");
+    assert!(
+        !dep_specs.contains(&"./config.cjs"),
+        "foreign createRequire base must not resolve against host module: {dep_specs:?}"
+    );
+
+    // Also verify fast-path (symbols: false) does not skip inline createRequire() even without
+    // `import.meta` (which exercises `FIND_CREATE_REQUIRE` directly).
+    let fast = extract(
+        Path::new("a.ts"),
+        "import { createRequire } from 'node:module';\nexport const x = createRequire(__filename)('my-pkg');\n",
+        &ExtractOptions {
+            symbols: false,
+            skip_bindings: true,
+            ..Default::default()
+        },
+        &Allocator::default(),
+    );
+    assert!(
+        fast.deps.iter().any(|d| d.specifier == "my-pkg"),
+        "fast path must extract inline createRequire: {:?}",
+        fast.deps
+    );
+}

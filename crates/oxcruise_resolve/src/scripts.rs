@@ -106,15 +106,15 @@ impl Ctx<'_> {
         let rest = &tokens[i + 1..];
 
         // Handle `./node_modules/.bin/<cmd>` or `node_modules/.bin/<cmd>`.
-        let cmd = if let Some(bin) = strip_node_modules_bin(raw_cmd) {
-            bin
+        let (cmd, explicit_bin) = if let Some(bin) = strip_node_modules_bin(raw_cmd) {
+            (bin, true)
         } else if raw_cmd.ends_with("/env") {
-            "env"
+            ("env", false)
         } else if raw_cmd.contains('/') || raw_cmd.contains('\\') {
             // Local script path or absolute binary path, not an npm package binary.
             return;
         } else {
-            raw_cmd
+            (raw_cmd, false)
         };
 
         if cmd.is_empty() || cmd.starts_with(['$', '-', '`']) || cmd.contains(char::is_whitespace) {
@@ -200,7 +200,7 @@ impl Ctx<'_> {
                 self.bins.insert(cmd.to_string());
                 self.handle_vp(rest, depth);
             }
-            _ if is_builtin_or_system(cmd) => {}
+            _ if !explicit_bin && is_builtin_or_system(cmd) => {}
             _ => {
                 self.bins.insert(cmd.to_string());
             }
@@ -1494,6 +1494,10 @@ fn is_pnpm_subcommand(sub: &str) -> bool {
             | "server"
             | "create"
             | "approve-builds"
+            | "change"
+            | "deprecate"
+            | "dist-tag"
+            | "undeprecate"
             | "help"
     )
 }
@@ -1611,6 +1615,9 @@ fn is_builtin_or_system(cmd: &str) -> bool {
             | "chmod"
             | "chown"
             | "chgrp"
+            | "chflags"
+            | "file"
+            | "xattr"
             | "which"
             | "whereis"
             | "find"
@@ -2042,5 +2049,20 @@ mod tests {
         let vu = extract_script_uses_with_own_scripts(&vercel, ["eslint"]);
         assert!(!vu.bins.contains(&"eslint".to_string()), "{:?}", vu.bins);
         assert!(vu.bins.contains(&"vite".to_string()), "{:?}", vu.bins);
+
+        // Newer pnpm subcommands, bun lint, cd && chains, and macOS/POSIX global binaries.
+        let extra = uses(&[
+            (
+                "release",
+                "pnpm change && pnpm deprecate && pnpm dist-tag ls && pnpm undeprecate",
+            ),
+            (
+                "lint",
+                "bun lint && chflags hidden out && file out && xattr -c out",
+            ),
+            ("sub", "cd packages/app && vitest run"),
+            ("explicit", "./node_modules/.bin/file src/index.ts"),
+        ]);
+        assert_eq!(extra.bins, ["file", "vitest"]);
     }
 }

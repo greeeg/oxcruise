@@ -105,7 +105,7 @@ impl Baseline {
                 )
             })?;
         }
-        std::fs::write(path, json)
+        crate::fix::write_atomic(path, json.as_bytes())
             .map_err(|e| format!("cannot write baseline file {}: {e}", path.display()))?;
         Ok(count)
     }
@@ -171,7 +171,7 @@ impl Baseline {
         let mut json = serde_json::to_string_pretty(&file)
             .map_err(|e| format!("cannot serialize baseline: {e}"))?;
         json.push('\n');
-        std::fs::write(path, json)
+        crate::fix::write_atomic(path, json.as_bytes())
             .map_err(|e| format!("cannot write baseline file {}: {e}", path.display()))?;
         Ok((kept_count, removed))
     }

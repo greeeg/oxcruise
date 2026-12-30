@@ -182,9 +182,14 @@ pub struct DeclaredManifest {
     pub deps: Vec<DeclaredDep>,
     /// Every package name this manifest declares in any section.
     pub declared: Vec<String>,
-    /// Files the manifest publishes as its interface (`main`, `module`, `types`, `bin`,
-    /// `exports`), relative to its directory without a leading `./`. May contain `*`.
+    /// Files the manifest publishes as its public interface (`main`, `module`, scalar `browser`,
+    /// `types`, `bin`, `exports`), relative to its directory without a leading `./`. May contain `*`.
     pub entry_files: Vec<String>,
+    /// Local replacement paths declared in an object `"browser"` map (`{ "./a.js": "./b.js" }`),
+    /// relative to the manifest's directory without a leading `./`. Kept reachable for dead-code
+    /// analysis without exposing them as public package interface entries.
+    #[serde(default)]
+    pub browser_entries: Vec<String>,
     /// `outDir` and `rootDir` of the `tsconfig.json` next to it, to map those files back to source.
     pub out_dir: Option<String>,
     pub root_dir: Option<String>,

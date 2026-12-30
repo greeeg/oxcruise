@@ -412,3 +412,163 @@ fn diff_detects_symlinked_pnpm_included_catalog_target_change() {
         "expected newly unused `cli-tool` after symlinked included catalog target change: {msgs:#?}"
     );
 }
+
+#[test]
+fn diff_named_ref_uses_merge_base_when_base_branch_moves_ahead() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        (
+            "src/lib.ts",
+            "export const used = 1;\nexport const preExistingDead = 2;\n",
+        ),
+    ]);
+    init_git_repo(d.path());
+
+    // Rename the initial branch explicitly so fixture setup is independent of `init.defaultBranch`,
+    // fork a feature branch, and advance the base branch by fixing `preExistingDead` there.
+    let base_branch = "base-branch";
+    git(d.path(), &["branch", "-M", base_branch]);
+
+    git(d.path(), &["checkout", "-b", "feature"]);
+    std::fs::write(
+        d.path().join("src/index.ts"),
+        "import { used } from './lib';\nconsole.log(used, 'feature edit');\n",
+    )
+    .unwrap();
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-m", "feature edit"]);
+
+    git(d.path(), &["checkout", base_branch]);
+    std::fs::write(d.path().join("src/lib.ts"), "export const used = 1;\n").unwrap();
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-m", "fix preExistingDead on base"]);
+
+    git(d.path(), &["checkout", "feature"]);
+
+    // `--diff=<base_branch>` must compare against the merge base, so the untouched
+    // `preExistingDead` export is NOT falsely flagged as newly introduced by `feature`.
+    let diff_arg = format!("--diff={base_branch}");
+    let clean = run_in(d.path(), &[&diff_arg, "-f", "json"]);
+    assert_eq!(
+        clean.result.code(),
+        0,
+        "diverged base fix must not fail feature PR gate:\n{}\n{}",
+        clean.stdout,
+        clean.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&clean.stdout).unwrap();
+    assert!(
+        json["violations"].as_array().unwrap().is_empty(),
+        "{}",
+        clean.stdout
+    );
+
+    // Adding a genuinely new unused export on `feature` IS still caught.
+    std::fs::write(
+        d.path().join("src/lib.ts"),
+        "export const used = 1;\nexport const preExistingDead = 2;\nexport const brandNewDead = 3;\n",
+    )
+    .unwrap();
+    let failed = run_in(d.path(), &[&diff_arg, "-f", "json"]);
+    assert_eq!(
+        failed.result.code(),
+        1,
+        "{}\n{}",
+        failed.stdout,
+        failed.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&failed.stdout).unwrap();
+    let msgs: Vec<&str> = json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["message"].as_str().unwrap())
+        .collect();
+    assert!(msgs.iter().any(|m| m.contains("brandNewDead")), "{msgs:#?}");
+    assert!(
+        !msgs.iter().any(|m| m.contains("preExistingDead")),
+        "{msgs:#?}"
+    );
+}
+
+#[test]
+fn diff_unrelated_history_emits_fallback_warning_in_human_and_json_output() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.ts" }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        ("src/index.ts", "export const main = 1;\n"),
+    ]);
+    init_git_repo(d.path());
+
+    let orig_branch = "orig-branch";
+    git(d.path(), &["branch", "-M", orig_branch]);
+
+    // Create an unrelated orphan branch so `git merge-base` fails.
+    git(d.path(), &["checkout", "--orphan", "orphan-base"]);
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-q", "-m", "orphan"]);
+
+    // Return to the original branch (unrelated to `orphan-base`).
+    git(d.path(), &["checkout", orig_branch]);
+
+    let human = run_in(d.path(), &["--diff=orphan-base"]);
+    assert_eq!(human.result, CliRunResult::Success, "{}", human.stderr);
+    assert!(
+        human
+            .stderr
+            .contains("could not find a merge-base with HEAD"),
+        "expected fallback warning on stderr in default human output: {}",
+        human.stderr
+    );
+
+    let quiet = run_in(d.path(), &["--diff=orphan-base", "--quiet"]);
+    assert_eq!(quiet.result, CliRunResult::Success, "{}", quiet.stderr);
+    assert!(
+        !quiet
+            .stderr
+            .contains("could not find a merge-base with HEAD"),
+        "--quiet must suppress fallback warning on stderr: {}",
+        quiet.stderr
+    );
+
+    let json_run = run_in(d.path(), &["--diff=orphan-base", "-f", "json"]);
+    assert_eq!(
+        json_run.result,
+        CliRunResult::Success,
+        "{}",
+        json_run.stderr
+    );
+    let json: serde_json::Value = serde_json::from_str(&json_run.stdout).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("merge-base"))),
+        "expected fallback warning in JSON warnings: {warnings:#?}"
+    );
+}

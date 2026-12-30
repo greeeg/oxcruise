@@ -172,6 +172,7 @@ impl Tester {
             declared: declared_names,
             deps: declared,
             entry_files: vec![],
+            browser_entries: vec![],
             out_dir: None,
             root_dir: None,
             script_bins: vec![],

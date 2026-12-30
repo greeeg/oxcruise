@@ -891,7 +891,7 @@ impl CliRunner {
             None => None,
         };
 
-        let loaded = match config_io::load(
+        let mut loaded = match config_io::load(
             &cwd,
             args.config.as_deref(),
             args.disable_nested_config,
@@ -1028,6 +1028,7 @@ impl CliRunner {
             });
         let mut initial_git_diff = None;
         let mut initial_git_diff_elapsed = Duration::ZERO;
+        let mut diff_warnings = Vec::new();
         if let (Some(git_ref), Some(o)) = (args.diff.as_deref(), opts.as_ref()) {
             let t = Instant::now();
             match crate::git_diff::resolve_git_diff(
@@ -1037,8 +1038,9 @@ impl CliRunner {
                 diff_wants_file_tree,
                 diff_wants_tool_config_entries,
             ) {
-                Ok(g) => {
+                Ok(mut g) => {
                     initial_git_diff_elapsed = t.elapsed();
+                    diff_warnings.append(&mut g.warnings);
                     initial_git_diff = Some(g);
                 }
                 Err(e) => {
@@ -1051,6 +1053,14 @@ impl CliRunner {
                 let _ = writeln!(err, "error: {msg}");
             }
             return Err(CliRunResult::InvalidOptions);
+        }
+        if !diff_warnings.is_empty() {
+            if !args.quiet {
+                for w in &diff_warnings {
+                    let _ = writeln!(err, "warning: {w}");
+                }
+            }
+            loaded.warnings.append(&mut diff_warnings);
         }
         let engine = engine.expect("no errors implies engine");
         let mut opts = opts.expect("no errors implies opts");
@@ -1141,6 +1151,11 @@ impl CliRunner {
             ) {
                 Ok(g) => {
                     diff_timings.git_diff = t.elapsed();
+                    if emit_warnings && !args.quiet {
+                        for w in &g.warnings {
+                            let _ = writeln!(err, "warning: {w}");
+                        }
+                    }
                     Some(g)
                 }
                 Err(e) => return Err(fail(err, e)),

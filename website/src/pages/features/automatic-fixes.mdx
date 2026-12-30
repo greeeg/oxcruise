@@ -41,6 +41,9 @@ A fix in pass 1 can unlock another fix in pass 2, for example when removing an e
 When two edits overlap in the same file, Oxcruise applies one in the current pass and the other in the next pass.
 If more fixes remain after 5 passes, Oxcruise prints a note to stderr asking you to run the command again.
 
+Each pass computes all edits in memory, writes files atomically with existing permissions and symlink targets intact, and restores earlier files if a write or deletion fails.
+When removal of an `export` statement in JS or TS creates an Automatic Semicolon Insertion hazard, Oxcruise inserts a `;` to keep the statements separate.
+
 ## Apply destructive fixes with `--fix-dangerously`
 
 ```sh

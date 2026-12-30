@@ -20,6 +20,24 @@ pub struct ExtractOptions {
     pub custom_jsdoc_tags: Vec<String>,
 }
 
+/// Stylesheet language of an embedded SFC `<style>` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SfcStyleLang {
+    Css,
+    Sass,
+    Less,
+}
+
+impl SfcStyleLang {
+    pub fn as_ext(self) -> &'static str {
+        match self {
+            Self::Css => "css",
+            Self::Sass => "scss",
+            Self::Less => "less",
+        }
+    }
+}
+
 /// Disambiguates stylesheet references that use the same specifier with different resolution
 /// rules (e.g. `@use './theme'` vs `@import url('./theme')` vs `@plugin 'pkg'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -31,6 +49,12 @@ pub enum StylesheetContext {
     Url,
     /// `@plugin` / `@config`: JavaScript/TypeScript module resolved with the JS resolver first.
     JsModule,
+    /// Embedded SFC `<style>` `@import`/`@use`/`@forward`/`@reference` or `<style src>`.
+    Sfc(SfcStyleLang),
+    /// Embedded SFC `<style>` `url(...)` / `@import url(...)`.
+    SfcUrl(SfcStyleLang),
+    /// Embedded SFC `<style>` `@plugin` / `@config`.
+    SfcJsModule(SfcStyleLang),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

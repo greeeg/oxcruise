@@ -1,9 +1,56 @@
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use oxcruise_core::{DeclaredDep, DeclaredManifest, DepKinds, DepSection, LineIndex, strip_jsonc};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
+
+/// Maximum manifest or tsconfig size read from disk (16 MiB), guarding against oversized files.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Open `path`, verify it refers to a regular file within [`MAX_MANIFEST_BYTES`], and read its
+/// bytes. Checks `metadata` before opening so FIFOs/devices do not block on `open()`, then
+/// re-checks `file.metadata()` on the open handle to guard against TOCTOU swaps.
+pub(crate) fn read_regular_bytes_capped_io(path: &Path) -> std::io::Result<Vec<u8>> {
+    let pre = std::fs::metadata(path)?;
+    if !pre.is_file() || pre.len() > MAX_MANIFEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file is not a regular file or exceeds size limit",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file is not a regular file or exceeds size limit",
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_regular_bytes_capped(path: &Path) -> Option<Vec<u8>> {
+    read_regular_bytes_capped_io(path).ok()
+}
+
+pub(crate) fn read_regular_to_string_capped_io(path: &Path) -> std::io::Result<String> {
+    let bytes = read_regular_bytes_capped_io(path)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn read_regular_to_string_capped(path: &Path) -> Option<String> {
+    read_regular_to_string_capped_io(path).ok()
+}
 
 /// Dependency names from a `package.json` map section, ignoring version values during parsing.
 #[derive(Debug, Default, Clone)]
@@ -79,7 +126,7 @@ impl Manifest {
         let path = dir.join("package.json");
         let text = match overlay {
             Some(ov) => ov.read_to_string(&path).ok()?,
-            None => std::fs::read_to_string(&path).ok()?,
+            None => read_regular_to_string_capped(&path)?,
         };
         let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
         let mut m: Manifest = serde_json::from_str(clean).ok()?;
@@ -118,7 +165,7 @@ impl Manifest {
         let path = self.dir.join("package.json");
         let text = match cache.and_then(|c| c.overlay()) {
             Some(ov) => ov.read_to_string(&path).unwrap_or_default(),
-            None => std::fs::read_to_string(&path).unwrap_or_default(),
+            None => read_regular_to_string_capped(&path).unwrap_or_default(),
         };
         self.declared_from_text(&text, root, peers, need_doc, workspace, cache, preloaded)
     }
@@ -183,9 +230,19 @@ impl Manifest {
         declared.dedup();
 
         let json_text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-        let (entry_files, script_uses, doc) = if need_doc {
+        let (entry_files, browser_entries, mut script_uses, extra_pkgs, doc) = if need_doc {
             let doc = serde_json::from_str::<serde_json::Value>(json_text).ok();
-            let entry_files = doc.as_ref().map(entry_files_from_doc).unwrap_or_default();
+            let (entry_files, browser_entries) = doc
+                .as_ref()
+                .map(manifest_entries_from_doc)
+                .unwrap_or_default();
+            let extra_pkgs = if peers {
+                doc.as_ref()
+                    .map(install_override_packages_from_doc)
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
             let script_uses = if peers {
                 doc.as_ref()
                     .map(scripts_from_doc)
@@ -194,11 +251,11 @@ impl Manifest {
             } else {
                 Default::default()
             };
-            (entry_files, script_uses, doc)
-        } else {
+            (entry_files, browser_entries, script_uses, extra_pkgs, doc)
+        } else if peers {
             let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
-            let entry_files = extras.into_entry_files();
-            let script_uses = if peers {
+            let (entry_files, browser_entries, extra_pkgs) = extras.into_entries_and_packages();
+            let script_uses = {
                 let scripts = serde_json::from_str::<PkgScripts>(json_text)
                     .map(|s| s.scripts.0)
                     .unwrap_or_default();
@@ -207,13 +264,40 @@ impl Manifest {
                 } else {
                     crate::scripts::extract_script_uses(&scripts)
                 }
-            } else {
-                Default::default()
             };
-            (entry_files, script_uses, None)
+            (entry_files, browser_entries, script_uses, extra_pkgs, None)
+        } else {
+            let entries = serde_json::from_str::<PkgEntries>(json_text).unwrap_or_default();
+            let (entry_files, browser_entries) = entries.into_entries();
+            (
+                entry_files,
+                browser_entries,
+                Default::default(),
+                vec![],
+                None,
+            )
         };
+        if peers {
+            if !extra_pkgs.is_empty() {
+                script_uses.packages.extend(extra_pkgs);
+            }
+            // Root manifest also credits packages named in `pnpm-workspace.yaml`
+            // `overrides:` and `patchedDependencies:`.
+            if let Some(ws) = workspace
+                && !ws.install_packages.is_empty()
+                && crate::plain(&self.dir).as_ref() == crate::plain(root).as_ref()
+            {
+                script_uses
+                    .packages
+                    .extend(ws.install_packages.iter().cloned());
+            }
+            if script_uses.packages.len() > 1 {
+                script_uses.packages.sort();
+                script_uses.packages.dedup();
+            }
+        }
 
-        let (out_dir, root_dir) = if entry_files.is_empty() {
+        let (out_dir, root_dir) = if entry_files.is_empty() && browser_entries.is_empty() {
             (None, None)
         } else {
             tsconfig_dirs(&self.dir, cache)
@@ -226,6 +310,7 @@ impl Manifest {
             deps,
             declared,
             entry_files,
+            browser_entries,
             out_dir,
             root_dir,
             script_bins: script_uses.bins,
@@ -326,9 +411,8 @@ impl PreloadedInstalled {
 
     /// Read and parse a single candidate `package.json` (lock-free, suitable for rayon).
     pub fn read_candidate(pkg_json: PathBuf, name: &str) -> (PathBuf, Option<InstalledMeta>) {
-        let meta = std::fs::read_to_string(&pkg_json)
-            .ok()
-            .map(|text| parse_installed_meta(&text, name));
+        let meta =
+            read_regular_to_string_capped(&pkg_json).map(|text| parse_installed_meta(&text, name));
         (pkg_json, meta)
     }
 
@@ -459,9 +543,8 @@ impl ManifestCache {
                     #[serde(default)]
                     deprecated: Option<serde_json::Value>,
                 }
-                let found = std::fs::read(dir.join("package.json"))
-                    .ok()
-                    .is_some_and(|bytes| {
+                let found =
+                    read_regular_bytes_capped(&dir.join("package.json")).is_some_and(|bytes| {
                         memchr::memmem::find(&bytes, b"\"deprecated\"").is_some()
                             && serde_json::from_slice::<DepOnly>(&bytes)
                                 .ok()
@@ -622,12 +705,99 @@ impl<'de> Deserialize<'de> for EntryStrings {
     }
 }
 
+/// Deserializes `package.json`'s `"browser"` field, preserving the distinction between a scalar
+/// public entry path (`"browser": "dist/browser.js"`) and a replacement map
+/// (`"browser": { "./a.js": "./b.js", "fs": "stream-browserify" }`).
+#[derive(Default)]
+struct BrowserField {
+    scalar_entry: Option<String>,
+    map_entries: Vec<String>,
+    packages: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for BrowserField {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BrowserField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string or browser replacement map")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BrowserField {
+                    scalar_entry: Some(v.to_string()),
+                    map_entries: vec![],
+                    packages: vec![],
+                })
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BrowserField {
+                    scalar_entry: Some(v),
+                    map_entries: vec![],
+                    packages: vec![],
+                })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut map_entries = vec![];
+                let mut packages = vec![];
+                while let Some((_, val)) =
+                    map.next_entry::<serde::de::IgnoredAny, StringOrIgnore>()?
+                {
+                    if let Some(s) = val.0 {
+                        if s.starts_with(['.', '/']) {
+                            map_entries.push(s);
+                        } else if let Some(pkg) = oxcruise_core::bare_package_name(&s) {
+                            packages.push(pkg);
+                        }
+                    }
+                }
+                Ok(BrowserField {
+                    scalar_entry: None,
+                    map_entries,
+                    packages,
+                })
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(BrowserField::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BrowserField::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BrowserField::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BrowserField::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BrowserField::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BrowserField::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BrowserField::default())
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Default, Deserialize)]
-struct PkgExtras {
+struct PkgEntries {
     #[serde(default)]
     main: EntryStrings,
     #[serde(default)]
     module: EntryStrings,
+    #[serde(default)]
+    browser: BrowserField,
     #[serde(default)]
     types: EntryStrings,
     #[serde(default)]
@@ -640,25 +810,253 @@ struct PkgExtras {
     exports: EntryStrings,
 }
 
-impl PkgExtras {
-    fn into_entry_files(self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .main
-            .0
-            .into_iter()
-            .chain(self.module.0)
-            .chain(self.types.0)
-            .chain(self.typings.0)
-            .chain(self.source.0)
-            .chain(self.bin.0)
-            .chain(self.exports.0)
-            .filter(|s| !s.is_empty() && !s.contains("://") && !s.starts_with("../"))
-            .map(|s| s.trim_start_matches("./").to_string())
-            .collect();
-        out.sort();
-        out.dedup();
-        out
+fn normalize_manifest_entries(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .into_iter()
+        .filter(|s| !s.is_empty() && !s.contains("://") && !s.starts_with("../"))
+        .map(|s| s.trim_start_matches("./").to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+impl PkgEntries {
+    fn into_entries(self) -> (Vec<String>, Vec<String>) {
+        let entry_files = normalize_manifest_entries(
+            self.main
+                .0
+                .into_iter()
+                .chain(self.module.0)
+                .chain(self.browser.scalar_entry)
+                .chain(self.types.0)
+                .chain(self.typings.0)
+                .chain(self.source.0)
+                .chain(self.bin.0)
+                .chain(self.exports.0),
+        );
+        let browser_entries = normalize_manifest_entries(self.browser.map_entries);
+        (entry_files, browser_entries)
     }
+}
+
+#[derive(Default, Deserialize)]
+struct PkgExtras {
+    #[serde(flatten)]
+    entries: PkgEntries,
+    #[serde(default)]
+    overrides: Option<serde_json::Value>,
+    #[serde(default)]
+    resolutions: Option<serde_json::Value>,
+    #[serde(default)]
+    pnpm: Option<serde_json::Value>,
+}
+
+impl PkgExtras {
+    fn into_entries_and_packages(mut self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut pkgs = std::mem::take(&mut self.entries.browser.packages);
+        if let Some(ref ov) = self.overrides {
+            collect_override_packages(ov, &mut pkgs);
+        }
+        if let Some(ref res) = self.resolutions {
+            collect_override_packages(res, &mut pkgs);
+        }
+        if let Some(ref pnpm) = self.pnpm {
+            if let Some(ov) = pnpm.get("overrides") {
+                collect_override_packages(ov, &mut pkgs);
+            }
+            if let Some(patched) = pnpm.get("patchedDependencies") {
+                collect_override_packages(patched, &mut pkgs);
+            }
+        }
+        let (entry_files, browser_entries) = self.entries.into_entries();
+        pkgs.sort();
+        pkgs.dedup();
+        (entry_files, browser_entries, pkgs)
+    }
+}
+
+/// Return the final `>`-separated segment of a pnpm/npm/yarn override selector without
+/// splitting on `>` / `>=` semver comparators inside a `@version` suffix (e.g. `foo@>=1`,
+/// `**/foo@>=1`, `parent@>=1>child@>=2`).
+fn last_override_chain_segment(key: &str) -> &str {
+    let bytes = key.as_bytes();
+    let mut last_sep: Option<usize> = None;
+    let mut at_comp_start = true;
+    let mut in_scope = false;
+    let mut in_version = false;
+    let mut ver_start = 0usize;
+    let mut ver_has_colon = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'>' => {
+                let is_comparator = in_version && {
+                    let next = bytes.get(i + 1).copied();
+                    let prev_non_ws = bytes[ver_start.saturating_sub(1)..i]
+                        .iter()
+                        .rev()
+                        .find(|c| !c.is_ascii_whitespace())
+                        .copied();
+                    let prev_is_ws = i > 0 && bytes[i - 1].is_ascii_whitespace();
+                    let next_non_ws = bytes[i + 1..]
+                        .iter()
+                        .find(|c| !c.is_ascii_whitespace())
+                        .copied();
+                    next == Some(b'=')
+                        || matches!(prev_non_ws, Some(b'@' | b'|'))
+                        || (prev_is_ws && next_non_ws.is_some_and(|c| c.is_ascii_digit()))
+                };
+                if !is_comparator {
+                    last_sep = Some(i);
+                    at_comp_start = true;
+                    in_scope = false;
+                    in_version = false;
+                    ver_has_colon = false;
+                }
+            }
+            b'@' => {
+                if at_comp_start {
+                    in_scope = true;
+                    at_comp_start = false;
+                } else if !in_scope && !in_version {
+                    in_version = true;
+                    ver_start = i + 1;
+                    ver_has_colon = false;
+                }
+            }
+            b':' => {
+                if in_version {
+                    ver_has_colon = true;
+                }
+                at_comp_start = false;
+            }
+            b'/' => {
+                if in_scope {
+                    in_scope = false;
+                } else if !in_version
+                    || (!ver_has_colon && !bytes.get(ver_start).is_some_and(|&c| c == b'.'))
+                {
+                    at_comp_start = true;
+                    in_version = false;
+                    ver_has_colon = false;
+                }
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => {
+                at_comp_start = false;
+            }
+        }
+    }
+    match last_sep {
+        Some(idx) => key[idx + 1..].trim(),
+        None => key,
+    }
+}
+
+/// Extract package names referenced by `overrides`, `resolutions`, `pnpm.overrides`, or
+/// `pnpm.patchedDependencies` (keys like `pkg@1.0.0`, `pkg@>=1`, `a>b@^2`, `**/c`, `**/a/b@1`,
+/// `@scope/a/b@1`, `@scope/pkg@1.2.3`, and `$dep` self-reference values).
+pub(crate) fn extract_override_key_package(key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.is_empty() || key == "." || key.starts_with('$') {
+        return None;
+    }
+    // pnpm uses `>` chains (`parent>child@1`); yarn uses `/` chains (`**/child@1`, `a/b@1`,
+    // `@scope/parent/child@1`). Split `>` outside `@version` ranges, then parse each `/`-separated
+    // selector component while preserving `@scope/name` pairs and return the final package.
+    let segment = last_override_chain_segment(key);
+    let mut last_pkg: Option<String> = None;
+    let mut parts = segment.split('/');
+    while let Some(raw_part) = parts.next() {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if part == "*" || part == "**" {
+            last_pkg = None;
+            continue;
+        }
+        if let Some(scope) = part.strip_prefix('@') {
+            let after_scope = parts.next()?.trim();
+            let (pkg, ver) = match after_scope.split_once('@') {
+                Some((p, v)) => (p, Some(v)),
+                None => (after_scope, None),
+            };
+            if scope.is_empty() || pkg.is_empty() {
+                return None;
+            }
+            last_pkg = Some(format!("@{scope}/{pkg}"));
+            if ver.is_some_and(|v| v.contains(':') || v.starts_with('.')) {
+                break;
+            }
+        } else {
+            let (pkg, ver) = match part.split_once('@') {
+                Some((p, v)) => (p, Some(v)),
+                None => (part, None),
+            };
+            if pkg.is_empty() || pkg == "*" || pkg == "**" {
+                last_pkg = None;
+            } else {
+                last_pkg = Some(pkg.to_string());
+            }
+            if ver.is_some_and(|v| v.contains(':') || v.starts_with('.')) {
+                break;
+            }
+        }
+    }
+    last_pkg.and_then(|name| oxcruise_core::bare_package_name(&name))
+}
+
+fn collect_override_packages(val: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(map) = val.as_object() else {
+        return;
+    };
+    for (k, v) in map {
+        if let Some(pkg) = extract_override_key_package(k) {
+            out.push(pkg);
+        }
+        match v {
+            serde_json::Value::String(s) => {
+                if let Some(dep_ref) = s.strip_prefix('$')
+                    && let Some(pkg) = oxcruise_core::bare_package_name(dep_ref)
+                {
+                    out.push(pkg);
+                }
+            }
+            serde_json::Value::Object(_) => collect_override_packages(v, out),
+            _ => {}
+        }
+    }
+}
+
+fn install_override_packages_from_doc(doc: &serde_json::Value) -> Vec<String> {
+    let mut pkgs = Vec::new();
+    if let Some(serde_json::Value::Object(map)) = doc.get("browser") {
+        for v in map.values() {
+            if let Some(s) = v.as_str()
+                && !s.starts_with(['.', '/'])
+                && let Some(pkg) = oxcruise_core::bare_package_name(s)
+            {
+                pkgs.push(pkg);
+            }
+        }
+    }
+    for key in ["overrides", "resolutions"] {
+        if let Some(v) = doc.get(key) {
+            collect_override_packages(v, &mut pkgs);
+        }
+    }
+    if let Some(pnpm) = doc.get("pnpm") {
+        if let Some(ov) = pnpm.get("overrides") {
+            collect_override_packages(ov, &mut pkgs);
+        }
+        if let Some(patched) = pnpm.get("patchedDependencies") {
+            collect_override_packages(patched, &mut pkgs);
+        }
+    }
+    pkgs.sort();
+    pkgs.dedup();
+    pkgs
 }
 
 #[derive(Default)]
@@ -757,8 +1155,9 @@ struct PkgScripts {
     scripts: ScriptsMap,
 }
 
-/// The files a package.json publishes: `main`, `module`, `types`, `bin`, `exports`, ...
-fn entry_files_from_doc(doc: &serde_json::Value) -> Vec<String> {
+/// The files a package.json publishes (`main`, `module`, scalar `browser`, `types`, `bin`,
+/// `exports`) separated from local replacement targets in an object `"browser"` map.
+fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<String>) {
     fn collect(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) => out.push(s.clone()),
@@ -768,6 +1167,7 @@ fn entry_files_from_doc(doc: &serde_json::Value) -> Vec<String> {
         }
     }
     let mut raw = vec![];
+    let mut raw_browser = vec![];
     for key in [
         "main", "module", "types", "typings", "source", "bin", "exports",
     ] {
@@ -775,14 +1175,25 @@ fn entry_files_from_doc(doc: &serde_json::Value) -> Vec<String> {
             collect(v, &mut raw);
         }
     }
-    let mut out: Vec<String> = raw
-        .into_iter()
-        .filter(|s| !s.is_empty() && !s.contains("://") && !s.starts_with("../"))
-        .map(|s| s.trim_start_matches("./").to_string())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+    if let Some(browser) = doc.get("browser") {
+        match browser {
+            serde_json::Value::String(s) => raw.push(s.clone()),
+            serde_json::Value::Object(o) => {
+                for v in o.values() {
+                    if let Some(s) = v.as_str()
+                        && s.starts_with(['.', '/'])
+                    {
+                        raw_browser.push(s.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (
+        normalize_manifest_entries(raw),
+        normalize_manifest_entries(raw_browser),
+    )
 }
 
 fn scripts_from_doc(doc: &serde_json::Value) -> Vec<(String, String)> {
@@ -828,10 +1239,10 @@ fn tsconfig_options(
     }
     let overlay = cache.and_then(|c| c.overlay());
     let text_res = match overlay {
-        Some(ov) => ov.read_to_string(&key),
-        None => std::fs::read_to_string(&key),
+        Some(ov) => ov.read_to_string(&key).ok(),
+        None => read_regular_to_string_capped(&key),
     };
-    let Ok(text) = text_res else {
+    let Some(text) = text_res else {
         if let Some(cache) = cache {
             cache
                 .tsconfigs
@@ -963,8 +1374,7 @@ fn read_installed_meta(
     {
         return hit.clone();
     }
-    let meta = std::fs::read_to_string(pkg_json)
-        .ok()
+    let meta = read_regular_to_string_capped(pkg_json)
         .map(|text| Arc::new(parse_installed_meta(&text, name)));
     if let Some(cache) = cache {
         cache
@@ -1534,6 +1944,180 @@ mod tests {
         assert_eq!(
             by_name("installed-alias").bins,
             ["installed-alias", "installed-real"]
+        );
+    }
+
+    #[test]
+    fn browser_field_and_install_overrides_are_extracted() {
+        let d = tree(&[
+            (
+                "pnpm-workspace.yaml",
+                concat!(
+                    "packages:\n",
+                    "  - packages/*\n",
+                    "overrides:\n",
+                    "  unused: warn\n",
+                    "  rules:\n",
+                    "    react-dom>scheduler: '^0.23.0'\n",
+                    "    csstype: '$csstype'\n",
+                    "patchedDependencies:\n",
+                    "  'left-pad@1.3.0': patches/left-pad@1.3.0.patch\n",
+                ),
+            ),
+            (
+                "package.json",
+                r#"{
+                  "browser": {
+                    "./lib/node.js": "./lib/browser.js",
+                    "fs": false,
+                    "node-fetch": "whatwg-fetch",
+                    "big.js": "decimal.js"
+                  },
+                  "overrides": {
+                    "foo@1.0.0": "^1.2.0",
+                    "parent": { "child": "$pinned-dep" }
+                  },
+                  "resolutions": {
+                    "**/bar": "2.0.0",
+                    "a/@scope/baz@1": "1.0.0"
+                  },
+                  "pnpm": {
+                    "patchedDependencies": {
+                      "@acme/patched@2.0.0": "patches/acme.patch"
+                    }
+                  }
+                }"#,
+            ),
+        ]);
+        let ws = crate::Workspace::discover(d.path());
+        let cache = ManifestCache::default();
+        let m = Manifest::read(d.path()).unwrap();
+        for need_doc in [false, true] {
+            let (decl, _) =
+                m.declared_inner(d.path(), true, need_doc, Some(&ws), Some(&cache), None);
+            assert!(
+                decl.browser_entries.contains(&"lib/browser.js".to_string()),
+                "need_doc={need_doc}: {:?}",
+                decl.browser_entries
+            );
+            assert!(
+                !decl.entry_files.contains(&"lib/browser.js".to_string()),
+                "browser-map target must stay out of public entry_files (need_doc={need_doc}): {:?}",
+                decl.entry_files
+            );
+            for pkg_name in ["whatwg-fetch", "decimal.js"] {
+                assert!(
+                    !decl.entry_files.contains(&pkg_name.to_string())
+                        && !decl.browser_entries.contains(&pkg_name.to_string()),
+                    "browser package replacement {pkg_name} must not become a local entry file (need_doc={need_doc}): entries={:?}, browser={:?}",
+                    decl.entry_files,
+                    decl.browser_entries
+                );
+            }
+            for expected in [
+                "@acme/patched",
+                "@scope/baz",
+                "bar",
+                "child",
+                "csstype",
+                "decimal.js",
+                "foo",
+                "left-pad",
+                "parent",
+                "pinned-dep",
+                "scheduler",
+                "whatwg-fetch",
+            ] {
+                assert!(
+                    decl.script_packages.iter().any(|p| p == expected),
+                    "need_doc={need_doc}: expected {expected} in {:?}",
+                    decl.script_packages
+                );
+            }
+        }
+
+        // Scalar `"browser": "dist/browser.js"` is a local entry file, never a package reference.
+        let scalar = tree(&[(
+            "package.json",
+            r#"{ "browser": "dist/browser.js", "dependencies": { "dist": "^1.0.0" } }"#,
+        )]);
+        let sm = Manifest::read(scalar.path()).unwrap();
+        for need_doc in [false, true] {
+            let (decl, _) =
+                sm.declared_inner(scalar.path(), true, need_doc, None, Some(&cache), None);
+            assert_eq!(decl.entry_files, vec!["dist/browser.js"]);
+            assert!(decl.browser_entries.is_empty());
+            assert!(
+                !decl.script_packages.iter().any(|p| p == "dist"),
+                "scalar browser entry must not credit package `dist` (need_doc={need_doc}): {:?}",
+                decl.script_packages
+            );
+        }
+
+        // Override selector edge cases (`**/parent/child@1`, `@scope/parent/child@1`, etc.).
+        assert_eq!(
+            extract_override_key_package("**/parent/child@1").as_deref(),
+            Some("child")
+        );
+        assert_eq!(
+            extract_override_key_package("parent/child@1").as_deref(),
+            Some("child")
+        );
+        assert_eq!(
+            extract_override_key_package("@scope/parent/child@1").as_deref(),
+            Some("child")
+        );
+        assert_eq!(
+            extract_override_key_package("@scope/parent/@other/child@^2").as_deref(),
+            Some("@other/child")
+        );
+        assert_eq!(extract_override_key_package("parent/*"), None);
+        // Version ranges containing `>` / `>=` must not be split as pnpm `>` parent chains.
+        assert_eq!(
+            extract_override_key_package("foo@>=1").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            extract_override_key_package("foo@>1.0.0 <2.0.0").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            extract_override_key_package("**/foo@>=1").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            extract_override_key_package("parent/foo@>=1").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            extract_override_key_package("@scope/foo@>=1").as_deref(),
+            Some("@scope/foo")
+        );
+        assert_eq!(
+            extract_override_key_package("parent>child@>=1").as_deref(),
+            Some("child")
+        );
+        assert_eq!(
+            extract_override_key_package("parent@>=1>child@>=2").as_deref(),
+            Some("child")
+        );
+        assert_eq!(
+            extract_override_key_package("parent@>=1 <2 > @scope/child@>=3").as_deref(),
+            Some("@scope/child")
+        );
+        assert_eq!(
+            extract_override_key_package("foo@<2 >1").as_deref(),
+            Some("foo")
+        );
+        // Path/protocol version suffixes with many slashes stay linear-time.
+        assert_eq!(
+            extract_override_key_package("foo@file:./vendor/pkg").as_deref(),
+            Some("foo")
+        );
+        let many_slashes = format!("foo@.{}", "/".repeat(50_000));
+        assert_eq!(
+            extract_override_key_package(&many_slashes).as_deref(),
+            Some("foo")
         );
     }
 }

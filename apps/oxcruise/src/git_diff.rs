@@ -23,6 +23,8 @@ pub struct GitDiffInput {
     pub overlay: Arc<OverlayFs>,
     /// `cwd`-relative `/`-separated paths of files modified (`M`/`T`) between base and current.
     pub git_modified_rel: FxHashSet<String>,
+    /// Non-fatal warnings produced while resolving the diff ref (e.g. shallow-clone fallback).
+    pub warnings: Vec<String>,
 }
 
 impl GitDiffInput {
@@ -60,6 +62,11 @@ impl GitDiffInput {
 
 /// Resolve `git_ref` (branch, tag, SHA, `HEAD`, or `A...B` merge-base range) and build an
 /// in-memory [`OverlayFs`] containing only the base blobs needed for module-graph discovery.
+///
+/// For a branch, tag, or commit SHA (such as `origin/main`) that differs from `HEAD`, resolves the
+/// merge base with `HEAD` so commits landing on the base branch after the fork do not cause false
+/// positives, falling back to the ref itself if no common ancestor exists (for example in a
+/// shallow clone).
 pub fn resolve_git_diff(
     cwd: &Path,
     git_ref: &str,
@@ -67,6 +74,8 @@ pub fn resolve_git_diff(
     wants_file_tree: bool,
     wants_tool_config_entries: bool,
 ) -> Result<GitDiffInput, String> {
+    let mut warnings = Vec::new();
+    let explicit_range = git_ref.contains("...");
     let target_ref = if let Some((left, right)) = git_ref.split_once("...") {
         let left = if left.is_empty() { "HEAD" } else { left };
         let right = if right.is_empty() { "HEAD" } else { right };
@@ -97,13 +106,30 @@ pub fn resolve_git_diff(
     let repo_root_raw = lines
         .next()
         .ok_or_else(|| "git rev-parse returned no repository root".to_string())?;
-    let base_sha_full = lines
+    let mut base_sha_full = lines
         .next()
         .ok_or_else(|| format!("invalid git ref `{git_ref}`"))?
         .trim()
         .to_string();
     let head_sha_full = lines.next().unwrap_or("").trim().to_string();
     let head_branch = lines.next().unwrap_or("HEAD").trim();
+
+    if !explicit_range && !head_sha_full.is_empty() && base_sha_full != head_sha_full {
+        match run_git(cwd, &["merge-base", &base_sha_full, &head_sha_full]) {
+            Ok(out) => {
+                let mb = out.trim();
+                if !mb.is_empty() {
+                    base_sha_full = mb.to_string();
+                }
+            }
+            Err(_) => {
+                let short = &base_sha_full[..7.min(base_sha_full.len())];
+                warnings.push(format!(
+                    "--diff={git_ref}: could not find a merge-base with HEAD (shallow clone or unrelated history); comparing directly against `{git_ref}` ({short})"
+                ));
+            }
+        }
+    }
 
     let repo_root = std::fs::canonicalize(repo_root_raw)
         .map(|p| oxcruise_resolve::simplify_path(&p))
@@ -352,6 +378,7 @@ pub fn resolve_git_diff(
         head_label,
         overlay: Arc::new(overlay),
         git_modified_rel,
+        warnings,
     })
 }
 

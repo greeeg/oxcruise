@@ -21,11 +21,13 @@ use oxcruise_core::{DepKinds, ModuleSystem, Span};
 
 static FIND_REQUIRE: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"require"));
+static FIND_CREATE_REQUIRE: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"createRequire"));
 static FIND_IMPORT_PAREN: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"import("));
 
 pub use facts::{
-    ExportFact, ExportKind, ExtractOptions, FileFacts, ImportFact, RawDependency,
+    ExportFact, ExportKind, ExtractOptions, FileFacts, ImportFact, RawDependency, SfcStyleLang,
     StylesheetContext, Suppression, UsedRefs,
 };
 
@@ -93,6 +95,24 @@ pub fn extract(
                 &source[block.start..block.end],
                 block.start as u32,
                 block.source_type,
+                &mut builder,
+            );
+        }
+        for ext_style in split.external_styles {
+            builder.push_dep_with_context(
+                ext_style.src,
+                DepKinds::IMPORT,
+                ModuleSystem::Esm,
+                Span::new(ext_style.start as u32, ext_style.end as u32),
+                ext_style.stmt_start as u32,
+                StylesheetContext::Sfc(ext_style.lang),
+            );
+        }
+        for style_block in split.style_blocks {
+            css::extract_sfc_style(
+                &source[style_block.start..style_block.end],
+                style_block.start as u32,
+                style_block.lang,
                 &mut builder,
             );
         }
@@ -172,6 +192,7 @@ pub(crate) fn collect_parsed(
         && record.has_module_syntax
         && record.import_metas.is_empty()
         && FIND_REQUIRE.find(text.as_bytes()).is_none()
+        && FIND_CREATE_REQUIRE.find(text.as_bytes()).is_none()
         && (!ret.program.source_type.is_typescript()
             || FIND_IMPORT_PAREN.find(text.as_bytes()).is_none());
     let skipped_ast = if base_can_skip {

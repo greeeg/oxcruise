@@ -15,8 +15,8 @@ This page compares Oxcruise with [Fallow](https://fallow.tools) in features, per
 | Architecture rules | `circular-dependencies`, `layers` (`default: "allow" \| "disallow" \| "strict"`), `visibility`, `folder-structure`, `package-exports`, `coupling`, `barrel-files`, `forbid` with `{name}` captures and `to.reachable`, architecture presets (`layered`, `hexagonal`, `feature-sliced`, `bulletproof`, `deep-modules`, `monorepo-strict`) | Circular dependencies, zone `boundaries` (`from`/`allow`), architecture presets (`layered`, `hexagonal`, `feature-sliced`, `bulletproof`), declarative rule packs |
 | Dead-code rules | `unused-modules`, `unused-exports` (values, types, enum and namespace members, duplicates, JSDoc tags including `@public`/`@internal`/`@ignore`/`@alpha`/`@beta`/`@deprecated` and custom tags), `unused-packages`, `type-only-dependencies`, `--production` | Unused files, exports, types, enum and class members, dependencies, type-only dependencies, unlisted dependencies, `--production`, JSDoc visibility tags |
 | Duplication and complexity | Not built-in | Built-in `dupes` (strict, mild, weak, semantic) and `health` (cyclomatic/cognitive complexity, git-churn hotspots, health score) |
-| Framework and tool awareness | 100+ static conventions (including framework export names), zero-I/O static AST extraction for tool configs (Vite, Vitest, Jest, Playwright, Cypress, Storybook, Webpack/Rspack, Next.js, ESLint, Babel, Tailwind/PostCSS, tsconfig, HTML), `package.json` `scripts`, `definePlugin({ entries, devEntries })` | Over 90 built-in framework plugins |
-| Custom plugins and API | User-authored TS/JS plugins (`definePlugin`), custom reporters, programmatic `cruise()` API | Native NAPI bindings (`@fallow-cli/fallow-node`) and JSON output; no user-authored custom rule plugin API |
+| Framework and tool awareness | 100+ static conventions (including framework export names), zero-I/O static AST extraction for tool configs (Vite, Vitest, Jest, Playwright, Cypress, Storybook, Webpack/Rspack, Next.js, ESLint, Babel, Tailwind/PostCSS, tsconfig, HTML), `package.json` `scripts`, `definePlugin({ entries, devEntries })` | Over 100 built-in framework plugins |
+| Custom plugins and API | User-authored TS/JS plugins (`definePlugin`) over a batched binary graph buffer, custom reporters, programmatic `cruise()` API | Native NAPI bindings (`@fallow-cli/fallow-node`), JSON output, and opt-in JS/TS code configs (`fallow.config.ts` with `--code-config allow`) with `defineRule` custom graph rules |
 | Languages | JS, TS, JSX, TSX, Vue, Svelte, Astro, MDX, CSS/SCSS/Less | JS, TS, JSX, TSX, Vue, Svelte, Astro, CSS (for duplication and styling) |
 | Automatic fixes | `--fix` (multi-pass convergence), `--fix-dry-run`, `--fix-dangerously` (delete `unused-modules` files) | `fallow fix` and `--dry-run` for safe unused code removal |
 | Incremental adoption & monorepos | `--diff[=GIT_REF]` (in-memory git-diff PR gate), `--affected`, `--workspace <GLOB>`, `--baseline`, `--write-baseline`, `--prune-baseline`, `--fail-on-stale-baseline`, `--report-unused-disable-directives`, nested monorepo configs | `fallow audit` (git-diff PR gate), baselines, `--workspace`, `fallow guard`, `fallow-ignore-*` |
@@ -27,7 +27,7 @@ This page compares Oxcruise with [Fallow](https://fallow.tools) in features, per
 ## Performance
 
 Both tools parse JS and TS with oxc, process modules in parallel with Rayon, and store the graph in flat contiguous arrays.
-The tables below show direct runs on an 11-core Apple M3 Pro (macOS) with `target/release/oxcruise` and native `fallow 4.0.0`.
+The tables below show direct runs on an 11-core Apple M3 Pro (macOS) with `target/release/oxcruise` and native `fallow 4.1.0`.
 Benchmarks cover a real-world TypeScript monorepo ([`twentyhq/twenty`](https://github.com/twentyhq/twenty) `v2.9.0`) and deterministic synthetic repositories.
 Values show the best wall time of 3 runs and peak RSS memory, with JSON output discarded.
 
@@ -39,14 +39,14 @@ At 1,000 synthetic modules, Oxcruise reports 1,318 violations (1,365 in `--produ
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.51 s / 270 MB | 1.73 s / 526 MB | 1.46 s / 558 MB | 3.4x |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.50 s / 281 MB | 3.23 s / 806 MB | 2.90 s / 844 MB | 6.4x |
-| 1,000 modules (synthetic TS) | 0.015 s / 25 MB | 0.045 s / 55 MB | 0.050 s / 50 MB | 3.1x |
-| 1,000 modules (synthetic TS, `--production`) | 0.013 s / 26 MB | 0.071 s / 67 MB | 0.094 s / 62 MB | 5.6x |
-| 5,000 modules (synthetic TS) | 0.055 s / 64 MB | 0.193 s / 130 MB | 0.178 s / 121 MB | 3.5x |
-| 5,000 modules (synthetic TS, `--production`) | 0.041 s / 63 MB | 0.281 s / 165 MB | 0.276 s / 160 MB | 6.9x |
-| 20,000 modules (synthetic TS) | 0.161 s / 155 MB | 0.769 s / 371 MB | 0.743 s / 355 MB | 4.8x |
-| 20,000 modules (synthetic TS, `--production`) | 0.161 s / 147 MB | 1.309 s / 504 MB | 1.201 s / 532 MB | 8.1x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.39 s / 276 MB | 1.24 s / 520 MB | 1.04 s / 548 MB | 3.1x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.40 s / 289 MB | 2.46 s / 826 MB | 1.98 s / 893 MB | 6.2x |
+| 1,000 modules (synthetic TS) | 0.014 s / 26 MB | 0.046 s / 56 MB | 0.064 s / 52 MB | 3.3x |
+| 1,000 modules (synthetic TS, `--production`) | 0.017 s / 28 MB | 0.081 s / 68 MB | 0.103 s / 62 MB | 4.8x |
+| 5,000 modules (synthetic TS) | 0.047 s / 64 MB | 0.172 s / 127 MB | 0.252 s / 127 MB | 3.7x |
+| 5,000 modules (synthetic TS, `--production`) | 0.048 s / 63 MB | 0.310 s / 159 MB | 0.311 s / 164 MB | 6.4x |
+| 20,000 modules (synthetic TS) | 0.406 s / 153 MB | 1.145 s / 360 MB | 0.843 s / 344 MB | 2.8x |
+| 20,000 modules (synthetic TS, `--production`) | 0.239 s / 146 MB | 1.398 s / 509 MB | 1.347 s / 522 MB | 5.9x |
 
 ### Circular dependencies
 
@@ -56,19 +56,19 @@ At 1,000 synthetic modules, Oxcruise reports 65 cycles and Fallow reports 70 cyc
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.43 s / 240 MB | 1.65 s / 541 MB | 1.43 s / 551 MB | 3.8x |
-| 1,000 modules (synthetic JS) | 0.011 s / 19 MB | 0.032 s / 46 MB | 0.045 s / 42 MB | 3.0x |
-| 5,000 modules (synthetic JS) | 0.041 s / 48 MB | 0.105 s / 89 MB | 0.133 s / 83 MB | 2.5x |
-| 20,000 modules (synthetic JS) | 0.150 s / 97 MB | 0.457 s / 225 MB | 0.466 s / 216 MB | 3.0x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.34 s / 230 MB | 1.21 s / 521 MB | 1.00 s / 552 MB | 3.6x |
+| 1,000 modules (synthetic JS) | 0.010 s / 19 MB | 0.032 s / 47 MB | 0.044 s / 42 MB | 3.1x |
+| 5,000 modules (synthetic JS) | 0.039 s / 47 MB | 0.101 s / 88 MB | 0.127 s / 90 MB | 2.6x |
+| 20,000 modules (synthetic JS) | 0.152 s / 100 MB | 0.490 s / 228 MB | 0.540 s / 212 MB | 3.2x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
 ## How they differ
 
 * **Architecture enforcement depth.** Oxcruise models custom architecture constraints with `forbid` rules (`{name}` captures, `!` negation, `to.reachable`, `to.dynamic`, `to.typeOnly`), `layers`, `visibility`, and `folder-structure`. Fallow focuses on zone boundaries and architecture presets.
-* **Custom extensibility.** Oxcruise lets you write custom rules and reporters in TypeScript with `definePlugin`, and query the graph in tests with `cruise()`. Fallow ships a wide set of built-in analyses instead of a user-authored rule plugin API.
+* **Custom extensibility.** Oxcruise loads TypeScript configs and custom plugins (`definePlugin`) with custom rules and reporters over a batched binary graph buffer, and offers a programmatic `cruise()` API for tests. Fallow adds opt-in JS/TS code configs (`--code-config allow`) with `defineRule` custom graph rules alongside its built-in analyses.
 * **Scope of analysis.** Oxcruise focuses on the module dependency graph and dead-code liveness. Fallow adds duplication, complexity hotspots, git-churn metrics, feature flags, security candidates, and mutation testing.
-* **Opt-in analyses and memory.** Oxcruise skips symbol extraction when no enabled rule requests it. This keeps cold runs lean and lowers peak RSS by 1.9x to 3.4x on the synthetic benchmarks.
+* **Opt-in analyses and memory.** Oxcruise skips symbol extraction when no enabled rule requests it. This keeps cold runs lean and lowers peak RSS by 1.9x to 3.5x on the synthetic benchmarks.
 * **Caching and editor tooling.** Fallow includes an incremental disk cache, `fallow watch`, an LSP server, a VS Code extension, and an MCP server. Oxcruise runs statelessly on each CLI invocation.
 
 ## What Oxcruise does not implement

@@ -90,7 +90,9 @@ declare_rule! {
     /// * Packages whose binaries run in `package.json` `scripts`, or that runtime flags preload (`node -r`, `--require`, `--import`, `--loader`).
     ///   The parser handles `&&`, `||`, `;`, `|`, subshells, env prefixes, and wrappers such as `npx`, `pnpm exec`, `cross-env`, and `dotenv`.
     /// * Packages that [tool configuration files](/reference/rules#tool-configuration-files) reference, when `conventions` allows that tool.
-    /// * Packages that a workspace package uses from a hoisted ancestor `package.json` through `scripts` or tool configuration files.
+    /// * Replacement packages in `package.json` `browser` maps, and packages in `overrides`, `resolutions`, `pnpm.overrides`, `pnpm.patchedDependencies`, or root `pnpm-workspace.yaml` `overrides` and `patchedDependencies`.
+    /// * `less` when the project has `.less` modules, and `stylus` when it has `.styl` or `.stylus` modules.
+    /// * Packages that a workspace package uses from a hoisted ancestor `package.json` through `scripts`, tool configuration files, or `.less` and `.styl` stylesheets.
     /// * `@types/x` follows `x`.
     /// * `@types/node` follows any built-in module.
     /// * The peer dependencies of a used package.
@@ -299,6 +301,7 @@ impl Rule for UnusedPackages {
         let g = cx.graph();
         let manifests = cx.manifests();
         let mut used: Vec<FxHashSet<&str>> = vec![FxHashSet::default(); manifests.len()];
+        let mut stylesheet_preprocessors: Vec<u8> = vec![0; manifests.len()];
         let mut owner: Vec<Option<ModuleId>> = vec![None; manifests.len()];
         for m in g.module_ids() {
             let module = g.module(m);
@@ -339,6 +342,11 @@ impl Rule for UnusedPackages {
                 if skip {
                     continue;
                 }
+            }
+            if module.path.ends_with(".less") {
+                stylesheet_preprocessors[i as usize] |= 1;
+            } else if module.path.ends_with(".styl") || module.path.ends_with(".stylus") {
+                stylesheet_preprocessors[i as usize] |= 2;
             }
             for id in g.out_edge_ids(m) {
                 let e = g.edge(id);
@@ -391,11 +399,18 @@ impl Rule for UnusedPackages {
         for (i, manifest) in manifests.iter().enumerate() {
             if manifest.script_bins.is_empty()
                 && manifest.script_packages.is_empty()
+                && stylesheet_preprocessors[i] == 0
                 && (self.production || manifest.tool_configs.is_empty())
             {
                 continue;
             }
             let ancestors = &ancestors_by_manifest[i];
+            if (stylesheet_preprocessors[i] & 1) != 0 {
+                mark_package_in_ancestors(&declared_sets, ancestors, "less", &mut used);
+            }
+            if (stylesheet_preprocessors[i] & 2) != 0 {
+                mark_package_in_ancestors(&declared_sets, ancestors, "stylus", &mut used);
+            }
             for bin in &manifest.script_bins {
                 for &anc in ancestors {
                     if let Some(providers) = bin_maps[anc].get(bin.as_str()) {

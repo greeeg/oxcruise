@@ -1398,6 +1398,7 @@ fn unused_exports_production_fix_protects_test_imports_without_test_runner_conve
         deps: vec![],
         declared: vec![],
         entry_files: vec!["src/index.ts".to_string()],
+        browser_entries: vec![],
         out_dir: None,
         root_dir: None,
         script_bins: vec![],
@@ -1496,6 +1497,7 @@ fn wrangler_main_modules_are_production_entries() {
         }],
         declared: vec!["hono".to_string()],
         entry_files: vec![],
+        browser_entries: vec![],
         out_dir: None,
         root_dir: None,
         script_bins: vec![],
@@ -1567,6 +1569,7 @@ fn vercel_tool_config_respects_unused_packages_conventions_false() {
         ],
         declared: vec!["dotenv".to_string(), "vite".to_string()],
         entry_files: vec!["src/index.ts".to_string()],
+        browser_entries: vec![],
         out_dir: None,
         root_dir: None,
         script_bins: vec![],
@@ -1627,4 +1630,45 @@ fn vercel_tool_config_respects_unused_packages_conventions_false() {
         .collect();
     assert!(msgs.iter().any(|m| m.contains("dotenv")), "{msgs:?}");
     assert!(msgs.iter().any(|m| m.contains("vite")), "{msgs:?}");
+}
+
+#[test]
+fn unused_packages_credits_less_and_stylus_from_stylesheet_modules() {
+    let report = deps(json!({ "sections": ["dependencies", "devDependencies"] }))
+        .with_manifest(
+            "",
+            &[
+                ("devDependencies", "less"),
+                ("devDependencies", "stylus"),
+                ("devDependencies", "unused-pkg"),
+            ],
+        )
+        .fail(&["src/index.ts", "src/theme.less", "src/extra.styl"]);
+    assert!(report.contains("unused-pkg"), "{report}");
+    assert!(!report.contains("`less`"), "{report}");
+    assert!(!report.contains("`stylus`"), "{report}");
+
+    deps(json!({ "sections": ["dependencies", "devDependencies"] }))
+        .with_manifest("", &[("devDependencies", "less")])
+        .pass(&["src/index.ts", "src/theme.less"]);
+
+    // Hoisted preprocessors declared in the root manifest are credited by child workspace stylesheets.
+    let hoisted = deps(json!({ "sections": ["dependencies", "devDependencies"] }))
+        .with_manifest(
+            "",
+            &[
+                ("devDependencies", "less"),
+                ("devDependencies", "stylus"),
+                ("devDependencies", "unused-root"),
+            ],
+        )
+        .with_manifest("packages/web", &[])
+        .fail(&[
+            "src/index.ts",
+            "packages/web/src/theme.less",
+            "packages/web/src/extra.stylus",
+        ]);
+    assert!(hoisted.contains("unused-root"), "{hoisted}");
+    assert!(!hoisted.contains("`less`"), "{hoisted}");
+    assert!(!hoisted.contains("`stylus`"), "{hoisted}");
 }

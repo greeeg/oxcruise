@@ -94,7 +94,7 @@ export interface CruiseOptions {
   config?: string | false | OxcruiseConfigInput;
   /** Restrict reported violations to files changed since a git ref (`string`) or an explicit list of changed files (`string[]`). */
   affected?: string | readonly string[];
-  /** Compare against a git ref (`true` defaults to `"HEAD"`) and report only newly introduced violations (the CLI's `--diff`). */
+  /** Compare against a git ref (`true` defaults to `"HEAD"`; resolves the merge base with `HEAD` for any branch, tag, or commit SHA other than `HEAD`) and report only newly introduced violations (the CLI's `--diff`). */
   diff?: string | true;
   /** Only report violations in matching workspace packages, by package name or directory glob (the CLI's `--workspace`). */
   workspace?: string | readonly string[];
@@ -402,7 +402,7 @@ export class CruiseResult {
 export interface VisualizeOptions extends Omit<CruiseOptions, "affected" | "workspace" | "diff"> {
   /** Output HTML file path (default: `"oxcruise-report.html"` relative to `cwd`). */
   outFile?: string;
-  /** Compare the current git state against a git ref (`true` defaults to `"HEAD"`) and highlight the diff and blast radius. */
+  /** Compare the current git state against a git ref (`true` defaults to `"HEAD"`; resolves the merge base with `HEAD` for any branch, tag, or commit SHA other than `HEAD`) and highlight the diff and blast radius. */
   diff?: string | true;
   /** Open the generated HTML report in the default browser (default: `false`). */
   open?: boolean;

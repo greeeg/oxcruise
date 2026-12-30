@@ -138,6 +138,7 @@ pub fn init_git_repo(dir: &Path) {
     git(dir, &["config", "commit.gpgsign", "false"]);
     git(dir, &["add", "."]);
     git(dir, &["commit", "-q", "-m", "initial"]);
+    git(dir, &["branch", "-M", "main"]);
 }
 
 pub fn extract_viz_data(html: &str) -> serde_json::Value {

@@ -234,6 +234,41 @@ impl Resolver {
         )
     }
 
+    /// Resolve a stylesheet reference from a non-stylesheet host file (such as an embedded
+    /// `<style>` block in `.vue`, `.svelte`, or `.astro`) using an explicit stylesheet extension
+    /// (`"css"`, `"scss"`, `"less"`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_stylesheet_as(
+        &self,
+        from_file: &Path,
+        specifier: &str,
+        mode: ResolveMode,
+        from_manifest: &mut Option<Option<std::sync::Arc<Manifest>>>,
+        from_tsconfig: Option<Option<&TsConfig>>,
+        style_mode: StylesheetResolveMode,
+        ext: &str,
+    ) -> Resolved {
+        if classify::is_skipped_specifier(specifier) {
+            return Resolved {
+                target: Target::Skip,
+                kinds: DepKinds::empty(),
+            };
+        }
+        if specifier.starts_with("node:") {
+            return classify::core(specifier);
+        }
+        let from_file = &*plain(from_file);
+        self.resolve_stylesheet(
+            from_file,
+            specifier,
+            mode,
+            classify::ManifestLookup::Lazy(from_manifest),
+            from_tsconfig,
+            style_mode,
+            ext,
+        )
+    }
+
     fn stylesheet_oxc(&self, kind: options::StylesheetKind) -> &ResolverImpl {
         let cell = match kind {
             options::StylesheetKind::Css => &self.css,
