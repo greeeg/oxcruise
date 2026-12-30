@@ -451,8 +451,17 @@ fn needs_asi_semicolon(
     next.is_some_and(is_asi_continuation_byte)
 }
 
+#[cfg(test)]
 fn apply_edits(bytes: &[u8], file: &str, edits: &[StagedEdit]) -> Result<Vec<u8>, String> {
-    let check_asi = is_js_ts_file(file);
+    apply_edits_inner(bytes, file, edits, is_js_ts_file(file))
+}
+
+fn apply_edits_inner(
+    bytes: &[u8],
+    file: &str,
+    edits: &[StagedEdit],
+    check_asi: bool,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut cursor = 0usize;
     let mut lookahead_cache: (usize, Option<u8>) = (0, None);
@@ -495,6 +504,28 @@ fn apply_edits(bytes: &[u8], file: &str, edits: &[StagedEdit]) -> Result<Vec<u8>
     Ok(out)
 }
 
+fn write_target_identity(root: &Path, norm: &str) -> PathBuf {
+    let path = root.join(norm);
+    if let Ok(canon) = std::fs::canonicalize(&path) {
+        return canon;
+    }
+    // Fall back to resolving symlinks (handling missing targets) or the joined path;
+    // Phase 1 will report any read error cleanly.
+    resolve_write_target(&path).unwrap_or(path)
+}
+
+fn is_deletable_file_type(ft: std::fs::FileType) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt as _;
+        ft.is_file() || ft.is_symlink_file()
+    }
+    #[cfg(not(windows))]
+    {
+        ft.is_file() || ft.is_symlink()
+    }
+}
+
 enum DeletedBackup {
     File {
         file: String,
@@ -502,7 +533,7 @@ enum DeletedBackup {
         bytes: Vec<u8>,
         meta: Option<FileMeta>,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Symlink {
         file: String,
         path: PathBuf,
@@ -548,14 +579,18 @@ fn rollback_deletes(backups: &[DeletedBackup], errors: &mut Vec<String>) {
                 Ok(_) => {}
                 Err(e) => errors.push(format!("{file} ({e})")),
             },
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             DeletedBackup::Symlink {
                 file,
                 path: del_path,
                 target,
             } => match std::fs::symlink_metadata(del_path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Err(e) = std::os::unix::fs::symlink(target, del_path) {
+                    #[cfg(unix)]
+                    let res = std::os::unix::fs::symlink(target, del_path);
+                    #[cfg(windows)]
+                    let res = std::os::windows::fs::symlink_file(target, del_path);
+                    if let Err(e) = res {
                         errors.push(format!("{file} ({e})"));
                     }
                 }
@@ -585,6 +620,12 @@ pub fn apply(root: &Path, violations: Vec<Violation>, opts: FixOptions) -> Resul
     apply_where(root, violations, opts, |_| true)
 }
 
+struct AcceptedTarget {
+    primary_file: String,
+    aliases: Vec<String>,
+    edits: Edits,
+}
+
 /// Like [`apply`], but only applies fixes whose target file satisfies `allow_file`.
 pub fn apply_where(
     root: &Path,
@@ -592,8 +633,10 @@ pub fn apply_where(
     opts: FixOptions,
     mut allow_file: impl FnMut(&str) -> bool,
 ) -> Result<Applied, String> {
-    // Accepted edits per normalized file path, kept sorted by start offset and non-overlapping.
-    let mut accepted: FxHashMap<String, Edits> = FxHashMap::default();
+    // Accepted edits per canonical write target, kept sorted by start offset and non-overlapping,
+    // so a symlink path and its target share one buffer and cannot overwrite each other.
+    let mut accepted: FxHashMap<PathBuf, AcceptedTarget> = FxHashMap::default();
+    let mut target_cache: FxHashMap<String, PathBuf> = FxHashMap::default();
     let mut planned_deletes: FxHashSet<String> = FxHashSet::default();
     let mut eligible: Vec<(usize, Violation, String)> = Vec::new();
     let (mut remaining, mut fixed) = (vec![], vec![]);
@@ -626,6 +669,18 @@ pub fn apply_where(
         eligible.push((idx, v, norm));
     }
 
+    // Canonical targets of non-symlink files scheduled for deletion so edits through a symlink
+    // pointing to a file being deleted are also deferred.
+    let mut planned_delete_targets: FxHashSet<PathBuf> = FxHashSet::default();
+    for del in &planned_deletes {
+        let path = root.join(del);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink())
+            && let Ok(canon) = std::fs::canonicalize(&path)
+        {
+            planned_delete_targets.insert(canon);
+        }
+    }
+
     let mut deleted: FxHashSet<String> = FxHashSet::default();
     for (idx, v, norm) in eligible {
         let fix = v.fix.as_ref().expect("eligible violation has a fix");
@@ -642,7 +697,15 @@ pub fn apply_where(
             remaining.push((idx, v));
             continue;
         }
-        let taken = accepted.get(&norm);
+        let target = target_cache
+            .entry(norm.clone())
+            .or_insert_with(|| write_target_identity(root, &norm))
+            .clone();
+        if planned_delete_targets.contains(&target) {
+            remaining.push((idx, v));
+            continue;
+        }
+        let taken = accepted.get(&target).map(|a| &a.edits);
         let clashes = fix.edits.iter().enumerate().any(|(i, &(s, e, _))| {
             let overlaps_taken = taken.is_some_and(|t| {
                 let pos = t.partition_point(|e2| e2.start < e);
@@ -659,10 +722,20 @@ pub fn apply_where(
             remaining.push((idx, v));
         } else {
             let check_asi = v.rule == "unused-exports";
-            let entry = accepted.entry(norm).or_default();
+            let entry = accepted.entry(target).or_insert_with(|| AcceptedTarget {
+                primary_file: norm.clone(),
+                aliases: Vec::new(),
+                edits: Vec::new(),
+            });
+            if norm < entry.primary_file {
+                entry.primary_file = norm.clone();
+            }
+            if !entry.aliases.iter().any(|a| a == &norm) {
+                entry.aliases.push(norm);
+            }
             for edit in &fix.edits {
-                let pos = entry.partition_point(|e2| e2.start < edit.0);
-                entry.insert(
+                let pos = entry.edits.partition_point(|e2| e2.start < edit.0);
+                entry.edits.insert(
                     pos,
                     StagedEdit {
                         start: edit.0,
@@ -677,17 +750,19 @@ pub fn apply_where(
     }
 
     let mut files: Vec<_> = accepted.into_iter().collect();
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_by(|a, b| a.1.primary_file.cmp(&b.1.primary_file));
     let mut modified_files: FxHashSet<String> = FxHashSet::default();
     let mut skipped_files: FxHashSet<String> = FxHashSet::default();
     // Phase 1: read and compute all modified file buffers in memory before touching disk.
     let mut staged_writes: Vec<(String, PathBuf, Vec<u8>, Vec<u8>)> =
         Vec::with_capacity(files.len());
-    for (file, edits) in files {
-        let path = root.join(&file);
-        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
+    for (target_path, entry) in files {
+        let file = entry.primary_file;
+        let bytes = std::fs::read(&target_path).map_err(|e| format!("cannot read {file}: {e}"))?;
         let has_bom = bytes.starts_with(UTF8_BOM);
-        let mut out = apply_edits(&bytes, &file, &edits)?;
+        let check_asi = target_path.to_str().is_some_and(is_js_ts_file)
+            || entry.aliases.iter().any(|f| is_js_ts_file(f));
+        let mut out = apply_edits_inner(&bytes, &file, &entry.edits, check_asi)?;
         if has_bom && !out.starts_with(UTF8_BOM) {
             let mut with_bom = Vec::with_capacity(UTF8_BOM.len() + out.len());
             with_bom.extend_from_slice(UTF8_BOM);
@@ -697,10 +772,13 @@ pub fn apply_where(
         // When `--baseline --fix` filters out a subset of `unused-packages` edits in a section
         // where every dependency was unused, applying only a subset can leave a stray/missing
         // comma. Recompute comma-removal ranges from the post-baseline violation subset.
-        if Path::new(&file)
-            .file_name()
-            .is_some_and(|n| n == "package.json")
-            && serde_json::from_slice::<serde::de::IgnoredAny>(strip_bom(&out)).is_err()
+        let is_pkg_json = target_path.file_name().is_some_and(|n| n == "package.json")
+            || entry.aliases.iter().any(|f| {
+                Path::new(f)
+                    .file_name()
+                    .is_some_and(|n| n == "package.json")
+            });
+        if is_pkg_json && serde_json::from_slice::<serde::de::IgnoredAny>(strip_bom(&out)).is_err()
         {
             let pkg_details: Vec<&str> = fixed
                 .iter()
@@ -709,14 +787,14 @@ pub fn apply_where(
                         && v.fix
                             .as_ref()
                             .and_then(|f| normalize_rel_target(&f.file))
-                            .is_some_and(|n| n == file)
+                            .is_some_and(|n| entry.aliases.iter().any(|a| a == &n))
                 })
                 .filter_map(|(_, v)| v.detail.as_deref())
                 .collect();
             let recomputed = std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|text| recompute_package_json_edits(text, &pkg_details))
-                .and_then(|new_edits| apply_edits(&bytes, &file, &new_edits).ok())
+                .and_then(|new_edits| apply_edits_inner(&bytes, &file, &new_edits, false).ok())
                 .map(|mut new_out| {
                     if has_bom && !new_out.starts_with(UTF8_BOM) {
                         let mut with_bom = Vec::with_capacity(UTF8_BOM.len() + new_out.len());
@@ -732,13 +810,13 @@ pub fn apply_where(
             if let Some(new_out) = recomputed {
                 out = new_out;
             } else {
-                skipped_files.insert(file);
+                skipped_files.extend(entry.aliases);
                 continue;
             }
         }
-        modified_files.insert(file.clone());
+        modified_files.extend(entry.aliases);
         if !opts.dry_run {
-            staged_writes.push((file, path, bytes, out));
+            staged_writes.push((file, target_path, bytes, out));
         }
     }
 
@@ -776,7 +854,7 @@ pub fn apply_where(
                 }
             };
             let file_type = meta.file_type();
-            if !file_type.is_file() && !file_type.is_symlink() {
+            if !is_deletable_file_type(file_type) {
                 let mut rollback_errs = Vec::new();
                 rollback_deletes(&deleted_backups, &mut rollback_errs);
                 rollback_writes(&staged_writes, &written_indices, &mut rollback_errs);
@@ -785,32 +863,28 @@ pub fn apply_where(
                     &rollback_errs,
                 ));
             }
-            let backup_res = {
-                #[cfg(unix)]
-                if meta.file_type().is_symlink() {
-                    std::fs::read_link(&path).map(|target| DeletedBackup::Symlink {
-                        file: file.clone(),
-                        path: path.clone(),
-                        target,
-                    })
-                } else {
-                    std::fs::read(&path).map(|bytes| DeletedBackup::File {
-                        file: file.clone(),
-                        path: path.clone(),
-                        bytes,
-                        meta: Some(FileMeta::from_metadata(&meta)),
-                    })
-                }
-                #[cfg(not(unix))]
-                {
-                    std::fs::read(&path).map(|bytes| DeletedBackup::File {
-                        file: file.clone(),
-                        path: path.clone(),
-                        bytes,
-                        meta: Some(FileMeta::from_metadata(&meta)),
-                    })
-                }
+            #[cfg(any(unix, windows))]
+            let backup_res = if file_type.is_symlink() {
+                std::fs::read_link(&path).map(|target| DeletedBackup::Symlink {
+                    file: file.clone(),
+                    path: path.clone(),
+                    target,
+                })
+            } else {
+                std::fs::read(&path).map(|bytes| DeletedBackup::File {
+                    file: file.clone(),
+                    path: path.clone(),
+                    bytes,
+                    meta: Some(FileMeta::from_metadata(&meta)),
+                })
             };
+            #[cfg(not(any(unix, windows)))]
+            let backup_res = std::fs::read(&path).map(|bytes| DeletedBackup::File {
+                file: file.clone(),
+                path: path.clone(),
+                bytes,
+                meta: Some(FileMeta::from_metadata(&meta)),
+            });
             let backup = match backup_res {
                 Ok(b) => b,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1559,5 +1633,82 @@ mod tests {
             "export const b = 2;\n",
             "earlier deletion must be rolled back"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliased_symlink_edits_combine_compatible_and_defer_overlapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("b.ts");
+        let link = dir.path().join("a.ts");
+        std::fs::write(&real, "abc").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let make_replace = |file: &str, s: u32, e: u32, rep: &str| {
+            let mut v =
+                Violation::module("acme/edit", ViolationLevel::Warn, ModuleId(0), "m".into());
+            v.fix = Some(Fix::safe(file.into(), vec![(s, e, rep.into())]));
+            v
+        };
+
+        // Compatible edits across symlink and target merge into one buffer (`AbC`).
+        let applied = apply(
+            dir.path(),
+            vec![
+                make_replace("a.ts", 0, 1, "A"),
+                make_replace("b.ts", 2, 3, "C"),
+            ],
+            FixOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(applied.fixed.len(), 2);
+        assert!(applied.remaining.is_empty());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "AbC");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must stay intact"
+        );
+        assert!(applied.modified_files.contains("a.ts"));
+        assert!(applied.modified_files.contains("b.ts"));
+
+        // Overlapping edits across symlink and target defer the second edit instead of losing one.
+        std::fs::write(&real, "abc").unwrap();
+        let applied2 = apply(
+            dir.path(),
+            vec![
+                make_replace("a.ts", 0, 2, "AB"),
+                make_replace("b.ts", 1, 3, "BC"),
+            ],
+            FixOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(applied2.fixed.len(), 1);
+        assert_eq!(applied2.remaining.len(), 1);
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "ABc");
+
+        // Edit through a symlink whose target is scheduled for deletion is deferred.
+        std::fs::write(&real, "abc").unwrap();
+        let mut del = Violation::module(
+            "unused-modules",
+            ViolationLevel::Warn,
+            ModuleId(1),
+            "unused".into(),
+        );
+        del.fix = Some(Fix::delete_file("b.ts".into()));
+        let applied3 = apply(
+            dir.path(),
+            vec![make_replace("a.ts", 0, 1, "A"), del],
+            FixOptions {
+                dry_run: false,
+                dangerous: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(applied3.fixed.len(), 1);
+        assert_eq!(applied3.remaining.len(), 1);
+        assert!(!real.exists());
     }
 }

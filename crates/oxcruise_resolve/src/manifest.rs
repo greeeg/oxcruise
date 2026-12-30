@@ -886,6 +886,7 @@ fn last_override_chain_segment(key: &str) -> &str {
     let mut in_scope = false;
     let mut in_version = false;
     let mut ver_start = 0usize;
+    let mut ver_has_colon = false;
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'>' => {
@@ -910,6 +911,7 @@ fn last_override_chain_segment(key: &str) -> &str {
                     at_comp_start = true;
                     in_scope = false;
                     in_version = false;
+                    ver_has_colon = false;
                 }
             }
             b'@' => {
@@ -919,17 +921,24 @@ fn last_override_chain_segment(key: &str) -> &str {
                 } else if !in_scope && !in_version {
                     in_version = true;
                     ver_start = i + 1;
+                    ver_has_colon = false;
                 }
+            }
+            b':' => {
+                if in_version {
+                    ver_has_colon = true;
+                }
+                at_comp_start = false;
             }
             b'/' => {
                 if in_scope {
                     in_scope = false;
                 } else if !in_version
-                    || (!bytes[ver_start..i].contains(&b':')
-                        && !bytes.get(ver_start).is_some_and(|&c| c == b'.'))
+                    || (!ver_has_colon && !bytes.get(ver_start).is_some_and(|&c| c == b'.'))
                 {
                     at_comp_start = true;
                     in_version = false;
+                    ver_has_colon = false;
                 }
             }
             b if b.is_ascii_whitespace() => {}
@@ -2098,6 +2107,16 @@ mod tests {
         );
         assert_eq!(
             extract_override_key_package("foo@<2 >1").as_deref(),
+            Some("foo")
+        );
+        // Path/protocol version suffixes with many slashes stay linear-time.
+        assert_eq!(
+            extract_override_key_package("foo@file:./vendor/pkg").as_deref(),
+            Some("foo")
+        );
+        let many_slashes = format!("foo@.{}", "/".repeat(50_000));
+        assert_eq!(
+            extract_override_key_package(&many_slashes).as_deref(),
             Some("foo")
         );
     }

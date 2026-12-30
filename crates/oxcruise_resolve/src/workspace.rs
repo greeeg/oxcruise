@@ -745,24 +745,67 @@ struct PnpmInclude {
 
 fn strip_yaml_inline_comment(s: &str) -> &str {
     let trimmed = s.trim_start();
-    if trimmed.starts_with('#') {
-        return "";
+    let bytes = trimmed.as_bytes();
+    let mut quote: u8 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if quote == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = b,
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                return trimmed[..i].trim_end();
+            }
+            _ => {}
+        }
+        i += 1;
     }
-    trimmed.split(" #").next().unwrap_or(trimmed).trim()
+    trimmed.trim_end()
 }
 
 fn split_yaml_mapping_key_val(line: &str) -> Option<(String, &str)> {
     let line = line.trim();
     if let Some(q @ ('"' | '\'')) = line.chars().next() {
-        let rest = &line[1..];
-        let close = rest.find(q)?;
-        let key = &rest[..close];
-        let after = rest[close + 1..].trim_start();
-        let val = after.strip_prefix(':')?;
-        return Some((key.to_string(), val));
+        let bytes = line.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            if q == '"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if q == '\'' && bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q as u8 {
+                let key = &line[1..i];
+                let after = line[i + 1..].trim_start();
+                let val = after.strip_prefix(':')?;
+                return Some((key.to_string(), val));
+            }
+            i += 1;
+        }
+        return None;
     }
-    let (k, v) = line.split_once(':')?;
-    Some((k.trim().to_string(), v))
+    let bytes = line.as_bytes();
+    let colon = bytes.iter().enumerate().find_map(|(i, &b)| {
+        (b == b':' && bytes.get(i + 1).is_none_or(u8::is_ascii_whitespace)).then_some(i)
+    })?;
+    Some((line[..colon].trim().to_string(), &line[colon + 1..]))
 }
 
 fn record_include_section(inc: &mut PnpmInclude, section: &str) {
@@ -966,9 +1009,9 @@ fn push_override_kv(k: &str, v: &str, dst: &mut Vec<String>) {
     }
 }
 
-/// Split a YAML flow mapping line at the first unquoted `}`, returning the slice before it and
-/// whether a closing `}` was found.
-fn split_before_flow_close(s: &str) -> (&str, bool) {
+/// Scan a YAML flow mapping slice for the closing `}` that brings `depth` to 0, respecting quotes
+/// and nested `{ ... }` mappings. Returns the slice before that `}` and whether it closed.
+fn scan_yaml_flow_close<'a>(s: &'a str, depth: &mut usize) -> (&'a str, bool) {
     let bytes = s.as_bytes();
     let mut quote: u8 = 0;
     let mut i = 0;
@@ -979,34 +1022,7 @@ fn split_before_flow_close(s: &str) -> (&str, bool) {
                 i += 2;
                 continue;
             }
-            if b == quote {
-                quote = 0;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = b,
-            b'}' => return (&s[..i], true),
-            _ => {}
-        }
-        i += 1;
-    }
-    (s, false)
-}
-
-/// Split comma-separated entries inside a YAML flow mapping (`{ a: "1", b: "2" }`), ignoring
-/// commas inside single or double quotes.
-fn split_yaml_flow_entries(inner: &str) -> Vec<&str> {
-    let bytes = inner.as_bytes();
-    let mut out = Vec::new();
-    let mut quote: u8 = 0;
-    let mut start = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quote != 0 {
-            if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
+            if quote == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
                 i += 2;
                 continue;
             }
@@ -1018,7 +1034,58 @@ fn split_yaml_flow_entries(inner: &str) -> Vec<&str> {
         }
         match b {
             b'\'' | b'"' => quote = b,
-            b',' => {
+            b'{' => *depth += 1,
+            b'}' => {
+                *depth = depth.saturating_sub(1);
+                if *depth == 0 {
+                    return (&s[..i], true);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (s, false)
+}
+
+/// Split a YAML flow mapping line at the matching unquoted `}`, returning the slice before it and
+/// whether a closing `}` was found.
+fn split_before_flow_close(s: &str) -> (&str, bool) {
+    let mut depth = 1usize;
+    scan_yaml_flow_close(s, &mut depth)
+}
+
+/// Split comma-separated entries inside a YAML flow mapping (`{ a: "1", b: "2" }`), ignoring
+/// commas inside quotes or nested `{ ... }` mappings.
+fn split_yaml_flow_entries(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut quote: u8 = 0;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if quote == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = b,
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
                 let part = inner[start..i].trim();
                 if !part.is_empty() {
                     out.push(part);
@@ -1036,15 +1103,60 @@ fn split_yaml_flow_entries(inner: &str) -> Vec<&str> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum OverrideSection {
+    None,
+    Overrides,
+    PatchedDependencies,
+}
+
+fn parse_top_flow_mapping(
+    section: OverrideSection,
+    inner: &str,
+    flat_overrides: &mut Vec<String>,
+    grouped_overrides: &mut Option<Vec<String>>,
+    patched: &mut Vec<String>,
+) {
+    for entry in split_yaml_flow_entries(inner) {
+        match section {
+            OverrideSection::None => {}
+            OverrideSection::Overrides => {
+                if let Some((k, raw_v)) = split_yaml_mapping_key_val(entry) {
+                    let v = raw_v.trim();
+                    if k == "rules"
+                        && let Some(after_brace) = v.strip_prefix('{')
+                    {
+                        let dst = grouped_overrides.get_or_insert_with(Vec::new);
+                        let (chunk, _) = split_before_flow_close(after_brace);
+                        for rule_entry in split_yaml_flow_entries(chunk) {
+                            if let Some((rk, rv)) = parse_yaml_kv(rule_entry) {
+                                push_override_kv(&rk, &rv, dst);
+                            }
+                        }
+                        continue;
+                    }
+                    let v = v.trim_matches(['"', '\'']);
+                    if !k.is_empty() && !v.is_empty() {
+                        push_override_kv(&k, v, flat_overrides);
+                    }
+                }
+            }
+            OverrideSection::PatchedDependencies => {
+                if let Some((k, _)) = parse_yaml_kv(entry)
+                    && let Some(pkg) = crate::manifest::extract_override_key_package(&k)
+                {
+                    patched.push(pkg);
+                }
+            }
+        }
+    }
+}
+
 /// Extract package names referenced by `overrides:` (flat or grouped `rules:`) and
 /// `patchedDependencies:` in `pnpm-workspace.yaml`.
 fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
-    enum Section {
-        None,
-        Overrides,
-        PatchedDependencies,
-    }
-    let mut section = Section::None;
+    let mut section = OverrideSection::None;
+    let mut top_flow: Option<(OverrideSection, String, usize)> = None;
     let mut in_override_rules = false;
     let mut in_override_rules_flow = false;
     let mut override_rules_indent = 0usize;
@@ -1057,20 +1169,66 @@ fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if let Some((flow_sec, mut buf, mut depth)) = top_flow.take() {
+            let line = strip_yaml_inline_comment(trimmed);
+            let (chunk, closed) = scan_yaml_flow_close(line, &mut depth);
+            if !chunk.is_empty() {
+                if !buf.is_empty() {
+                    buf.push(' ');
+                }
+                buf.push_str(chunk);
+            }
+            if closed {
+                parse_top_flow_mapping(
+                    flow_sec,
+                    &buf,
+                    &mut flat_overrides,
+                    &mut grouped_overrides,
+                    &mut patched,
+                );
+            } else {
+                top_flow = Some((flow_sec, buf, depth));
+            }
+            continue;
+        }
         let indent = raw_line.len() - raw_line.trim_start().len();
         if indent == 0 {
             in_override_rules = false;
             in_override_rules_flow = false;
-            section = match strip_yaml_inline_comment(trimmed) {
-                "overrides:" => Section::Overrides,
-                "patchedDependencies:" => Section::PatchedDependencies,
-                _ => Section::None,
-            };
+            section = OverrideSection::None;
+            let line = strip_yaml_inline_comment(trimmed);
+            if let Some((key, raw_val)) = split_yaml_mapping_key_val(line) {
+                let target = match key.as_str() {
+                    "overrides" => OverrideSection::Overrides,
+                    "patchedDependencies" => OverrideSection::PatchedDependencies,
+                    _ => OverrideSection::None,
+                };
+                if !matches!(target, OverrideSection::None) {
+                    let val = raw_val.trim();
+                    if val.is_empty() {
+                        section = target;
+                    } else if let Some(after_brace) = val.strip_prefix('{') {
+                        let mut depth = 1usize;
+                        let (chunk, closed) = scan_yaml_flow_close(after_brace, &mut depth);
+                        if closed {
+                            parse_top_flow_mapping(
+                                target,
+                                chunk,
+                                &mut flat_overrides,
+                                &mut grouped_overrides,
+                                &mut patched,
+                            );
+                        } else {
+                            top_flow = Some((target, chunk.to_string(), depth));
+                        }
+                    }
+                }
+            }
             continue;
         }
         match section {
-            Section::None => {}
-            Section::Overrides => {
+            OverrideSection::None => {}
+            OverrideSection::Overrides => {
                 let line = strip_yaml_inline_comment(trimmed);
                 if in_override_rules_flow {
                     let dst = grouped_overrides.get_or_insert_with(Vec::new);
@@ -1089,10 +1247,10 @@ fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
                     in_override_rules = false;
                 }
                 if !in_override_rules
-                    && let Some(rest) = line.strip_prefix("rules:")
-                    && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    && let Some((key, raw_val)) = split_yaml_mapping_key_val(line)
+                    && key == "rules"
                 {
-                    let val = rest.trim();
+                    let val = raw_val.trim();
                     if val.is_empty() {
                         in_override_rules = true;
                         override_rules_indent = indent;
@@ -1121,7 +1279,7 @@ fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
                     push_override_kv(&k, &v, dst);
                 }
             }
-            Section::PatchedDependencies => {
+            OverrideSection::PatchedDependencies => {
                 if let Some((k, _)) = parse_yaml_kv(trimmed)
                     && let Some(pkg) = crate::manifest::extract_override_key_package(&k)
                 {
@@ -1138,14 +1296,13 @@ fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
 }
 
 fn parse_yaml_kv(line: &str) -> Option<(String, String)> {
-    let line = line.split(" #").next().unwrap_or(line).trim();
-    let (k, v) = line.split_once(':')?;
-    let k = k.trim().trim_matches(['"', '\'']);
-    let v = v.trim().trim_matches(['"', '\'']);
+    let line = strip_yaml_inline_comment(line);
+    let (k, raw_v) = split_yaml_mapping_key_val(line)?;
+    let v = raw_v.trim().trim_matches(['"', '\'']);
     if k.is_empty() || v.is_empty() {
         return None;
     }
-    Some((k.to_string(), v.to_string()))
+    Some((k, v.to_string()))
 }
 
 /// The `packages:` list of `pnpm-workspace.yaml`. Only the plain block-list
@@ -1529,6 +1686,49 @@ mod tests {
         assert_eq!(
             pnpm_install_override_packages(flat_rules_pkg),
             vec!["rules"]
+        );
+
+        // Quoted section keys and flow mappings for `overrides` and `patchedDependencies`.
+        assert_eq!(
+            pnpm_install_override_packages("overrides: {foo: '^1.0.0'}\n"),
+            vec!["foo"]
+        );
+        assert_eq!(
+            pnpm_install_override_packages("\"overrides\":\n  foo: '^1.0.0'\n"),
+            vec!["foo"]
+        );
+        assert_eq!(
+            pnpm_install_override_packages(
+                "'overrides': { foo: '^1.0.0', bar: '$baz' } # comment\n"
+            ),
+            vec!["bar", "baz", "foo"]
+        );
+        assert_eq!(
+            pnpm_install_override_packages(concat!(
+                "overrides: {\n",
+                "  foo: '^1.0.0',\n",
+                "  bar: '$baz'\n",
+                "}\n",
+                "patchedDependencies: { 'qux@1.0.0': 'patches/qux.patch' }\n",
+            )),
+            vec!["bar", "baz", "foo", "qux"]
+        );
+        assert_eq!(
+            pnpm_install_override_packages(concat!(
+                "\"overrides\": { unused: warn, rules: { 'foo@>=1': '^1.0.0' } }\n",
+                "\"patchedDependencies\":\n",
+                "  '@scope/pkg@1.0.0': patches/pkg.patch\n",
+            )),
+            vec!["@scope/pkg", "foo"]
+        );
+        assert_eq!(
+            pnpm_install_override_packages(concat!(
+                "\"overrides\":\n",
+                "  unused: warn\n",
+                "  \"rules\":\n",
+                "    foo: '^1.0.0'\n",
+            )),
+            vec!["foo"]
         );
     }
 
