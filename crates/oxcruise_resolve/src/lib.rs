@@ -598,17 +598,52 @@ impl Resolver {
                 ext,
             );
         }
+        let spec_style_kind = stylesheet_kind_for_specifier(specifier);
         match self.oxc(mode).resolve_file(from_file, specifier) {
-            Ok(res) => classify::resolved(
-                self,
-                from_file,
-                from_manifest,
-                from_tsconfig,
-                specifier,
-                res.into_path_buf(),
-            ),
+            Ok(res) => {
+                let path = res.into_path_buf();
+                // If a JS/TS/SFC file imports a stylesheet subpath (e.g. `pkg/styles.css`) and a
+                // package's `exports` lists `"types"` first without `"import"`/`"default"`, fall
+                // back to the stylesheet resolver (`style` export condition) so we resolve the CSS
+                // asset instead of a `.d.ts` file.
+                if let Some(kind) = spec_style_kind
+                    && is_dts_path(&path)
+                    && let Ok(style_res) =
+                        self.stylesheet_oxc(kind).resolve_file(from_file, specifier)
+                {
+                    return classify::resolved(
+                        self,
+                        from_file,
+                        from_manifest,
+                        from_tsconfig,
+                        specifier,
+                        style_res.into_path_buf(),
+                    );
+                }
+                classify::resolved(
+                    self,
+                    from_file,
+                    from_manifest,
+                    from_tsconfig,
+                    specifier,
+                    path,
+                )
+            }
             Err(ResolveError::Builtin { resolved, .. }) => classify::core(&resolved),
             Err(e) => {
+                if let Some(kind) = spec_style_kind
+                    && let Ok(style_res) =
+                        self.stylesheet_oxc(kind).resolve_file(from_file, specifier)
+                {
+                    return classify::resolved(
+                        self,
+                        from_file,
+                        from_manifest,
+                        from_tsconfig,
+                        specifier,
+                        style_res.into_path_buf(),
+                    );
+                }
                 // Fallback for relative filenames containing a literal `?` (e.g. `./what?v.ts`)
                 // which `oxc_resolver` strips as a query string before probing disk.
                 if (specifier.starts_with("./") || specifier.starts_with("../"))
@@ -869,6 +904,26 @@ fn diff_paths(path: &Path, base: &Path) -> Option<PathBuf> {
         }
     }
     Some(out.iter().map(|c| c.as_os_str()).collect())
+}
+
+fn stylesheet_kind_for_specifier(specifier: &str) -> Option<options::StylesheetKind> {
+    let path = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    let (_, ext) = path.rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("css") {
+        Some(options::StylesheetKind::Css)
+    } else if ext.eq_ignore_ascii_case("scss") || ext.eq_ignore_ascii_case("sass") {
+        Some(options::StylesheetKind::Sass)
+    } else if ext.eq_ignore_ascii_case("less") {
+        Some(options::StylesheetKind::Less)
+    } else {
+        None
+    }
+}
+
+fn is_dts_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".d.ts") || n.ends_with(".d.mts") || n.ends_with(".d.cts"))
 }
 
 #[cfg(test)]
@@ -1174,6 +1229,56 @@ mod path_tests {
                 )
                 .target,
             Target::Local(root.join("src/theme.scss"))
+        );
+    }
+
+    #[test]
+    fn js_import_of_css_subpath_uses_style_export_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.ts"), "import 'ui-kit/styles.css';\n").unwrap();
+        let pkg_dir = root.join("node_modules/ui-kit");
+        std::fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{
+                "name": "ui-kit",
+                "exports": {
+                    "./styles.css": {
+                        "types": "./dist/styles.d.ts",
+                        "style": "./dist/styles.css"
+                    },
+                    "./theme.scss": {
+                        "sass": "./dist/theme.scss"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(pkg_dir.join("dist/styles.d.ts"), "export {};\n").unwrap();
+        std::fs::write(pkg_dir.join("dist/styles.css"), "body {}\n").unwrap();
+        std::fs::write(pkg_dir.join("dist/theme.scss"), "$c: red;\n").unwrap();
+
+        let resolver = Resolver::new(ResolveConfig::new(&root));
+        let app_ts = root.join("src/app.ts");
+
+        let css_res = resolver.resolve(&app_ts, "ui-kit/styles.css", ResolveMode::Esm);
+        assert_eq!(
+            css_res.target,
+            Target::Npm {
+                path: pkg_dir.join("dist/styles.css"),
+                package: "ui-kit".into(),
+            }
+        );
+
+        let scss_res = resolver.resolve(&app_ts, "ui-kit/theme.scss", ResolveMode::Esm);
+        assert_eq!(
+            scss_res.target,
+            Target::Npm {
+                path: pkg_dir.join("dist/theme.scss"),
+                package: "ui-kit".into(),
+            }
         );
     }
 }

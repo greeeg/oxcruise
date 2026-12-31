@@ -10,9 +10,10 @@ use oxcruise_core::{DeclaredManifest, ToolConfigFact, strip_jsonc};
 use oxcruise_extract::tool_config::{
     JsConfigEval, eval_js_config, extract_babel_config, extract_cypress_config,
     extract_eslint_config, extract_generic_config, extract_html_script_entries,
-    extract_jest_config, extract_next_config, extract_playwright_config, extract_storybook_config,
-    extract_tsconfig, extract_vercel_scripts, extract_vite_config, extract_vitest_config,
-    extract_webpack_config, extract_wrangler_json, extract_wrangler_toml, vite_root,
+    extract_jest_config, extract_next_config, extract_playwright_config, extract_rollup_config,
+    extract_storybook_config, extract_tsconfig, extract_vercel_scripts, extract_vite_config,
+    extract_vitest_config, extract_webpack_config, extract_wrangler_json, extract_wrangler_toml,
+    vite_root,
 };
 use oxcruise_resolve::OverlayFs;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -84,6 +85,64 @@ fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
         }
     }
     out
+}
+
+/// Follow local relative `tsconfig` `extends` targets (including shared configs whose filename
+/// does not start with `tsconfig.`, such as `./base.json` or `../configs/ts.json`) up to 4 hops
+/// so packages referenced in their `extends` or `compilerOptions` are credited.
+fn collect_extended_tsconfig_facts(
+    start_dir: &Path,
+    initial: &Value,
+    canon_root: Option<&Path>,
+    canon_dir: Option<&Path>,
+    overlay: Option<&OverlayFs>,
+    push_fact: &mut impl FnMut(ToolConfigFact),
+) {
+    let mut visited: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut stack: Vec<(PathBuf, Value, u8)> = vec![(start_dir.to_path_buf(), initial.clone(), 0)];
+    while let Some((cur_dir, val, depth)) = stack.pop() {
+        if depth >= 4 {
+            continue;
+        }
+        let Some(ext) = val.get("extends") else {
+            continue;
+        };
+        let specs: Vec<&str> = match ext {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+            _ => continue,
+        };
+        for raw in specs {
+            if !raw.starts_with("./") && !raw.starts_with("../") {
+                continue;
+            }
+            let base = join_normalized(&cur_dir, raw);
+            let candidates = if base.extension().is_some() {
+                vec![base]
+            } else {
+                vec![
+                    PathBuf::from(format!("{}.json", base.display())),
+                    base.join("tsconfig.json"),
+                ]
+            };
+            for cand in candidates {
+                if !visited.insert(cand.clone()) {
+                    continue;
+                }
+                let Ok(source) = read_file_to_string(&cand, canon_root, canon_dir, overlay) else {
+                    continue;
+                };
+                let Ok(ext_val) = serde_json::from_str::<Value>(&strip_jsonc(&source)) else {
+                    break;
+                };
+                push_fact(extract_tsconfig(&ext_val));
+                if let Some(parent) = cand.parent() {
+                    stack.push((parent.to_path_buf(), ext_val, depth + 1));
+                }
+                break;
+            }
+        }
+    }
 }
 
 /// Statically discover tool config facts in `dir` (and embedded keys in `pkg_json`).
@@ -202,9 +261,24 @@ pub(crate) fn discover(
             }
             ConfigKind::Tsconfig => {
                 push_fact(extract_tsconfig(&eval.value));
+                collect_extended_tsconfig_facts(
+                    dir,
+                    &eval.value,
+                    canon_root.as_deref(),
+                    canon_dir.as_deref(),
+                    overlay,
+                    &mut push_fact,
+                );
             }
             ConfigKind::Webpack { convention } => {
                 push_fact(extract_webpack_config(
+                    convention,
+                    &eval.value,
+                    &eval.imports,
+                ));
+            }
+            ConfigKind::Rollup { convention } => {
+                push_fact(extract_rollup_config(
                     convention,
                     &eval.value,
                     &eval.imports,
@@ -341,6 +415,9 @@ enum ConfigKind {
     Webpack {
         convention: &'static str,
     },
+    Rollup {
+        convention: &'static str,
+    },
     Eslint,
     Cypress,
     Next,
@@ -417,14 +494,12 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
         })
     } else if is_js_config_stem(name, "rollup.config") || is_js_config_stem(name, "rolldown.config")
     {
-        Some(ConfigKind::Generic {
+        Some(ConfigKind::Rollup {
             convention: if name.starts_with("rolldown") {
                 "rolldown"
             } else {
                 "rollup"
             },
-            entry_keys: &["input"],
-            pkg_keys: &[],
         })
     } else if is_js_config_stem(name, "tsup.config") || is_js_config_stem(name, "tsdown.config") {
         Some(ConfigKind::Generic {
@@ -597,5 +672,50 @@ mod tests {
         assert_eq!(facts_ov.len(), 1);
         assert_eq!(facts_ov[0].convention, "wrangler");
         assert_eq!(facts_ov[0].entries, vec!["src/worker.ts"]);
+    }
+
+    #[test]
+    fn follows_local_relative_tsconfig_extends_with_non_standard_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "./config/base" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/base.json"),
+            r#"{
+                "extends": "@acme/tsconfig/base.json",
+                "compilerOptions": {
+                    "types": ["vitest/globals"],
+                    "jsxImportSource": "@emotion/react",
+                    "plugins": [{ "name": "typescript-plugin-css-modules" }]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(
+            ts.packages.contains(&"@acme/tsconfig".to_string()),
+            "{ts:?}"
+        );
+        assert!(
+            ts.packages.contains(&"@emotion/react".to_string()),
+            "{ts:?}"
+        );
+        assert!(
+            ts.packages
+                .contains(&"typescript-plugin-css-modules".to_string()),
+            "{ts:?}"
+        );
+        assert!(
+            ts.packages.contains(&"vitest/globals".to_string()),
+            "{ts:?}"
+        );
     }
 }

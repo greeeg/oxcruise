@@ -290,7 +290,7 @@ impl UnusedExports {
         cx: &RuleCtx<'a>,
     ) -> &'a [Vec<&'static crate::conventions::Convention>] {
         self.framework_convs.get_or_init(|| {
-            if !self.config.include_entry_exports || !self.config.conventions.is_enabled() {
+            if !self.config.conventions.is_enabled() {
                 return vec![];
             }
             let filters = [self.config.conventions.clone()];
@@ -566,7 +566,10 @@ impl Rule for UnusedExports {
             }
         }
         let _ = self.usage(cx);
-        if self.config.include_entry_exports {
+        if self.config.conventions.is_enabled()
+            && (self.config.include_entry_exports
+                || self.config.duplicates != DuplicateExports::Off)
+        {
             let _ = self.framework_convs_by_manifest(cx);
         }
     }
@@ -590,8 +593,13 @@ impl Rule for UnusedExports {
         {
             return;
         }
+        // Only match framework convention globs when needed: `includeEntryExports` checks every
+        // module, while duplicate-export framework-name suppression only runs on modules that
+        // actually export one binding under multiple names.
+        let has_duplicate = self.config.duplicates != DuplicateExports::Off
+            && module.exports.iter().any(|e| e.duplicate_of.is_some());
         let candidate_convs: &[&crate::conventions::Convention] =
-            if self.config.include_entry_exports {
+            if self.config.include_entry_exports || has_duplicate {
                 let convs_by_manifest = self.framework_convs_by_manifest(cx);
                 module
                     .manifest
@@ -633,12 +641,26 @@ impl Rule for UnusedExports {
             }
             mask
         };
+        let is_framework_export =
+            |name: &str| -> bool {
+                matching_conv_mask != 0
+                    && candidate_convs.iter().enumerate().take(64).any(|(ci, c)| {
+                        (matching_conv_mask & (1u64 << ci)) != 0 && c.has_export(name)
+                    })
+            };
+        let is_framework_duplicate_pair = |a: &str, b: &str| -> bool {
+            matching_conv_mask != 0
+                && candidate_convs.iter().enumerate().take(64).any(|(ci, c)| {
+                    (matching_conv_mask & (1u64 << ci)) != 0 && c.has_export(a) && c.has_export(b)
+                })
+        };
         for (i, x) in module.exports.iter().enumerate() {
             if x.kind == ExportKind::Star {
                 continue;
             }
             if let Some(first) = &x.duplicate_of
                 && self.config.duplicates.reports(first, &x.name)
+                && !is_framework_duplicate_pair(first, &x.name)
             {
                 cx.report_export(
                     m,
@@ -659,10 +681,7 @@ impl Rule for UnusedExports {
                                 tags.iter()
                                     .any(|t| self.ignore_custom_tags.iter().any(|w| w == t))
                             }))
-                        || (matching_conv_mask != 0
-                            && candidate_convs.iter().enumerate().take(64).any(|(ci, c)| {
-                                (matching_conv_mask & (1u64 << ci)) != 0 && c.has_export(&x.name)
-                            }))
+                        || (self.config.include_entry_exports && is_framework_export(&x.name))
                     {
                         continue;
                     }

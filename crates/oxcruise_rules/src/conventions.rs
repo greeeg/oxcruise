@@ -273,7 +273,7 @@ mod tests {
         let m = manifest("web", &["vitest", "next"]);
         let filters = [ConventionFilter::default()];
         let names: Vec<_> = active(&m, &filters).map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["vitest", "node-test", "next"]);
+        assert_eq!(names, ["vitest", "node-test", "next", "yarn"]);
 
         let chosen: Vec<_> = active(&m, &filters).collect();
         let p = entry_patterns(&m, &chosen).unwrap();
@@ -289,6 +289,7 @@ mod tests {
 
         assert!(dp.is_match("web/src/x.test.ts", &none));
         assert!(dp.is_match("web/next.config.ts", &none));
+        assert!(dp.is_match("web/yarn.config.cjs", &none));
         assert!(!dp.is_match("web/app/page.tsx", &none));
         assert!(!dp.is_match("web/app/components/button.tsx", &none));
 

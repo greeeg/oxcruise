@@ -27,7 +27,7 @@ This page compares Oxcruise with [Fallow](https://fallow.tools) in features, per
 ## Performance
 
 Both tools parse JS and TS with oxc, process modules in parallel with Rayon, and store the graph in flat contiguous arrays.
-The tables below show direct runs on an 11-core Apple M3 Pro (macOS) with `target/release/oxcruise` and native `fallow 4.1.0`.
+The tables below show direct runs on an 11-core Apple M3 Pro (macOS) with `target/release/oxcruise` and native `fallow 4.2.0`.
 Benchmarks cover a real-world TypeScript monorepo ([`twentyhq/twenty`](https://github.com/twentyhq/twenty) `v2.9.0`) and deterministic synthetic repositories.
 Values show the best wall time of 3 runs and peak RSS memory, with JSON output discarded.
 
@@ -39,14 +39,14 @@ At 1,000 synthetic modules, Oxcruise reports 1,318 violations (1,365 in `--produ
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.39 s / 276 MB | 1.24 s / 520 MB | 1.04 s / 548 MB | 3.1x |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.40 s / 289 MB | 2.46 s / 826 MB | 1.98 s / 893 MB | 6.2x |
-| 1,000 modules (synthetic TS) | 0.014 s / 26 MB | 0.046 s / 56 MB | 0.064 s / 52 MB | 3.3x |
-| 1,000 modules (synthetic TS, `--production`) | 0.017 s / 28 MB | 0.081 s / 68 MB | 0.103 s / 62 MB | 4.8x |
-| 5,000 modules (synthetic TS) | 0.047 s / 64 MB | 0.172 s / 127 MB | 0.252 s / 127 MB | 3.7x |
-| 5,000 modules (synthetic TS, `--production`) | 0.048 s / 63 MB | 0.310 s / 159 MB | 0.311 s / 164 MB | 6.4x |
-| 20,000 modules (synthetic TS) | 0.406 s / 153 MB | 1.145 s / 360 MB | 0.843 s / 344 MB | 2.8x |
-| 20,000 modules (synthetic TS, `--production`) | 0.239 s / 146 MB | 1.398 s / 509 MB | 1.347 s / 522 MB | 5.9x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.52 s / 290 MB | 1.86 s / 523 MB | 1.46 s / 557 MB | 3.6x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.51 s / 283 MB | 2.80 s / 689 MB | 1.90 s / 748 MB | 5.5x |
+| 1,000 modules (synthetic TS) | 0.023 s / 26 MB | 0.069 s / 58 MB | 0.065 s / 53 MB | 3.0x |
+| 1,000 modules (synthetic TS, `--production`) | 0.019 s / 28 MB | 0.077 s / 64 MB | 0.074 s / 61 MB | 4.1x |
+| 5,000 modules (synthetic TS) | 0.055 s / 63 MB | 0.227 s / 127 MB | 0.265 s / 121 MB | 4.1x |
+| 5,000 modules (synthetic TS, `--production`) | 0.055 s / 63 MB | 0.296 s / 153 MB | 0.293 s / 152 MB | 5.3x |
+| 20,000 modules (synthetic TS) | 0.210 s / 149 MB | 1.121 s / 353 MB | 1.128 s / 366 MB | 5.3x |
+| 20,000 modules (synthetic TS, `--production`) | 0.217 s / 149 MB | 1.465 s / 458 MB | 1.409 s / 475 MB | 6.7x |
 
 ### Circular dependencies
 
@@ -56,10 +56,10 @@ At 1,000 synthetic modules, Oxcruise reports 65 cycles and Fallow reports 70 cyc
 
 | Target | Oxcruise (cold) | Fallow (cold `--no-cache`) | Fallow (warm cache) | Speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.34 s / 230 MB | 1.21 s / 521 MB | 1.00 s / 552 MB | 3.6x |
-| 1,000 modules (synthetic JS) | 0.010 s / 19 MB | 0.032 s / 47 MB | 0.044 s / 42 MB | 3.1x |
-| 5,000 modules (synthetic JS) | 0.039 s / 47 MB | 0.101 s / 88 MB | 0.127 s / 90 MB | 2.6x |
-| 20,000 modules (synthetic JS) | 0.152 s / 100 MB | 0.490 s / 228 MB | 0.540 s / 212 MB | 3.2x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.43 s / 243 MB | 1.82 s / 530 MB | 1.45 s / 538 MB | 4.3x |
+| 1,000 modules (synthetic JS) | 0.017 s / 19 MB | 0.048 s / 47 MB | 0.058 s / 42 MB | 2.9x |
+| 5,000 modules (synthetic JS) | 0.048 s / 47 MB | 0.121 s / 90 MB | 0.151 s / 77 MB | 2.5x |
+| 20,000 modules (synthetic JS) | 0.188 s / 101 MB | 0.566 s / 244 MB | 0.648 s / 204 MB | 3.0x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
@@ -68,7 +68,7 @@ See [Performance](/features/performance) for architecture details and micro-benc
 * **Architecture enforcement depth.** Oxcruise models custom architecture constraints with `forbid` rules (`{name}` captures, `!` negation, `to.reachable`, `to.dynamic`, `to.typeOnly`), `layers`, `visibility`, and `folder-structure`. Fallow focuses on zone boundaries and architecture presets.
 * **Custom extensibility.** Oxcruise loads TypeScript configs and custom plugins (`definePlugin`) with custom rules and reporters over a batched binary graph buffer, and offers a programmatic `cruise()` API for tests. Fallow adds opt-in JS/TS code configs (`--code-config allow`) with `defineRule` custom graph rules alongside its built-in analyses.
 * **Scope of analysis.** Oxcruise focuses on the module dependency graph and dead-code liveness. Fallow adds duplication, complexity hotspots, git-churn metrics, feature flags, security candidates, and mutation testing.
-* **Opt-in analyses and memory.** Oxcruise skips symbol extraction when no enabled rule requests it. This keeps cold runs lean and lowers peak RSS by 1.9x to 3.5x on the synthetic benchmarks.
+* **Opt-in analyses and memory.** Oxcruise skips symbol extraction when no enabled rule requests it. This keeps cold runs lean and lowers peak RSS by 1.9x to 3.1x on the synthetic benchmarks.
 * **Caching and editor tooling.** Fallow includes an incremental disk cache, `fallow watch`, an LSP server, a VS Code extension, and an MCP server. Oxcruise runs statelessly on each CLI invocation.
 
 ## What Oxcruise does not implement

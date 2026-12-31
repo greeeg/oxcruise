@@ -8,16 +8,30 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentTarget, BinaryOperator,
-    ExportDefaultDeclarationKind, Expression, FunctionBody, ObjectPropertyKind, PropertyKey,
-    Statement,
+    Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget,
+    BinaryOperator, ExportDefaultDeclarationKind, Expression, FunctionBody, MemberExpression,
+    ObjectPropertyKind, PropertyKey, Statement,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
+use oxc_syntax::module_record::ImportImportName;
 use oxcruise_core::ToolConfigFact;
 pub use oxcruise_core::bare_package_name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Value};
+
+const PROVIDE_PLUGIN_KEY: &str = "__oxcruiseProvidePlugin";
+const ROLLUP_BABEL_KEY: &str = "__oxcruiseRollupBabel";
+
+/// Local identifier bindings imported from specific tool packages that carry semantic options.
+#[derive(Default)]
+struct ConfigEvalCtx<'a> {
+    fns: FxHashMap<&'a str, &'a FunctionBody<'a>>,
+    rollup_babel_fns: FxHashSet<&'a str>,
+    import_x_bindings: FxHashSet<&'a str>,
+    import_x_flat_configs: FxHashSet<&'a str>,
+    extra_imports: FxHashSet<String>,
+}
 
 /// Result of statically evaluating a JS/TS configuration file.
 #[derive(Debug, Default, Clone)]
@@ -39,11 +53,54 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
     }
 
     let mut import_set: FxHashSet<String> = FxHashSet::default();
+    let mut ctx = ConfigEvalCtx::default();
     if let Some(record) = &ret.module_record {
         for spec in record.requested_modules.keys() {
             if let Some(pkg) = bare_package_name(spec.as_str()) {
                 import_set.insert(pkg);
             }
+        }
+        for entry in &record.import_entries {
+            let spec = entry.module_request.name.as_str();
+            let local = entry.local_name.name.as_str();
+            if matches!(
+                bare_package_name(spec).as_deref(),
+                Some("@rollup/plugin-babel" | "rollup-plugin-babel")
+            ) {
+                match &entry.import_name {
+                    ImportImportName::Default(_) => {
+                        ctx.rollup_babel_fns.insert(local);
+                    }
+                    ImportImportName::Name(n)
+                        if matches!(
+                            n.name.as_str(),
+                            "babel" | "getBabelOutputPlugin" | "default"
+                        ) =>
+                    {
+                        ctx.rollup_babel_fns.insert(local);
+                    }
+                    _ => {}
+                }
+            } else if bare_package_name(spec).as_deref() == Some("eslint-plugin-import-x") {
+                match &entry.import_name {
+                    ImportImportName::Default(_) | ImportImportName::NamespaceObject => {
+                        ctx.import_x_bindings.insert(local);
+                    }
+                    ImportImportName::Name(n) if n.name.as_str() == "flatConfigs" => {
+                        ctx.import_x_flat_configs.insert(local);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for stmt in &ret.program.body {
+        if let Statement::FunctionDeclaration(f) = stmt
+            && let Some(id) = &f.id
+            && let Some(body) = f.body.as_deref()
+        {
+            ctx.fns.insert(id.name.as_str(), body);
         }
     }
 
@@ -56,8 +113,9 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                 for d in &decl.declarations {
                     if let Some(init) = &d.init {
                         collect_requires(init, &mut import_set);
+                        record_cjs_plugin_binding(&d.id, init, &mut ctx);
                         if let Some(id) = d.id.get_binding_identifier() {
-                            let val = eval_expr(init, &env, 0);
+                            let val = eval_expr(init, &env, &mut ctx, 0);
                             if !val.is_null() {
                                 env.insert(id.name.to_string(), val);
                             }
@@ -70,34 +128,158 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => f
                         .body
                         .as_deref()
-                        .map(|b| eval_function_body(b, &env, 0))
+                        .map(|b| eval_function_body(b, &env, &mut ctx, 0))
                         .unwrap_or(Value::Null),
                     other => other
                         .as_expression()
                         .map(|e| {
                             collect_requires(e, &mut import_set);
-                            eval_expr(e, &env, 0)
+                            eval_expr(e, &env, &mut ctx, 0)
                         })
                         .unwrap_or(Value::Null),
                 });
             }
+            Statement::ExportNamedDeclaration(decl) => {
+                for spec in &decl.specifiers {
+                    if spec.exported.name() == "default"
+                        && let Some(val) = env.get(spec.local.name().as_str())
+                    {
+                        exported = Some(val.clone());
+                    }
+                }
+            }
+            Statement::TSExportAssignment(assign) => {
+                collect_requires(&assign.expression, &mut import_set);
+                exported = Some(eval_expr(&assign.expression, &env, &mut ctx, 0));
+            }
             Statement::ExpressionStatement(expr_stmt) => {
                 collect_requires(&expr_stmt.expression, &mut import_set);
-                if let Expression::AssignmentExpression(assign) = &expr_stmt.expression
-                    && is_cjs_export_target(&assign.left)
-                {
-                    exported = Some(eval_expr(&assign.right, &env, 0));
+                if let Expression::AssignmentExpression(assign) = &expr_stmt.expression {
+                    if is_cjs_export_target(&assign.left) {
+                        exported = Some(eval_expr(&assign.right, &env, &mut ctx, 0));
+                    } else if assign.operator == AssignmentOperator::Assign
+                        && let Some((root, path)) = static_assignment_path(&assign.left)
+                    {
+                        let val = eval_expr(&assign.right, &env, &mut ctx, 0);
+                        if !val.is_null() {
+                            if root == "module" && path.first().is_some_and(|k| k == "exports") {
+                                if path.len() > 1 {
+                                    let target =
+                                        exported.get_or_insert_with(|| Value::Object(Map::new()));
+                                    set_nested_property(target, &path[1..], val);
+                                }
+                            } else if let Some(target) = env.get_mut(root) {
+                                set_nested_property(target, &path, val);
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
 
+    import_set.extend(ctx.extra_imports);
     let mut imports: Vec<String> = import_set.into_iter().collect();
     imports.sort();
     JsConfigEval {
         value: exported.unwrap_or(Value::Null),
         imports,
+    }
+}
+
+fn record_cjs_plugin_binding<'a>(
+    id: &oxc_ast::ast::BindingPattern<'a>,
+    init: &Expression<'a>,
+    ctx: &mut ConfigEvalCtx<'a>,
+) {
+    let Expression::CallExpression(call) = init.without_parentheses() else {
+        return;
+    };
+    let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+        return;
+    };
+    if callee.name != "require" {
+        return;
+    }
+    let Some(Argument::StringLiteral(s)) = call.arguments.first() else {
+        return;
+    };
+    let Some(pkg) = s.value.as_str().and_then(bare_package_name) else {
+        return;
+    };
+    if pkg == "@rollup/plugin-babel" || pkg == "rollup-plugin-babel" {
+        if let Some(bind) = id.get_binding_identifier() {
+            ctx.rollup_babel_fns.insert(bind.name.as_str());
+        } else if let oxc_ast::ast::BindingPattern::ObjectPattern(obj) = id {
+            for prop in &obj.properties {
+                if let Some(key) = prop.key.static_name()
+                    && matches!(
+                        key.as_str(),
+                        Some("babel" | "getBabelOutputPlugin" | "default")
+                    )
+                    && let Some(bind) = prop.value.get_binding_identifier()
+                {
+                    ctx.rollup_babel_fns.insert(bind.name.as_str());
+                }
+            }
+        }
+    } else if pkg == "eslint-plugin-import-x" {
+        if let Some(bind) = id.get_binding_identifier() {
+            ctx.import_x_bindings.insert(bind.name.as_str());
+        } else if let oxc_ast::ast::BindingPattern::ObjectPattern(obj) = id {
+            for prop in &obj.properties {
+                if let Some(key) = prop.key.static_name()
+                    && key.as_str() == Some("flatConfigs")
+                    && let Some(bind) = prop.value.get_binding_identifier()
+                {
+                    ctx.import_x_flat_configs.insert(bind.name.as_str());
+                }
+            }
+        }
+    }
+}
+
+fn static_assignment_path<'a>(target: &'a AssignmentTarget<'a>) -> Option<(&'a str, Vec<String>)> {
+    let mut keys: Vec<String> = Vec::new();
+    let MemberExpression::StaticMemberExpression(first) = target.as_member_expression()? else {
+        return None;
+    };
+    let mut cur: &oxc_ast::ast::StaticMemberExpression<'a> = first;
+    keys.push(cur.property.name.to_string());
+    while keys.len() < 8 {
+        match cur.object.without_parentheses() {
+            Expression::Identifier(id) => {
+                keys.reverse();
+                return Some((id.name.as_str(), keys));
+            }
+            Expression::StaticMemberExpression(next) => {
+                keys.push(next.property.name.to_string());
+                cur = next;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn set_nested_property(target: &mut Value, path: &[String], val: Value) {
+    let Some((first, rest)) = path.split_first() else {
+        return;
+    };
+    let Value::Object(map) = target else {
+        return;
+    };
+    if rest.is_empty() {
+        map.insert(first.clone(), val);
+    } else {
+        let entry = map
+            .entry(first.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        set_nested_property(entry, rest, val);
     }
 }
 
@@ -185,7 +367,12 @@ fn collect_requires(expr: &Expression<'_>, out: &mut FxHashSet<String>) {
 
 const MAX_EVAL_DEPTH: u8 = 16;
 
-fn eval_function_body(body: &FunctionBody<'_>, env: &FxHashMap<String, Value>, depth: u8) -> Value {
+fn eval_function_body(
+    body: &FunctionBody<'_>,
+    env: &FxHashMap<String, Value>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> Value {
     if depth >= MAX_EVAL_DEPTH {
         return Value::Null;
     }
@@ -198,7 +385,7 @@ fn eval_function_body(body: &FunctionBody<'_>, env: &FxHashMap<String, Value>, d
                         && let Some(id) = d.id.get_binding_identifier()
                     {
                         let current = owned_env.as_ref().unwrap_or(env);
-                        let val = eval_expr(init, current, depth + 1);
+                        let val = eval_expr(init, current, ctx, depth + 1);
                         if !val.is_null() {
                             owned_env
                                 .get_or_insert_with(|| env.clone())
@@ -208,13 +395,35 @@ fn eval_function_body(body: &FunctionBody<'_>, env: &FxHashMap<String, Value>, d
                 }
             }
             Statement::ExpressionStatement(e) if body.statements.len() == 1 => {
-                return eval_expr(&e.expression, owned_env.as_ref().unwrap_or(env), depth + 1);
+                return eval_expr(
+                    &e.expression,
+                    owned_env.as_ref().unwrap_or(env),
+                    ctx,
+                    depth + 1,
+                );
+            }
+            Statement::ExpressionStatement(e) => {
+                if let Expression::AssignmentExpression(assign) = &e.expression
+                    && assign.operator == AssignmentOperator::Assign
+                    && let Some((root, path)) = static_assignment_path(&assign.left)
+                {
+                    let current = owned_env.as_ref().unwrap_or(env);
+                    if current.contains_key(root) {
+                        let val = eval_expr(&assign.right, current, ctx, depth + 1);
+                        if !val.is_null() {
+                            let env_mut = owned_env.get_or_insert_with(|| env.clone());
+                            if let Some(target) = env_mut.get_mut(root) {
+                                set_nested_property(target, &path, val);
+                            }
+                        }
+                    }
+                }
             }
             Statement::ReturnStatement(r) => {
                 return r
                     .argument
                     .as_ref()
-                    .map(|a| eval_expr(a, owned_env.as_ref().unwrap_or(env), depth + 1))
+                    .map(|a| eval_expr(a, owned_env.as_ref().unwrap_or(env), ctx, depth + 1))
                     .unwrap_or(Value::Null);
             }
             _ => {}
@@ -223,17 +432,22 @@ fn eval_function_body(body: &FunctionBody<'_>, env: &FxHashMap<String, Value>, d
     Value::Null
 }
 
-fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -> Value {
+fn eval_expr(
+    expr: &Expression<'_>,
+    env: &FxHashMap<String, Value>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> Value {
     if depth >= MAX_EVAL_DEPTH {
         return Value::Null;
     }
     match expr {
-        Expression::ParenthesizedExpression(p) => eval_expr(&p.expression, env, depth + 1),
-        Expression::TSAsExpression(e) => eval_expr(&e.expression, env, depth + 1),
-        Expression::TSSatisfiesExpression(e) => eval_expr(&e.expression, env, depth + 1),
-        Expression::TSNonNullExpression(e) => eval_expr(&e.expression, env, depth + 1),
-        Expression::TSTypeAssertion(e) => eval_expr(&e.expression, env, depth + 1),
-        Expression::TSInstantiationExpression(e) => eval_expr(&e.expression, env, depth + 1),
+        Expression::ParenthesizedExpression(p) => eval_expr(&p.expression, env, ctx, depth + 1),
+        Expression::TSAsExpression(e) => eval_expr(&e.expression, env, ctx, depth + 1),
+        Expression::TSSatisfiesExpression(e) => eval_expr(&e.expression, env, ctx, depth + 1),
+        Expression::TSNonNullExpression(e) => eval_expr(&e.expression, env, ctx, depth + 1),
+        Expression::TSTypeAssertion(e) => eval_expr(&e.expression, env, ctx, depth + 1),
+        Expression::TSInstantiationExpression(e) => eval_expr(&e.expression, env, ctx, depth + 1),
         Expression::StringLiteral(s) => s
             .value
             .as_str()
@@ -250,10 +464,10 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
             }
             env.get(name).cloned().unwrap_or(Value::Null)
         }
-        Expression::TemplateLiteral(tpl) => eval_template(tpl, env, depth + 1),
+        Expression::TemplateLiteral(tpl) => eval_template(tpl, env, ctx, depth + 1),
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
-            let left = eval_expr(&bin.left, env, depth + 1);
-            let right = eval_expr(&bin.right, env, depth + 1);
+            let left = eval_expr(&bin.left, env, ctx, depth + 1);
+            let right = eval_expr(&bin.right, env, ctx, depth + 1);
             match (left.as_str(), right.as_str()) {
                 (Some("."), Some(r)) => Value::String(normalize_rel_path(r)),
                 (Some(l), Some(r)) => Value::String(format!("{l}{r}")),
@@ -265,13 +479,13 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
             for el in &arr.elements {
                 match el {
                     ArrayExpressionElement::SpreadElement(s) => {
-                        if let Value::Array(items) = eval_expr(&s.argument, env, depth + 1) {
+                        if let Value::Array(items) = eval_expr(&s.argument, env, ctx, depth + 1) {
                             out.extend(items);
                         }
                     }
                     other => {
                         if let Some(e) = other.as_expression() {
-                            let v = eval_expr(e, env, depth + 1);
+                            let v = eval_expr(e, env, ctx, depth + 1);
                             if !v.is_null() {
                                 out.push(v);
                             }
@@ -286,7 +500,7 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
             for prop in &obj.properties {
                 match prop {
                     ObjectPropertyKind::SpreadProperty(s) => {
-                        if let Value::Object(other) = eval_expr(&s.argument, env, depth + 1) {
+                        if let Value::Object(other) = eval_expr(&s.argument, env, ctx, depth + 1) {
                             for (k, v) in other {
                                 map.insert(k, v);
                             }
@@ -296,7 +510,7 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
                         let Some(key) = static_property_key(&p.key) else {
                             continue;
                         };
-                        let val = eval_expr(&p.value, env, depth + 1);
+                        let val = eval_expr(&p.value, env, ctx, depth + 1);
                         if !val.is_null() {
                             map.insert(key, val);
                         }
@@ -307,40 +521,63 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
             Value::Object(map)
         }
         Expression::ArrowFunctionExpression(f) => match &f.body {
-            ArrowFunctionBody::FunctionBody(b) => eval_function_body(b, env, depth + 1),
+            ArrowFunctionBody::FunctionBody(b) => eval_function_body(b, env, ctx, depth + 1),
             other => other
                 .as_expression()
-                .map(|e| eval_expr(e, env, depth + 1))
+                .map(|e| eval_expr(e, env, ctx, depth + 1))
                 .unwrap_or(Value::Null),
         },
         Expression::FunctionExpression(f) => f
             .body
             .as_deref()
-            .map(|b| eval_function_body(b, env, depth + 1))
+            .map(|b| eval_function_body(b, env, ctx, depth + 1))
             .unwrap_or(Value::Null),
-        Expression::NewExpression(n) => eval_new_url(n, env, depth + 1),
+        Expression::NewExpression(n) => eval_new_expr(n, env, ctx, depth + 1),
         Expression::StaticMemberExpression(s) => {
+            if is_import_x_typescript_preset(s, ctx) {
+                ctx.extra_imports
+                    .insert("eslint-import-resolver-typescript".to_string());
+                return Value::Null;
+            }
             if s.property.name == "pathname"
                 && let Expression::NewExpression(n) = &s.object
             {
-                return eval_new_url(n, env, depth + 1);
+                return eval_new_url(n, env, ctx, depth + 1);
             }
             if s.property.name == "dirname" && matches!(&s.object, Expression::ImportMeta(_)) {
                 return Value::String(".".to_string());
             }
-            let obj = eval_expr(&s.object, env, depth + 1);
+            let obj = eval_expr(&s.object, env, ctx, depth + 1);
             obj.get(s.property.name.as_str())
                 .cloned()
                 .unwrap_or(Value::Null)
         }
-        Expression::CallExpression(call) => eval_call(call, env, depth + 1),
+        Expression::CallExpression(call) => eval_call(call, env, ctx, depth + 1),
         _ => Value::Null,
+    }
+}
+
+fn is_import_x_typescript_preset(
+    s: &oxc_ast::ast::StaticMemberExpression<'_>,
+    ctx: &ConfigEvalCtx<'_>,
+) -> bool {
+    if s.property.name != "typescript" {
+        return false;
+    }
+    match s.object.without_parentheses() {
+        Expression::Identifier(id) => ctx.import_x_flat_configs.contains(id.name.as_str()),
+        Expression::StaticMemberExpression(inner) if inner.property.name == "flatConfigs" => {
+            matches!(inner.object.without_parentheses(), Expression::Identifier(id)
+                if ctx.import_x_bindings.contains(id.name.as_str()))
+        }
+        _ => false,
     }
 }
 
 fn eval_template(
     tpl: &oxc_ast::ast::TemplateLiteral<'_>,
     env: &FxHashMap<String, Value>,
+    ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
     let mut out = String::new();
@@ -357,7 +594,7 @@ fn eval_template(
             if is_dir_anchor(expr) {
                 continue;
             }
-            match eval_expr(expr, env, depth + 1) {
+            match eval_expr(expr, env, ctx, depth + 1) {
                 Value::String(s) if s == "." => {}
                 Value::String(s) => out.push_str(&s),
                 _ => return Value::Null,
@@ -386,15 +623,39 @@ fn is_dir_anchor(expr: &Expression<'_>) -> bool {
     }
 }
 
+fn eval_new_expr(
+    n: &oxc_ast::ast::NewExpression<'_>,
+    env: &FxHashMap<String, Value>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> Value {
+    let is_provide_plugin = match n.callee.without_parentheses() {
+        Expression::Identifier(id) => id.name == "ProvidePlugin",
+        Expression::StaticMemberExpression(s) => s.property.name == "ProvidePlugin",
+        _ => false,
+    };
+    if is_provide_plugin && let Some(first) = n.arguments.first().and_then(Argument::as_expression)
+    {
+        let arg = eval_expr(first, env, ctx, depth + 1);
+        if arg.is_object() {
+            let mut map = Map::new();
+            map.insert(PROVIDE_PLUGIN_KEY.to_string(), arg);
+            return Value::Object(map);
+        }
+    }
+    eval_new_url(n, env, ctx, depth + 1)
+}
+
 fn eval_new_url(
     n: &oxc_ast::ast::NewExpression<'_>,
     env: &FxHashMap<String, Value>,
+    ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
     if let Expression::Identifier(id) = &n.callee
         && id.name == "URL"
         && let Some(first) = n.arguments.first().and_then(Argument::as_expression)
-        && let Value::String(spec) = eval_expr(first, env, depth + 1)
+        && let Value::String(spec) = eval_expr(first, env, ctx, depth + 1)
     {
         return Value::String(normalize_rel_path(&spec));
     }
@@ -404,6 +665,7 @@ fn eval_new_url(
 fn eval_call(
     call: &oxc_ast::ast::CallExpression<'_>,
     env: &FxHashMap<String, Value>,
+    ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
     // `process.cwd()` -> "."
@@ -414,13 +676,58 @@ fn eval_call(
         return Value::String(".".to_string());
     }
 
+    // `Object.assign({}, a, b)` -> shallow object merge
+    if let Expression::StaticMemberExpression(s) = &call.callee
+        && matches!(&s.object, Expression::Identifier(o) if o.name == "Object")
+        && s.property.name == "assign"
+    {
+        let mut map = Map::new();
+        for arg in &call.arguments {
+            if let Some(e) = arg.as_expression()
+                && let Value::Object(obj) = eval_expr(e, env, ctx, depth + 1)
+            {
+                for (k, v) in obj {
+                    map.insert(k, v);
+                }
+            }
+        }
+        return if map.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(map)
+        };
+    }
+
     // `require.resolve("...")` -> "..."
     if let Expression::StaticMemberExpression(s) = &call.callee
         && matches!(&s.object, Expression::Identifier(o) if o.name == "require")
         && s.property.name == "resolve"
         && let Some(first) = call.arguments.first().and_then(Argument::as_expression)
     {
-        return eval_expr(first, env, depth + 1);
+        return eval_expr(first, env, ctx, depth + 1);
+    }
+
+    // `@rollup/plugin-babel` / `rollup-plugin-babel` plugin invocation
+    if let Expression::Identifier(id) = call.callee.without_parentheses()
+        && ctx.rollup_babel_fns.contains(id.name.as_str())
+        && let Some(first) = call.arguments.first().and_then(Argument::as_expression)
+    {
+        let arg = eval_expr(first, env, ctx, depth + 1);
+        if arg.is_object() {
+            let mut map = Map::new();
+            map.insert(ROLLUP_BABEL_KEY.to_string(), arg);
+            return Value::Object(map);
+        }
+    }
+
+    // Call to a local function declaration in the same config file (e.g. `export default buildConfig()`)
+    if let Expression::Identifier(id) = call.callee.without_parentheses()
+        && let Some(&body) = ctx.fns.get(id.name.as_str())
+    {
+        let res = eval_function_body(body, env, ctx, depth + 1);
+        if !res.is_null() {
+            return res;
+        }
     }
 
     // `path.resolve(...)` / `resolve(...)` / `path.join(...)` / `join(...)`
@@ -440,7 +747,7 @@ fn eval_call(
             if is_dir_anchor(e) {
                 continue;
             }
-            match eval_expr(e, env, depth + 1) {
+            match eval_expr(e, env, ctx, depth + 1) {
                 Value::String(s) if s == "." => {}
                 Value::String(s) => parts.push(s),
                 _ => return Value::Null,
@@ -461,7 +768,7 @@ fn eval_call(
                 let mut items = Vec::new();
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression()
-                        && let Value::String(st) = eval_expr(e, env, depth + 1)
+                        && let Value::String(st) = eval_expr(e, env, ctx, depth + 1)
                     {
                         items.push(Value::String(st));
                     }
@@ -476,7 +783,7 @@ fn eval_call(
                 let mut items = Vec::new();
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression()
-                        && let Value::String(st) = eval_expr(e, env, depth + 1)
+                        && let Value::String(st) = eval_expr(e, env, ctx, depth + 1)
                     {
                         items.push(Value::String(st));
                     }
@@ -491,7 +798,7 @@ fn eval_call(
                 let mut items = Vec::new();
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression() {
-                        match eval_expr(e, env, depth + 1) {
+                        match eval_expr(e, env, ctx, depth + 1) {
                             Value::Object(map) => items.push(Value::Object(map)),
                             Value::Array(arr) => items.extend(arr),
                             _ => {}
@@ -515,7 +822,7 @@ fn eval_call(
     if callee_name == Some("fileURLToPath")
         && let Some(first) = call.arguments.first().and_then(Argument::as_expression)
     {
-        return eval_expr(first, env, depth + 1);
+        return eval_expr(first, env, ctx, depth + 1);
     }
 
     // `mergeConfig(a, b)`
@@ -523,7 +830,7 @@ fn eval_call(
         let mut acc = Value::Null;
         for arg in &call.arguments {
             if let Some(e) = arg.as_expression() {
-                let v = eval_expr(e, env, depth + 1);
+                let v = eval_expr(e, env, ctx, depth + 1);
                 acc = deep_merge(acc, v);
             }
         }
@@ -533,7 +840,7 @@ fn eval_call(
     // Config wrapper calls: `defineConfig(...)`, `defineProject(...)`, `defineWorkspace(...)`,
     // `createJestConfig(...)`, or any generic wrapper taking an object/array/factory config.
     if let Some(first) = call.arguments.first().and_then(Argument::as_expression) {
-        let v = eval_expr(first, env, depth + 1);
+        let v = eval_expr(first, env, ctx, depth + 1);
         if matches!(v, Value::Object(_) | Value::Array(_)) {
             return v;
         }
@@ -541,7 +848,7 @@ fn eval_call(
     if call.arguments.len() > 1
         && let Some(last) = call.arguments.last().and_then(Argument::as_expression)
     {
-        let v = eval_expr(last, env, depth + 1);
+        let v = eval_expr(last, env, ctx, depth + 1);
         if matches!(v, Value::Object(_) | Value::Array(_)) {
             return v;
         }
@@ -1457,8 +1764,8 @@ fn finish_fact(
     }
 }
 
-/// Extract entries (`entry`) and loader packages (`module.rules[].loader` / `use`) from
-/// `webpack.config.*` or `rspack.config.*`.
+/// Extract entries (`entry`), loader packages (`module.rules[].loader` / `use`), `babel-loader`
+/// preset/plugin options, and `ProvidePlugin` modules from `webpack.config.*` or `rspack.config.*`.
 pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String]) -> ToolConfigFact {
     let mut entries: Vec<String> = Vec::new();
     let mut packages: Vec<String> = imports.to_vec();
@@ -1496,6 +1803,13 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
         }
     }
 
+    fn is_babel_loader(raw: &str) -> bool {
+        let stripped = raw.split('?').next().unwrap_or(raw).trim();
+        stripped == "babel-loader"
+            || stripped.ends_with("/babel-loader")
+            || bare_package_name(stripped).as_deref() == Some("babel-loader")
+    }
+
     fn push_loader(raw: &str, out: &mut Vec<String>) {
         let stripped = raw.split('?').next().unwrap_or(raw).trim();
         if stripped.is_empty() || stripped.starts_with('.') || stripped.starts_with('/') {
@@ -1506,24 +1820,35 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
         }
     }
 
-    fn collect_use(v: &Value, out: &mut Vec<String>) {
+    fn collect_loader_obj(
+        map: &Map<String, Value>,
+        entries: &mut Vec<String>,
+        packages: &mut Vec<String>,
+    ) {
+        if let Some(Value::String(loader)) = map.get("loader") {
+            push_loader(loader, packages);
+            if is_babel_loader(loader)
+                && let Some(opts) = map.get("options").or_else(|| map.get("query"))
+            {
+                extract_babel_object(opts, entries, packages, 0);
+            }
+        }
+    }
+
+    fn collect_use(v: &Value, entries: &mut Vec<String>, packages: &mut Vec<String>) {
         match v {
-            Value::String(s) => push_loader(s, out),
+            Value::String(s) => push_loader(s, packages),
             Value::Array(arr) => {
                 for item in arr {
-                    collect_use(item, out);
+                    collect_use(item, entries, packages);
                 }
             }
-            Value::Object(map) => {
-                if let Some(Value::String(loader)) = map.get("loader") {
-                    push_loader(loader, out);
-                }
-            }
+            Value::Object(map) => collect_loader_obj(map, entries, packages),
             _ => {}
         }
     }
 
-    fn collect_rules(v: &Value, out: &mut Vec<String>) {
+    fn collect_rules(v: &Value, entries: &mut Vec<String>, packages: &mut Vec<String>) {
         let Some(arr) = v.as_array() else {
             return;
         };
@@ -1531,17 +1856,59 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
             let Some(obj) = rule.as_object() else {
                 continue;
             };
-            if let Some(Value::String(loader)) = obj.get("loader") {
-                push_loader(loader, out);
-            }
+            collect_loader_obj(obj, entries, packages);
             if let Some(u) = obj.get("use") {
-                collect_use(u, out);
+                collect_use(u, entries, packages);
             }
             if let Some(one_of) = obj.get("oneOf") {
-                collect_rules(one_of, out);
+                collect_rules(one_of, entries, packages);
             }
             if let Some(nested) = obj.get("rules") {
-                collect_rules(nested, out);
+                collect_rules(nested, entries, packages);
+            }
+        }
+    }
+
+    fn collect_provide_value(raw: &str, entries: &mut Vec<String>, packages: &mut Vec<String>) {
+        let parts: Vec<&str> = raw.split('!').filter(|s| !s.is_empty()).collect();
+        let Some((&target, loaders)) = parts.split_last() else {
+            return;
+        };
+        for loader in loaders {
+            push_loader(loader, packages);
+        }
+        let target = target.trim();
+        if target.is_empty() || target.starts_with("./") || target.starts_with("../") {
+            // Bare relative requests in ProvidePlugin resolve from each consumer module, not config dir.
+            return;
+        }
+        if is_relative_path(target) {
+            let norm = normalize_rel_path(target);
+            if !norm.is_empty() && !norm.starts_with("..") {
+                entries.push(norm);
+            }
+        } else if let Some(pkg) = bare_package_name(target) {
+            packages.push(pkg);
+        }
+    }
+
+    fn collect_plugins(v: &Value, entries: &mut Vec<String>, packages: &mut Vec<String>) {
+        let Some(arr) = v.as_array() else {
+            return;
+        };
+        for item in arr {
+            let Some(provide) = item.get(PROVIDE_PLUGIN_KEY).and_then(Value::as_object) else {
+                continue;
+            };
+            for val in provide.values() {
+                let raw = val.as_str().or_else(|| {
+                    val.as_array()
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                });
+                if let Some(s) = raw {
+                    collect_provide_value(s, entries, packages);
+                }
             }
         }
     }
@@ -1552,7 +1919,10 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
                 collect_entry(entry, entries);
             }
             if let Some(rules) = obj.get("module").and_then(|m| m.get("rules")) {
-                collect_rules(rules, packages);
+                collect_rules(rules, entries, packages);
+            }
+            if let Some(plugins) = obj.get("plugins") {
+                collect_plugins(plugins, entries, packages);
             }
         };
 
@@ -1571,8 +1941,45 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
     finish_fact(convention, entries, packages)
 }
 
-/// Extract `extends`, `plugins`, and `parser` packages from `eslint.config.*` and `.eslintrc.*`.
+/// Extract entries (`input`) and `@rollup/plugin-babel` / `rollup-plugin-babel` Babel options from
+/// `rollup.config.*` or `rolldown.config.*`.
+pub fn extract_rollup_config(convention: &str, val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut fact = extract_generic_config(convention, val, imports, &["input"], &[]);
+
+    fn collect_plugins(v: &Value, entries: &mut Vec<String>, packages: &mut Vec<String>) {
+        let Some(arr) = v.as_array() else {
+            return;
+        };
+        for item in arr {
+            if let Some(opts) = item.get(ROLLUP_BABEL_KEY) {
+                extract_babel_object(opts, entries, packages, 0);
+            }
+        }
+    }
+
+    match val {
+        Value::Object(map) => {
+            if let Some(plugins) = map.get("plugins") {
+                collect_plugins(plugins, &mut fact.entries, &mut fact.packages);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(plugins) = item.get("plugins") {
+                    collect_plugins(plugins, &mut fact.entries, &mut fact.packages);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    finish_fact(convention, fact.entries, fact.packages)
+}
+
+/// Extract `extends`, `plugins`, `parser`, `parserOptions`, and `import/resolver` packages from
+/// `eslint.config.*` and `.eslintrc.*`.
 pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut entries: Vec<String> = Vec::new();
     let mut packages: Vec<String> = imports.to_vec();
 
     fn normalize_eslint_pkg(raw: &str, prefix: &str) -> Option<String> {
@@ -1622,7 +2029,56 @@ pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact 
         }
     }
 
-    fn inspect(obj: &Map<String, Value>, packages: &mut Vec<String>) {
+    fn push_parser_value(v: &Value, packages: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                if s != "espree"
+                    && let Some(pkg) = bare_package_name(s)
+                {
+                    packages.push(pkg);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    if let Some(s) = item.as_str()
+                        && s != "espree"
+                        && let Some(pkg) = bare_package_name(s)
+                    {
+                        packages.push(pkg);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn inspect_parser_options(
+        po: &Map<String, Value>,
+        entries: &mut Vec<String>,
+        packages: &mut Vec<String>,
+    ) {
+        if let Some(parser) = po.get("parser") {
+            push_parser_value(parser, packages);
+        }
+        if let Some(tokenizer) = po.get("templateTokenizer") {
+            push_parser_value(tokenizer, packages);
+        }
+        if let Some(babel_opts) = po.get("babelOptions") {
+            extract_babel_object(babel_opts, entries, packages, 0);
+        }
+    }
+
+    fn push_import_resolver(raw: &str, packages: &mut Vec<String>) {
+        let s = raw.trim();
+        if s.is_empty() || s == "node" || s.starts_with('.') || s.starts_with('/') {
+            return;
+        }
+        if let Some(pkg) = normalize_eslint_pkg(s, "eslint-import-resolver-") {
+            packages.push(pkg);
+        }
+    }
+
+    fn inspect(obj: &Map<String, Value>, entries: &mut Vec<String>, packages: &mut Vec<String>) {
         if let Some(ext) = obj.get("extends") {
             let items: Vec<&str> = match ext {
                 Value::String(s) => vec![s.as_str()],
@@ -1630,6 +2086,9 @@ pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact 
                 _ => vec![],
             };
             for item in items {
+                if item == "plugin:import-x/typescript" {
+                    packages.push("eslint-import-resolver-typescript".to_string());
+                }
                 if let Some(pkg) = normalize_eslint_pkg(item, "eslint-config-") {
                     packages.push(pkg);
                 }
@@ -1645,32 +2104,58 @@ pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact 
             }
         }
         if let Some(Value::String(parser)) = obj.get("parser")
+            && parser != "espree"
             && let Some(pkg) = bare_package_name(parser)
         {
             packages.push(pkg);
         }
+        if let Some(Value::Object(po)) = obj.get("parserOptions") {
+            inspect_parser_options(po, entries, packages);
+        }
+        if let Some(Value::Object(lo)) = obj.get("languageOptions")
+            && let Some(Value::Object(po)) = lo.get("parserOptions")
+        {
+            inspect_parser_options(po, entries, packages);
+        }
+        if let Some(Value::Object(settings)) = obj.get("settings") {
+            for key in ["import/resolver", "import-x/resolver"] {
+                if let Some(res) = settings.get(key) {
+                    match res {
+                        Value::String(s) => push_import_resolver(s, packages),
+                        Value::Object(map) => {
+                            for (k, v) in map {
+                                if v != &Value::Bool(false) {
+                                    push_import_resolver(k, packages);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         if let Some(Value::Array(overrides)) = obj.get("overrides") {
             for ov in overrides {
                 if let Value::Object(map) = ov {
-                    inspect(map, packages);
+                    inspect(map, entries, packages);
                 }
             }
         }
     }
 
     match val {
-        Value::Object(map) => inspect(map, &mut packages),
+        Value::Object(map) => inspect(map, &mut entries, &mut packages),
         Value::Array(arr) => {
             for item in arr {
                 if let Value::Object(map) = item {
-                    inspect(map, &mut packages);
+                    inspect(map, &mut entries, &mut packages);
                 }
             }
         }
         _ => {}
     }
 
-    finish_fact("eslint", vec![], packages)
+    finish_fact("eslint", entries, packages)
 }
 
 /// Extract spec and support file entries from `cypress.config.*`.
@@ -2442,6 +2927,209 @@ main = "src/not-a-prod-entry.ts"
                 "buildCommand".into(),
                 "turbo run build && vite build".into()
             )
+        );
+    }
+
+    #[test]
+    fn eval_js_config_supports_named_default_ts_export_assign_object_assign_and_mutations() {
+        let named_default = eval(
+            "vite.config.ts",
+            r#"
+                const cfg = { build: { lib: { entry: './src/entry.ts' } } };
+                export { cfg as default };
+            "#,
+        );
+        assert_eq!(
+            extract_vite_config(&named_default.value, &named_default.imports).entries,
+            ["src/entry.ts"]
+        );
+
+        let ts_export_eq = eval(
+            "webpack.config.ts",
+            r#"
+                const base = { entry: './src/app.ts' };
+                const merged = Object.assign({}, base, {
+                    module: { rules: [{ loader: 'ts-loader' }] },
+                });
+                export = merged;
+            "#,
+        );
+        let wp = extract_webpack_config("webpack", &ts_export_eq.value, &ts_export_eq.imports);
+        assert_eq!(wp.entries, ["src/app.ts"]);
+        assert_eq!(wp.packages, ["ts-loader"]);
+
+        let mutated = eval(
+            "webpack.config.js",
+            r#"
+                const config = {
+                    entry: './src/main.js',
+                    module: { rules: [{ loader: 'css-loader' }] },
+                };
+                config.entry = './src/override.js';
+                module.exports = config;
+            "#,
+        );
+        let wp_mut = extract_webpack_config("webpack", &mutated.value, &mutated.imports);
+        assert_eq!(wp_mut.entries, ["src/override.js"]);
+        assert_eq!(wp_mut.packages, ["css-loader"]);
+
+        let fn_call = eval(
+            "vite.config.ts",
+            r#"
+                function makeConfig() {
+                    const c = { build: { lib: { entry: './src/a.ts' } } };
+                    c.build.lib.entry = './src/b.ts';
+                    return c;
+                }
+                export default makeConfig();
+            "#,
+        );
+        assert_eq!(
+            extract_vite_config(&fn_call.value, &fn_call.imports).entries,
+            ["src/b.ts"]
+        );
+    }
+
+    #[test]
+    fn extracts_webpack_babel_loader_provide_plugin_rollup_babel_and_eslint_parser_options() {
+        let wp_src = r#"
+            const path = require('node:path');
+            const webpack = require('webpack');
+            module.exports = {
+                entry: './src/index.js',
+                module: {
+                    rules: [
+                        {
+                            test: /\.js$/,
+                            use: {
+                                loader: 'babel-loader',
+                                options: {
+                                    presets: ['@babel/env', 'react'],
+                                    plugins: ['@babel/transform-runtime', ['styled-components', {}]],
+                                },
+                            },
+                        },
+                        {
+                            test: /\.jsx$/,
+                            loader: 'babel-loader',
+                            query: { presets: ['@acme/custom'] },
+                        },
+                    ],
+                },
+                plugins: [
+                    new webpack.ProvidePlugin({
+                        Buffer: ['buffer', 'Buffer'],
+                        $: 'jquery',
+                        helper: path.resolve(__dirname, 'src/global-helper.js'),
+                        raw: 'raw-loader!text-pkg/data',
+                        rel: './ignored-relative.js',
+                    }),
+                ],
+            };
+        "#;
+        let wp_eval = eval("webpack.config.js", wp_src);
+        let wp_fact = extract_webpack_config("webpack", &wp_eval.value, &wp_eval.imports);
+        assert_eq!(wp_fact.entries, ["src/global-helper.js", "src/index.js"]);
+        assert_eq!(
+            wp_fact.packages,
+            [
+                "@acme/babel-preset-custom",
+                "@babel/plugin-transform-runtime",
+                "@babel/preset-env",
+                "babel-loader",
+                "babel-plugin-styled-components",
+                "babel-preset-react",
+                "buffer",
+                "jquery",
+                "raw-loader",
+                "text-pkg",
+                "webpack",
+            ]
+        );
+
+        let rollup_src = r#"
+            import { babel, getBabelOutputPlugin } from '@rollup/plugin-babel';
+            export default [
+                {
+                    input: 'src/index.ts',
+                    plugins: [
+                        babel({ presets: ['@babel/typescript'], plugins: ['lodash'] }),
+                        getBabelOutputPlugin({ presets: ['@babel/env'] }),
+                    ],
+                },
+            ];
+        "#;
+        let rollup_eval = eval("rollup.config.mjs", rollup_src);
+        let rollup_fact = extract_rollup_config("rollup", &rollup_eval.value, &rollup_eval.imports);
+        assert_eq!(rollup_fact.entries, ["src/index.ts"]);
+        assert_eq!(
+            rollup_fact.packages,
+            [
+                "@babel/preset-env",
+                "@babel/preset-typescript",
+                "@rollup/plugin-babel",
+                "babel-plugin-lodash",
+            ]
+        );
+
+        let eslint_src = r#"
+            import importX from 'eslint-plugin-import-x';
+            export default [
+                importX.flatConfigs.typescript,
+                {
+                    languageOptions: {
+                        parserOptions: {
+                            parser: { ts: '@typescript-eslint/parser', js: 'espree' },
+                            templateTokenizer: { pug: 'vue-eslint-parser-pug' },
+                            babelOptions: {
+                                presets: ['@babel/react'],
+                                plugins: ['@babel/syntax-decorators'],
+                            },
+                        },
+                    },
+                    settings: {
+                        'import/resolver': {
+                            node: true,
+                            webpack: { config: './webpack.config.js' },
+                            disabled: false,
+                        },
+                    },
+                },
+            ];
+        "#;
+        let es_eval = eval("eslint.config.mjs", eslint_src);
+        let es_fact = extract_eslint_config(&es_eval.value, &es_eval.imports);
+        assert_eq!(
+            es_fact.packages,
+            [
+                "@babel/plugin-syntax-decorators",
+                "@babel/preset-react",
+                "@typescript-eslint/parser",
+                "eslint-import-resolver-typescript",
+                "eslint-import-resolver-webpack",
+                "eslint-plugin-import-x",
+                "vue-eslint-parser-pug",
+            ]
+        );
+
+        let legacy_eslint = serde_json::json!({
+            "extends": ["plugin:import-x/typescript"],
+            "parser": "vue-eslint-parser",
+            "parserOptions": {
+                "parser": "@babel/eslint-parser",
+                "babelOptions": { "presets": ["@babel/env"] }
+            }
+        });
+        let legacy_fact = extract_eslint_config(&legacy_eslint, &[]);
+        assert_eq!(
+            legacy_fact.packages,
+            [
+                "@babel/eslint-parser",
+                "@babel/preset-env",
+                "eslint-import-resolver-typescript",
+                "eslint-plugin-import-x",
+                "vue-eslint-parser",
+            ]
         );
     }
 }

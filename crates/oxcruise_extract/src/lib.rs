@@ -25,6 +25,8 @@ static FIND_CREATE_REQUIRE: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"createRequire"));
 static FIND_IMPORT_PAREN: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"import("));
+static FIND_WORKER: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"Worker"));
 
 pub use facts::{
     ExportFact, ExportKind, ExtractOptions, FileFacts, ImportFact, RawDependency, SfcStyleLang,
@@ -193,6 +195,7 @@ pub(crate) fn collect_parsed(
         && record.import_metas.is_empty()
         && FIND_REQUIRE.find(text.as_bytes()).is_none()
         && FIND_CREATE_REQUIRE.find(text.as_bytes()).is_none()
+        && FIND_WORKER.find(text.as_bytes()).is_none()
         && (!ret.program.source_type.is_typescript()
             || FIND_IMPORT_PAREN.find(text.as_bytes()).is_none());
     let skipped_ast = if base_can_skip {

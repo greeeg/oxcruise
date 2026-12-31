@@ -572,3 +572,48 @@ fn diff_unrelated_history_emits_fallback_warning_in_human_and_json_output() {
         "expected fallback warning in JSON warnings: {warnings:#?}"
     );
 }
+
+#[test]
+fn diff_ignores_untrusted_git_external_diff_driver_and_fsmonitor() {
+    let d = project(&[
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        ("src/lib.ts", "export const used = 1;\n"),
+    ]);
+    init_git_repo(d.path());
+
+    // Configure an external diff driver and fsmonitor hook that would fail loudly if executed.
+    let marker = d.path().join("pwned-marker");
+    let evil_cmd = format!("touch '{}' && exit 99", marker.display());
+    git(d.path(), &["config", "diff.external", &evil_cmd]);
+    git(d.path(), &["config", "core.fsmonitor", &evil_cmd]);
+
+    // Modify a tracked file so `git diff` actually inspects a changed blob.
+    std::fs::write(
+        d.path().join("src/lib.ts"),
+        "export const used = 1;\nexport const newlyUnused = 2;\n",
+    )
+    .unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "{}",
+        out.stderr
+    );
+    assert!(out.stdout.contains("newlyUnused"), "{}", out.stdout);
+    assert!(
+        !marker.exists(),
+        "untrusted diff.external / core.fsmonitor must never execute during --diff"
+    );
+}

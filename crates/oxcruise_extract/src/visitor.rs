@@ -712,15 +712,9 @@ impl<'a> Visit<'a> for DepsVisitor<'_, '_> {
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        if let Some(s) = static_string(&it.source) {
-            self.push(
-                s,
-                DepKinds::DYNAMIC_IMPORT,
-                ModuleSystem::Esm,
-                it.source.span(),
-            );
+        if !visit_import_expr_deps(it, self.b, self.offset, self.stmt_start) {
+            walk::walk_import_expression(self, it);
         }
-        walk::walk_import_expression(self, it);
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
@@ -796,6 +790,23 @@ fn visit_call_deps(
         );
         return;
     }
+    if let Expression::StaticMemberExpression(m) = it.callee.without_parentheses()
+        && m.property.name == "resolve"
+        && matches!(m.object.without_parentheses(), Expression::ImportMeta(_))
+        && let Some(first) = it.arguments.first().and_then(|a| a.as_expression())
+        && let Some(spec) = static_string(first)
+    {
+        push_dep_at(
+            b,
+            offset,
+            stmt_start,
+            spec,
+            DepKinds::CALL,
+            ModuleSystem::Esm,
+            first.span(),
+        );
+        return;
+    }
     let opts = b.opts;
     if !opts.calls.is_empty() {
         let first = it.arguments.first().and_then(|a| a.as_expression());
@@ -853,21 +864,81 @@ fn visit_new_deps(
             span,
         );
     } else if matches!(&it.callee, Expression::Identifier(i) if i.name == "Worker" || i.name == "SharedWorker")
-        && let Some(Expression::NewExpression(inner)) =
-            it.arguments.first().and_then(|a| a.as_expression())
-        && let Some(t) = url_target(inner)
+        && let Some(first) = it.arguments.first().and_then(|a| a.as_expression())
     {
-        let span = inner.arguments[0].span();
+        if let Expression::NewExpression(inner) = first.without_parentheses()
+            && let Some(t) = url_target(inner)
+        {
+            let span = inner.arguments[0].span();
+            push_dep_at(
+                b,
+                offset,
+                stmt_start,
+                &relative(t),
+                DepKinds::URL | DepKinds::WORKER,
+                ModuleSystem::Esm,
+                span,
+            );
+        } else if let Some(s) = static_or_query_busted_relative_path(first) {
+            push_dep_at(
+                b,
+                offset,
+                stmt_start,
+                s,
+                DepKinds::WORKER,
+                ModuleSystem::Esm,
+                first.span(),
+            );
+        }
+    }
+}
+
+/// Extract a dynamic `import(...)` target. Returns `true` when `it.source` was an inline
+/// `new URL(..., import.meta.url)` wrapper so the caller can skip walking `it.source` (preventing
+/// a duplicate bare `DepKinds::URL` edge).
+fn visit_import_expr_deps(
+    it: &ImportExpression<'_>,
+    b: &mut FactsBuilder<'_>,
+    offset: u32,
+    stmt_start: Option<u32>,
+) -> bool {
+    if let Some(s) = static_string(&it.source) {
+        push_dep_at(
+            b,
+            offset,
+            stmt_start,
+            s,
+            DepKinds::DYNAMIC_IMPORT,
+            ModuleSystem::Esm,
+            it.source.span(),
+        );
+        return false;
+    }
+    if let Some(s) = runtime_query_static_path(&it.source) {
+        push_dep_at(
+            b,
+            offset,
+            stmt_start,
+            s,
+            DepKinds::DYNAMIC_IMPORT,
+            ModuleSystem::Esm,
+            it.source.span(),
+        );
+        return false;
+    }
+    if let Some((t, span)) = import_url_target(&it.source) {
         push_dep_at(
             b,
             offset,
             stmt_start,
             &relative(t),
-            DepKinds::URL | DepKinds::WORKER,
+            DepKinds::DYNAMIC_IMPORT | DepKinds::URL,
             ModuleSystem::Esm,
             span,
         );
+        return true;
     }
+    false
 }
 
 fn visit_ts_import_equals_deps(
@@ -1026,6 +1097,103 @@ fn static_string<'a>(e: &Expression<'a>) -> Option<&'a str> {
         Expression::StringLiteral(s) => s.value.as_str(),
         Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
             t.quasis[0].value.cooked.as_ref().and_then(|c| c.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Extract the static relative path before `?` or `#` when a dynamic import or Worker URL appends
+/// a runtime cache-busting query/hash (e.g. `` `./x.js?t=${Date.now()}` `` or `'./x.js?v=' + n`).
+/// Returns `None` for non-relative paths, paths without a file extension, asset queries (`?raw`,
+/// `?url`, `?inline`, `?worker`), or strings containing `/` after `?`/`#`.
+fn extract_static_path_before_query(head: &str) -> Option<&str> {
+    let sep = head.find(['?', '#'])?;
+    let path = &head[..sep];
+    let after = &head[sep + 1..];
+    if (!path.starts_with("./") && !path.starts_with("../")) || after.contains('/') {
+        return None;
+    }
+    let query_head = after.split(['&', '=']).next().unwrap_or("");
+    if matches!(
+        query_head,
+        "raw" | "url" | "inline" | "worker" | "sharedworker"
+    ) {
+        return None;
+    }
+    let file_name = path.rsplit('/').next()?;
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(path)
+}
+
+fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
+    match e.without_parentheses() {
+        Expression::TemplateLiteral(t) if !t.expressions.is_empty() => {
+            let head = t.quasis.first()?.value.cooked.as_ref()?.as_str()?;
+            let path = extract_static_path_before_query(head)?;
+            if t.quasis[1..].iter().any(|q| {
+                q.value
+                    .cooked
+                    .as_ref()
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|s| s.contains('/'))
+            }) {
+                return None;
+            }
+            Some(path)
+        }
+        Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
+            let mut cur: &Expression<'a> = e.without_parentheses();
+            let mut depth = 0u8;
+            while let Expression::BinaryExpression(b) = cur {
+                if b.operator != BinaryOperator::Addition || depth >= 8 {
+                    return None;
+                }
+                if static_string(&b.right).is_some_and(|s| s.contains('/')) {
+                    return None;
+                }
+                cur = b.left.without_parentheses();
+                depth += 1;
+            }
+            let head = static_string(cur)?;
+            extract_static_path_before_query(head)
+        }
+        _ => None,
+    }
+}
+
+fn static_or_query_busted_relative_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
+    if let Some(s) = static_string(e) {
+        return (s.starts_with("./") || s.starts_with("../")).then_some(s);
+    }
+    runtime_query_static_path(e)
+}
+
+/// Unwrap `new URL("./x.js", import.meta.url)` (and `.href`, `.pathname`, `.toString()`,
+/// `String(...)`) used as the source of a dynamic `import(...)`.
+fn import_url_target<'a>(e: &'a Expression<'a>) -> Option<(&'a str, oxc_span::Span)> {
+    match e.without_parentheses() {
+        Expression::NewExpression(ne) => url_target(ne).map(|t| (t, ne.arguments[0].span())),
+        Expression::StaticMemberExpression(m)
+            if matches!(m.property.name.as_str(), "href" | "pathname") =>
+        {
+            import_url_target(&m.object)
+        }
+        Expression::CallExpression(c) => {
+            if c.arguments.is_empty()
+                && let Expression::StaticMemberExpression(m) = c.callee.without_parentheses()
+                && m.property.name == "toString"
+            {
+                return import_url_target(&m.object);
+            }
+            if c.arguments.len() == 1
+                && matches!(c.callee.without_parentheses(), Expression::Identifier(i) if i.name == "String")
+            {
+                return c.arguments[0].as_expression().and_then(import_url_target);
+            }
+            None
         }
         _ => None,
     }
@@ -1207,15 +1375,13 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        if let Some(s) = static_string(&it.source) {
-            self.push(
-                s,
-                DepKinds::DYNAMIC_IMPORT,
-                ModuleSystem::Esm,
-                it.source.span(),
-            );
+        if visit_import_expr_deps(it, self.b, self.offset, self.stmt_start) {
+            if let Some(opts) = &it.options {
+                self.visit_expression(opts);
+            }
+        } else {
+            walk::walk_import_expression(self, it);
         }
-        walk::walk_import_expression(self, it);
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {

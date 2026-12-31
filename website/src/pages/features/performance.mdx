@@ -22,7 +22,7 @@ Oxcruise avoids lock contention and unnecessary allocations across every stage o
 
 ## Benchmark results
 
-Measured on an 11-core Apple M3 Pro (macOS), release build (`cargo build --release -p oxcruise`), dependency-cruiser 18.9.1, Knip 6.59.0, and Fallow 4.1.0.
+Measured on an 11-core Apple M3 Pro (macOS), release build (`cargo build --release -p oxcruise`), dependency-cruiser 18.9.1, Knip 6.59.0, and Fallow 4.2.0.
 End-to-end benchmarks cover a real-world TypeScript monorepo and deterministic synthetic repositories.
 
 ### Real-world monorepo (`twentyhq/twenty`)
@@ -33,16 +33,16 @@ Values show the best wall time of 3 runs and peak RSS memory, with JSON output d
 
 #### Dead code
 
-| Target                                      | Oxcruise (cold) | Fallow 4.1.0 (cold `--no-cache`) | Fallow 4.1.0 (warm cache) | Knip 6.59.0     | Speedup vs Fallow (cold) | Speedup vs Knip |
+| Target                                      | Oxcruise (cold) | Fallow 4.2.0 (cold `--no-cache`) | Fallow 4.2.0 (warm cache) | Knip 6.59.0     | Speedup vs Fallow (cold) | Speedup vs Knip |
 | ------------------------------------------- | --------------- | -------------------------------- | ------------------------- | --------------- | ------------------------ | --------------- |
-| `twentyhq/twenty` `v2.9.0`                  | 0.39 s / 276 MB | 1.24 s / 520 MB                  | 1.04 s / 548 MB           | 2.66 s / 706 MB | 3.1x                     | 6.7x            |
-| `twentyhq/twenty` `v2.9.0` (`--production`) | 0.40 s / 289 MB | 2.46 s / 826 MB                  | 1.98 s / 893 MB           | 2.45 s / 637 MB | 6.2x                     | 6.2x            |
+| `twentyhq/twenty` `v2.9.0`                  | 0.52 s / 290 MB | 1.86 s / 523 MB                  | 1.46 s / 557 MB           | 4.01 s / 676 MB | 3.6x                     | 7.8x            |
+| `twentyhq/twenty` `v2.9.0` (`--production`) | 0.51 s / 283 MB | 2.80 s / 689 MB                  | 1.90 s / 748 MB           | 3.91 s / 604 MB | 5.5x                     | 7.7x            |
 
 #### Circular dependencies
 
-| Target                     | Oxcruise (cold) | Fallow 4.1.0 (cold `--no-cache`) | Fallow 4.1.0 (warm cache) | dependency-cruiser 18.9.1 | Speedup vs Fallow (cold) | Speedup vs depcruise |
+| Target                     | Oxcruise (cold) | Fallow 4.2.0 (cold `--no-cache`) | Fallow 4.2.0 (warm cache) | dependency-cruiser 18.9.1 | Speedup vs Fallow (cold) | Speedup vs depcruise |
 | -------------------------- | --------------- | -------------------------------- | ------------------------- | ------------------------- | ------------------------ | -------------------- |
-| `twentyhq/twenty` `v2.9.0` | 0.34 s / 230 MB | 1.21 s / 521 MB                  | 1.00 s / 552 MB           | 35.41 s / 1655 MB         | 3.6x                     | 105.3x               |
+| `twentyhq/twenty` `v2.9.0` | 0.43 s / 243 MB | 1.82 s / 530 MB                  | 1.45 s / 538 MB           | 52.60 s / 1627 MB         | 4.3x                     | 123.7x               |
 
 ### Against dependency-cruiser
 
@@ -82,17 +82,17 @@ See [Compare with Knip](/compare/knip) for design and feature differences.
 Both tools run as native Rust binaries on the same deterministic synthetic repositories, with JSON output discarded.
 Values show the best wall time of 3 runs and peak RSS memory.
 
-| Target                              | Oxcruise (cold)  | Fallow 4.1.0 (cold `--no-cache`) | Fallow 4.1.0 (warm cache) | Speedup (vs cold) |
+| Target                              | Oxcruise (cold)  | Fallow 4.2.0 (cold `--no-cache`) | Fallow 4.2.0 (warm cache) | Speedup (vs cold) |
 | ----------------------------------- | ---------------- | -------------------------------- | ------------------------- | ----------------- |
-| 1,000 modules (TS, dead code)       | 0.014 s / 26 MB  | 0.046 s / 56 MB                  | 0.064 s / 52 MB           | 3.3x              |
-| 1,000 modules (TS, `--production`)  | 0.017 s / 28 MB  | 0.081 s / 68 MB                  | 0.103 s / 62 MB           | 4.8x              |
-| 5,000 modules (TS, dead code)       | 0.047 s / 64 MB  | 0.172 s / 127 MB                 | 0.252 s / 127 MB          | 3.7x              |
-| 5,000 modules (TS, `--production`)  | 0.048 s / 63 MB  | 0.310 s / 159 MB                 | 0.311 s / 164 MB          | 6.4x              |
-| 20,000 modules (TS, dead code)      | 0.406 s / 153 MB | 1.145 s / 360 MB                 | 0.843 s / 344 MB          | 2.8x              |
-| 20,000 modules (TS, `--production`) | 0.239 s / 146 MB | 1.398 s / 509 MB                 | 1.347 s / 522 MB          | 5.9x              |
-| 1,000 modules (JS, cycles)          | 0.010 s / 19 MB  | 0.032 s / 47 MB                  | 0.044 s / 42 MB           | 3.1x              |
-| 5,000 modules (JS, cycles)          | 0.039 s / 47 MB  | 0.101 s / 88 MB                  | 0.127 s / 90 MB           | 2.6x              |
-| 20,000 modules (JS, cycles)         | 0.152 s / 100 MB | 0.490 s / 228 MB                 | 0.540 s / 212 MB          | 3.2x              |
+| 1,000 modules (TS, dead code)       | 0.023 s / 26 MB  | 0.069 s / 58 MB                  | 0.065 s / 53 MB           | 3.0x              |
+| 1,000 modules (TS, `--production`)  | 0.019 s / 28 MB  | 0.077 s / 64 MB                  | 0.074 s / 61 MB           | 4.1x              |
+| 5,000 modules (TS, dead code)       | 0.055 s / 63 MB  | 0.227 s / 127 MB                 | 0.265 s / 121 MB          | 4.1x              |
+| 5,000 modules (TS, `--production`)  | 0.055 s / 63 MB  | 0.296 s / 153 MB                 | 0.293 s / 152 MB          | 5.3x              |
+| 20,000 modules (TS, dead code)      | 0.210 s / 149 MB | 1.121 s / 353 MB                 | 1.128 s / 366 MB          | 5.3x              |
+| 20,000 modules (TS, `--production`) | 0.217 s / 149 MB | 1.465 s / 458 MB                 | 1.409 s / 475 MB          | 6.7x              |
+| 1,000 modules (JS, cycles)          | 0.017 s / 19 MB  | 0.048 s / 47 MB                  | 0.058 s / 42 MB           | 2.9x              |
+| 5,000 modules (JS, cycles)          | 0.048 s / 47 MB  | 0.121 s / 90 MB                  | 0.151 s / 77 MB           | 2.5x              |
+| 20,000 modules (JS, cycles)         | 0.188 s / 101 MB | 0.566 s / 244 MB                 | 0.648 s / 204 MB          | 3.0x              |
 
 See [Compare with Fallow](/compare/fallow) for design and feature differences.
 

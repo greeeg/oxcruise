@@ -68,6 +68,8 @@ Use `ignore` instead.
 ## Fix
 
 This rule is fixable. `oxcruise --fix` removes the entry from the `package.json`.
+Under `--production --fix`, the rule reports dependencies used only by tests or dev entries,
+but it does not fix them.
 
 ## Configure the rule
 

@@ -105,7 +105,7 @@ impl Ctx<'_> {
         let raw_cmd = tokens[i].as_str();
         let rest = &tokens[i + 1..];
 
-        // Handle `./node_modules/.bin/<cmd>` or `node_modules/.bin/<cmd>`.
+        // Handle `./node_modules/.bin/<cmd>`, `node_modules\.bin\<cmd>.cmd`, and bare `<cmd>.cmd`.
         let (cmd, explicit_bin) = if let Some(bin) = strip_node_modules_bin(raw_cmd) {
             (bin, true)
         } else if raw_cmd.ends_with("/env") {
@@ -114,7 +114,7 @@ impl Ctx<'_> {
             // Local script path or absolute binary path, not an npm package binary.
             return;
         } else {
-            (raw_cmd, false)
+            (strip_windows_exe_ext(raw_cmd), false)
         };
 
         if cmd.is_empty() || cmd.starts_with(['$', '-', '`']) || cmd.contains(char::is_whitespace) {
@@ -1191,13 +1191,34 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
             }
             b'\\' => {
                 if i + 1 < len {
-                    if bytes[i + 1] == b'\n' {
+                    let next = bytes[i + 1];
+                    if next == b'\n' {
+                        i += 2;
+                    } else if matches!(
+                        next,
+                        b' ' | b'\t'
+                            | b'"'
+                            | b'\''
+                            | b'\\'
+                            | b';'
+                            | b'&'
+                            | b'|'
+                            | b'('
+                            | b')'
+                            | b'<'
+                            | b'>'
+                            | b'$'
+                            | b'`'
+                            | b'#'
+                    ) {
+                        has_token = true;
+                        token.push(next as char);
                         i += 2;
                     } else {
+                        // Preserve Windows path separators such as `node_modules\.bin\vite.cmd`.
                         has_token = true;
-                        let ch = input[i + 1..].chars().next().unwrap();
-                        token.push(ch);
-                        i += 1 + ch.len_utf8();
+                        token.push('\\');
+                        i += 1;
                     }
                 } else {
                     i += 1;
@@ -1413,11 +1434,30 @@ fn resolve_babel_shorthand(raw: &str, kind: &str) -> Option<String> {
     }
 }
 
+fn strip_windows_exe_ext(cmd: &str) -> &str {
+    for ext in [".cmd", ".bat", ".exe", ".ps1"] {
+        if cmd.len() > ext.len() && cmd[cmd.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+            return &cmd[..cmd.len() - ext.len()];
+        }
+    }
+    cmd
+}
+
 fn strip_node_modules_bin(cmd: &str) -> Option<&str> {
-    let rest = cmd
-        .strip_prefix("./node_modules/.bin/")
-        .or_else(|| cmd.strip_prefix("node_modules/.bin/"))?;
-    (!rest.is_empty() && !rest.contains('/')).then_some(rest)
+    let mut cur = cmd;
+    while let Some(rest) = cur
+        .strip_prefix("./")
+        .or_else(|| cur.strip_prefix(".\\"))
+        .or_else(|| cur.strip_prefix("../"))
+        .or_else(|| cur.strip_prefix("..\\"))
+    {
+        cur = rest;
+    }
+    let rest = cur
+        .strip_prefix("node_modules/.bin/")
+        .or_else(|| cur.strip_prefix("node_modules\\.bin\\"))?;
+    let bin = strip_windows_exe_ext(rest);
+    (!bin.is_empty() && !bin.contains('/') && !bin.contains('\\')).then_some(bin)
 }
 
 /// Extract package name from `-p pkg@1.0.0` or `-p @scope/pkg@^2`.
@@ -1605,6 +1645,7 @@ fn is_builtin_or_system(cmd: &str) -> bool {
             // Standard POSIX / OS utilities
             | "rm"
             | "rmdir"
+            | "unlink"
             | "cp"
             | "mv"
             | "mkdir"
@@ -2064,5 +2105,19 @@ mod tests {
             ("explicit", "./node_modules/.bin/file src/index.ts"),
         ]);
         assert_eq!(extra.bins, ["file", "vitest"]);
+
+        // Windows `.cmd`/`.exe` suffixes, backslash `node_modules\.bin\` paths, and delete commands
+        // must credit the real binary without crediting deleted `node_modules/.bin/*` targets.
+        let win_and_rm = uses(&[
+            ("a", r"node_modules\.bin\vite.cmd build && tsc.cmd --noEmit"),
+            ("b", r"..\node_modules\.bin\eslint.CMD ."),
+            (
+                "c",
+                "rm -rf node_modules/.bin/esbuild && unlink node_modules/.bin/rollup",
+            ),
+            ("d", "rimraf node_modules/.bin/terser dist"),
+        ]);
+        assert_eq!(win_and_rm.bins, ["eslint", "rimraf", "tsc", "vite"]);
+        assert!(win_and_rm.packages.is_empty(), "{:?}", win_and_rm.packages);
     }
 }

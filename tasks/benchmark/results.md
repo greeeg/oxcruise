@@ -1,7 +1,7 @@
 # Benchmark results
 
-Measured 2026-12-29 on an 11-core Apple M3 Pro (macOS), oxcruise built with
-`cargo build --release -p oxcruise` (thin LTO), dependency-cruiser 18.9.1, Knip 6.59.0, and Fallow 4.1.0.
+Measured 2026-12-31 on an 11-core Apple M3 Pro (macOS), oxcruise built with
+`cargo build --release -p oxcruise` (thin LTO), dependency-cruiser 18.9.1, Knip 6.59.0, and Fallow 4.2.0.
 One machine, one day: treat the shape of the numbers, not the individual digits, as the result.
 
 ## Real-world monorepo (`node tasks/benchmark/real-world.mjs`)
@@ -14,32 +14,32 @@ All four tools use tracked configs in [real-world/configs](real-world/configs) a
 ### Dead code
 
 - **oxcruise**: `unused-modules`, `unused-exports`, `unused-packages` (all 4 sections), `-f json`.
-- **Fallow 4.1.0**: `dead-code -f json -q`, measured both cold (`--no-cache`) and with a warm cache.
+- **Fallow 4.2.0**: `dead-code -f json -q`, measured both cold (`--no-cache`) and with a warm cache.
 - **Knip 6.59.0**: `--no-progress --reporter json --include files,dependencies,exports,types,duplicates,enumMembers,namespaceMembers`
   (with JS/TS tool-config plugins that require uninstalled `node_modules` disabled in `configs/knip.json`).
-- Sanity check: oxcruise reported 7,062 violations (7,199 in `--production`), Fallow reported 3,695
-  findings (3,836 in `--production`), and Knip reported 2,262 issues (2,065 in `--production`).
+- Sanity check: oxcruise reported 7,062 violations (7,199 in `--production`), Fallow reported 3,715
+  findings (3,835 in `--production`), and Knip reported 2,262 issues (2,065 in `--production`).
 
-| target | oxcruise (cold) | Fallow 4.1.0 (cold `--no-cache`) | Fallow 4.1.0 (warm cache) | Knip 6.59.0 | speedup vs Fallow (cold) | speedup vs Knip |
+| target | oxcruise (cold) | Fallow 4.2.0 (cold `--no-cache`) | Fallow 4.2.0 (warm cache) | Knip 6.59.0 | speedup vs Fallow (cold) | speedup vs Knip |
 | --- | --- | --- | --- | --- | --- | --- |
-| twenty (v2.9.0) | 0.39 s / 276 MB | 1.24 s / 520 MB | 1.04 s / 548 MB | 2.66 s / 706 MB | 3.1x | 6.7x |
-| twenty (v2.9.0, `--production`) | 0.40 s / 289 MB | 2.46 s / 826 MB | 1.98 s / 893 MB | 2.45 s / 637 MB | 6.2x | 6.2x |
+| twenty (v2.9.0) | 0.52 s / 290 MB | 1.86 s / 523 MB | 1.46 s / 557 MB | 4.01 s / 676 MB | 3.6x | 7.8x |
+| twenty (v2.9.0, `--production`) | 0.51 s / 283 MB | 2.80 s / 689 MB | 1.90 s / 748 MB | 3.91 s / 604 MB | 5.5x | 7.7x |
 
 ### Circular dependencies
 
 - **oxcruise**: `circular-dependencies`, `-f json`.
-- **Fallow 4.1.0**: `architecture --only-rules cycles -f json -q`, cold (`--no-cache`) and warm cache.
+- **Fallow 4.2.0**: `architecture --only-rules cycles -f json -q`, cold (`--no-cache`) and warm cache.
 - **dependency-cruiser 18.9.1**: `no-circular` (`tsPreCompilationDeps: false`, `tsconfig.base.json`), JSON output.
 - Sanity check: oxcruise reported 173 cycles (20,437 modules), Fallow reported 98 cycles, and
   dependency-cruiser reported 4 violations (29,329 modules).
 
-| target | oxcruise (cold) | Fallow 4.1.0 (cold `--no-cache`) | Fallow 4.1.0 (warm cache) | dependency-cruiser 18.9.1 | speedup vs Fallow (cold) | speedup vs depcruise |
+| target | oxcruise (cold) | Fallow 4.2.0 (cold `--no-cache`) | Fallow 4.2.0 (warm cache) | dependency-cruiser 18.9.1 | speedup vs Fallow (cold) | speedup vs depcruise |
 | --- | --- | --- | --- | --- | --- | --- |
-| twenty (v2.9.0) | 0.34 s / 230 MB | 1.21 s / 521 MB | 1.00 s / 552 MB | 35.41 s / 1655 MB | 3.6x | 105.3x |
+| twenty (v2.9.0) | 0.43 s / 243 MB | 1.82 s / 530 MB | 1.45 s / 538 MB | 52.60 s / 1627 MB | 4.3x | 123.7x |
 
-- On `twentyhq/twenty` (`v2.9.0`), oxcruise is 3.1–6.2x faster than cold Fallow (2.7–5.0x faster
-  than warm Fallow), 6.2–6.7x faster than Knip, and 105x faster than dependency-cruiser, while using
-  1.9–7.2x less peak memory.
+- On `twentyhq/twenty` (`v2.9.0`), oxcruise is 3.6–5.5x faster than cold Fallow (2.8–3.7x faster
+  than warm Fallow), 7.7–7.8x faster than Knip, and 123x faster than dependency-cruiser, while using
+  1.8–6.7x less peak memory.
 
 ## vs dependency-cruiser (`node tasks/benchmark/dependency-cruiser.mjs`)
 
@@ -86,39 +86,39 @@ Best of 3 runs, JSON output discarded:
 
 ## vs Fallow (`node tasks/benchmark/fallow.mjs`)
 
-Direct runs of native `target/release/oxcruise` vs native `fallow 4.1.0` (`@fallow-cli/darwin-arm64/fallow`)
+Direct runs of native `target/release/oxcruise` vs native `fallow 4.2.0` (`@fallow-cli/darwin-arm64/fallow`)
 on the same synthetic repositories, best of 3 runs, JSON output discarded.
 
 ### Dead code (TypeScript)
 
 - **oxcruise**: `unused-modules`, `unused-exports`, `unused-packages` (all 4 sections), `-f json`.
-- **Fallow 4.1.0**: `dead-code -f json -q`, measured both cold (`--no-cache`) and with a warm cache.
+- **Fallow 4.2.0**: `dead-code -f json -q`, measured both cold (`--no-cache`) and with a warm cache.
 - Sanity check at 1,000 modules: oxcruise reported 1,318 violations (1,365 in `--production`), Fallow
   reported 1,317 findings (1,365 in `--production`).
 
-| target | oxcruise (cold) | Fallow 4.1.0 (cold `--no-cache`) | Fallow 4.1.0 (warm cache) | speedup (vs cold) |
+| target | oxcruise (cold) | Fallow 4.2.0 (cold `--no-cache`) | Fallow 4.2.0 (warm cache) | speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| synthetic 1,000 modules (TS) | 0.014 s / 26 MB | 0.046 s / 56 MB | 0.064 s / 52 MB | 3.3x |
-| synthetic 1,000 modules (TS, `--production`) | 0.017 s / 28 MB | 0.081 s / 68 MB | 0.103 s / 62 MB | 4.8x |
-| synthetic 5,000 modules (TS) | 0.047 s / 64 MB | 0.172 s / 127 MB | 0.252 s / 127 MB | 3.7x |
-| synthetic 5,000 modules (TS, `--production`) | 0.048 s / 63 MB | 0.310 s / 159 MB | 0.311 s / 164 MB | 6.4x |
-| synthetic 20,000 modules (TS) | 0.406 s / 153 MB | 1.145 s / 360 MB | 0.843 s / 344 MB | 2.8x |
-| synthetic 20,000 modules (TS, `--production`) | 0.239 s / 146 MB | 1.398 s / 509 MB | 1.347 s / 522 MB | 5.9x |
+| synthetic 1,000 modules (TS) | 0.023 s / 26 MB | 0.069 s / 58 MB | 0.065 s / 53 MB | 3.0x |
+| synthetic 1,000 modules (TS, `--production`) | 0.019 s / 28 MB | 0.077 s / 64 MB | 0.074 s / 61 MB | 4.1x |
+| synthetic 5,000 modules (TS) | 0.055 s / 63 MB | 0.227 s / 127 MB | 0.265 s / 121 MB | 4.1x |
+| synthetic 5,000 modules (TS, `--production`) | 0.055 s / 63 MB | 0.296 s / 153 MB | 0.293 s / 152 MB | 5.3x |
+| synthetic 20,000 modules (TS) | 0.210 s / 149 MB | 1.121 s / 353 MB | 1.128 s / 366 MB | 5.3x |
+| synthetic 20,000 modules (TS, `--production`) | 0.217 s / 149 MB | 1.465 s / 458 MB | 1.409 s / 475 MB | 6.7x |
 
 ### Circular dependencies (JavaScript)
 
 - **oxcruise**: `circular-dependencies`, `-f json`.
-- **Fallow 4.1.0**: `architecture --only-rules cycles -f json -q`, measured both cold (`--no-cache`) and with a warm cache.
+- **Fallow 4.2.0**: `architecture --only-rules cycles -f json -q`, measured both cold (`--no-cache`) and with a warm cache.
 - Sanity check at 1,000 modules: oxcruise reported 65 cycles, Fallow reported 70 cycles.
 
-| target | oxcruise (cold) | Fallow 4.1.0 (cold `--no-cache`) | Fallow 4.1.0 (warm cache) | speedup (vs cold) |
+| target | oxcruise (cold) | Fallow 4.2.0 (cold `--no-cache`) | Fallow 4.2.0 (warm cache) | speedup (vs cold) |
 | --- | --- | --- | --- | --- |
-| synthetic 1,000 modules (JS) | 0.010 s / 19 MB | 0.032 s / 47 MB | 0.044 s / 42 MB | 3.1x |
-| synthetic 5,000 modules (JS) | 0.039 s / 47 MB | 0.101 s / 88 MB | 0.127 s / 90 MB | 2.6x |
-| synthetic 20,000 modules (JS) | 0.152 s / 100 MB | 0.490 s / 228 MB | 0.540 s / 212 MB | 3.2x |
+| synthetic 1,000 modules (JS) | 0.017 s / 19 MB | 0.048 s / 47 MB | 0.058 s / 42 MB | 2.9x |
+| synthetic 5,000 modules (JS) | 0.048 s / 47 MB | 0.121 s / 90 MB | 0.151 s / 77 MB | 2.5x |
+| synthetic 20,000 modules (JS) | 0.188 s / 101 MB | 0.566 s / 244 MB | 0.648 s / 204 MB | 3.0x |
 
-- oxcruise is 2.8–6.4x faster than Fallow on TS dead-code checks, 2.6–3.2x faster on JS circular
-  dependencies, and uses 1.9–3.5x less peak memory across all sizes.
+- oxcruise is 3.0–6.7x faster than Fallow on TS dead-code checks, 2.5–3.0x faster on JS circular
+  dependencies, and uses 1.9–3.1x less peak memory across all sizes.
 
 ## Micro benchmarks (`cargo bench --workspace`, criterion)
 

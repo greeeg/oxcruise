@@ -256,9 +256,9 @@ impl Manifest {
             let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
             let (entry_files, browser_entries, extra_pkgs) = extras.into_entries_and_packages();
             let script_uses = {
-                let scripts = serde_json::from_str::<PkgScripts>(json_text)
-                    .map(|s| s.scripts.0)
-                    .unwrap_or_default();
+                let pkg_scripts = serde_json::from_str::<PkgScripts>(json_text).unwrap_or_default();
+                let mut scripts = pkg_scripts.scripts.0;
+                append_wireit_commands(&mut scripts, pkg_scripts.wireit.as_ref());
                 if scripts.is_empty() {
                     Default::default()
                 } else {
@@ -280,6 +280,25 @@ impl Manifest {
         if peers {
             if !extra_pkgs.is_empty() {
                 script_uses.packages.extend(extra_pkgs);
+            }
+            // Credit `bundledDependencies` / `bundleDependencies` so `unused-packages` and `--fix`
+            // never remove bundled runtime packages.
+            match &self.bundled_dependencies {
+                Some(serde_json::Value::Array(arr)) => {
+                    for v in arr {
+                        if let Some(s) = v.as_str()
+                            && let Some(pkg) = oxcruise_core::bare_package_name(s)
+                        {
+                            script_uses.packages.push(pkg);
+                        }
+                    }
+                }
+                Some(serde_json::Value::Bool(true)) => {
+                    script_uses
+                        .packages
+                        .extend(self.dependencies.iter().map(str::to_string));
+                }
+                _ => {}
             }
             // Root manifest also credits packages named in `pnpm-workspace.yaml`
             // `overrides:` and `patchedDependencies:`.
@@ -1153,6 +1172,8 @@ impl<'de> Deserialize<'de> for StringOrIgnore {
 struct PkgScripts {
     #[serde(default)]
     scripts: ScriptsMap,
+    #[serde(default)]
+    wireit: Option<serde_json::Value>,
 }
 
 /// The files a package.json publishes (`main`, `module`, scalar `browser`, `types`, `bin`,
@@ -1200,9 +1221,50 @@ fn scripts_from_doc(doc: &serde_json::Value) -> Vec<(String, String)> {
     let Some(obj) = doc.get("scripts").and_then(|v| v.as_object()) else {
         return vec![];
     };
-    obj.iter()
+    let mut scripts: Vec<(String, String)> = obj
+        .iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-        .collect()
+        .collect();
+    append_wireit_commands(&mut scripts, doc.get("wireit"));
+    scripts
+}
+
+/// For every `scripts.<name>` that invokes `wireit`, append the shell command declared in
+/// `wireit.<name>.command` so binaries and preloaded packages run by Wireit are credited.
+fn append_wireit_commands(scripts: &mut Vec<(String, String)>, wireit: Option<&serde_json::Value>) {
+    let Some(wireit_map) = wireit.and_then(|v| v.as_object()) else {
+        return;
+    };
+    let mut extra: Vec<(String, String)> = Vec::new();
+    for (name, body) in scripts.iter() {
+        if !script_invokes_wireit(body) {
+            continue;
+        }
+        if let Some(cmd) = wireit_map
+            .get(name)
+            .and_then(|entry| entry.get("command"))
+            .and_then(|c| c.as_str())
+            && !cmd.trim().is_empty()
+        {
+            extra.push((format!("wireit:{name}"), cmd.to_string()));
+        }
+    }
+    scripts.extend(extra);
+}
+
+fn script_invokes_wireit(body: &str) -> bool {
+    body.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .any(|tok| {
+            let unquoted = tok.trim_matches(['"', '\'']);
+            let base = unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted);
+            let stem = base
+                .strip_suffix(".cmd")
+                .or_else(|| base.strip_suffix(".CMD"))
+                .or_else(|| base.strip_suffix(".exe"))
+                .or_else(|| base.strip_suffix(".EXE"))
+                .unwrap_or(base);
+            stem == "wireit"
+        })
 }
 
 /// `compilerOptions.outDir` and `rootDir` of the tsconfig.json in `dir`, as plain paths relative
@@ -2119,5 +2181,74 @@ mod tests {
             extract_override_key_package(&many_slashes).as_deref(),
             Some("foo")
         );
+    }
+
+    #[test]
+    fn credits_bundled_dependencies_and_wireit_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_text = r#"{
+            "name": "app",
+            "dependencies": { "bundled-a": "1.0.0", "unbundled": "1.0.0" },
+            "devDependencies": { "wireit": "0.14.0", "esbuild": "0.24.0", "dotenv": "16.0.0", "unused-tool": "1.0.0" },
+            "bundledDependencies": ["bundled-a"],
+            "scripts": {
+                "build": "wireit",
+                "dev": "vite"
+            },
+            "wireit": {
+                "build": { "command": "node -r dotenv/config scripts/build.js && esbuild src/index.ts" },
+                "orphan": { "command": "unused-tool run" }
+            }
+        }"#;
+        std::fs::write(root.join("package.json"), pkg_text).unwrap();
+        let manifest = Manifest::read(root).unwrap();
+        for need_doc in [false, true] {
+            let (declared, _) =
+                manifest.declared_from_text(pkg_text, root, true, need_doc, None, None, None);
+            assert!(
+                declared.script_packages.contains(&"bundled-a".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_packages
+            );
+            assert!(
+                !declared.script_packages.contains(&"unbundled".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_packages
+            );
+            assert!(
+                declared.script_packages.contains(&"dotenv".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_packages
+            );
+            assert!(
+                declared.script_bins.contains(&"esbuild".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                declared.script_bins.contains(&"wireit".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                !declared.script_bins.contains(&"unused-tool".to_string()),
+                "orphan wireit entry without a script calling wireit must not be credited: {:?}",
+                declared.script_bins
+            );
+        }
+
+        // `bundleDependencies: true` credits all entries in `dependencies`.
+        let pkg_bool = r#"{
+            "name": "all-bundled",
+            "dependencies": { "alpha": "1.0.0", "beta": "1.0.0" },
+            "bundleDependencies": true
+        }"#;
+        std::fs::write(root.join("package.json"), pkg_bool).unwrap();
+        let manifest_bool = Manifest::read(root).unwrap();
+        let (declared_bool, _) =
+            manifest_bool.declared_from_text(pkg_bool, root, true, false, None, None, None);
+        assert!(declared_bool.script_packages.contains(&"alpha".to_string()));
+        assert!(declared_bool.script_packages.contains(&"beta".to_string()));
     }
 }

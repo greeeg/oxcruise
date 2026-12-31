@@ -145,6 +145,10 @@ pub fn resolve_git_diff(
                 &repo_root,
                 &[
                     "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--submodule=short",
+                    "--ignore-submodules=dirty",
                     "--name-status",
                     "-z",
                     "--no-renames",
@@ -160,9 +164,16 @@ pub fn resolve_git_diff(
         });
         let dirty_h = (!comparing_head).then(|| {
             s.spawn(|| {
-                Command::new("git")
-                    .args(["diff", "--quiet", "HEAD"])
-                    .current_dir(&repo_root)
+                git_command(&repo_root)
+                    .args([
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--submodule=short",
+                        "--ignore-submodules=dirty",
+                        "--quiet",
+                        "HEAD",
+                    ])
                     .status()
                     .map(|st| !st.success())
                     .unwrap_or(false)
@@ -527,9 +538,8 @@ fn load_blobs_batch(
     blobs: &[(String, PathBuf)],
     overlay: &mut OverlayFs,
 ) -> Result<(), String> {
-    let mut child = Command::new("git")
+    let mut child = git_command(repo_root)
         .args(["cat-file", "--batch"])
-        .current_dir(repo_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -597,15 +607,39 @@ fn load_blobs_batch(
     Ok(())
 }
 
+/// Build a hardened `git` command that disables pagers, fsmonitor daemons, external diff drivers,
+/// commit signature checks, submodule execution, interactive prompts, and lazy partial-clone
+/// fetches from untrusted repository configs.
+fn git_command(cwd: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=",
+        "-c",
+        "diff.external=",
+        "-c",
+        "diff.submodule=short",
+        "-c",
+        "log.showSignature=false",
+    ])
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .env("GIT_ALLOW_PROTOCOL", "none")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .current_dir(cwd);
+    cmd
+}
+
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let bytes = run_git_bytes(cwd, args)?;
     String::from_utf8(bytes).map_err(|e| format!("git output was not valid UTF-8: {e}"))
 }
 
 fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
+    let out = git_command(cwd)
         .args(args)
-        .current_dir(cwd)
         .output()
         .map_err(|e| format!("failed to run `git {}`: {e}", args.join(" ")))?;
     if !out.status.success() {

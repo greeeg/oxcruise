@@ -1672,3 +1672,232 @@ fn unused_packages_credits_less_and_stylus_from_stylesheet_modules() {
     assert!(!hoisted.contains("`less`"), "{hoisted}");
     assert!(!hoisted.contains("`stylus`"), "{hoisted}");
 }
+
+#[test]
+fn unused_packages_production_fix_withholds_test_used_dependencies_with_valid_json() {
+    use oxcruise_config::OxcruiseConfig;
+    use oxcruise_core::{DeclaredDep, DeclaredManifest, DepSection, Loc};
+    use oxcruise_rules::Engine;
+
+    let pkg_json =
+        r#"{"dependencies":{"prod-pkg":"1.0.0","test-only-pkg":"1.0.0","dead-pkg":"1.0.0"}}"#;
+    let dep_range = |name: &str| {
+        let needle = format!("\"{name}\":\"1.0.0\"");
+        let start = pkg_json.find(&needle).unwrap() as u32;
+        (start, start + needle.len() as u32)
+    };
+    let manifest = DeclaredManifest {
+        rel_path: "package.json".into(),
+        rel_dir: String::new(),
+        name: Some("app".into()),
+        deps: vec![
+            DeclaredDep {
+                name: "prod-pkg".into(),
+                section: DepSection::Dependencies,
+                loc: Loc { line: 1, col: 1 },
+                range: dep_range("prod-pkg"),
+                peers: vec![],
+                bins: vec![],
+                installed: true,
+            },
+            DeclaredDep {
+                name: "test-only-pkg".into(),
+                section: DepSection::Dependencies,
+                loc: Loc { line: 1, col: 1 },
+                range: dep_range("test-only-pkg"),
+                peers: vec![],
+                bins: vec![],
+                installed: true,
+            },
+            DeclaredDep {
+                name: "dead-pkg".into(),
+                section: DepSection::Dependencies,
+                loc: Loc { line: 1, col: 1 },
+                range: dep_range("dead-pkg"),
+                peers: vec![],
+                bins: vec![],
+                installed: true,
+            },
+        ],
+        declared: vec!["dead-pkg".into(), "prod-pkg".into(), "test-only-pkg".into()],
+        entry_files: vec![],
+        browser_entries: vec![],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![],
+    };
+
+    let mut graph = Tester::config(json!({})).graph(&[
+        "src/index.ts -> prod-pkg [npm]",
+        "src/index.test.ts -> test-only-pkg [npm]",
+    ]);
+    let mut modules = graph.modules().to_vec();
+    for m in &mut modules {
+        if m.kind == oxcruise_core::ModuleKind::Local {
+            m.manifest = Some(0);
+        }
+    }
+    graph = oxcruise_core::Graph::build(modules, graph.edges().to_vec());
+
+    let cfg: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-packages": { "level": "error", "production": true } }
+    }))
+    .unwrap();
+    let engine = Engine::new(&cfg, None).unwrap();
+    let res = engine.run(
+        &graph,
+        std::path::Path::new("/"),
+        &[],
+        &[manifest],
+        None,
+        true,
+    );
+
+    assert!(
+        !res.violations
+            .iter()
+            .any(|v| v.message.contains("`prod-pkg`")),
+        "prod-pkg must not be reported"
+    );
+    let test_only = res
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`test-only-pkg`"))
+        .expect("test-only-pkg should be reported under --production");
+    assert!(
+        test_only.fix.is_none(),
+        "test-only-pkg must not be auto-removed under --production --fix"
+    );
+
+    let dead = res
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`dead-pkg`"))
+        .expect("dead-pkg should be reported under --production");
+    let fix = dead
+        .fix
+        .as_ref()
+        .expect("dead-pkg should still receive a safe fix");
+    let mut patched = pkg_json.to_string();
+    for &(s, e, ref repl) in fix.edits.iter().rev() {
+        patched.replace_range(s as usize..e as usize, repl);
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&patched).expect("patched package.json must stay valid JSON");
+    assert!(parsed["dependencies"].get("prod-pkg").is_some());
+    assert!(parsed["dependencies"].get("test-only-pkg").is_some());
+    assert!(parsed["dependencies"].get("dead-pkg").is_none());
+}
+
+#[test]
+fn unused_exports_skips_duplicate_exports_consumed_by_framework_conventions() {
+    use oxcruise_config::OxcruiseConfig;
+    use oxcruise_core::{DeclaredDep, DeclaredManifest, DepSection, Export, ExportKind, Loc};
+    use oxcruise_rules::Engine;
+
+    let make_export = |name: &str, dup: Option<&str>| Export {
+        name: name.into(),
+        kind: ExportKind::Local,
+        is_type: false,
+        from: None,
+        imported: None,
+        loc: Loc { line: 1, col: 1 },
+        suppressed: vec![],
+        members: vec![],
+        used_in_file: false,
+        duplicate_of: dup.map(str::to_string),
+        fix: None,
+        flags: oxcruise_core::ExportFlags::empty(),
+        tags: None,
+    };
+
+    let manifest = DeclaredManifest {
+        rel_path: "package.json".into(),
+        rel_dir: String::new(),
+        name: Some("web".into()),
+        deps: vec![DeclaredDep {
+            name: "next".into(),
+            section: DepSection::Dependencies,
+            loc: Loc { line: 1, col: 1 },
+            range: (0, 0),
+            peers: vec![],
+            bins: vec![],
+            installed: true,
+        }],
+        declared: vec!["next".into()],
+        entry_files: vec![],
+        browser_entries: vec![],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![],
+    };
+
+    let mut graph = Tester::config(json!({})).graph(&[
+        "app/api/health/route.ts -> src/util.ts [names=GET,HEAD]",
+        "src/util.ts",
+    ]);
+    let mut modules = graph.modules().to_vec();
+    for m in &mut modules {
+        m.manifest = Some(0);
+        if m.path == "app/api/health/route.ts" {
+            m.exports = vec![
+                make_export("GET", None),
+                make_export("HEAD", Some("GET")),
+                make_export("customAlias", Some("GET")),
+            ];
+        } else if m.path == "src/util.ts" {
+            m.exports = vec![make_export("GET", None), make_export("HEAD", Some("GET"))];
+        }
+    }
+    graph = oxcruise_core::Graph::build(modules, graph.edges().to_vec());
+
+    let cfg: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-exports": "error" }
+    }))
+    .unwrap();
+    let engine = Engine::new(&cfg, None).unwrap();
+    let res = engine.run(
+        &graph,
+        std::path::Path::new("/"),
+        &[],
+        &[manifest],
+        None,
+        false,
+    );
+
+    let route_id = graph.find("app/api/health/route.ts").unwrap();
+    let util_id = graph.find("src/util.ts").unwrap();
+    let route_dups: Vec<&str> = res
+        .violations
+        .iter()
+        .filter(|v| v.message.contains("export the same binding"))
+        .map(|v| v.message.as_str())
+        .collect();
+    // On `app/api/health/route.ts`, `GET`+`HEAD` are both Next.js route exports -> skipped,
+    // while `GET`+`customAlias` is NOT a framework pair -> reported.
+    // On `src/util.ts` (not a route file), `GET`+`HEAD` is still reported.
+    assert!(
+        res.violations
+            .iter()
+            .any(|v| v.from == route_id && v.message.contains("`GET` and `customAlias`")),
+        "non-framework duplicate alias on route file must still be reported: {route_dups:?}"
+    );
+    assert!(
+        !res.violations
+            .iter()
+            .any(|v| v.from == route_id && v.message.contains("`GET` and `HEAD`")),
+        "framework-consumed GET/HEAD pair on route file must be skipped: {route_dups:?}"
+    );
+    assert!(
+        res.violations
+            .iter()
+            .any(|v| v.from == util_id && v.message.contains("`GET` and `HEAD`")),
+        "non-route file must still report GET/HEAD duplicate export: {route_dups:?}"
+    );
+}
