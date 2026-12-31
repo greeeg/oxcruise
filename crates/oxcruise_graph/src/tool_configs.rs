@@ -87,6 +87,44 @@ fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
     out
 }
 
+/// Candidate filesystem paths for a relative tsconfig `extends` target (`./...` or `../...`),
+/// following TypeScript resolution order: literal path, `<path>.json`, then `<path>/tsconfig.json`.
+fn tsconfig_extends_candidates(cur_dir: &Path, raw: &str) -> Vec<PathBuf> {
+    let base = join_normalized(cur_dir, raw);
+    if base.extension().is_some_and(|ext| ext == "json") {
+        vec![base]
+    } else {
+        vec![
+            base.clone(),
+            PathBuf::from(format!("{}.json", base.display())),
+            base.join("tsconfig.json"),
+        ]
+    }
+}
+
+/// Extract candidate filesystem paths for direct local relative `extends` entries declared in a
+/// JSONC tsconfig source file located in `cur_dir`.
+pub fn tsconfig_extends_candidates_from_source(cur_dir: &Path, source: &str) -> Vec<PathBuf> {
+    let Ok(val) = serde_json::from_str::<Value>(&strip_jsonc(source)) else {
+        return Vec::new();
+    };
+    let Some(ext) = val.get("extends") else {
+        return Vec::new();
+    };
+    let specs: Vec<&str> = match ext {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for raw in specs {
+        if raw.starts_with("./") || raw.starts_with("../") {
+            out.extend(tsconfig_extends_candidates(cur_dir, raw));
+        }
+    }
+    out
+}
+
 /// Follow local relative `tsconfig` `extends` targets (including shared configs whose filename
 /// does not start with `tsconfig.`, such as `./base.json` or `../configs/ts.json`) up to 4 hops
 /// so packages referenced in their `extends` or `compilerOptions` are credited.
@@ -116,15 +154,7 @@ fn collect_extended_tsconfig_facts(
             if !raw.starts_with("./") && !raw.starts_with("../") {
                 continue;
             }
-            let base = join_normalized(&cur_dir, raw);
-            let candidates = if base.extension().is_some() {
-                vec![base]
-            } else {
-                vec![
-                    PathBuf::from(format!("{}.json", base.display())),
-                    base.join("tsconfig.json"),
-                ]
-            };
+            let candidates = tsconfig_extends_candidates(&cur_dir, raw);
             for cand in candidates {
                 if !visited.insert(cand.clone()) {
                     continue;
@@ -713,9 +743,32 @@ mod tests {
                 .contains(&"typescript-plugin-css-modules".to_string()),
             "{ts:?}"
         );
+        assert!(ts.packages.contains(&"vitest".to_string()), "{ts:?}");
         assert!(
-            ts.packages.contains(&"vitest/globals".to_string()),
+            !ts.packages.contains(&"vitest/globals".to_string()),
             "{ts:?}"
         );
+    }
+
+    #[test]
+    fn discovers_dotted_relative_tsconfig_extends_without_json_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "./config/tsconfig.base" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/tsconfig.base.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "preact" } }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(ts.packages.contains(&"preact".to_string()), "{ts:?}");
     }
 }

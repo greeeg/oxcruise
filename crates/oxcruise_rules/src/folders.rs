@@ -19,8 +19,8 @@ pub struct FolderPath {
     exact_slashes: Option<usize>,
 }
 
-/// Returns the fixed `/` count of a positive glob if it contains no `**` and no brace
-/// alternations (only `{ident}` single-segment captures are allowed).
+/// Returns the fixed `/` count of a positive glob if it contains no `**`, escapes, character
+/// classes, or brace alternations (only `{ident}` single-segment captures are allowed).
 fn fixed_slash_count(glob: &str) -> Option<usize> {
     let s = glob.strip_prefix("./").unwrap_or(glob);
     if s.contains("**") {
@@ -31,7 +31,7 @@ fn fixed_slash_count(glob: &str) -> Option<usize> {
     let mut slashes = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 2,
+            b'\\' | b'[' => return None,
             b'/' => {
                 slashes += 1;
                 i += 1;
@@ -220,5 +220,20 @@ mod tests {
         assert_eq!(join("src", "a.ts"), "src/a.ts");
         assert_eq!(label(""), ".");
         assert_eq!(label("src"), "src");
+    }
+
+    #[test]
+    fn fixed_slash_count_disables_depth_filter_for_escapes_and_char_classes() {
+        assert_eq!(fixed_slash_count("src/pages/{page}"), Some(2));
+        assert_eq!(fixed_slash_count(r"src\/ui"), None);
+        assert_eq!(fixed_slash_count("src/[a/]"), None);
+
+        let escaped = path(&[r"src\/ui"]);
+        assert_eq!(escaped.exact_slashes(), None);
+        assert!(escaped.capture("src/ui").is_some());
+
+        let class_pat = path(&["src/[a/]"]);
+        assert_eq!(class_pat.exact_slashes(), None);
+        assert!(class_pat.capture("src/a").is_some());
     }
 }

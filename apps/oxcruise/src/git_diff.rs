@@ -89,19 +89,30 @@ pub fn resolve_git_diff(
         git_ref.to_string()
     };
 
-    // Single git rev-parse call for repo root, base commit SHA, HEAD SHA, and current branch label.
+    // Single git rev-parse call for repo root, base commit SHA, HEAD SHA, and current branch label,
+    // overlapped with collecting repo-local clean/process filter overrides for `git diff`.
     let commit_spec = format!("{target_ref}^{{commit}}");
-    let rev_out = run_git(
-        cwd,
-        &[
-            "rev-parse",
-            "--show-toplevel",
-            &commit_spec,
-            "HEAD",
-            "--abbrev-ref",
-            "HEAD",
-        ],
-    )?;
+    let (rev_out, filter_disable_args) = std::thread::scope(|s| {
+        let rev_h = s.spawn(|| {
+            run_git(
+                cwd,
+                &[
+                    "rev-parse",
+                    "--show-toplevel",
+                    &commit_spec,
+                    "HEAD",
+                    "--abbrev-ref",
+                    "HEAD",
+                ],
+            )
+        });
+        let filter_h = s.spawn(|| local_filter_disable_args(cwd));
+        (
+            rev_h.join().expect("git rev-parse thread panicked"),
+            filter_h.join().expect("git filter config thread panicked"),
+        )
+    });
+    let rev_out = rev_out?;
     let mut lines = rev_out.lines();
     let repo_root_raw = lines
         .next()
@@ -141,20 +152,19 @@ pub fn resolve_git_diff(
     // in parallel so `head_label` accurately reflects whether the working tree is dirty.
     let (diff_bytes, untracked_bytes, tracked_dirty_vs_head) = std::thread::scope(|s| {
         let diff_h = s.spawn(|| {
-            run_git_bytes(
-                &repo_root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--submodule=short",
-                    "--ignore-submodules=dirty",
-                    "--name-status",
-                    "-z",
-                    "--no-renames",
-                    &base_sha_full,
-                ],
-            )
+            let mut cmd = git_command(&repo_root);
+            cmd.args(&filter_disable_args).args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                "--ignore-submodules=dirty",
+                "--name-status",
+                "-z",
+                "--no-renames",
+                &base_sha_full,
+            ]);
+            run_git_cmd_bytes(cmd, "diff")
         });
         let ls_h = s.spawn(|| {
             run_git_bytes(
@@ -165,6 +175,7 @@ pub fn resolve_git_diff(
         let dirty_h = (!comparing_head).then(|| {
             s.spawn(|| {
                 git_command(&repo_root)
+                    .args(&filter_disable_args)
                     .args([
                         "diff",
                         "--no-ext-diff",
@@ -190,7 +201,7 @@ pub fn resolve_git_diff(
 
     let mut overlay = OverlayFs::default();
     let mut git_modified_rel = FxHashSet::default();
-    let mut blobs_to_read: Vec<(String, PathBuf)> = Vec::new();
+    let mut blobs_to_read: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut has_untracked = false;
 
     // Collect pnpm 12 `include:` catalog YAML paths from any `pnpm-workspace.yaml` at or above
@@ -290,14 +301,14 @@ pub fn resolve_git_diff(
                 }
                 if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
                     overlay.deleted.insert(abs.clone());
-                    blobs_to_read.push((git_rel.to_string(), abs));
+                    blobs_to_read.push((git_rel.to_string(), abs, true));
                 } else if !is_res_cfg {
                     deferred_diff_entries.insert(abs, (code, git_rel.to_string()));
                 }
             }
             b'M' | b'T' | b'U' | b'C' if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) => {
                 git_modified_rel.insert(oxcruise_resolve::relative_to(&plain_cwd, &abs));
-                blobs_to_read.push((git_rel.to_string(), abs));
+                blobs_to_read.push((git_rel.to_string(), abs, code != b'U'));
             }
             b'M' | b'T' | b'U' | b'C' if !is_res_cfg => {
                 deferred_diff_entries.insert(abs, (code, git_rel.to_string()));
@@ -326,7 +337,7 @@ pub fn resolve_git_diff(
             }
             dir = d.parent();
         }
-        let mut extra_blobs: Vec<(String, PathBuf)> = Vec::new();
+        let mut extra_blobs: Vec<(String, PathBuf, bool)> = Vec::new();
         for ws_root in &ws_roots {
             let pnpm_path = ws_root.join("pnpm-workspace.yaml");
             let Some(yaml) =
@@ -347,12 +358,12 @@ pub fn resolve_git_diff(
                             }
                             b'D' => {
                                 overlay.deleted.insert(inc.clone());
-                                extra_blobs.push((git_rel, inc));
+                                extra_blobs.push((git_rel, inc, true));
                             }
                             _ => {
                                 git_modified_rel
                                     .insert(oxcruise_resolve::relative_to(&plain_cwd, &inc));
-                                extra_blobs.push((git_rel, inc));
+                                extra_blobs.push((git_rel, inc, code != b'U'));
                             }
                         }
                     }
@@ -361,6 +372,24 @@ pub fn resolve_git_diff(
         }
         if !extra_blobs.is_empty() {
             load_blobs_batch(&repo_root, &base_sha_full, &extra_blobs, &mut overlay)?;
+        }
+
+        // Also track local relative tsconfig `extends` targets (e.g. `./config/base.json`) when
+        // any deferred JSON/extensionless file was modified, added, deleted, or untracked.
+        let has_deferred_tsconfig_ext = deferred_diff_entries
+            .keys()
+            .chain(deferred_untracked.iter())
+            .any(|p| p.extension().is_none_or(|e| e == "json"));
+        if has_deferred_tsconfig_ext {
+            track_extended_tsconfig_blobs(
+                &repo_root,
+                &plain_cwd,
+                &base_sha_full,
+                &mut overlay,
+                &mut git_modified_rel,
+                &mut deferred_diff_entries,
+                &mut deferred_untracked,
+            )?;
         }
     }
     overlay.finalize_deleted(&repo_root);
@@ -459,6 +488,13 @@ fn is_tool_config_for_cwd(
     is_tool_config_path(abs)
 }
 
+fn is_tsconfig_or_jsconfig_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.ends_with(".json") && (name.starts_with("tsconfig") || name.starts_with("jsconfig"))
+}
+
 /// Files that affect module resolution, workspace discovery, or declared `package.json` manifests.
 pub(crate) fn is_resolve_config_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -467,8 +503,7 @@ pub(crate) fn is_resolve_config_path(path: &Path) -> bool {
     name == "package.json"
         || name == "pnpm-workspace.yaml"
         || name == ".gitignore"
-        || (name.ends_with(".json")
-            && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
+        || is_tsconfig_or_jsconfig_path(path)
 }
 
 /// Static tool configs read by `oxcruise_graph::tool_configs::discover`.
@@ -532,10 +567,132 @@ pub(crate) fn is_tool_config_path(path: &Path) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
+fn track_extended_tsconfig_blobs(
+    repo_root: &Path,
+    plain_cwd: &Path,
+    base_sha_full: &str,
+    overlay: &mut OverlayFs,
+    git_modified_rel: &mut FxHashSet<String>,
+    deferred_diff_entries: &mut FxHashMap<PathBuf, (u8, String)>,
+    deferred_untracked: &mut FxHashSet<PathBuf>,
+) -> Result<(), String> {
+    let mut seed_configs: FxHashSet<PathBuf> = FxHashSet::default();
+    if let Ok(ts_bytes) = run_git_bytes(
+        repo_root,
+        &["ls-files", "-z", "--", "*tsconfig*.json", "*jsconfig*.json"],
+    ) {
+        for raw in ts_bytes.split(|&b| b == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            if let Ok(rel) = std::str::from_utf8(raw) {
+                let abs = repo_root.join(rel);
+                if is_tsconfig_or_jsconfig_path(&abs) {
+                    seed_configs.insert(abs);
+                }
+            }
+        }
+    }
+    for p in overlay.absent.iter().chain(overlay.files.keys()) {
+        if is_tsconfig_or_jsconfig_path(p) {
+            seed_configs.insert(p.clone());
+        }
+    }
+
+    let mut visited_head: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut visited_base: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut frontier: Vec<PathBuf> = seed_configs.into_iter().collect();
+
+    for _ in 0..4 {
+        if frontier.is_empty()
+            || (deferred_diff_entries.is_empty() && deferred_untracked.is_empty())
+        {
+            break;
+        }
+        let mut next_frontier: Vec<PathBuf> = Vec::new();
+        let mut extra_blobs: Vec<(String, PathBuf, bool)> = Vec::new();
+
+        for cfg_path in frontier.drain(..) {
+            let Some(cfg_dir) = cfg_path.parent() else {
+                continue;
+            };
+            let head_src = if visited_head.insert(cfg_path.clone()) {
+                std::fs::read_to_string(&cfg_path).ok()
+            } else {
+                None
+            };
+            let base_src = if visited_base.insert(cfg_path.clone()) {
+                match overlay.read_str(&cfg_path) {
+                    Some(Ok(s)) => Some(s.to_string()),
+                    Some(Err(_)) => None,
+                    None => std::fs::read_to_string(&cfg_path).ok(),
+                }
+            } else {
+                None
+            };
+
+            let mut process_source = |src: &str, is_base: bool, visited: &FxHashSet<PathBuf>| {
+                for cand in oxcruise_graph::tsconfig_extends_candidates_from_source(cfg_dir, src) {
+                    if !cand.starts_with(repo_root) {
+                        continue;
+                    }
+                    if deferred_untracked.remove(&cand) {
+                        overlay.resolve_config_changed = true;
+                        overlay.tool_config_changed = true;
+                        overlay.absent.insert(cand.clone());
+                        next_frontier.push(cand);
+                    } else if let Some((code, git_rel)) = deferred_diff_entries.remove(&cand) {
+                        overlay.resolve_config_changed = true;
+                        overlay.tool_config_changed = true;
+                        match code {
+                            b'A' => {
+                                overlay.absent.insert(cand.clone());
+                            }
+                            b'D' => {
+                                overlay.deleted.insert(cand.clone());
+                                extra_blobs.push((git_rel, cand.clone(), true));
+                            }
+                            _ => {
+                                git_modified_rel
+                                    .insert(oxcruise_resolve::relative_to(plain_cwd, &cand));
+                                extra_blobs.push((git_rel, cand.clone(), code != b'U'));
+                            }
+                        }
+                        next_frontier.push(cand);
+                    } else if !visited.contains(&cand) {
+                        let exists = if is_base {
+                            overlay.files.contains_key(&cand)
+                                || (!overlay.absent.contains(&cand) && cand.is_file())
+                        } else {
+                            cand.is_file()
+                        };
+                        if exists {
+                            next_frontier.push(cand);
+                        }
+                    }
+                }
+            };
+
+            if let Some(src) = head_src {
+                process_source(&src, false, &visited_head);
+            }
+            if let Some(src) = base_src {
+                process_source(&src, true, &visited_base);
+            }
+        }
+
+        if !extra_blobs.is_empty() {
+            load_blobs_batch(repo_root, base_sha_full, &extra_blobs, overlay)?;
+        }
+        frontier = next_frontier;
+    }
+    Ok(())
+}
+
 fn load_blobs_batch(
     repo_root: &Path,
     base_sha: &str,
-    blobs: &[(String, PathBuf)],
+    blobs: &[(String, PathBuf, bool)],
     overlay: &mut OverlayFs,
 ) -> Result<(), String> {
     let mut child = git_command(repo_root)
@@ -554,7 +711,7 @@ fn load_blobs_batch(
     let read_res = std::thread::scope(|scope| {
         let writer = scope.spawn(move || -> Result<(), String> {
             let mut w = std::io::BufWriter::with_capacity(64 * 1024, &mut stdin);
-            for (git_rel, _) in blobs {
+            for (git_rel, _, _) in blobs {
                 writeln!(w, "{base_sha}:{git_rel}")
                     .map_err(|e| format!("failed writing to git cat-file stdin: {e}"))?;
             }
@@ -564,7 +721,8 @@ fn load_blobs_batch(
 
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);
         let mut header = String::new();
-        for (_, abs) in blobs {
+        let mut missing_required: Option<String> = None;
+        for (git_rel, abs, required) in blobs {
             header.clear();
             let n = reader
                 .read_line(&mut header)
@@ -574,6 +732,9 @@ fn load_blobs_batch(
             }
             let trimmed = header.trim_end_matches(['\r', '\n']);
             if trimmed.ends_with(" missing") {
+                if *required && missing_required.is_none() {
+                    missing_required = Some(git_rel.clone());
+                }
                 continue;
             }
             let mut toks = trimmed.split_whitespace();
@@ -594,7 +755,14 @@ fn load_blobs_batch(
             }
         }
 
-        writer.join().expect("git cat-file writer panicked")
+        writer.join().expect("git cat-file writer panicked")?;
+        if let Some(git_rel) = missing_required {
+            let short = &base_sha[..7.min(base_sha.len())];
+            return Err(format!(
+                "base blob `{git_rel}` is unavailable in commit `{short}` (partial or shallow clone); fetch the missing objects (e.g. `git fetch --refetch`) before running `--diff`"
+            ));
+        }
+        Ok(())
     });
 
     let status = child
@@ -607,9 +775,87 @@ fn load_blobs_batch(
     Ok(())
 }
 
+/// Enumerate repository-local (`local` / `worktree` scope) Git clean/process filter drivers so
+/// `git diff` cannot execute untrusted filter commands from `.git/config` while preserving
+/// user-global filters (such as global `git-lfs`).
+fn local_filter_disable_args(cwd: &Path) -> Vec<String> {
+    let mut drivers: Vec<String> = Vec::new();
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    let mut push_key = |key: &str| {
+        if let Some(rest) = key.strip_prefix("filter.")
+            && let Some(driver) = rest
+                .strip_suffix(".clean")
+                .or_else(|| rest.strip_suffix(".process"))
+            && !driver.is_empty()
+            && seen.insert(driver.to_string())
+        {
+            drivers.push(driver.to_string());
+        }
+    };
+
+    if let Ok(out) = git_command(cwd)
+        .args([
+            "config",
+            "--includes",
+            "--null",
+            "--show-scope",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process)$",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let mut parts = out.stdout.split(|&b| b == 0);
+        while let Some(scope_bytes) = parts.next() {
+            if scope_bytes.is_empty() {
+                continue;
+            }
+            let Some(key_bytes) = parts.next() else {
+                break;
+            };
+            if matches!(scope_bytes, b"local" | b"worktree")
+                && let Ok(key) = std::str::from_utf8(key_bytes)
+            {
+                push_key(key);
+            }
+        }
+    } else if let Ok(out) = git_command(cwd)
+        .args([
+            "config",
+            "--local",
+            "--includes",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process)$",
+        ])
+        .output()
+        && out.status.success()
+    {
+        for key_bytes in out.stdout.split(|&b| b == 0) {
+            if let Ok(key) = std::str::from_utf8(key_bytes) {
+                push_key(key);
+            }
+        }
+    }
+
+    let mut args = Vec::with_capacity(drivers.len() * 6);
+    for driver in drivers {
+        args.push("-c".to_string());
+        args.push(format!("filter.{driver}.clean="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{driver}.process="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{driver}.required=false"));
+    }
+    args
+}
+
 /// Build a hardened `git` command that disables pagers, fsmonitor daemons, external diff drivers,
 /// commit signature checks, submodule execution, interactive prompts, and lazy partial-clone
-/// fetches from untrusted repository configs.
+/// fetches from untrusted repository configs. `git diff` invocations additionally pass
+/// [`local_filter_disable_args`] to disable repository-local clean/process filters.
 fn git_command(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args([
@@ -638,16 +884,21 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = git_command(cwd)
-        .args(args)
+    let mut cmd = git_command(cwd);
+    cmd.args(args);
+    run_git_cmd_bytes(cmd, &args.join(" "))
+}
+
+fn run_git_cmd_bytes(mut cmd: Command, label: &str) -> Result<Vec<u8>, String> {
+    let out = cmd
         .output()
-        .map_err(|e| format!("failed to run `git {}`: {e}", args.join(" ")))?;
+        .map_err(|e| format!("failed to run `git {label}`: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("`git {}` failed with {}", args.join(" "), out.status)
+            format!("`git {label}` failed with {}", out.status)
         } else {
-            format!("`git {}` failed: {stderr}", args.join(" "))
+            format!("`git {label}` failed: {stderr}")
         });
     }
     Ok(out.stdout)

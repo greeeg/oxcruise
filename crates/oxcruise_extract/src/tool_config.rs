@@ -9,8 +9,8 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget,
-    BinaryOperator, ExportDefaultDeclarationKind, Expression, FunctionBody, MemberExpression,
-    ObjectPropertyKind, PropertyKey, Statement,
+    BinaryOperator, BindingPattern, ExportDefaultDeclarationKind, Expression, Function,
+    FunctionBody, MemberExpression, ObjectPropertyKind, PropertyKey, Statement,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -21,16 +21,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Value};
 
 const PROVIDE_PLUGIN_KEY: &str = "__oxcruiseProvidePlugin";
+const PROVIDE_PLUGIN_LOCAL_KEY: &str = "__oxcruiseProvideLocal";
 const ROLLUP_BABEL_KEY: &str = "__oxcruiseRollupBabel";
 
 /// Local identifier bindings imported from specific tool packages that carry semantic options.
 #[derive(Default)]
 struct ConfigEvalCtx<'a> {
-    fns: FxHashMap<&'a str, &'a FunctionBody<'a>>,
+    fns: FxHashMap<&'a str, &'a Function<'a>>,
     rollup_babel_fns: FxHashSet<&'a str>,
     import_x_bindings: FxHashSet<&'a str>,
     import_x_flat_configs: FxHashSet<&'a str>,
     extra_imports: FxHashSet<String>,
+    resolved_local_paths: FxHashSet<String>,
 }
 
 /// Result of statically evaluating a JS/TS configuration file.
@@ -98,9 +100,9 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
     for stmt in &ret.program.body {
         if let Statement::FunctionDeclaration(f) = stmt
             && let Some(id) = &f.id
-            && let Some(body) = f.body.as_deref()
+            && f.body.is_some()
         {
-            ctx.fns.insert(id.name.as_str(), body);
+            ctx.fns.insert(id.name.as_str(), f.as_ref());
         }
     }
 
@@ -469,7 +471,11 @@ fn eval_expr(
             let left = eval_expr(&bin.left, env, ctx, depth + 1);
             let right = eval_expr(&bin.right, env, ctx, depth + 1);
             match (left.as_str(), right.as_str()) {
-                (Some("."), Some(r)) => Value::String(normalize_rel_path(r)),
+                (Some("."), Some(r)) => {
+                    let norm = normalize_rel_path(r);
+                    ctx.resolved_local_paths.insert(norm.clone());
+                    Value::String(norm)
+                }
                 (Some(l), Some(r)) => Value::String(format!("{l}{r}")),
                 _ => Value::Null,
             }
@@ -602,7 +608,9 @@ fn eval_template(
         }
     }
     if !tpl.expressions.is_empty() && tpl.expressions.iter().any(is_dir_anchor) {
-        Value::String(normalize_rel_path(&out))
+        let norm = normalize_rel_path(&out);
+        ctx.resolved_local_paths.insert(norm.clone());
+        Value::String(norm)
     } else {
         Value::String(out)
     }
@@ -640,6 +648,15 @@ fn eval_new_expr(
         if arg.is_object() {
             let mut map = Map::new();
             map.insert(PROVIDE_PLUGIN_KEY.to_string(), arg);
+            if !ctx.resolved_local_paths.is_empty() {
+                let locals = ctx
+                    .resolved_local_paths
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect();
+                map.insert(PROVIDE_PLUGIN_LOCAL_KEY.to_string(), Value::Array(locals));
+            }
             return Value::Object(map);
         }
     }
@@ -657,7 +674,9 @@ fn eval_new_url(
         && let Some(first) = n.arguments.first().and_then(Argument::as_expression)
         && let Value::String(spec) = eval_expr(first, env, ctx, depth + 1)
     {
-        return Value::String(normalize_rel_path(&spec));
+        let norm = normalize_rel_path(&spec);
+        ctx.resolved_local_paths.insert(norm.clone());
+        return Value::String(norm);
     }
     Value::Null
 }
@@ -704,7 +723,13 @@ fn eval_call(
         && s.property.name == "resolve"
         && let Some(first) = call.arguments.first().and_then(Argument::as_expression)
     {
-        return eval_expr(first, env, ctx, depth + 1);
+        let val = eval_expr(first, env, ctx, depth + 1);
+        if let Value::String(ref spec) = val
+            && (spec.starts_with("./") || spec.starts_with("../"))
+        {
+            ctx.resolved_local_paths.insert(normalize_rel_path(spec));
+        }
+        return val;
     }
 
     // `@rollup/plugin-babel` / `rollup-plugin-babel` plugin invocation
@@ -722,10 +747,16 @@ fn eval_call(
 
     // Call to a local function declaration in the same config file (e.g. `export default buildConfig()`)
     if let Expression::Identifier(id) = call.callee.without_parentheses()
-        && let Some(&body) = ctx.fns.get(id.name.as_str())
+        && let Some(&func) = ctx.fns.get(id.name.as_str())
+        && let Some(body) = func.body.as_deref()
     {
-        let res = eval_function_body(body, env, ctx, depth + 1);
-        if !res.is_null() {
+        let (call_env, has_unbound_param) =
+            bind_function_params(func, &call.arguments, env, ctx, depth + 1);
+        let eval_env = call_env.as_ref().unwrap_or(env);
+        let res = eval_function_body(body, eval_env, ctx, depth + 1);
+        let empty_with_unbound =
+            has_unbound_param && matches!(&res, Value::Object(m) if m.is_empty());
+        if !res.is_null() && !empty_with_unbound {
             return res;
         }
     }
@@ -756,7 +787,9 @@ fn eval_call(
         if parts.is_empty() {
             return Value::Null;
         }
-        return Value::String(normalize_rel_path(&parts.join("/")));
+        let norm = normalize_rel_path(&parts.join("/"));
+        ctx.resolved_local_paths.insert(norm.clone());
+        return Value::String(norm);
     }
 
     // ESLint `FlatCompat`: `compat.extends(...)`, `compat.plugins(...)`, `compat.config(...)`.
@@ -863,6 +896,78 @@ fn is_flat_compat_receiver(expr: &Expression<'_>) -> bool {
             matches!(&n.callee, Expression::Identifier(id) if id.name == "FlatCompat")
         }
         Expression::ParenthesizedExpression(p) => is_flat_compat_receiver(&p.expression),
+        _ => false,
+    }
+}
+
+/// Bind evaluated call arguments to a local function declaration's parameters.
+/// Returns `(Option<call_env>, has_unbound_param)`.
+fn bind_function_params(
+    func: &Function<'_>,
+    args: &[Argument<'_>],
+    env: &FxHashMap<String, Value>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> (Option<FxHashMap<String, Value>>, bool) {
+    if func.params.items.is_empty() && func.params.rest.is_none() {
+        return (None, false);
+    }
+    let mut local_env = env.clone();
+    let mut has_unbound = func.params.rest.is_some();
+    for (idx, param) in func.params.items.iter().enumerate() {
+        let arg_val = args
+            .get(idx)
+            .and_then(Argument::as_expression)
+            .map(|e| eval_expr(e, env, ctx, depth))
+            .filter(|v| !v.is_null());
+        if !bind_param_pattern(&param.pattern, arg_val, &mut local_env, env, ctx, depth) {
+            has_unbound = true;
+        }
+    }
+    (Some(local_env), has_unbound)
+}
+
+fn bind_param_pattern(
+    pattern: &BindingPattern<'_>,
+    val: Option<Value>,
+    local_env: &mut FxHashMap<String, Value>,
+    caller_env: &FxHashMap<String, Value>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => {
+            if let Some(v) = val {
+                local_env.insert(id.name.to_string(), v);
+                true
+            } else {
+                false
+            }
+        }
+        BindingPattern::AssignmentPattern(ap) => {
+            let resolved = val.or_else(|| {
+                let v = eval_expr(&ap.right, caller_env, ctx, depth);
+                (!v.is_null()).then_some(v)
+            });
+            bind_param_pattern(&ap.left, resolved, local_env, caller_env, ctx, depth)
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            let Some(Value::Object(map)) = val else {
+                return false;
+            };
+            let mut all_bound = obj.rest.is_none();
+            for prop in &obj.properties {
+                let Some(key) = prop.key.static_name() else {
+                    all_bound = false;
+                    continue;
+                };
+                let prop_val = key.as_str().and_then(|k| map.get(k).cloned());
+                if !bind_param_pattern(&prop.value, prop_val, local_env, caller_env, ctx, depth) {
+                    all_bound = false;
+                }
+            }
+            all_bound
+        }
         _ => false,
     }
 }
@@ -1716,9 +1821,9 @@ pub fn extract_tsconfig(val: &Value) -> ToolConfigFact {
                 if let Some(s) = t.as_str() {
                     if s.starts_with('@') {
                         push_pkg(&mut packages, s);
-                    } else if !s.is_empty() && !s.starts_with('.') {
-                        packages.push(format!("@types/{s}"));
-                        packages.push(s.to_string());
+                    } else if let Some(pkg) = bare_package_name(s) {
+                        packages.push(format!("@types/{pkg}"));
+                        packages.push(pkg);
                     }
                 }
             }
@@ -1869,7 +1974,12 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
         }
     }
 
-    fn collect_provide_value(raw: &str, entries: &mut Vec<String>, packages: &mut Vec<String>) {
+    fn collect_provide_value(
+        raw: &str,
+        local_paths: &FxHashSet<&str>,
+        entries: &mut Vec<String>,
+        packages: &mut Vec<String>,
+    ) {
         let parts: Vec<&str> = raw.split('!').filter(|s| !s.is_empty()).collect();
         let Some((&target, loaders)) = parts.split_last() else {
             return;
@@ -1878,15 +1988,16 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
             push_loader(loader, packages);
         }
         let target = target.trim();
-        if target.is_empty() || target.starts_with("./") || target.starts_with("../") {
-            // Bare relative requests in ProvidePlugin resolve from each consumer module, not config dir.
+        if target.is_empty() {
             return;
         }
-        if is_relative_path(target) {
-            let norm = normalize_rel_path(target);
+        let norm = normalize_rel_path(target);
+        if local_paths.contains(target) || local_paths.contains(norm.as_str()) {
             if !norm.is_empty() && !norm.starts_with("..") {
                 entries.push(norm);
             }
+        } else if target.starts_with("./") || target.starts_with("../") || target.starts_with('/') {
+            // Bare relative requests in ProvidePlugin resolve from each consumer module, not config dir.
         } else if let Some(pkg) = bare_package_name(target) {
             packages.push(pkg);
         }
@@ -1900,6 +2011,13 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
             let Some(provide) = item.get(PROVIDE_PLUGIN_KEY).and_then(Value::as_object) else {
                 continue;
             };
+            let local_paths: FxHashSet<&str> = item
+                .get(PROVIDE_PLUGIN_LOCAL_KEY)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
             for val in provide.values() {
                 let raw = val.as_str().or_else(|| {
                     val.as_array()
@@ -1907,7 +2025,7 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
                         .and_then(Value::as_str)
                 });
                 if let Some(s) = raw {
-                    collect_provide_value(s, entries, packages);
+                    collect_provide_value(s, &local_paths, entries, packages);
                 }
             }
         }
@@ -3130,6 +3248,89 @@ main = "src/not-a-prod-entry.ts"
                 "eslint-plugin-import-x",
                 "vue-eslint-parser",
             ]
+        );
+    }
+
+    #[test]
+    fn binds_local_wrapper_function_params_and_preserves_provide_plugin_provenance() {
+        // Local function wrapper spreading its parameter must bind `config` before evaluating.
+        let wrapper_src = r#"
+            function wrap(config) {
+                return { ...config, mode: 'production' };
+            }
+            module.exports = wrap({
+                entry: './src/main.js',
+                module: { rules: [{ loader: 'ts-loader' }] },
+            });
+        "#;
+        let wrapper_eval = eval("webpack.config.js", wrapper_src);
+        let wrapper_fact =
+            extract_webpack_config("webpack", &wrapper_eval.value, &wrapper_eval.imports);
+        assert_eq!(wrapper_fact.entries, ["src/main.js"]);
+        assert!(
+            wrapper_fact.packages.contains(&"ts-loader".to_string()),
+            "{:?}",
+            wrapper_fact.packages
+        );
+
+        // ProvidePlugin must treat bare package subpaths (e.g. `jquery/dist/jquery.js`) as
+        // package facts while keeping resolved local paths (`path.resolve`, `require.resolve`)
+        // as entries and ignoring bare consumer-relative `./...` paths.
+        let provide_src = r#"
+            const path = require('path');
+            const webpack = require('webpack');
+            const helper = path.resolve(__dirname, 'src/helper.js');
+            module.exports = {
+                plugins: [
+                    new webpack.ProvidePlugin({
+                        $: 'jquery/dist/jquery.js',
+                        Helper: helper,
+                        ReqLocal: require.resolve('./src/req-local.js'),
+                        ReqPkg: require.resolve('lodash/fp.js'),
+                        ConsumerRel: './consumer-relative.js',
+                    }),
+                ],
+            };
+        "#;
+        let provide_eval = eval("webpack.config.js", provide_src);
+        let provide_fact =
+            extract_webpack_config("webpack", &provide_eval.value, &provide_eval.imports);
+        assert_eq!(provide_fact.entries, ["src/helper.js", "src/req-local.js"]);
+        assert!(
+            provide_fact.packages.contains(&"jquery".to_string()),
+            "{:?}",
+            provide_fact.packages
+        );
+        assert!(
+            provide_fact.packages.contains(&"lodash".to_string()),
+            "{:?}",
+            provide_fact.packages
+        );
+
+        // `extract_tsconfig` normalizes `compilerOptions.types` subpaths to owning package names.
+        let ts_val = serde_json::json!({
+            "compilerOptions": {
+                "types": ["vitest/globals", "node", "@testing-library/jest-dom/vitest"]
+            }
+        });
+        let ts_fact = extract_tsconfig(&ts_val);
+        assert!(
+            ts_fact.packages.contains(&"vitest".to_string()),
+            "{ts_fact:?}"
+        );
+        assert!(
+            !ts_fact.packages.contains(&"vitest/globals".to_string()),
+            "{ts_fact:?}"
+        );
+        assert!(
+            ts_fact.packages.contains(&"@types/node".to_string()),
+            "{ts_fact:?}"
+        );
+        assert!(
+            ts_fact
+                .packages
+                .contains(&"@testing-library/jest-dom".to_string()),
+            "{ts_fact:?}"
         );
     }
 }

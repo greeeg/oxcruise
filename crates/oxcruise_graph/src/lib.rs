@@ -14,3 +14,4 @@ pub use runtime::{
     CruiseOutput, CruiseReuseCache, CruiseTimings, cruise, cruise_base_in_pool, cruise_in_pool,
     cruise_in_pool_with_cache, cruise_incremental_in_pool,
 };
+pub use tool_configs::tsconfig_extends_candidates_from_source;

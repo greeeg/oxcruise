@@ -27,6 +27,8 @@ static FIND_IMPORT_PAREN: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"import("));
 static FIND_WORKER: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"Worker"));
+static FIND_UNICODE_ESCAPE: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"\\u"));
 
 pub use facts::{
     ExportFact, ExportKind, ExtractOptions, FileFacts, ImportFact, RawDependency, SfcStyleLang,
@@ -196,6 +198,7 @@ pub(crate) fn collect_parsed(
         && FIND_REQUIRE.find(text.as_bytes()).is_none()
         && FIND_CREATE_REQUIRE.find(text.as_bytes()).is_none()
         && FIND_WORKER.find(text.as_bytes()).is_none()
+        && FIND_UNICODE_ESCAPE.find(text.as_bytes()).is_none()
         && (!ret.program.source_type.is_typescript()
             || FIND_IMPORT_PAREN.find(text.as_bytes()).is_none());
     let skipped_ast = if base_can_skip {
@@ -371,6 +374,82 @@ mod tests {
         assert!(
             ts_fast.deps.iter().any(|d| d.specifier == "./runtime"),
             "expected ./runtime dynamic import dependency to be recorded"
+        );
+    }
+
+    #[test]
+    fn escaped_worker_and_url_dynamic_import_preserve_deps_and_symbols() {
+        let alloc = Allocator::default();
+        let no_symbols = ExtractOptions {
+            symbols: false,
+            skip_bindings: true,
+            ..Default::default()
+        };
+
+        // Escaped `Worker` identifier must not bypass AST extraction when `symbols: false`.
+        let worker_src = "export const w = new W\\u006frker('./w.js');\n";
+        let wf = extract(Path::new("w.js"), worker_src, &no_symbols, &alloc);
+        assert!(
+            wf.deps
+                .iter()
+                .any(|d| d.specifier == "./w.js" && d.kinds.contains(super::DepKinds::WORKER)),
+            "expected worker dep for escaped Worker: {:?}",
+            wf.deps
+        );
+
+        // `import(new URL(...), options)` must still visit `options` when `symbols: false`.
+        let opts_src = r#"
+            export const load = () =>
+                import(new URL("./data.json", import.meta.url), {
+                    with: { type: require("type-provider") }
+                });
+        "#;
+        let of = extract(Path::new("o.js"), opts_src, &no_symbols, &alloc);
+        let data_deps: Vec<_> = of
+            .deps
+            .iter()
+            .filter(|d| d.specifier == "./data.json")
+            .collect();
+        assert_eq!(
+            data_deps.len(),
+            1,
+            "expected single URL+dynamic dep: {data_deps:?}"
+        );
+        assert!(
+            of.deps.iter().any(|d| d.specifier == "type-provider"),
+            "expected require() inside import options to be extracted: {:?}",
+            of.deps
+        );
+
+        // `import(new URL(...))` with `symbols: true` must preserve symbol usage of `URL`
+        // while suppressing duplicate bare `URL` dep emission.
+        let sym_opts = ExtractOptions {
+            symbols: true,
+            ..Default::default()
+        };
+        let sym_src = r#"
+            export class URL extends globalThis.URL {}
+            export const load = () => import(new URL("./lazy.js", import.meta.url));
+        "#;
+        let sf = extract(Path::new("s.ts"), sym_src, &sym_opts, &alloc);
+        let url_export = sf
+            .exports
+            .iter()
+            .find(|e| e.name == "URL")
+            .expect("URL export");
+        assert!(
+            url_export.used_in_file,
+            "expected locally referenced exported URL class to have used_in_file=true"
+        );
+        let lazy_deps: Vec<_> = sf
+            .deps
+            .iter()
+            .filter(|d| d.specifier == "./lazy.js")
+            .collect();
+        assert_eq!(
+            lazy_deps.len(),
+            1,
+            "expected single ./lazy.js dep: {lazy_deps:?}"
         );
     }
 }

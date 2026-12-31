@@ -693,6 +693,7 @@ fn export_usage_with_threshold(
             let mut local_members: Vec<(u32, &str)> = vec![];
             let mut local_marks: Vec<PendingMark<'_>> = vec![];
             let mut mod_members: Vec<(u32, &str)> = vec![];
+            let mut mod_members_set: FxHashSet<(u32, &str)> = FxHashSet::default();
             for idx in start_m..end_m {
                 let m = ModuleId(idx as u32);
                 let module = g.module(m);
@@ -711,6 +712,9 @@ fn export_usage_with_threshold(
                 let base = export_offsets[idx] as usize;
                 let mut is_all = false;
                 mod_members.clear();
+                if !mod_members_set.is_empty() {
+                    mod_members_set.clear();
+                }
                 for &eid in g.in_edge_ids(m) {
                     let e = g.edge(eid);
                     if ignore_importer(e.from) {
@@ -843,7 +847,16 @@ fn export_usage_with_threshold(
                                                     needs_reexport_forward = true;
                                                 } else {
                                                     let key = (e_idx as u32, member);
-                                                    if !mod_members.contains(&key) {
+                                                    let is_new = if !mod_members_set.is_empty() {
+                                                        mod_members_set.insert(key)
+                                                    } else if mod_members.len() >= 16 {
+                                                        mod_members_set
+                                                            .extend(mod_members.iter().copied());
+                                                        mod_members_set.insert(key)
+                                                    } else {
+                                                        !mod_members.contains(&key)
+                                                    };
+                                                    if is_new {
                                                         mod_members.push(key);
                                                     }
                                                 }

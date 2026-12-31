@@ -79,7 +79,7 @@ fn trim_start_fast(s: &str) -> &str {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+        if b == b' ' || (0x09..=0x0d).contains(&b) {
             i += 1;
         } else if b < 0x80 {
             return &s[i..];
@@ -1101,5 +1101,13 @@ import MultilineFrom from
                 "./multiline-from",
             ]
         );
+    }
+
+    #[test]
+    fn form_feed_and_vertical_tab_blank_lines_end_paragraphs() {
+        let f =
+            run("Text\n\u{000c}\nimport x from './x.js'\nMore\n\u{000b}\nimport y from './y.js'\n");
+        assert_eq!(f.parse_error, None);
+        assert_eq!(specs(&f), ["./x.js", "./y.js"]);
     }
 }

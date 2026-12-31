@@ -595,6 +595,28 @@ impl GitignoreChain {
             exclude: self.exclude.clone(),
         })
     }
+
+    /// Start a fresh ignore chain at a nested repository boundary (`dir/.git` directory),
+    /// dropping outer repository `.gitignore` and `.git/info/exclude` rules.
+    fn for_nested_repo(dir: &Path, has_local_gitignore: bool) -> Arc<Self> {
+        let mut files = Vec::new();
+        if has_local_gitignore {
+            let mut builder = GitignoreBuilder::new(dir);
+            let _ = builder.add(dir.join(".gitignore"));
+            if let Ok(gi) = builder.build() {
+                files.push(Arc::new(gi));
+            }
+        }
+        let ex_path = dir.join(".git").join("info").join("exclude");
+        let exclude = if ex_path.is_file() {
+            let mut b = GitignoreBuilder::new(dir);
+            let _ = b.add(&ex_path);
+            b.build().ok().map(Arc::new)
+        } else {
+            None
+        };
+        Arc::new(Self { files, exclude })
+    }
 }
 
 /// Build the initial `.gitignore` + `.git/info/exclude` chain from ancestors of `dir`.
@@ -649,9 +671,11 @@ fn read_fast_dir(
     ignored_source_files: &mut Vec<PathBuf>,
     saw_tsconfig: &mut bool,
     saw_symlink: &mut bool,
+    saw_read_error: &mut bool,
     subdirs: &mut Vec<PathBuf>,
 ) -> bool {
     let Ok(rd) = std::fs::read_dir(cur_dir) else {
+        *saw_read_error = true;
         return true;
     };
     walked_dirs_exact.push(cur_dir.to_path_buf());
@@ -659,16 +683,18 @@ fn read_fast_dir(
     let tree = opts.file_tree;
     for entry in rd {
         let Ok(entry) = entry else {
+            *saw_read_error = true;
             continue;
         };
         let path = entry.path();
         let Some(name) = path.file_name() else {
             continue;
         };
-        if name == ".gitignore" {
+        if name == ".gitignore" || name == ".git" {
             return false;
         }
         let Ok(ft) = entry.file_type() else {
+            *saw_read_error = true;
             continue;
         };
         if ft.is_symlink() {
@@ -679,12 +705,6 @@ fn read_fast_dir(
         if name == "node_modules" {
             if is_dir {
                 nm_dirs.push(cur_dir.to_path_buf());
-                pruned_dirs.push(path);
-            }
-            continue;
-        }
-        if name == ".git" {
-            if is_dir {
                 pruned_dirs.push(path);
             }
             continue;
@@ -729,6 +749,7 @@ fn read_fast_dir(
 #[allow(clippy::too_many_arguments)]
 fn read_git_dir(
     cur_dir: &Path,
+    walk_root: &Path,
     chain: &Arc<GitignoreChain>,
     opts: &CruiseOptions,
     raw_entries: &mut Vec<(PathBuf, std::fs::FileType)>,
@@ -742,32 +763,45 @@ fn read_git_dir(
     ignored_source_files: &mut Vec<PathBuf>,
     saw_tsconfig: &mut bool,
     saw_symlink: &mut bool,
+    saw_read_error: &mut bool,
     subdirs: &mut Vec<(PathBuf, Arc<GitignoreChain>)>,
-) {
+) -> bool {
     let Ok(rd) = std::fs::read_dir(cur_dir) else {
-        return;
+        *saw_read_error = true;
+        return true;
     };
     walked_dirs_exact.push(cur_dir.to_path_buf());
     raw_entries.clear();
     let mut has_local_gitignore = false;
+    let mut has_nested_git_dir = false;
     for entry in rd {
         let Ok(entry) = entry else {
+            *saw_read_error = true;
             continue;
         };
         let Ok(ft) = entry.file_type() else {
+            *saw_read_error = true;
             continue;
         };
         let path = entry.path();
-        if !has_local_gitignore
-            && ft.is_file()
-            && path.file_name() == Some(std::ffi::OsStr::new(".gitignore"))
-        {
-            has_local_gitignore = true;
+        if let Some(name) = path.file_name() {
+            if !has_local_gitignore && ft.is_file() && name == ".gitignore" {
+                has_local_gitignore = true;
+            } else if cur_dir != walk_root && name == ".git" {
+                if ft.is_dir() {
+                    has_nested_git_dir = true;
+                } else {
+                    // Nested submodule/worktree `.git` file or symlink: fall back to `WalkBuilder`.
+                    return false;
+                }
+            }
         }
         raw_entries.push((path, ft));
     }
 
-    let active_chain = if has_local_gitignore {
+    let active_chain = if has_nested_git_dir {
+        GitignoreChain::for_nested_repo(cur_dir, has_local_gitignore)
+    } else if has_local_gitignore {
         chain.with_dir_gitignore(cur_dir)
     } else {
         Arc::clone(chain)
@@ -834,6 +868,7 @@ fn read_git_dir(
             }
         }
     }
+    true
 }
 
 /// Fast parallel `std::fs::read_dir` walk with `.gitignore` and `.git/info/exclude` matching.
@@ -851,6 +886,7 @@ fn fast_walk_dir_with_gitignore(
         return Some(WalkDirResult {
             saw_gitignore: true,
             complete_walk: true,
+            pruned_dirs: vec![dir.to_path_buf()],
             ..WalkDirResult::default()
         });
     }
@@ -858,6 +894,7 @@ fn fast_walk_dir_with_gitignore(
         return Some(WalkDirResult {
             saw_gitignore: true,
             complete_walk: true,
+            pruned_dirs: vec![dir.to_path_buf()],
             ..WalkDirResult::default()
         });
     }
@@ -880,10 +917,12 @@ fn fast_walk_dir_with_gitignore(
         };
         let mut raw_entries = Vec::new();
         let mut subdirs = Vec::new();
+        let mut saw_read_error = false;
         while let Some((cur_dir, chain)) = stack.pop() {
             subdirs.clear();
-            read_git_dir(
+            if !read_git_dir(
                 &cur_dir,
+                dir,
                 &chain,
                 opts,
                 &mut raw_entries,
@@ -897,10 +936,14 @@ fn fast_walk_dir_with_gitignore(
                 &mut out.ignored_source_files,
                 &mut out.saw_tsconfig,
                 &mut out.saw_symlink,
+                &mut saw_read_error,
                 &mut subdirs,
-            );
+            ) {
+                return None;
+            }
             stack.append(&mut subdirs);
         }
+        out.complete_walk = !saw_read_error;
         return Some(out);
     }
 
@@ -923,6 +966,7 @@ fn fast_walk_dir_with_gitignore(
         }),
         cond: Condvar::new(),
     };
+    let abort = AtomicBool::new(false);
     let shared = Mutex::new(WalkDirResult {
         saw_gitignore: true,
         complete_walk: true,
@@ -940,17 +984,21 @@ fn fast_walk_dir_with_gitignore(
         let mut local_ignored_source = Vec::new();
         let mut local_saw_tsconfig = false;
         let mut local_saw_symlink = false;
+        let mut local_saw_read_error = false;
         let mut raw_entries = Vec::new();
         let mut subdirs = Vec::new();
         let mut current: Option<(PathBuf, Arc<GitignoreChain>)> = None;
 
         'outer: loop {
+            if abort.load(Ordering::Relaxed) {
+                break 'outer;
+            }
             let (cur_dir, chain) = match current.take() {
                 Some(item) => item,
                 None => {
                     let mut st = queue.state.lock().expect("poisoned");
                     loop {
-                        if st.done {
+                        if st.done || abort.load(Ordering::Relaxed) {
                             break 'outer;
                         }
                         if let Some(item) = st.dirs.pop() {
@@ -968,8 +1016,9 @@ fn fast_walk_dir_with_gitignore(
             };
 
             subdirs.clear();
-            read_git_dir(
+            if !read_git_dir(
                 &cur_dir,
+                dir,
                 &chain,
                 opts,
                 &mut raw_entries,
@@ -983,8 +1032,15 @@ fn fast_walk_dir_with_gitignore(
                 &mut local_ignored_source,
                 &mut local_saw_tsconfig,
                 &mut local_saw_symlink,
+                &mut local_saw_read_error,
                 &mut subdirs,
-            );
+            ) {
+                abort.store(true, Ordering::Relaxed);
+                let mut st = queue.state.lock().expect("poisoned");
+                st.done = true;
+                queue.cond.notify_all();
+                return;
+            }
 
             if let Some(next) = subdirs.pop() {
                 current = Some(next);
@@ -999,7 +1055,7 @@ fn fast_walk_dir_with_gitignore(
                 }
             } else {
                 let mut st = queue.state.lock().expect("poisoned");
-                if st.done {
+                if st.done || abort.load(Ordering::Relaxed) {
                     st.active -= 1;
                     if st.active == 0 {
                         st.done = true;
@@ -1020,6 +1076,9 @@ fn fast_walk_dir_with_gitignore(
             }
         }
 
+        if abort.load(Ordering::Relaxed) {
+            return;
+        }
         let mut guard = shared.lock().expect("poisoned");
         guard.sources.append(&mut local_sources);
         guard.files.append(&mut local_files);
@@ -1031,6 +1090,7 @@ fn fast_walk_dir_with_gitignore(
         guard.ignored_source_files.append(&mut local_ignored_source);
         guard.saw_tsconfig |= local_saw_tsconfig;
         guard.saw_symlink |= local_saw_symlink;
+        guard.complete_walk &= !local_saw_read_error;
     };
 
     if in_rayon {
@@ -1049,6 +1109,9 @@ fn fast_walk_dir_with_gitignore(
         });
     }
 
+    if abort.load(Ordering::Relaxed) {
+        return None;
+    }
     Some(shared.into_inner().expect("poisoned"))
 }
 
@@ -1059,10 +1122,16 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
     if let Some(name) = dir.file_name()
         && (name == "node_modules" || name == ".git")
     {
-        return Some(WalkDirResult::default());
+        return Some(WalkDirResult {
+            pruned_dirs: vec![dir.to_path_buf()],
+            ..WalkDirResult::default()
+        });
     }
     if !opts.ignore.is_empty() && !is_path_allowed(dir, true, &opts.root, &opts.ignore) {
-        return Some(WalkDirResult::default());
+        return Some(WalkDirResult {
+            pruned_dirs: vec![dir.to_path_buf()],
+            ..WalkDirResult::default()
+        });
     }
 
     let in_rayon = rayon::current_thread_index().is_some();
@@ -1080,6 +1149,7 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
             ..WalkDirResult::default()
         };
         let mut subdirs = Vec::new();
+        let mut saw_read_error = false;
         while let Some(cur_dir) = stack.pop() {
             subdirs.clear();
             if !read_fast_dir(
@@ -1095,12 +1165,14 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
                 &mut out.ignored_source_files,
                 &mut out.saw_tsconfig,
                 &mut out.saw_symlink,
+                &mut saw_read_error,
                 &mut subdirs,
             ) {
                 return None;
             }
             stack.append(&mut subdirs);
         }
+        out.complete_walk = !saw_read_error;
         return Some(out);
     }
 
@@ -1140,6 +1212,7 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
         let mut local_ignored_source = Vec::new();
         let mut local_saw_tsconfig = false;
         let mut local_saw_symlink = false;
+        let mut local_saw_read_error = false;
         let mut subdirs = Vec::new();
         let mut current: Option<PathBuf> = None;
 
@@ -1183,6 +1256,7 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
                 &mut local_ignored_source,
                 &mut local_saw_tsconfig,
                 &mut local_saw_symlink,
+                &mut local_saw_read_error,
                 &mut subdirs,
             ) {
                 abort.store(true, Ordering::Relaxed);
@@ -1236,6 +1310,7 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
             && local_walked_dirs_exact.is_empty()
             && !local_saw_tsconfig
             && !local_saw_symlink
+            && !local_saw_read_error
         {
             return;
         }
@@ -1250,6 +1325,7 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
         guard.ignored_source_files.append(&mut local_ignored_source);
         guard.saw_tsconfig |= local_saw_tsconfig;
         guard.saw_symlink |= local_saw_symlink;
+        guard.complete_walk &= !local_saw_read_error;
     };
 
     if in_rayon {
@@ -1578,5 +1654,99 @@ mod tests {
             Path::new("//"),
             &ignore
         ));
+    }
+
+    #[test]
+    fn fast_walk_with_gitignore_resets_rules_at_nested_git_repo_and_records_pruned_entry() {
+        let root = mk_temp_dir("nested_git_and_pruned");
+        let outer_git = root.join(".git/info");
+        let nested_git = root.join("nested/.git/info");
+        let hidden = root.join("hidden");
+        let src = root.join("src");
+        std::fs::create_dir_all(&outer_git).unwrap();
+        std::fs::create_dir_all(&nested_git).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+
+        std::fs::write(root.join(".gitignore"), "*.generated.ts\n").unwrap();
+        std::fs::write(nested_git.join("exclude"), "inner_excluded.ts\n").unwrap();
+        std::fs::write(root.join("src/outer.generated.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(
+            root.join("nested/keep.generated.ts"),
+            "export const b = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("nested/inner_excluded.ts"),
+            "export const c = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(hidden.join("value.ts"), "export const h = 1;\n").unwrap();
+
+        let mut opts = CruiseOptions::new(root.clone(), vec![".".to_string()]);
+        for threads in [1usize, 2] {
+            opts.threads = Some(threads);
+            let fast = fast_walk_dir_with_gitignore(&root, &opts, true).expect("nested .git dir");
+            assert!(
+                !fast.sources.contains(&root.join("src/outer.generated.ts")),
+                "outer gitignore must still ignore outer files"
+            );
+            assert!(
+                fast.sources
+                    .contains(&root.join("nested/keep.generated.ts")),
+                "outer gitignore must not ignore files inside nested git repo (threads={threads})"
+            );
+            assert!(
+                !fast
+                    .sources
+                    .contains(&root.join("nested/inner_excluded.ts")),
+                "nested .git/info/exclude must be applied inside nested git repo (threads={threads})"
+            );
+        }
+
+        // Ignored entry directory must be recorded in `pruned_dirs`.
+        let mut ignored_opts =
+            CruiseOptions::new(root.clone(), vec!["hidden".to_string(), "src".to_string()]);
+        ignored_opts.ignore = PathMatcher::new(&["hidden/**".to_string()]).unwrap();
+        let skipped = fast_walk_dir_with_gitignore(&hidden, &ignored_opts, true).unwrap();
+        assert!(
+            skipped.pruned_dirs.contains(&hidden),
+            "skipped ignored entry dir must be recorded as pruned: {:?}",
+            skipped.pruned_dirs
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_disables_complete_walk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = mk_temp_dir("unreadable_dir");
+        let git_dir = root.join(".git");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("a.ts"), "export const a = 1;\n").unwrap();
+
+        // Execute-only directory: `read_dir` fails while direct file access still works.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        let mut opts = CruiseOptions::new(root.clone(), vec![".".to_string()]);
+        for threads in [1usize, 2] {
+            opts.threads = Some(threads);
+            let res = fast_walk_dir_with_gitignore(&root, &opts, true).unwrap();
+            // Root users can still read mode 0111 directories; only assert when `read_dir` failed.
+            if std::fs::read_dir(&locked).is_err() {
+                assert!(
+                    !res.complete_walk,
+                    "read_dir failure must invalidate complete_walk (threads={threads})"
+                );
+            }
+        }
+
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

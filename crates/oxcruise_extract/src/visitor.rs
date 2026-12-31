@@ -257,6 +257,7 @@ pub(crate) fn collect_ast_stmts<'a>(
             b,
             offset,
             stmt_start: None,
+            skip_url_new: None,
         };
         for st in stmts {
             v.visit_statement(st);
@@ -268,6 +269,7 @@ pub(crate) fn collect_ast_stmts<'a>(
         b,
         offset,
         stmt_start: None,
+        skip_url_new: None,
         symbols,
     };
     for st in stmts {
@@ -705,6 +707,7 @@ struct DepsVisitor<'b, 's> {
     b: &'b mut FactsBuilder<'s>,
     offset: u32,
     stmt_start: Option<u32>,
+    skip_url_new: Option<oxc_span::Span>,
 }
 
 impl DepsVisitor<'_, '_> {
@@ -735,9 +738,12 @@ impl<'a> Visit<'a> for DepsVisitor<'_, '_> {
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        if !visit_import_expr_deps(it, self.b, self.offset, self.stmt_start) {
-            walk::walk_import_expression(self, it);
+        let prev_skip = self.skip_url_new;
+        if let Some(span) = visit_import_expr_deps(it, self.b, self.offset, self.stmt_start) {
+            self.skip_url_new = Some(span);
         }
+        walk::walk_import_expression(self, it);
+        self.skip_url_new = prev_skip;
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
@@ -746,7 +752,9 @@ impl<'a> Visit<'a> for DepsVisitor<'_, '_> {
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        visit_new_deps(it, self.b, self.offset, self.stmt_start);
+        if self.skip_url_new != Some(it.span) {
+            visit_new_deps(it, self.b, self.offset, self.stmt_start);
+        }
         walk::walk_new_expression(self, it);
     }
 
@@ -916,15 +924,15 @@ fn visit_new_deps(
     }
 }
 
-/// Extract a dynamic `import(...)` target. Returns `true` when `it.source` was an inline
-/// `new URL(..., import.meta.url)` wrapper so the caller can skip walking `it.source` (preventing
-/// a duplicate bare `DepKinds::URL` edge).
+/// Extract a dynamic `import(...)` target. Returns the span of the inner `new URL(...,
+/// import.meta.url)` expression when matched so the caller can suppress a duplicate bare
+/// `DepKinds::URL` edge while still visiting `it.source` (for symbol refs) and `it.options`.
 fn visit_import_expr_deps(
     it: &ImportExpression<'_>,
     b: &mut FactsBuilder<'_>,
     offset: u32,
     stmt_start: Option<u32>,
-) -> bool {
+) -> Option<oxc_span::Span> {
     if let Some(s) = static_string(&it.source) {
         push_dep_at(
             b,
@@ -935,7 +943,7 @@ fn visit_import_expr_deps(
             ModuleSystem::Esm,
             it.source.span(),
         );
-        return false;
+        return None;
     }
     if let Some(s) = runtime_query_static_path(&it.source) {
         push_dep_at(
@@ -947,9 +955,9 @@ fn visit_import_expr_deps(
             ModuleSystem::Esm,
             it.source.span(),
         );
-        return false;
+        return None;
     }
-    if let Some((t, span)) = import_url_target(&it.source) {
+    if let Some((t, span, new_span)) = import_url_target(&it.source) {
         push_dep_at(
             b,
             offset,
@@ -959,9 +967,9 @@ fn visit_import_expr_deps(
             ModuleSystem::Esm,
             span,
         );
-        return true;
+        return Some(new_span);
     }
-    false
+    None
 }
 
 fn visit_ts_import_equals_deps(
@@ -994,6 +1002,7 @@ struct AstVisitor<'a, 'b, 's> {
     offset: u32,
     /// Start of the innermost enclosing statement, if any.
     stmt_start: Option<u32>,
+    skip_url_new: Option<oxc_span::Span>,
     symbols: Symbols<'a>,
 }
 
@@ -1196,9 +1205,14 @@ fn static_or_query_busted_relative_path<'a>(e: &'a Expression<'a>) -> Option<&'a
 
 /// Unwrap `new URL("./x.js", import.meta.url)` (and `.href`, `.pathname`, `.toString()`,
 /// `String(...)`) used as the source of a dynamic `import(...)`.
-fn import_url_target<'a>(e: &'a Expression<'a>) -> Option<(&'a str, oxc_span::Span)> {
+/// Returns `(target, arg0_span, new_expr_span)`.
+fn import_url_target<'a>(
+    e: &'a Expression<'a>,
+) -> Option<(&'a str, oxc_span::Span, oxc_span::Span)> {
     match e.without_parentheses() {
-        Expression::NewExpression(ne) => url_target(ne).map(|t| (t, ne.arguments[0].span())),
+        Expression::NewExpression(ne) => {
+            url_target(ne).map(|t| (t, ne.arguments[0].span(), ne.span))
+        }
         Expression::StaticMemberExpression(m)
             if matches!(m.property.name.as_str(), "href" | "pathname") =>
         {
@@ -1398,13 +1412,12 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        if visit_import_expr_deps(it, self.b, self.offset, self.stmt_start) {
-            if let Some(opts) = &it.options {
-                self.visit_expression(opts);
-            }
-        } else {
-            walk::walk_import_expression(self, it);
+        let prev_skip = self.skip_url_new;
+        if let Some(span) = visit_import_expr_deps(it, self.b, self.offset, self.stmt_start) {
+            self.skip_url_new = Some(span);
         }
+        walk::walk_import_expression(self, it);
+        self.skip_url_new = prev_skip;
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
@@ -1413,7 +1426,9 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        visit_new_deps(it, self.b, self.offset, self.stmt_start);
+        if self.skip_url_new != Some(it.span) {
+            visit_new_deps(it, self.b, self.offset, self.stmt_start);
+        }
         walk::walk_new_expression(self, it);
     }
 

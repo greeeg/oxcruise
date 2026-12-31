@@ -70,7 +70,7 @@ pub(crate) fn parse_suppression(body: &str, start: u32, end: u32) -> Option<Pend
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b' ' | 0x09..=0x0d => i += 1,
             _ => break,
         }
     }
@@ -80,7 +80,7 @@ pub(crate) fn parse_suppression(body: &str, start: u32, end: u32) -> Option<Pend
         }
         while i < bytes.len() {
             match bytes[i] {
-                b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                b' ' | 0x09..=0x0d => i += 1,
                 _ => break,
             }
         }
@@ -307,4 +307,23 @@ fn first_quoted(s: &str) -> Option<(&str, usize, usize)> {
     let rest = &s[qi + 1..];
     let len = rest.find(q)?;
     Some((&rest[..len], qi + 1, qi + 1 + len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_suppression_accepts_vertical_tab_and_form_feed_prefixes() {
+        for body in [
+            "\x0boxcruise-ignore-next-line no-foo",
+            "\x0coxcruise-ignore-next-line no-foo",
+            "\x0b*\x0coxcruise-ignore-line no-foo",
+            "*\x0boxcruise-ignore-file no-foo",
+        ] {
+            let parsed = parse_suppression(body, 0, body.len() as u32)
+                .unwrap_or_else(|| panic!("expected suppression for {body:?}"));
+            assert_eq!(parsed.rules, ["no-foo"]);
+        }
+    }
 }

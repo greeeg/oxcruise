@@ -1214,11 +1214,17 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
                         has_token = true;
                         token.push(next as char);
                         i += 2;
-                    } else {
+                    } else if is_windows_path_backslash(&token, &bytes[i + 1..]) {
                         // Preserve Windows path separators such as `node_modules\.bin\vite.cmd`.
                         has_token = true;
                         token.push('\\');
                         i += 1;
+                    } else {
+                        // Unquoted POSIX escape (e.g. `\eslint` to bypass a shell alias).
+                        has_token = true;
+                        let ch = input[i + 1..].chars().next().unwrap();
+                        token.push(ch);
+                        i += 1 + ch.len_utf8();
                     }
                 } else {
                     i += 1;
@@ -1434,10 +1440,35 @@ fn resolve_babel_shorthand(raw: &str, kind: &str) -> Option<String> {
     }
 }
 
+/// Returns true when an unquoted `\` followed by a non-metacharacter is likely a Windows path
+/// separator (e.g. `node_modules\.bin\vite.cmd`, `.\scripts\build.js`, `\dir\tool.exe`) rather
+/// than a POSIX leading command escape (e.g. `\eslint`).
+fn is_windows_path_backslash(prefix: &str, rest: &[u8]) -> bool {
+    if !prefix.is_empty() {
+        return true;
+    }
+    for &b in rest {
+        if b == b'\\' {
+            return true;
+        }
+        if matches!(
+            b,
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+        ) {
+            break;
+        }
+    }
+    false
+}
+
 fn strip_windows_exe_ext(cmd: &str) -> &str {
     for ext in [".cmd", ".bat", ".exe", ".ps1"] {
-        if cmd.len() > ext.len() && cmd[cmd.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-            return &cmd[..cmd.len() - ext.len()];
+        if let Some(split) = cmd.len().checked_sub(ext.len())
+            && split > 0
+            && cmd.as_bytes()[split..].eq_ignore_ascii_case(ext.as_bytes())
+        {
+            // Safe: `ext` is ASCII, so a matching suffix always starts on a UTF-8 char boundary.
+            return &cmd[..split];
         }
     }
     cmd
@@ -2119,5 +2150,13 @@ mod tests {
         ]);
         assert_eq!(win_and_rm.bins, ["eslint", "rimraf", "tsc", "vite"]);
         assert!(win_and_rm.packages.is_empty(), "{:?}", win_and_rm.packages);
+
+        // POSIX leading escapes (`\eslint .`) still unescape to `eslint`, while Windows paths
+        // remain paths, and multi-byte UTF-8 command names never panic in suffix stripping.
+        let posix_and_unicode = uses(&[
+            ("a", r"\eslint . && .\scripts\build.js"),
+            ("b", "éabc --flag && é.cmd && 日本語.exe"),
+        ]);
+        assert_eq!(posix_and_unicode.bins, ["eslint", "é", "éabc", "日本語"]);
     }
 }

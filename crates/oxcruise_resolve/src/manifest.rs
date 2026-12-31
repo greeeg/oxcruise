@@ -1237,7 +1237,7 @@ fn append_wireit_commands(scripts: &mut Vec<(String, String)>, wireit: Option<&s
     };
     let mut extra: Vec<(String, String)> = Vec::new();
     for (name, body) in scripts.iter() {
-        if !script_invokes_wireit(body) {
+        if !script_invokes_wireit(body, scripts) {
             continue;
         }
         if let Some(cmd) = wireit_map
@@ -1252,19 +1252,14 @@ fn append_wireit_commands(scripts: &mut Vec<(String, String)>, wireit: Option<&s
     scripts.extend(extra);
 }
 
-fn script_invokes_wireit(body: &str) -> bool {
-    body.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
-        .any(|tok| {
-            let unquoted = tok.trim_matches(['"', '\'']);
-            let base = unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted);
-            let stem = base
-                .strip_suffix(".cmd")
-                .or_else(|| base.strip_suffix(".CMD"))
-                .or_else(|| base.strip_suffix(".exe"))
-                .or_else(|| base.strip_suffix(".EXE"))
-                .unwrap_or(base);
-            stem == "wireit"
-        })
+fn script_invokes_wireit(body: &str, scripts: &[(String, String)]) -> bool {
+    if !body.contains("wireit") {
+        return false;
+    }
+    let single = [(String::new(), body.to_string())];
+    let own = scripts.iter().map(|(k, _)| k.as_str());
+    let uses = crate::scripts::extract_script_uses_with_own_scripts(&single, own);
+    uses.bins.iter().any(|b| b == "wireit") || uses.packages.iter().any(|p| p == "wireit")
 }
 
 /// `compilerOptions.outDir` and `rootDir` of the tsconfig.json in `dir`, as plain paths relative
@@ -2194,10 +2189,12 @@ mod tests {
             "bundledDependencies": ["bundled-a"],
             "scripts": {
                 "build": "wireit",
+                "fake": "echo wireit",
                 "dev": "vite"
             },
             "wireit": {
                 "build": { "command": "node -r dotenv/config scripts/build.js && esbuild src/index.ts" },
+                "fake": { "command": "fake-tool run" },
                 "orphan": { "command": "unused-tool run" }
             }
         }"#;
@@ -2229,6 +2226,11 @@ mod tests {
             assert!(
                 declared.script_bins.contains(&"wireit".to_string()),
                 "need_doc={need_doc}: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                !declared.script_bins.contains(&"fake-tool".to_string()),
+                "non-executable mention like `echo wireit` must not credit wireit command: {:?}",
                 declared.script_bins
             );
             assert!(

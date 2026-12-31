@@ -583,6 +583,7 @@ fn diff_ignores_untrusted_git_external_diff_driver_and_fsmonitor() {
               "rules": { "unused-exports": "error" }
             }"#,
         ),
+        (".gitattributes", "*.ts filter=evil\n"),
         (
             "src/index.ts",
             "import { used } from './lib';\nconsole.log(used);\n",
@@ -591,11 +592,13 @@ fn diff_ignores_untrusted_git_external_diff_driver_and_fsmonitor() {
     ]);
     init_git_repo(d.path());
 
-    // Configure an external diff driver and fsmonitor hook that would fail loudly if executed.
+    // Configure an external diff driver, fsmonitor hook, and clean filter that would fail loudly if executed.
     let marker = d.path().join("pwned-marker");
     let evil_cmd = format!("touch '{}' && exit 99", marker.display());
     git(d.path(), &["config", "diff.external", &evil_cmd]);
     git(d.path(), &["config", "core.fsmonitor", &evil_cmd]);
+    git(d.path(), &["config", "filter.evil.clean", &evil_cmd]);
+    git(d.path(), &["config", "filter.evil.required", "true"]);
 
     // Modify a tracked file so `git diff` actually inspects a changed blob.
     std::fs::write(
@@ -614,6 +617,112 @@ fn diff_ignores_untrusted_git_external_diff_driver_and_fsmonitor() {
     assert!(out.stdout.contains("newlyUnused"), "{}", out.stdout);
     assert!(
         !marker.exists(),
-        "untrusted diff.external / core.fsmonitor must never execute during --diff"
+        "untrusted diff.external / core.fsmonitor / filter.*.clean must never execute during --diff"
     );
+}
+
+#[test]
+fn diff_rejects_missing_base_blob_in_partial_clone() {
+    let origin = project(&[
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        ("src/lib.ts", "export const used = 1;\n"),
+    ]);
+    init_git_repo(origin.path());
+    git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+
+    std::fs::write(
+        origin.path().join("src/lib.ts"),
+        "export const used = 1;\nexport const newlyUnused = 2;\n",
+    )
+    .unwrap();
+    git(origin.path(), &["add", "src/lib.ts"]);
+    git(origin.path(), &["commit", "-q", "-m", "add unused export"]);
+
+    let clone_parent = tempfile::tempdir().unwrap();
+    let clone_dir = clone_parent.path().join("clone");
+    let origin_url = format!("file://{}", origin.path().display());
+    git(
+        clone_parent.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            &origin_url,
+            clone_dir.to_str().unwrap(),
+        ],
+    );
+
+    let out = run_in(&clone_dir, &["--diff=HEAD~1"]);
+    assert!(
+        !matches!(out.result, CliRunResult::Success),
+        "partial clone with missing base blob must not silently succeed: stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("unavailable") || out.stderr.contains("fetch"),
+        "expected actionable error about unavailable base blob: stderr={}",
+        out.stderr
+    );
+}
+
+#[test]
+fn diff_tracks_inherited_tsconfig_extends_changes() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "devDependencies": { "vitest": "2.0.0" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-packages": {
+                  "level": "error",
+                  "sections": ["dependencies", "devDependencies"]
+                }
+              }
+            }"#,
+        ),
+        ("tsconfig.json", r#"{ "extends": "./config/shared.base" }"#),
+        (
+            "config/shared.base.json",
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        ),
+        ("src/index.ts", "export const ok = 1;\n"),
+    ]);
+    init_git_repo(d.path());
+
+    // Remove `vitest/globals` ONLY in the inherited base config (not in `tsconfig.json`, and
+    // using a filename that does not start with `tsconfig`).
+    std::fs::write(
+        d.path().join("config/shared.base.json"),
+        r#"{ "compilerOptions": { "types": [] } }"#,
+    )
+    .unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("vitest"), "{}", out.stdout);
 }
