@@ -148,14 +148,46 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
         let rel_dir = manifest.rel_dir.as_str();
         if owned.len() > 256 {
             use rayon::prelude::*;
+            // Combine globs across active conventions into a single deduplicated `PathPatterns`
+            // (one `RegexSet` pass per file instead of N convention passes + N compilations).
+            let merge_globs = |lists: &[&[String]]| -> Option<PathPatterns> {
+                if lists.len() < 2 {
+                    return None;
+                }
+                let mut globs: Vec<String> = Vec::new();
+                for list in lists {
+                    for g in *list {
+                        if !g.starts_with('!') && !globs.contains(g) {
+                            globs.push(g.clone());
+                        }
+                    }
+                }
+                // Only merge when no convention uses negated globs (negation is scoped per convention).
+                if lists.iter().any(|l| l.iter().any(|g| g.starts_with('!'))) {
+                    return None;
+                }
+                PathPatterns::new(&globs, Role::Referencing).ok()
+            };
+            let prod_lists: Vec<&[String]> =
+                prod_convs.iter().map(|c| c.entries.as_slice()).collect();
+            let dev_lists: Vec<&[String]> =
+                dev_convs.iter().map(|c| c.dev_entries.as_slice()).collect();
+            let merged_prod = merge_globs(&prod_lists);
+            let merged_dev = merge_globs(&dev_lists);
             let flags: Vec<(usize, bool, bool)> = owned
                 .par_iter()
                 .filter_map(|&m| {
                     let module = graph.module(m);
                     let rel = strip_rel_dir(&module.path, rel_dir)?;
-                    let is_prod =
-                        is_program_entry(rel) || prod_convs.iter().any(|c| c.matches_entry(rel));
-                    let is_dev = dev_convs.iter().any(|c| c.matches_dev_entry(rel));
+                    let is_prod = is_program_entry(rel)
+                        || match &merged_prod {
+                            Some(pat) => pat.is_match(rel, &none),
+                            None => prod_convs.iter().any(|c| c.matches_entry(rel)),
+                        };
+                    let is_dev = match &merged_dev {
+                        Some(pat) => pat.is_match(rel, &none),
+                        None => dev_convs.iter().any(|c| c.matches_dev_entry(rel)),
+                    };
                     (is_prod || is_dev).then_some((m.idx(), is_prod, is_dev))
                 })
                 .collect();

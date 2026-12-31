@@ -139,20 +139,21 @@ fn permute_in_place<T>(data: &mut [T], perm: &mut [u32]) {
     }
 }
 
-fn edge_key(a: &Edge) -> (ModuleId, &str, u8, bool) {
-    (
-        a.to,
-        a.specifier.as_str(),
-        a.module_system as u8,
-        a.is_type_only(),
-    )
+#[inline]
+fn cmp_edge(a: &Edge, b: &Edge) -> std::cmp::Ordering {
+    a.to.cmp(&b.to)
+        .then_with(|| a.specifier.as_str().cmp(b.specifier.as_str()))
+        .then_with(|| (a.module_system as u8).cmp(&(b.module_system as u8)))
+        .then_with(|| a.is_type_only().cmp(&b.is_type_only()))
 }
 
 impl Graph {
     /// Sort a single module's outgoing edges in canonical graph order.
     pub fn sort_out_edges(edges: &mut [Edge]) {
-        if edges.len() > 1 && !edges.windows(2).all(|w| edge_key(&w[0]) <= edge_key(&w[1])) {
-            edges.sort_unstable_by(|a, b| edge_key(a).cmp(&edge_key(b)));
+        if edges.len() > 1
+            && (edges.len() <= 16 || !edges.windows(2).all(|w| cmp_edge(&w[0], &w[1]).is_le()))
+        {
+            edges.sort_unstable_by(cmp_edge);
         }
     }
 
@@ -196,7 +197,7 @@ impl Graph {
                 debug_assert_eq!(out_to[s + offset], edge.to);
                 debug_assert_eq!(out_flags[s + offset], u8::from(edge.is_type_only()));
             }
-            debug_assert!(slice.windows(2).all(|w| edge_key(&w[0]) <= edge_key(&w[1])));
+            debug_assert!(slice.windows(2).all(|w| cmp_edge(&w[0], &w[1]).is_le()));
         }
 
         // Pass 1: count incoming edges per target using hot `out_to` only.
@@ -318,30 +319,43 @@ impl Graph {
             permute_in_place(&mut edges, &mut edge_perm);
         }
 
+        // Sort each module's outgoing edges and extract compact `out_to`/`out_flags` while
+        // `edges[s..e]` is hot in L1 cache, avoiding a third full pass over `Edge` structs.
+        let mut out_to = Vec::with_capacity(edges.len());
+        let mut out_flags = Vec::with_capacity(edges.len());
+        let mut flags_or = 0u8;
         for m in 0..n {
             let (s, e) = (out_off[m] as usize, out_off[m + 1] as usize);
-            Self::sort_out_edges(&mut edges[s..e]);
+            let slice = &mut edges[s..e];
+            Self::sort_out_edges(slice);
+            for edge in slice.iter() {
+                let flag = u8::from(edge.is_type_only());
+                flags_or |= flag;
+                out_to.push(edge.to);
+                out_flags.push(flag);
+            }
         }
 
+        // Scatter reverse CSR from compact `out_off` + `out_to` + `out_flags`.
         let in_off = in_count.clone();
         let mut cursor = in_count;
         let mut in_edges = vec![EdgeId(0); edges.len()];
         let mut in_from = vec![ModuleId(0); edges.len()];
         let mut in_flags = vec![0u8; edges.len()];
-        let mut out_to = Vec::with_capacity(edges.len());
-        let mut out_flags = Vec::with_capacity(edges.len());
-        let mut flags_or = 0u8;
-        for (i, e) in edges.iter().enumerate() {
-            let flag = u8::from(e.is_type_only());
-            flags_or |= flag;
-            out_to.push(e.to);
-            out_flags.push(flag);
-            let slot = &mut cursor[e.to.idx()];
-            let pos = *slot as usize;
-            in_edges[pos] = EdgeId(i as u32);
-            in_from[pos] = e.from;
-            in_flags[pos] = flag;
-            *slot += 1;
+        for m in 0..n {
+            let s = out_off[m] as usize;
+            let e = out_off[m + 1] as usize;
+            let from = ModuleId(m as u32);
+            for idx in s..e {
+                let to = out_to[idx];
+                let flag = out_flags[idx];
+                let slot = &mut cursor[to.idx()];
+                let pos = *slot as usize;
+                in_edges[pos] = EdgeId(idx as u32);
+                in_from[pos] = from;
+                in_flags[pos] = flag;
+                *slot += 1;
+            }
         }
         Graph {
             modules,

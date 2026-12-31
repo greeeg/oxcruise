@@ -35,10 +35,11 @@ pub(crate) fn collect_module_record(
     let total_entries = record.import_entries.len()
         + record.indirect_export_entries.len()
         + record.star_export_entries.len();
-    let mut stmt_entries: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
-    if any_type && total_entries > 16 {
+    let stmt_entries: FxHashMap<u32, (u32, u32)> = if any_type && total_entries > 16 {
+        let mut map: FxHashMap<u32, (u32, u32)> =
+            FxHashMap::with_capacity_and_hasher(record.requested_modules.len(), Default::default());
         for e in &record.import_entries {
-            let c = stmt_entries.entry(e.statement_span.start).or_default();
+            let c = map.entry(e.statement_span.start).or_default();
             c.0 += 1;
             c.1 += u32::from(e.is_type);
         }
@@ -48,13 +49,19 @@ pub(crate) fn collect_module_record(
             .chain(record.star_export_entries.iter())
         {
             if e.module_request.is_some() {
-                let c = stmt_entries.entry(e.statement_span.start).or_default();
+                let c = map.entry(e.statement_span.start).or_default();
                 c.0 += 1;
                 c.1 += u32::from(e.is_type);
             }
         }
-    }
+        map
+    } else {
+        FxHashMap::default()
+    };
 
+    if !record.requested_modules.is_empty() {
+        b.deps.reserve(record.requested_modules.len());
+    }
     for (specifier, occurrences) in &record.requested_modules {
         for occ in occurrences.iter() {
             let all_specifiers_type = !occ.is_type
@@ -88,6 +95,9 @@ pub(crate) fn collect_module_record(
         return;
     }
 
+    if !record.import_entries.is_empty() {
+        b.imports.reserve(record.import_entries.len());
+    }
     for e in &record.import_entries {
         let imported = match &e.import_name {
             ImportImportName::Name(n) => n.name.to_string(),
@@ -148,6 +158,15 @@ pub(crate) fn collect_module_record(
         }
         b.exports.push(f);
     };
+    let total_exports = record.local_export_entries.len()
+        + record.indirect_export_entries.len()
+        + record.star_export_entries.len();
+    if total_exports > 0 {
+        b.exports.reserve(total_exports);
+        if symbols {
+            b.export_pos.reserve(total_exports);
+        }
+    }
     for e in &record.local_export_entries {
         let mut f = ExportFact::new(export_name(e), ExportKind::Local, None, e.is_type);
         if symbols {
@@ -437,14 +456,17 @@ impl<'a> Symbols<'a> {
                 None
             };
         // Count top-level `export <declaration>` bindings only (namespace-local `export`
-        // declarations do not merge with module-scope bindings).
+        // declarations do not merge with module-scope bindings). When there is at most one
+        // `export <declaration>` statement, no two declarations can merge, so skip allocating
+        // the map entirely.
         let mut decl_export_counts: FxHashMap<&str, u32> = FxHashMap::default();
-        if !b.exports[exports..].is_empty() {
+        if self.keyword_fixes.len() > 1 && !b.exports[exports..].is_empty() {
+            decl_export_counts.reserve(self.keyword_fixes.len());
             for stmt in stmts {
                 if let Statement::ExportDeclaration(x) = stmt {
-                    for (name, _) in declaration_names(&x.declaration) {
+                    for_each_declaration_name(&x.declaration, |name, _| {
                         *decl_export_counts.entry(name).or_default() += 1;
-                    }
+                    });
                 }
             }
         }
@@ -559,14 +581,14 @@ fn declared_members(
                 let entry = out.entry(n.id.name.to_string()).or_default();
                 for inner in &block.body {
                     if let Statement::ExportDeclaration(x) = inner {
-                        entry.extend(declaration_names(&x.declaration).into_iter().map(
-                            |(name, start)| ExportMember {
+                        for_each_declaration_name(&x.declaration, |name, start| {
+                            entry.push(ExportMember {
                                 name: name.to_string(),
                                 kind: MemberKind::Namespace,
                                 loc: li.loc(start + offset),
                                 suppressed: vec![],
-                            },
-                        ));
+                            });
+                        });
                     }
                 }
             }
@@ -650,29 +672,30 @@ fn enum_initializer_sibling_refs<'a>(e: &TSEnumDeclaration<'a>) -> FxHashSet<&'a
     visitor.used
 }
 
-fn declaration_names<'a>(d: &Declaration<'a>) -> Vec<(&'a str, u32)> {
+fn for_each_declaration_name<'a>(d: &Declaration<'a>, mut f: impl FnMut(&'a str, u32)) {
     match d {
-        Declaration::VariableDeclaration(v) => v
-            .declarations
-            .iter()
-            .flat_map(|d| d.id.get_binding_identifiers())
-            .map(|i| (i.name.as_str(), i.span.start))
-            .collect(),
-        Declaration::FunctionDeclaration(f) => {
-            f.id.iter()
-                .map(|i| (i.name.as_str(), i.span.start))
-                .collect()
+        Declaration::VariableDeclaration(v) => {
+            for decl in &v.declarations {
+                for id in decl.id.get_binding_identifiers() {
+                    f(id.name.as_str(), id.span.start);
+                }
+            }
+        }
+        Declaration::FunctionDeclaration(func) => {
+            if let Some(i) = &func.id {
+                f(i.name.as_str(), i.span.start);
+            }
         }
         Declaration::ClassDeclaration(c) => {
-            c.id.iter()
-                .map(|i| (i.name.as_str(), i.span.start))
-                .collect()
+            if let Some(i) = &c.id {
+                f(i.name.as_str(), i.span.start);
+            }
         }
-        Declaration::TSTypeAliasDeclaration(t) => vec![(t.id.name.as_str(), t.id.span.start)],
-        Declaration::TSInterfaceDeclaration(t) => vec![(t.id.name.as_str(), t.id.span.start)],
-        Declaration::TSEnumDeclaration(t) => vec![(t.id.name.as_str(), t.id.span.start)],
-        Declaration::TSNamespaceDeclaration(t) => vec![(t.id.name.as_str(), t.id.span.start)],
-        _ => vec![],
+        Declaration::TSTypeAliasDeclaration(t) => f(t.id.name.as_str(), t.id.span.start),
+        Declaration::TSInterfaceDeclaration(t) => f(t.id.name.as_str(), t.id.span.start),
+        Declaration::TSEnumDeclaration(t) => f(t.id.name.as_str(), t.id.span.start),
+        Declaration::TSNamespaceDeclaration(t) => f(t.id.name.as_str(), t.id.span.start),
+        _ => {}
     }
 }
 

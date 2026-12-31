@@ -657,9 +657,32 @@ fn write_string_array(
     buf.push(b']');
 }
 
+const JSON_ESCAPE_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b'"' as usize] = 1;
+    t[b'\\' as usize] = 1;
+    t
+};
+
 #[inline]
 fn needs_json_escape(bytes: &[u8]) -> bool {
-    bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for c in chunks {
+        if (JSON_ESCAPE_LUT[c[0] as usize]
+            | JSON_ESCAPE_LUT[c[1] as usize]
+            | JSON_ESCAPE_LUT[c[2] as usize]
+            | JSON_ESCAPE_LUT[c[3] as usize])
+            != 0
+        {
+            return true;
+        }
+    }
+    rem.iter().any(|&b| JSON_ESCAPE_LUT[b as usize] != 0)
 }
 
 #[inline]

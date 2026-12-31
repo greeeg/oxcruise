@@ -54,23 +54,51 @@ impl FileTree {
     /// Like [`FileTree::new`], with folders whose content is not in `files`: `unlisted` are
     /// folder paths, and the folders above them are derived as for a file.
     pub fn with_unlisted(mut files: Vec<String>, unlisted: Vec<String>) -> FileTree {
-        files.sort_unstable();
-        files.dedup();
+        if files.len() > 1 {
+            let mut strictly_sorted = true;
+            let mut non_decreasing = true;
+            for w in files.windows(2) {
+                match w[0].cmp(&w[1]) {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Equal => strictly_sorted = false,
+                    std::cmp::Ordering::Greater => {
+                        strictly_sorted = false;
+                        non_decreasing = false;
+                        break;
+                    }
+                }
+            }
+            if !non_decreasing {
+                files.sort_unstable();
+                files.dedup();
+            } else if !strictly_sorted {
+                files.dedup();
+            }
+        }
 
         // every folder that holds a file, and every folder above them
         let mut seen: FxHashSet<&str> = FxHashSet::default();
         seen.insert("");
-        for dir in files
-            .iter()
-            .map(|f| parent_path(f))
-            .chain(unlisted.iter().map(String::as_str))
-        {
-            let mut dir = dir;
-            while seen.insert(dir) {
-                dir = parent_path(dir);
+        let mut last_dir = "";
+        for f in &files {
+            let dir = parent_path(f);
+            if dir == last_dir {
+                continue;
+            }
+            last_dir = dir;
+            let mut cur = dir;
+            while seen.insert(cur) {
+                cur = parent_path(cur);
             }
         }
-        let mut folders: Vec<String> = seen.iter().map(|p| p.to_string()).collect();
+        for dir in &unlisted {
+            let mut cur = dir.as_str();
+            while seen.insert(cur) {
+                cur = parent_path(cur);
+            }
+        }
+        let mut folders: Vec<String> = Vec::with_capacity(seen.len());
+        folders.extend(seen.iter().map(|p| p.to_string()));
         drop(seen);
         folders.sort_unstable();
         let mut listed = vec![true; folders.len()];
@@ -80,20 +108,35 @@ impl FileTree {
             }
         }
 
-        let ids: FxHashMap<&str, u32> = folders
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.as_str(), i as u32))
-            .collect();
         let n = folders.len();
+        let mut ids: FxHashMap<&str, u32> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        for (i, f) in folders.iter().enumerate() {
+            ids.insert(f.as_str(), i as u32);
+        }
         let mut folder_counts = vec![0u32; n + 1];
         let mut file_counts = vec![0u32; n + 1];
         // the root (id 0) has no parent
+        let mut folder_parent: Vec<u32> = Vec::with_capacity(n.saturating_sub(1));
         for f in folders.iter().skip(1) {
-            folder_counts[ids[parent_path(f)] as usize + 1] += 1;
+            let p = ids[parent_path(f)];
+            folder_parent.push(p);
+            folder_counts[p as usize + 1] += 1;
         }
-        let file_parent: Vec<u32> = files.iter().map(|f| ids[parent_path(f)]).collect();
-        for &p in &file_parent {
+        let mut file_parent: Vec<u32> = Vec::with_capacity(files.len());
+        let mut last_parent_str = "";
+        let mut last_parent_id = 0u32;
+        for f in &files {
+            let p_str = parent_path(f);
+            let p = if p_str == last_parent_str {
+                last_parent_id
+            } else {
+                let id = ids[p_str];
+                last_parent_str = p_str;
+                last_parent_id = id;
+                id
+            };
+            file_parent.push(p);
             file_counts[p as usize + 1] += 1;
         }
         for i in 0..n {
@@ -102,13 +145,13 @@ impl FileTree {
         }
         let (child_folder_offsets, child_file_offsets) =
             (folder_counts.clone(), file_counts.clone());
-        let mut child_folders = vec![FolderId(0); folders.len().saturating_sub(1)];
+        let mut child_folders = vec![FolderId(0); n.saturating_sub(1)];
         let mut child_files = vec![0u32; files.len()];
         let (mut folder_cursor, mut file_cursor) = (folder_counts, file_counts);
         // sorted input, so each child list comes out sorted
-        for (i, f) in folders.iter().enumerate().skip(1) {
-            let p = ids[parent_path(f)] as usize;
-            child_folders[folder_cursor[p] as usize] = FolderId(i as u32);
+        for (idx, &p) in folder_parent.iter().enumerate() {
+            let p = p as usize;
+            child_folders[folder_cursor[p] as usize] = FolderId((idx + 1) as u32);
             folder_cursor[p] += 1;
         }
         for (i, &p) in file_parent.iter().enumerate() {

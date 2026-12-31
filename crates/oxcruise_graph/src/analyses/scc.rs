@@ -59,17 +59,19 @@ fn tarjan<'a, T: 'a>(
     to: impl Fn(&T) -> Option<usize>,
 ) -> (Components, Vec<bool>) {
     const UNVISITED: u32 = u32::MAX;
+    const DONE: u32 = u32::MAX - 1;
+    // `index[w] == UNVISITED` -> not visited yet
+    // `index[w] < DONE`       -> currently on Tarjan's stack (value is DFS discovery index)
+    // `index[w] == DONE`      -> already assigned to a finished SCC
     let mut index = vec![UNVISITED; n];
     let mut low = vec![0u32; n];
-    let mut on_stack = vec![false; n];
-    let mut node_self_loop = vec![false; n];
     let mut comp = vec![UNVISITED; n];
     let mut sizes: Vec<u32> = vec![];
-    let mut self_loops: Vec<bool> = vec![];
-    let mut stack: Vec<u32> = vec![];
+    let mut self_loop_nodes: Vec<u32> = vec![];
+    let mut stack: Vec<u32> = Vec::with_capacity(n.min(4096));
     let mut next_index = 0u32;
     // (node, position within its out list)
-    let mut call: Vec<(u32, usize)> = vec![];
+    let mut call: Vec<(u32, u32)> = Vec::with_capacity(n.min(4096));
 
     for root in 0..n as u32 {
         if index[root as usize] != UNVISITED {
@@ -83,11 +85,11 @@ fn tarjan<'a, T: 'a>(
                 low[vi] = next_index;
                 next_index += 1;
                 stack.push(v);
-                on_stack[vi] = true;
             }
             let items = out(vi);
+            let mut v_low = low[vi];
             let mut advanced = false;
-            let mut p = pos;
+            let mut p = pos as usize;
             while p < items.len() {
                 let item = &items[p];
                 p += 1;
@@ -95,43 +97,49 @@ fn tarjan<'a, T: 'a>(
                     continue;
                 };
                 if w == vi {
-                    node_self_loop[vi] = true;
+                    self_loop_nodes.push(v);
                 }
-                if index[w] == UNVISITED {
-                    call.last_mut().unwrap().1 = p;
+                let w_idx = index[w];
+                if w_idx == UNVISITED {
+                    low[vi] = v_low;
+                    call.last_mut().unwrap().1 = p as u32;
                     call.push((w as u32, 0));
                     advanced = true;
                     break;
-                } else if on_stack[w] {
-                    low[vi] = low[vi].min(index[w]);
+                } else if w_idx < DONE && w_idx < v_low {
+                    v_low = w_idx;
                 }
             }
             if advanced {
                 continue;
             }
+            low[vi] = v_low;
             call.pop();
             if let Some(&(parent, _)) = call.last() {
                 let pi = parent as usize;
-                low[pi] = low[pi].min(low[vi]);
+                if v_low < low[pi] {
+                    low[pi] = v_low;
+                }
             }
-            if low[vi] == index[vi] {
+            if v_low == index[vi] {
                 let id = sizes.len() as u32;
                 let mut size = 0;
-                let mut has_loop = false;
                 loop {
                     let w = stack.pop().expect("tarjan stack");
-                    on_stack[w as usize] = false;
+                    index[w as usize] = DONE;
                     comp[w as usize] = id;
-                    has_loop |= node_self_loop[w as usize];
                     size += 1;
                     if w == v {
                         break;
                     }
                 }
                 sizes.push(size);
-                self_loops.push(has_loop);
             }
         }
+    }
+    let mut self_loops = vec![false; sizes.len()];
+    for v in self_loop_nodes {
+        self_loops[comp[v as usize] as usize] = true;
     }
     (Components { comp, sizes }, self_loops)
 }
@@ -189,16 +197,15 @@ fn tarjan_compact(
 ) -> (Components, Vec<bool>) {
     let n = g.module_count();
     const UNVISITED: u32 = u32::MAX;
+    const DONE: u32 = u32::MAX - 1;
     let mut index = vec![UNVISITED; n];
     let mut low = vec![0u32; n];
-    let mut on_stack = vec![false; n];
-    let mut node_self_loop = vec![false; n];
     let mut comp = vec![UNVISITED; n];
     let mut sizes: Vec<u32> = vec![];
-    let mut self_loops: Vec<bool> = vec![];
-    let mut stack: Vec<u32> = vec![];
+    let mut self_loop_nodes: Vec<u32> = vec![];
+    let mut stack: Vec<u32> = Vec::with_capacity(n.min(4096));
     let mut next_index = 0u32;
-    let mut call: Vec<(u32, usize)> = vec![];
+    let mut call: Vec<(u32, u32)> = Vec::with_capacity(n.min(4096));
 
     for root in 0..n as u32 {
         if index[root as usize] != UNVISITED {
@@ -212,14 +219,14 @@ fn tarjan_compact(
                 low[vi] = next_index;
                 next_index += 1;
                 stack.push(v);
-                on_stack[vi] = true;
             }
+            let mut v_low = low[vi];
             if removed.is_none_or(|r| !r.contains(vi)) {
                 let mid = ModuleId(v);
                 let targets = g.out_targets(mid);
                 let flags = g.out_flags(mid);
                 let mut advanced = false;
-                let mut p = pos;
+                let mut p = pos as usize;
                 while p < targets.len() {
                     let flag = flags[p];
                     let w = targets[p].idx();
@@ -230,44 +237,50 @@ fn tarjan_compact(
                         continue;
                     }
                     if w == vi {
-                        node_self_loop[vi] = true;
+                        self_loop_nodes.push(v);
                     }
-                    if index[w] == UNVISITED {
-                        call.last_mut().unwrap().1 = p;
+                    let w_idx = index[w];
+                    if w_idx == UNVISITED {
+                        low[vi] = v_low;
+                        call.last_mut().unwrap().1 = p as u32;
                         call.push((w as u32, 0));
                         advanced = true;
                         break;
-                    } else if on_stack[w] {
-                        low[vi] = low[vi].min(index[w]);
+                    } else if w_idx < DONE && w_idx < v_low {
+                        v_low = w_idx;
                     }
                 }
                 if advanced {
                     continue;
                 }
             }
+            low[vi] = v_low;
             call.pop();
             if let Some(&(parent, _)) = call.last() {
                 let pi = parent as usize;
-                low[pi] = low[pi].min(low[vi]);
+                if v_low < low[pi] {
+                    low[pi] = v_low;
+                }
             }
-            if low[vi] == index[vi] {
+            if v_low == index[vi] {
                 let id = sizes.len() as u32;
                 let mut size = 0;
-                let mut has_loop = false;
                 loop {
                     let w = stack.pop().expect("tarjan stack");
-                    on_stack[w as usize] = false;
+                    index[w as usize] = DONE;
                     comp[w as usize] = id;
-                    has_loop |= node_self_loop[w as usize];
                     size += 1;
                     if w == v {
                         break;
                     }
                 }
                 sizes.push(size);
-                self_loops.push(has_loop);
             }
         }
+    }
+    let mut self_loops = vec![false; sizes.len()];
+    for v in self_loop_nodes {
+        self_loops[comp[v as usize] as usize] = true;
     }
     (Components { comp, sizes }, self_loops)
 }
@@ -290,45 +303,48 @@ pub fn strongly_connected(g: &Graph, keep: &(dyn Fn(&Edge) -> bool + Sync)) -> S
 }
 
 /// Reusable BFS state, so finding the shortest cycle of every edge does not allocate and clear
-/// two `n`-sized vectors per edge. A slot is "set" when its stamp equals the current one.
+/// `n`-sized vectors per edge. Forward and backward searches share one packed `(stamp, via)` array
+/// (their visited sets are disjoint until meeting, so one cache line holds both stamp and edge).
 #[derive(Default)]
 struct Scratch {
     stamp: u32,
-    seen: Vec<u32>,
-    via: Vec<EdgeId>,
+    state: Vec<(u32, EdgeId)>,
     queue: Vec<ModuleId>,
-    // Bidirectional BFS state (only grown when a large SCC is searched).
-    bwd_seen: Vec<u32>,
-    bwd_via: Vec<EdgeId>,
     fwd_next: Vec<ModuleId>,
     bwd_queue: Vec<ModuleId>,
     bwd_next: Vec<ModuleId>,
+    path_buf: Vec<EdgeId>,
 }
 
 impl Scratch {
     fn begin(&mut self, n: usize) {
-        if self.seen.len() < n {
-            self.seen.resize(n, 0);
-            self.via.resize(n, EdgeId(u32::MAX));
+        if self.state.len() < n {
+            self.state.resize(n, (0, EdgeId(u32::MAX)));
         }
-        if self.stamp == u32::MAX {
-            self.seen.iter_mut().for_each(|s| *s = 0);
-            self.bwd_seen.iter_mut().for_each(|s| *s = 0);
+        if self.stamp >= u32::MAX - 2 {
+            self.state.iter_mut().for_each(|s| s.0 = 0);
             self.stamp = 0;
         }
         self.stamp += 1;
         self.queue.clear();
     }
 
-    fn begin_bidir(&mut self, n: usize) {
-        self.begin(n);
-        if self.bwd_seen.len() < n {
-            self.bwd_seen.resize(n, 0);
-            self.bwd_via.resize(n, EdgeId(u32::MAX));
+    fn begin_bidir(&mut self, n: usize) -> (u32, u32) {
+        if self.state.len() < n {
+            self.state.resize(n, (0, EdgeId(u32::MAX)));
         }
+        if self.stamp >= u32::MAX - 2 {
+            self.state.iter_mut().for_each(|s| s.0 = 0);
+            self.stamp = 0;
+        }
+        let fwd_stamp = self.stamp + 1;
+        let bwd_stamp = self.stamp + 2;
+        self.stamp = bwd_stamp;
+        self.queue.clear();
         self.fwd_next.clear();
         self.bwd_queue.clear();
         self.bwd_next.clear();
+        (fwd_stamp, bwd_stamp)
     }
 }
 
@@ -368,7 +384,7 @@ pub fn shortest_cycle_compact(
         }
         sc.begin(g.module_count());
         let stamp = sc.stamp;
-        sc.seen[b.idx()] = stamp;
+        sc.state[b.idx()].0 = stamp;
         sc.queue.push(b);
         let mut head = 0;
         let mut found = false;
@@ -382,7 +398,7 @@ pub fn shortest_cycle_compact(
                 if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
                     continue;
                 }
-                if sc.seen[to.idx()] == stamp || scc.component(to) != comp {
+                if sc.state[to.idx()].0 == stamp || scc.component(to) != comp {
                     continue;
                 }
                 if let Some(rem) = removed
@@ -390,8 +406,7 @@ pub fn shortest_cycle_compact(
                 {
                     continue;
                 }
-                sc.seen[to.idx()] = stamp;
-                sc.via[to.idx()] = EdgeId((range.start + offset) as u32);
+                sc.state[to.idx()] = (stamp, EdgeId((range.start + offset) as u32));
                 if to == a {
                     found = true;
                     break 'bfs;
@@ -402,19 +417,19 @@ pub fn shortest_cycle_compact(
         if !found {
             return None;
         }
-        let mut back: Vec<EdgeId> = vec![];
+        sc.path_buf.clear();
         let mut cur = a;
         while cur != b {
-            let id = sc.via[cur.idx()];
-            back.push(id);
+            let id = sc.state[cur.idx()].1;
+            sc.path_buf.push(id);
             cur = g.edge(id).from;
         }
-        back.reverse();
-        let mut steps = vec![CycleStep {
+        let mut steps = Vec::with_capacity(sc.path_buf.len() + 1);
+        steps.push(CycleStep {
             module: a,
             edge: Some(edge),
-        }];
-        for id in back {
+        });
+        for &id in sc.path_buf.iter().rev() {
             steps.push(CycleStep {
                 module: g.edge(id).from,
                 edge: Some(id),
@@ -436,10 +451,11 @@ fn shortest_cycle_bidir(
     runtime_only: bool,
     removed: Option<&BitSet>,
 ) -> Option<Vec<CycleStep>> {
-    sc.begin_bidir(g.module_count());
-    let stamp = sc.stamp;
-    sc.seen[b.idx()] = stamp;
-    sc.bwd_seen[a.idx()] = stamp;
+    let (fwd_stamp, bwd_stamp) = sc.begin_bidir(g.module_count());
+    let single_comp = scc.component_count() == 1;
+    let unfiltered = !runtime_only && removed.is_none();
+    sc.state[b.idx()].0 = fwd_stamp;
+    sc.state[a.idx()].0 = bwd_stamp;
     sc.queue.push(b);
     sc.bwd_queue.push(a);
 
@@ -448,36 +464,61 @@ fn shortest_cycle_bidir(
     while !sc.queue.is_empty() && !sc.bwd_queue.is_empty() {
         if sc.queue.len() <= sc.bwd_queue.len() {
             sc.fwd_next.clear();
-            for i in 0..sc.queue.len() {
-                let u = sc.queue[i];
-                let range = g.out_edge_range(u);
-                let targets = g.out_targets(u);
-                let flags = g.out_flags(u);
-                for (offset, &to) in targets.iter().enumerate() {
-                    if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
-                        continue;
-                    }
-                    if scc.component(to) != comp {
-                        continue;
-                    }
-                    if let Some(rem) = removed
-                        && rem.contains(to.idx())
-                    {
-                        continue;
-                    }
-                    let eid = EdgeId((range.start + offset) as u32);
-                    if sc.bwd_seen[to.idx()] == stamp {
-                        meeting = Some((u, eid, to));
-                        break;
-                    }
-                    if sc.seen[to.idx()] != stamp {
-                        sc.seen[to.idx()] = stamp;
-                        sc.via[to.idx()] = eid;
+            if unfiltered {
+                for i in 0..sc.queue.len() {
+                    let u = sc.queue[i];
+                    let range_start = g.out_edge_range(u).start;
+                    let targets = g.out_targets(u);
+                    for (offset, &to) in targets.iter().enumerate() {
+                        let slot = &mut sc.state[to.idx()];
+                        let s = slot.0;
+                        if s == fwd_stamp {
+                            continue;
+                        }
+                        if s == bwd_stamp {
+                            meeting = Some((u, EdgeId((range_start + offset) as u32), to));
+                            break;
+                        }
+                        if !single_comp && scc.component(to) != comp {
+                            continue;
+                        }
+                        *slot = (fwd_stamp, EdgeId((range_start + offset) as u32));
                         sc.fwd_next.push(to);
                     }
+                    if meeting.is_some() {
+                        break;
+                    }
                 }
-                if meeting.is_some() {
-                    break;
+            } else {
+                for i in 0..sc.queue.len() {
+                    let u = sc.queue[i];
+                    let range_start = g.out_edge_range(u).start;
+                    let targets = g.out_targets(u);
+                    let flags = g.out_flags(u);
+                    for (offset, &to) in targets.iter().enumerate() {
+                        if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
+                            continue;
+                        }
+                        let slot = &mut sc.state[to.idx()];
+                        let s = slot.0;
+                        if s == fwd_stamp {
+                            continue;
+                        }
+                        if s == bwd_stamp {
+                            meeting = Some((u, EdgeId((range_start + offset) as u32), to));
+                            break;
+                        }
+                        if (!single_comp && scc.component(to) != comp)
+                            || removed.is_some_and(|rem| rem.contains(to.idx()))
+                        {
+                            continue;
+                        }
+                        *slot = (fwd_stamp, EdgeId((range_start + offset) as u32));
+                        sc.fwd_next.push(to);
+                    }
+                    if meeting.is_some() {
+                        break;
+                    }
                 }
             }
             if meeting.is_some() {
@@ -486,36 +527,61 @@ fn shortest_cycle_bidir(
             std::mem::swap(&mut sc.queue, &mut sc.fwd_next);
         } else {
             sc.bwd_next.clear();
-            for i in 0..sc.bwd_queue.len() {
-                let v = sc.bwd_queue[i];
-                let sources = g.in_sources(v);
-                let flags = g.in_flags(v);
-                let in_eids = g.in_edge_ids(v);
-                for (offset, &from) in sources.iter().enumerate() {
-                    if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
-                        continue;
-                    }
-                    if scc.component(from) != comp {
-                        continue;
-                    }
-                    if let Some(rem) = removed
-                        && rem.contains(from.idx())
-                    {
-                        continue;
-                    }
-                    let eid = in_eids[offset];
-                    if sc.seen[from.idx()] == stamp {
-                        meeting = Some((from, eid, v));
-                        break;
-                    }
-                    if sc.bwd_seen[from.idx()] != stamp {
-                        sc.bwd_seen[from.idx()] = stamp;
-                        sc.bwd_via[from.idx()] = eid;
+            if unfiltered {
+                for i in 0..sc.bwd_queue.len() {
+                    let v = sc.bwd_queue[i];
+                    let sources = g.in_sources(v);
+                    let in_eids = g.in_edge_ids(v);
+                    for (offset, &from) in sources.iter().enumerate() {
+                        let slot = &mut sc.state[from.idx()];
+                        let s = slot.0;
+                        if s == bwd_stamp {
+                            continue;
+                        }
+                        if s == fwd_stamp {
+                            meeting = Some((from, in_eids[offset], v));
+                            break;
+                        }
+                        if !single_comp && scc.component(from) != comp {
+                            continue;
+                        }
+                        *slot = (bwd_stamp, in_eids[offset]);
                         sc.bwd_next.push(from);
                     }
+                    if meeting.is_some() {
+                        break;
+                    }
                 }
-                if meeting.is_some() {
-                    break;
+            } else {
+                for i in 0..sc.bwd_queue.len() {
+                    let v = sc.bwd_queue[i];
+                    let sources = g.in_sources(v);
+                    let flags = g.in_flags(v);
+                    let in_eids = g.in_edge_ids(v);
+                    for (offset, &from) in sources.iter().enumerate() {
+                        if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
+                            continue;
+                        }
+                        let slot = &mut sc.state[from.idx()];
+                        let s = slot.0;
+                        if s == bwd_stamp {
+                            continue;
+                        }
+                        if s == fwd_stamp {
+                            meeting = Some((from, in_eids[offset], v));
+                            break;
+                        }
+                        if (!single_comp && scc.component(from) != comp)
+                            || removed.is_some_and(|rem| rem.contains(from.idx()))
+                        {
+                            continue;
+                        }
+                        *slot = (bwd_stamp, in_eids[offset]);
+                        sc.bwd_next.push(from);
+                    }
+                    if meeting.is_some() {
+                        break;
+                    }
                 }
             }
             if meeting.is_some() {
@@ -526,21 +592,20 @@ fn shortest_cycle_bidir(
     }
 
     let (meet_u, meet_eid, meet_v) = meeting?;
-    let mut fwd_edges: Vec<EdgeId> = vec![];
+    sc.path_buf.clear();
     let mut cur = meet_u;
     while cur != b {
-        let id = sc.via[cur.idx()];
-        fwd_edges.push(id);
+        let id = sc.state[cur.idx()].1;
+        sc.path_buf.push(id);
         cur = g.edge(id).from;
     }
-    fwd_edges.reverse();
 
-    let mut steps = Vec::with_capacity(fwd_edges.len() + 4);
+    let mut steps = Vec::with_capacity(sc.path_buf.len() + 4);
     steps.push(CycleStep {
         module: a,
         edge: Some(edge),
     });
-    for id in fwd_edges {
+    for &id in sc.path_buf.iter().rev() {
         steps.push(CycleStep {
             module: g.edge(id).from,
             edge: Some(id),
@@ -552,7 +617,7 @@ fn shortest_cycle_bidir(
     });
     let mut cur = meet_v;
     while cur != a {
-        let id = sc.bwd_via[cur.idx()];
+        let id = sc.state[cur.idx()].1;
         steps.push(CycleStep {
             module: cur,
             edge: Some(id),
@@ -589,7 +654,7 @@ pub fn shortest_cycle(
         let mut sc = cell.borrow_mut();
         sc.begin(g.module_count());
         let stamp = sc.stamp;
-        sc.seen[b.idx()] = stamp;
+        sc.state[b.idx()].0 = stamp;
         sc.queue.push(b);
         let mut head = 0;
         let mut found = false;
@@ -598,11 +663,10 @@ pub fn shortest_cycle(
             head += 1;
             for id in g.out_edge_ids(m) {
                 let ed = g.edge(id);
-                if !keep(ed) || sc.seen[ed.to.idx()] == stamp || scc.component(ed.to) != comp {
+                if !keep(ed) || sc.state[ed.to.idx()].0 == stamp || scc.component(ed.to) != comp {
                     continue;
                 }
-                sc.seen[ed.to.idx()] = stamp;
-                sc.via[ed.to.idx()] = id;
+                sc.state[ed.to.idx()] = (stamp, id);
                 if ed.to == a {
                     found = true;
                     break 'bfs;
@@ -614,19 +678,19 @@ pub fn shortest_cycle(
             return None;
         }
         // Walk back from a to b.
-        let mut back: Vec<EdgeId> = vec![];
+        sc.path_buf.clear();
         let mut cur = a;
         while cur != b {
-            let id = sc.via[cur.idx()];
-            back.push(id);
+            let id = sc.state[cur.idx()].1;
+            sc.path_buf.push(id);
             cur = g.edge(id).from;
         }
-        back.reverse();
-        let mut steps = vec![CycleStep {
+        let mut steps = Vec::with_capacity(sc.path_buf.len() + 1);
+        steps.push(CycleStep {
             module: a,
             edge: Some(edge),
-        }];
-        for id in back {
+        });
+        for &id in sc.path_buf.iter().rev() {
             steps.push(CycleStep {
                 module: g.edge(id).from,
                 edge: Some(id),

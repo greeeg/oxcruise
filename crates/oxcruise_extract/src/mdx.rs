@@ -23,7 +23,7 @@ pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBu
 
     while pos < source.len() {
         let (line, next_pos) = next_line(source, pos);
-        let trimmed = line.trim_start();
+        let trimmed = trim_start_fast(line);
 
         if let Some((fence_ch, fence_len)) = fence {
             if is_closing_fence(trimmed, fence_ch, fence_len) {
@@ -72,18 +72,42 @@ pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBu
     }
 }
 
+/// Fast-path `trim_start`: avoids UTF-8 decoding when the first byte is printable ASCII.
+#[inline]
+fn trim_start_fast(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+            i += 1;
+        } else if b < 0x80 {
+            return &s[i..];
+        } else {
+            return s[i..].trim_start();
+        }
+    }
+    ""
+}
+
 /// Returns `(line_without_eol, next_line_start)` starting at `pos`.
+#[inline]
 fn next_line(source: &str, pos: usize) -> (&str, usize) {
-    match source[pos..].find('\n') {
+    let bytes = source.as_bytes();
+    match memchr::memchr(b'\n', &bytes[pos..]) {
         Some(rel) => {
-            let line = source[pos..pos + rel]
-                .strip_suffix('\r')
-                .unwrap_or(&source[pos..pos + rel]);
-            (line, pos + rel + 1)
+            let mut end = pos + rel;
+            if end > pos && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            (&source[pos..end], pos + rel + 1)
         }
         None => {
-            let line = source[pos..].strip_suffix('\r').unwrap_or(&source[pos..]);
-            (line, source.len())
+            let mut end = source.len();
+            if end > pos && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            (&source[pos..end], source.len())
         }
     }
 }
@@ -147,10 +171,16 @@ fn is_closing_fence(trimmed: &str, fence_ch: u8, min_len: usize) -> bool {
     len >= min_len && trimmed[len..].bytes().all(|b| b == b' ' || b == b'\t')
 }
 
+#[inline]
 fn ends_without_paragraph(trimmed: &str) -> bool {
-    is_atx_heading(trimmed) || is_thematic_break(trimmed) || {
-        let line = trimmed.trim_end();
-        line == "/>" || (line.starts_with('<') && line.ends_with('>'))
+    match trimmed.as_bytes().first().copied() {
+        Some(b'#') => is_atx_heading(trimmed),
+        Some(b'-' | b'*' | b'_') => is_thematic_break(trimmed),
+        Some(b'/' | b'<') => {
+            let line = trimmed.trim_end();
+            line == "/>" || (line.starts_with('<') && line.ends_with('>'))
+        }
+        _ => false,
     }
 }
 
@@ -206,7 +236,7 @@ fn scan_mdx_comment(
         builder.suppressions.push(s);
     }
     // Advance past the line containing the closing `*/}`.
-    match source[close_end..].find('\n') {
+    match memchr::memchr(b'\n', &source.as_bytes()[close_end..]) {
         Some(nl) => close_end + nl + 1,
         None => source.len(),
     }
@@ -215,7 +245,12 @@ fn scan_mdx_comment(
 /// True if a column-0 line can start a top-level MDX ESM `import` or `export` statement.
 /// Validates the second token so Markdown prose such as `"export your data"` or
 /// `"import statements are hoisted"` skips `oxc_parser` completely.
+#[inline]
 fn starts_esm_statement(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 6 || (bytes[0] != b'i' && bytes[0] != b'e') {
+        return false;
+    }
     if let Some(rest) = line.strip_prefix("import") {
         if rest.is_empty()
             || rest.starts_with(['{', '*', '\'', '"'])

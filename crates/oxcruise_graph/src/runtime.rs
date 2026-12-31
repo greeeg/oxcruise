@@ -200,14 +200,24 @@ fn cruise_inner(
         has_tsconfig,
         has_symlinks,
         has_gitignore,
+        has_complete_walk,
         walked_dirs,
+        walked_dirs_exact,
+        pruned_dirs,
+        nm_dirs,
+        ignored_source_files,
         non_source_files,
         pkg_json_dirs,
     } = expanded;
     let walk_meta = WalkMeta {
         has_symlinks,
         has_gitignore,
+        has_complete_walk,
         walked_dirs,
+        walked_dirs_exact,
+        pruned_dirs,
+        nm_dirs,
+        ignored_source_files,
         non_source_files,
         pkg_json_dirs,
     };
@@ -603,7 +613,12 @@ pub fn cruise_base_in_pool(
 struct WalkMeta {
     has_symlinks: bool,
     has_gitignore: bool,
+    has_complete_walk: bool,
     walked_dirs: Vec<PathBuf>,
+    walked_dirs_exact: Vec<PathBuf>,
+    pruned_dirs: Vec<PathBuf>,
+    nm_dirs: Vec<PathBuf>,
+    ignored_source_files: Vec<PathBuf>,
     non_source_files: Vec<PathBuf>,
     pkg_json_dirs: Vec<PathBuf>,
 }
@@ -616,9 +631,14 @@ struct LocalIndex<'a> {
     paths: &'a FxHashMap<PathKey, Option<usize>>,
     complete_walk: bool,
     has_aliases: bool,
+    has_relative_alias_target: bool,
     has_extensionless_path: bool,
     has_extensionless_other: bool,
     walked_dir_strs: Vec<String>,
+    pruned_dir_strs: Vec<String>,
+    walked_dirs_exact: FxHashSet<PathKey>,
+    nm_dirs: FxHashSet<PathKey>,
+    ignored_source_files: FxHashSet<PathKey>,
     other_files: FxHashSet<PathKey>,
     pkg_json_dirs: FxHashSet<PathKey>,
 }
@@ -673,22 +693,42 @@ impl<'a> LocalIndex<'a> {
                 break;
             }
         }
-        let complete_walk = all_dirs_utf8
-            && opts.ignore.is_empty()
-            && !walk_meta.has_gitignore
-            && !walked_dir_strs.is_empty();
-        let has_extensionless_path = paths.keys().any(|k| {
-            k.0.file_name()
-                .and_then(|n| n.to_str())
-                .is_none_or(|n| !n.contains('.'))
-        });
-        let (other_files, pkg_json_dirs, has_extensionless_other) = if complete_walk {
-            let has_extless_other = walk_meta.non_source_files.iter().any(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_none_or(|n| !n.contains('.'))
-            });
+        let mut pruned_dir_strs = Vec::with_capacity(walk_meta.pruned_dirs.len());
+        for d in &walk_meta.pruned_dirs {
+            if let Some(s) = d.to_str() {
+                pruned_dir_strs.push(s.trim_end_matches(sep).to_string());
+            } else {
+                all_dirs_utf8 = false;
+                break;
+            }
+        }
+        let complete_walk =
+            all_dirs_utf8 && walk_meta.has_complete_walk && !walked_dir_strs.is_empty();
+        let has_extensionless_path = paths.keys().any(|k| path_basename_has_no_dot(&k.0));
+        let (
+            walked_dirs_exact,
+            nm_dirs,
+            ignored_source_files,
+            other_files,
+            pkg_json_dirs,
+            has_extensionless_other,
+        ) = if complete_walk {
+            let has_extless_other = walk_meta
+                .non_source_files
+                .iter()
+                .any(|p| path_basename_has_no_dot(p));
             (
+                walk_meta
+                    .walked_dirs_exact
+                    .into_iter()
+                    .map(PathKey)
+                    .collect(),
+                walk_meta.nm_dirs.into_iter().map(PathKey).collect(),
+                walk_meta
+                    .ignored_source_files
+                    .into_iter()
+                    .map(PathKey)
+                    .collect(),
                 walk_meta
                     .non_source_files
                     .into_iter()
@@ -698,30 +738,88 @@ impl<'a> LocalIndex<'a> {
                 has_extless_other,
             )
         } else {
-            (FxHashSet::default(), FxHashSet::default(), false)
+            (
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+                false,
+            )
         };
+        let has_relative_alias_target = opts
+            .resolve
+            .alias
+            .iter()
+            .any(|(_, vs)| vs.iter().any(|v| v.starts_with('.')));
         Some(Self {
             root_trimmed,
             paths,
             complete_walk,
             has_aliases: !opts.resolve.alias.is_empty(),
+            has_relative_alias_target,
             has_extensionless_path,
             has_extensionless_other,
             walked_dir_strs,
+            pruned_dir_strs,
+            walked_dirs_exact,
+            nm_dirs,
+            ignored_source_files,
             other_files,
             pkg_json_dirs,
         })
     }
 
     #[inline]
-    fn is_dir_walked_str(&self, dir: &str) -> bool {
+    fn is_under_walked_root(&self, dir: &str) -> bool {
         let sep = std::path::MAIN_SEPARATOR as u8;
-        self.complete_walk
-            && self.walked_dir_strs.iter().any(|d| {
-                dir.len() >= d.len()
-                    && dir.starts_with(d.as_str())
-                    && (dir.len() == d.len() || dir.as_bytes()[d.len()] == sep)
-            })
+        self.walked_dir_strs.iter().any(|d| {
+            dir.len() >= d.len()
+                && dir.starts_with(d.as_str())
+                && (dir.len() == d.len() || dir.as_bytes()[d.len()] == sep)
+        })
+    }
+
+    #[inline]
+    fn is_under_pruned(&self, dir: &str) -> bool {
+        if self.pruned_dir_strs.is_empty() {
+            return false;
+        }
+        let sep = std::path::MAIN_SEPARATOR as u8;
+        self.pruned_dir_strs.iter().any(|p| {
+            dir.len() >= p.len()
+                && dir.starts_with(p.as_str())
+                && (dir.len() == p.len() || dir.as_bytes()[p.len()] == sep)
+        })
+    }
+
+    #[inline]
+    fn is_dir_walked_exact(&self, dir: &str) -> bool {
+        self.complete_walk && self.walked_dirs_exact.contains(str_path_lookup(dir))
+    }
+
+    #[inline]
+    fn is_dir_walked_str(&self, dir: &str) -> bool {
+        self.is_dir_walked_exact(dir)
+    }
+
+    /// Resolve `nearest_manifest(from_dir)` by skipping walked directories known to contain no
+    /// `package.json`, avoiding filesystem `stat` syscalls and `ManifestCache` lookups for all
+    /// intermediate directories.
+    fn nearest_manifest(&self, resolver: &Resolver, from_dir: &Path) -> Option<Arc<Manifest>> {
+        if !self.complete_walk {
+            return resolver.nearest_manifest(from_dir);
+        }
+        let mut cur = from_dir;
+        while self.walked_dirs_exact.contains(path_lookup(cur))
+            && !self.pkg_json_dirs.contains(path_lookup(cur))
+        {
+            match cur.parent() {
+                Some(p) if p != cur => cur = p,
+                _ => break,
+            }
+        }
+        resolver.nearest_manifest(cur)
     }
 
     #[inline]
@@ -944,13 +1042,22 @@ impl<'a> LocalIndex<'a> {
         let Some(parent_str) = buf.rfind(sep).map(|i| &buf[..i]) else {
             return ProbeResult::Bail;
         };
-        if !self.is_dir_walked_str(parent_str) {
+        if !self.is_dir_walked_exact(parent_str) {
+            if self.is_under_walked_root(parent_str) && !self.is_under_pruned(parent_str) {
+                // `parent_str` is inside our walked subtree and not under any pruned dir,
+                // yet was not seen by `read_dir` — so the parent directory does not exist.
+                return ProbeResult::Miss;
+            }
             return ProbeResult::Bail;
         }
 
-        // Exact non-source file collision (e.g. `logo.png` shadowing `logo.png.d.ts`).
+        // Exact collision with an ignored source file or non-source file (e.g. `logo.png` shadowing `logo.png.d.ts`).
         if (has_dot_in_basename || self.has_extensionless_other)
-            && self.other_files.contains(str_path_lookup(buf.as_str()))
+            && (self.other_files.contains(str_path_lookup(buf.as_str()))
+                || (!self.ignored_source_files.is_empty()
+                    && self
+                        .ignored_source_files
+                        .contains(str_path_lookup(buf.as_str()))))
         {
             return ProbeResult::Bail;
         }
@@ -976,6 +1083,13 @@ impl<'a> LocalIndex<'a> {
                     if let Some(&Some(idx)) = self.paths.get(str_path_lookup(buf.as_str())) {
                         return ProbeResult::Hit(idx);
                     }
+                    if !self.ignored_source_files.is_empty()
+                        && self
+                            .ignored_source_files
+                            .contains(str_path_lookup(buf.as_str()))
+                    {
+                        return ProbeResult::Bail;
+                    }
                 }
                 // Fall back to `oxc_resolver` in case e.g. `foo.js.ts` or `foo.js/index.ts` exists.
                 return ProbeResult::Bail;
@@ -990,9 +1104,12 @@ impl<'a> LocalIndex<'a> {
             };
         }
 
-        // Case 4: Directory index (`./foo/index.<ext>`), only if `buf` is inside a walked dir
+        // Case 4: Directory index (`./foo/index.<ext>`), only if `buf` is a walked dir
         // and has no `package.json`.
-        if !self.is_dir_walked_str(buf.as_str()) {
+        if !self.is_dir_walked_exact(buf.as_str()) {
+            if self.is_under_walked_root(buf.as_str()) && !self.is_under_pruned(buf.as_str()) {
+                return ProbeResult::Miss;
+            }
             return ProbeResult::Bail;
         }
         if self.pkg_json_dirs.contains(str_path_lookup(buf.as_str())) {
@@ -1013,8 +1130,8 @@ impl<'a> LocalIndex<'a> {
 
     /// Probe `DEFAULT_EXTENSIONS` in exact order by appending to `buf` and truncating back.
     /// Returns `Some(Some(idx))` on a source hit, `Some(None)` if a higher-priority non-source
-    /// file (`.json`/`.node`) exists (caller must bail to `oxc_resolver`), or `None` if no
-    /// extension matched.
+    /// or ignored file exists (caller must bail to `oxc_resolver`), or `None` if no extension
+    /// matched.
     fn probe_extensions(&self, buf: &mut String) -> Option<Option<usize>> {
         const BEFORE_NON_SOURCE: &[&str] =
             &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
@@ -1023,17 +1140,20 @@ impl<'a> LocalIndex<'a> {
             ".vue", ".svelte", ".astro", ".mdx", ".d.ts", ".d.mts", ".d.cts",
         ];
 
+        let has_ignored_src = !self.ignored_source_files.is_empty();
         let base_len = buf.len();
         for &ext in BEFORE_NON_SOURCE {
             buf.push_str(ext);
-            let hit = self
-                .paths
-                .get(str_path_lookup(buf.as_str()))
-                .copied()
-                .flatten();
+            let key = str_path_lookup(buf.as_str());
+            let hit = self.paths.get(key).copied().flatten();
+            let ignored =
+                hit.is_none() && has_ignored_src && self.ignored_source_files.contains(key);
             buf.truncate(base_len);
             if let Some(idx) = hit {
                 return Some(Some(idx));
+            }
+            if ignored {
+                return Some(None);
             }
         }
         for &ext in NON_SOURCE {
@@ -1046,14 +1166,16 @@ impl<'a> LocalIndex<'a> {
         }
         for &ext in AFTER_NON_SOURCE {
             buf.push_str(ext);
-            let hit = self
-                .paths
-                .get(str_path_lookup(buf.as_str()))
-                .copied()
-                .flatten();
+            let key = str_path_lookup(buf.as_str());
+            let hit = self.paths.get(key).copied().flatten();
+            let ignored =
+                hit.is_none() && has_ignored_src && self.ignored_source_files.contains(key);
             buf.truncate(base_len);
             if let Some(idx) = hit {
                 return Some(Some(idx));
+            }
+            if ignored {
+                return Some(None);
             }
         }
         None
@@ -1061,13 +1183,129 @@ impl<'a> LocalIndex<'a> {
 }
 
 #[inline]
+fn path_basename_has_no_dot(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let bytes = p.as_os_str().as_encoded_bytes();
+        let trimmed = bytes.strip_suffix(b"/").unwrap_or(bytes);
+        let base = match trimmed.iter().rposition(|&b| b == b'/') {
+            Some(i) => &trimmed[i + 1..],
+            None => trimmed,
+        };
+        !base.contains(&b'.')
+    }
+    #[cfg(not(unix))]
+    {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_none_or(|n| !n.contains('.'))
+    }
+}
+
+#[inline]
+fn path_has_node_modules_component(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let bytes = p.as_os_str().as_encoded_bytes();
+        const NM: &[u8] = b"node_modules";
+        if bytes.len() < NM.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i + NM.len() <= bytes.len() {
+            if &bytes[i..i + NM.len()] == NM
+                && (i == 0 || bytes[i - 1] == b'/')
+                && (i + NM.len() == bytes.len() || bytes[i + NM.len()] == b'/')
+            {
+                return true;
+            }
+            match bytes[i..].iter().position(|&b| b == b'/') {
+                Some(rel) => i += rel + 1,
+                None => break,
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        p.components().any(|c| c.as_os_str() == "node_modules")
+    }
+}
+
+#[inline]
+fn path_starts_with_fast(path: &Path, prefix: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let pb = path.as_os_str().as_encoded_bytes();
+        let pre = prefix.as_os_str().as_encoded_bytes();
+        let pre = if pre.len() > 1 {
+            pre.strip_suffix(b"/").unwrap_or(pre)
+        } else {
+            pre
+        };
+        if let Some(rest) = pb.strip_prefix(pre) {
+            return rest.is_empty() || pre == b"/" || rest[0] == b'/';
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
+#[inline]
 fn contains_node_modules_segment(path: &str, sep: char) -> bool {
-    path.split(sep).any(|seg| seg == "node_modules")
+    path.contains("node_modules") && path.split(sep).any(|seg| seg == "node_modules")
 }
 
 #[inline]
 fn has_glob_meta(p: &Path) -> bool {
-    p.to_string_lossy().contains(['*', '?', '['])
+    p.as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'*' | b'?' | b'['))
+}
+
+/// Whether a `tsconfig.json` `include` entry uniformly covers every non-hidden file with extension
+/// `ext` in `from_dir`: either a plain directory prefix (`src`), `<prefix>/**`, or
+/// `<prefix>/**/*.<ext>` (e.g. `src/**/*.ts`, `src/**/*.tsx`).
+fn include_matches_uniform(inc: &Path, from_dir: &Path, ext: Option<&str>, is_dts: bool) -> bool {
+    if !has_glob_meta(inc) {
+        return from_dir.starts_with(inc);
+    }
+    let Some(s) = inc.to_str() else {
+        return false;
+    };
+    let sep = std::path::MAIN_SEPARATOR;
+    let Some((prefix, rest)) = s.split_once("**") else {
+        return false;
+    };
+    if !prefix.ends_with(['/', '\\']) {
+        return false;
+    }
+    let prefix_trimmed = prefix.trim_end_matches(['/', '\\']);
+    if prefix_trimmed.is_empty() || prefix_trimmed.contains(['*', '?', '[']) {
+        return false;
+    }
+    if !from_dir.starts_with(Path::new(prefix_trimmed)) {
+        return false;
+    }
+    if rest.is_empty() || rest == "/*" || rest == "\\*" {
+        return true;
+    }
+    let pat = rest
+        .strip_prefix('/')
+        .or_else(|| rest.strip_prefix('\\'))
+        .unwrap_or(rest);
+    if let Some(wanted_ext) = pat.strip_prefix("*.")
+        && !wanted_ext.contains(['*', '?', '[', '/', '\\', '.'])
+        && !is_dts
+    {
+        return ext == Some(wanted_ext);
+    }
+    let _ = sep;
+    false
 }
 
 enum DepResolution {
@@ -1132,24 +1370,14 @@ enum Work {
 }
 
 struct KnownPkgJsonDirs {
-    walked_dir_strs: Vec<String>,
+    walked_dirs_exact: FxHashSet<PathKey>,
     pkg_json_dirs: FxHashSet<PathKey>,
 }
 
 impl KnownPkgJsonDirs {
     #[inline]
     fn is_dir_walked(&self, dir: &Path) -> bool {
-        let Some(dir_str) = dir.to_str() else {
-            return false;
-        };
-        let sep = std::path::MAIN_SEPARATOR;
-        let dir_trimmed = dir_str.trim_end_matches(sep);
-        let sep_u8 = sep as u8;
-        self.walked_dir_strs.iter().any(|d| {
-            dir_trimmed.len() >= d.len()
-                && dir_trimmed.starts_with(d.as_str())
-                && (dir_trimmed.len() == d.len() || dir_trimmed.as_bytes()[d.len()] == sep_u8)
-        })
+        self.walked_dirs_exact.contains(path_lookup(dir))
     }
 }
 
@@ -1234,8 +1462,28 @@ impl Drop for PooledBuf<'_> {
     }
 }
 
-/// Per-directory resolution cache reused across consecutive files in the same directory on a
-/// worker thread (sorted batches process files in the same `from_dir` consecutively).
+#[derive(Clone)]
+enum CachedBareRes {
+    KnownLocal(u32, DepKinds),
+    Resolved(Resolved),
+}
+
+impl CachedBareRes {
+    #[inline]
+    fn to_dep_resolution(&self) -> DepResolution {
+        match self {
+            Self::KnownLocal(idx, kinds) => DepResolution::KnownLocal(*idx, *kinds),
+            Self::Resolved(r) => DepResolution::Resolved(r.clone()),
+        }
+    }
+}
+
+type BareModePair = (Option<CachedBareRes>, Option<CachedBareRes>);
+/// `(ts_ptr, manifest_ptr, nm_anchor_id)` — uniquely identifies the bare-specifier resolution
+/// environment across directories when there are no symlinks, overlay, or tsconfig references.
+type PkgBareKey = (usize, usize, u32);
+
+/// Per-directory and per-package resolution cache reused across files on a worker thread.
 /// Keyed by `run_id` so stale `Arc<Manifest>` / `Arc<TsConfig>` from previous `cruise` runs are
 /// never reused across invocations.
 #[derive(Default)]
@@ -1243,29 +1491,96 @@ struct DirResolveCache {
     run_id: u64,
     dir: PathBuf,
     manifest: Option<Option<Arc<Manifest>>>,
+    nm_anchor: Option<u32>,
     /// Cached tsconfig for `dir` when provably identical for all non-hidden files in `dir`
     /// matching `uniform_ext` (or all files when `uniform_ext` is `None`).
     uniform_tsconfig: Option<Option<Arc<TsConfig>>>,
     uniform_ext: Option<OsString>,
-    /// The `TsConfig` under which `bare_cache` entries were resolved.
+    /// Most recent uniform `TsConfig` seen on this worker thread during the current `run_id`,
+    /// reused across sibling/child directories when provably still governing `from_dir`.
+    last_uniform_ts: Option<Arc<TsConfig>>,
+    /// The `TsConfig` under which dir-local `bare_cache` entries were resolved.
     bare_cache_tsconfig: Option<Arc<TsConfig>>,
-    /// Per-specifier cache of `(esm, cjs)` resolved results for non-relative specifiers.
-    bare_cache: FxHashMap<String, (Option<Resolved>, Option<Resolved>)>,
+    /// Per-directory fallback cache of `(esm, cjs)` resolved results when cross-dir caching is
+    /// not eligible (symlinks, overlay, tsconfig references, relative alias targets, `#` imports).
+    bare_cache: FxHashMap<String, BareModePair>,
+    /// Memoized deepest ancestor containing a `node_modules` directory (0 = none), per run.
+    nm_anchors: FxHashMap<PathKey, u32>,
+    next_nm_anchor_id: u32,
+    /// Cross-directory bare-specifier cache keyed by `(ts_ptr, manifest_ptr, nm_anchor_id)`,
+    /// cleared only when `run_id` changes.
+    pkg_bare_cache: FxHashMap<PkgBareKey, FxHashMap<String, BareModePair>>,
 }
 
 impl DirResolveCache {
     #[inline]
     fn prepare_dir(&mut self, run_id: u64, from_dir: &Path) {
-        if self.run_id != run_id || self.dir.as_path() != from_dir {
+        if self.run_id != run_id {
             self.run_id = run_id;
+            self.nm_anchors.clear();
+            self.next_nm_anchor_id = 1;
+            self.pkg_bare_cache.clear();
+            self.last_uniform_ts = None;
             self.dir.clear();
             self.dir.push(from_dir);
             self.manifest = None;
+            self.nm_anchor = None;
+            self.uniform_tsconfig = None;
+            self.uniform_ext = None;
+            self.bare_cache_tsconfig = None;
+            self.bare_cache.clear();
+        } else if self.dir.as_path() != from_dir {
+            self.dir.clear();
+            self.dir.push(from_dir);
+            self.manifest = None;
+            self.nm_anchor = None;
             self.uniform_tsconfig = None;
             self.uniform_ext = None;
             self.bare_cache_tsconfig = None;
             self.bare_cache.clear();
         }
+    }
+
+    fn nm_anchor_id(&mut self, local_index: Option<&LocalIndex<'_>>, dir: &Path) -> u32 {
+        if let Some(id) = self.nm_anchor {
+            return id;
+        }
+        let id = if let Some(&cached) = self.nm_anchors.get(path_lookup(dir)) {
+            cached
+        } else {
+            let mut trail: Vec<PathBuf> = Vec::new();
+            let mut cur = dir;
+            let found = loop {
+                if let Some(&cached) = self.nm_anchors.get(path_lookup(cur)) {
+                    break cached;
+                }
+                let has_nm = if let Some(idx) = local_index
+                    && idx.complete_walk
+                    && idx.walked_dirs_exact.contains(path_lookup(cur))
+                {
+                    idx.nm_dirs.contains(path_lookup(cur))
+                } else {
+                    cur.join("node_modules").is_dir()
+                };
+                if has_nm {
+                    let next_id = self.next_nm_anchor_id;
+                    self.next_nm_anchor_id += 1;
+                    self.nm_anchors.insert(PathKey(cur.to_path_buf()), next_id);
+                    break next_id;
+                }
+                trail.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(p) if p != cur => cur = p,
+                    _ => break 0,
+                }
+            };
+            for d in trail {
+                self.nm_anchors.insert(PathKey(d), found);
+            }
+            found
+        };
+        self.nm_anchor = Some(id);
+        id
     }
 
     fn tsconfig_for_file(
@@ -1278,15 +1593,27 @@ impl DirResolveCache {
         if !resolver.uses_tsconfig() {
             return None;
         }
-        let file_hidden = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_none_or(|n| n.starts_with('.'));
+        let file_name = path.file_name().and_then(|n| n.to_str());
+        let file_hidden = file_name.is_none_or(|n| n.starts_with('.'));
+        let is_dts = file_name.is_some_and(|n| {
+            n.ends_with(".d.ts") || n.ends_with(".d.mts") || n.ends_with(".d.cts")
+        });
         if let Some(ref cached) = self.uniform_tsconfig
             && (self.uniform_ext.is_none()
-                || (!file_hidden && path.extension() == self.uniform_ext.as_deref()))
+                || (!file_hidden && !is_dts && path.extension() == self.uniform_ext.as_deref()))
         {
             return cached.clone();
+        }
+        if !file_hidden
+            && !is_dts
+            && let Some(ref prev) = self.last_uniform_ts
+            && path_starts_with_fast(from_dir, prev.directory())
+            && Self::is_uniform_for_dir(prev, local_index, path, from_dir, is_dts)
+        {
+            let arc = Arc::clone(prev);
+            self.uniform_tsconfig = Some(Some(Arc::clone(&arc)));
+            self.uniform_ext = path.extension().map(OsStr::to_os_string);
+            return Some(arc);
         }
         let ts = resolver.find_tsconfig(path);
         match &ts {
@@ -1295,10 +1622,13 @@ impl DirResolveCache {
                 self.uniform_ext = None;
             }
             Some(arc)
-                if !file_hidden && Self::is_uniform_for_dir(arc, local_index, path, from_dir) =>
+                if !file_hidden
+                    && !is_dts
+                    && Self::is_uniform_for_dir(arc, local_index, path, from_dir, is_dts) =>
             {
                 self.uniform_tsconfig = Some(Some(Arc::clone(arc)));
                 self.uniform_ext = path.extension().map(OsStr::to_os_string);
+                self.last_uniform_ts = Some(Arc::clone(arc));
             }
             Some(_) => {}
         }
@@ -1310,27 +1640,26 @@ impl DirResolveCache {
         local_index: Option<&LocalIndex<'_>>,
         path: &Path,
         from_dir: &Path,
+        is_dts: bool,
     ) -> bool {
         if !ts.references.is_empty() || ts.files.is_some() {
             return false;
         }
-        if from_dir
-            .components()
-            .any(|c| c.as_os_str() == "node_modules")
-        {
+        if path_has_node_modules_component(from_dir) {
             return false;
         }
+        let ext = path.extension().and_then(OsStr::to_str);
         if let Some(ref includes) = ts.include
             && !includes
                 .iter()
-                .any(|inc| !has_glob_meta(inc) && from_dir.starts_with(inc))
+                .any(|inc| include_matches_uniform(inc, from_dir, ext, is_dts))
         {
             return false;
         }
         if let Some(ref excludes) = ts.exclude
             && excludes
                 .iter()
-                .any(|exc| has_glob_meta(exc) || from_dir.starts_with(exc))
+                .any(|exc| has_glob_meta(exc) || path_starts_with_fast(from_dir, exc))
         {
             return false;
         }
@@ -1338,21 +1667,23 @@ impl DirResolveCache {
             .compiler_options
             .out_dir
             .as_deref()
-            .is_some_and(|o| from_dir.starts_with(o))
+            .is_some_and(|o| path_starts_with_fast(from_dir, o))
             || ts
                 .compiler_options
                 .declaration_dir
                 .as_deref()
-                .is_some_and(|d| from_dir.starts_with(d))
+                .is_some_and(|d| path_starts_with_fast(from_dir, d))
         {
             return false;
         }
-        let is_ts_ext = matches!(
-            path.extension().and_then(OsStr::to_str),
-            Some("ts" | "tsx" | "mts" | "cts")
-        );
-        let check_sibling_jsconfig =
-            !(is_ts_ext && ts.path().file_name() == Some(OsStr::new("tsconfig.json")));
+        let is_ts_ext = matches!(ext, Some("ts" | "tsx" | "mts" | "cts"));
+        let ts_name = ts.path().file_name();
+        if ts_name != Some(OsStr::new("tsconfig.json"))
+            && ts_name != Some(OsStr::new("jsconfig.json"))
+        {
+            return false;
+        }
+        let check_sibling_jsconfig = !(is_ts_ext && ts_name == Some(OsStr::new("tsconfig.json")));
         // Ensure no nearer `tsconfig.json` or `jsconfig.json` exists between `from_dir` and
         // `ts.directory()` that could claim a different file in `from_dir`.
         local_index.is_some_and(|idx| {
@@ -1374,6 +1705,82 @@ impl DirResolveCache {
     ) -> DepResolution {
         let ts = file_ts
             .get_or_insert_with(|| self.tsconfig_for_file(resolver, local_index, path, from_dir));
+
+        let can_cross_dir = local_index.is_some_and(|idx| !idx.has_relative_alias_target)
+            && !spec.starts_with('#')
+            && ts.as_ref().is_none_or(|t| t.references.is_empty());
+
+        if can_cross_dir {
+            let ts_ptr = ts.as_ref().map_or(0usize, |a| Arc::as_ptr(a) as usize);
+            let manifest_ptr = self
+                .manifest
+                .get_or_insert_with(|| match local_index {
+                    Some(idx) => idx.nearest_manifest(resolver, from_dir),
+                    None => resolver.nearest_manifest(from_dir),
+                })
+                .as_ref()
+                .map_or(0usize, |m| Arc::as_ptr(m) as usize);
+            let nm_id = self.nm_anchor_id(local_index, from_dir);
+            let key: PkgBareKey = (ts_ptr, manifest_ptr, nm_id);
+            if let Some(table) = self.pkg_bare_cache.get(&key)
+                && let Some((esm, cjs)) = table.get(spec)
+            {
+                let hit = match mode {
+                    ResolveMode::Esm => esm.as_ref(),
+                    ResolveMode::Cjs => cjs.as_ref(),
+                };
+                if let Some(cached) = hit {
+                    return cached.to_dep_resolution();
+                }
+            }
+
+            if let Some(idx_lookup) = local_index
+                && let Some(ts_ref) = ts.as_deref()
+                && let Some((node_idx, kinds)) =
+                    idx_lookup.resolve_tsconfig(resolver, ts_ref, spec, path_buf)
+            {
+                let cached = CachedBareRes::KnownLocal(node_idx as u32, kinds);
+                let entry = self
+                    .pkg_bare_cache
+                    .entry(key)
+                    .or_default()
+                    .entry(spec.to_string())
+                    .or_default();
+                // `resolve_tsconfig` is mode-independent: populate both ESM and CJS slots.
+                entry.0 = Some(cached.clone());
+                entry.1 = Some(cached);
+                return DepResolution::KnownLocal(node_idx as u32, kinds);
+            }
+
+            let r = resolver.resolve_with_cached_context(
+                path,
+                spec,
+                mode,
+                &mut self.manifest,
+                Some(ts.as_deref()),
+            );
+            let cached = match (&r.target, local_index) {
+                (Target::Local(p), Some(idx_lookup))
+                    if let Some(&Some(node_idx)) =
+                        idx_lookup.paths.get(path_lookup(p.as_path())) =>
+                {
+                    CachedBareRes::KnownLocal(node_idx as u32, r.kinds)
+                }
+                _ => CachedBareRes::Resolved(r),
+            };
+            let ret = cached.to_dep_resolution();
+            let entry = self
+                .pkg_bare_cache
+                .entry(key)
+                .or_default()
+                .entry(spec.to_string())
+                .or_default();
+            match mode {
+                ResolveMode::Esm => entry.0 = Some(cached),
+                ResolveMode::Cjs => entry.1 = Some(cached),
+            }
+            return ret;
+        }
 
         if let Some(idx_lookup) = local_index
             && let Some(ts_ref) = ts.as_deref()
@@ -1399,7 +1806,7 @@ impl DirResolveCache {
                 ResolveMode::Cjs => cjs.as_ref(),
             };
             if let Some(cached) = hit {
-                return DepResolution::Resolved(cached.clone());
+                return cached.to_dep_resolution();
             }
         }
 
@@ -1410,12 +1817,14 @@ impl DirResolveCache {
             &mut self.manifest,
             Some(ts.as_deref()),
         );
+        let cached = CachedBareRes::Resolved(r);
+        let ret = cached.to_dep_resolution();
         let entry = self.bare_cache.entry(spec.to_string()).or_default();
         match mode {
-            ResolveMode::Esm => entry.0 = Some(r.clone()),
-            ResolveMode::Cjs => entry.1 = Some(r.clone()),
+            ResolveMode::Esm => entry.0 = Some(cached),
+            ResolveMode::Cjs => entry.1 = Some(cached),
         }
-        DepResolution::Resolved(r)
+        ret
     }
 }
 
@@ -2127,7 +2536,7 @@ fn discover(
             && idx.complete_walk
         {
             known_pkgs = Some(KnownPkgJsonDirs {
-                walked_dir_strs: idx.walked_dir_strs,
+                walked_dirs_exact: idx.walked_dirs_exact,
                 pkg_json_dirs: idx.pkg_json_dirs,
             });
         }
@@ -2989,11 +3398,16 @@ fn attach_manifests(
     overlay: Option<&OverlayFs>,
 ) -> (Vec<DeclaredManifest>, Vec<Option<u32>>) {
     let mut manifests_found: Vec<Arc<Manifest>> = vec![];
-    let mut dir_to_slot: FxHashMap<PathBuf, usize> = FxHashMap::default();
+    let mut dir_to_slot: FxHashMap<PathKey, usize> = FxHashMap::default();
+    #[cfg(unix)]
+    let mut manifest_of_dir: FxHashMap<&OsStr, Option<usize>> = FxHashMap::default();
+    #[cfg(not(unix))]
     let mut manifest_of_dir: FxHashMap<&Path, Option<usize>> = FxHashMap::default();
     let mut owner: Vec<(usize, usize)> = vec![];
     let mut visited: Vec<&Path> = Vec::new();
     let known_pkgs = d.known_pkgs.as_ref();
+    let mut last_parent: Option<&Path> = None;
+    let mut last_slot: Option<usize> = None;
 
     for (i, n) in d.nodes.iter().enumerate() {
         let NodeKey::Path(p) = &n.key else { continue };
@@ -3001,51 +3415,58 @@ fn attach_manifests(
             continue;
         }
         let Some(parent) = p.parent() else { continue };
-        let slot = if let Some(&cached) = manifest_of_dir.get(parent) {
-            cached
-        } else if let Some(known) = known_pkgs {
-            visited.clear();
-            let mut cur = parent;
-            let resolved = loop {
-                if let Some(&cached) = manifest_of_dir.get(cur) {
-                    break cached;
-                }
-                if known.is_dir_walked(cur) && !known.pkg_json_dirs.contains(path_lookup(cur)) {
-                    visited.push(cur);
-                    if let Some(up) = cur.parent() {
-                        cur = up;
-                        continue;
+        let slot = if last_parent.is_some_and(|lp| lp.as_os_str() == parent.as_os_str()) {
+            last_slot
+        } else {
+            let s = if let Some(&cached) = manifest_of_dir.get(path_lookup(parent)) {
+                cached
+            } else if let Some(known) = known_pkgs {
+                visited.clear();
+                let mut cur = parent;
+                let resolved = loop {
+                    if let Some(&cached) = manifest_of_dir.get(path_lookup(cur)) {
+                        break cached;
                     }
+                    if known.is_dir_walked(cur) && !known.pkg_json_dirs.contains(path_lookup(cur)) {
+                        visited.push(cur);
+                        if let Some(up) = cur.parent() {
+                            cur = up;
+                            continue;
+                        }
+                    }
+                    let s = resolver.nearest_manifest(cur).map(|m| {
+                        if let Some(&existing) = dir_to_slot.get(path_lookup(&m.dir)) {
+                            existing
+                        } else {
+                            let idx = manifests_found.len();
+                            dir_to_slot.insert(PathKey(m.dir.clone()), idx);
+                            manifests_found.push(m);
+                            idx
+                        }
+                    });
+                    manifest_of_dir.insert(path_lookup(cur), s);
+                    break s;
+                };
+                for dir in visited.drain(..) {
+                    manifest_of_dir.insert(path_lookup(dir), resolved);
                 }
-                let s = resolver.nearest_manifest(cur).map(|m| {
-                    if let Some(&existing) = dir_to_slot.get(&m.dir) {
+                resolved
+            } else {
+                let s = resolver.nearest_manifest(parent).map(|m| {
+                    if let Some(&existing) = dir_to_slot.get(path_lookup(&m.dir)) {
                         existing
                     } else {
                         let idx = manifests_found.len();
-                        dir_to_slot.insert(m.dir.clone(), idx);
+                        dir_to_slot.insert(PathKey(m.dir.clone()), idx);
                         manifests_found.push(m);
                         idx
                     }
                 });
-                manifest_of_dir.insert(cur, s);
-                break s;
+                manifest_of_dir.insert(path_lookup(parent), s);
+                s
             };
-            for dir in visited.drain(..) {
-                manifest_of_dir.insert(dir, resolved);
-            }
-            resolved
-        } else {
-            let s = resolver.nearest_manifest(parent).map(|m| {
-                if let Some(&existing) = dir_to_slot.get(&m.dir) {
-                    existing
-                } else {
-                    let idx = manifests_found.len();
-                    dir_to_slot.insert(m.dir.clone(), idx);
-                    manifests_found.push(m);
-                    idx
-                }
-            });
-            manifest_of_dir.insert(parent, s);
+            last_parent = Some(parent);
+            last_slot = s;
             s
         };
         if let Some(slot) = slot {
@@ -3581,7 +4002,12 @@ mod local_index_tests {
         let meta = WalkMeta {
             has_symlinks: expanded.has_symlinks,
             has_gitignore: expanded.has_gitignore,
+            has_complete_walk: expanded.has_complete_walk,
             walked_dirs: expanded.walked_dirs.clone(),
+            walked_dirs_exact: expanded.walked_dirs_exact.clone(),
+            pruned_dirs: expanded.pruned_dirs.clone(),
+            nm_dirs: expanded.nm_dirs.clone(),
+            ignored_source_files: expanded.ignored_source_files.clone(),
             non_source_files: expanded.non_source_files.clone(),
             pkg_json_dirs: expanded.pkg_json_dirs.clone(),
         };
@@ -3676,7 +4102,12 @@ mod local_index_tests {
         let meta = WalkMeta {
             has_symlinks: expanded.has_symlinks,
             has_gitignore: expanded.has_gitignore,
+            has_complete_walk: expanded.has_complete_walk,
             walked_dirs: expanded.walked_dirs,
+            walked_dirs_exact: expanded.walked_dirs_exact,
+            pruned_dirs: expanded.pruned_dirs,
+            nm_dirs: expanded.nm_dirs,
+            ignored_source_files: expanded.ignored_source_files,
             non_source_files: expanded.non_source_files,
             pkg_json_dirs: expanded.pkg_json_dirs,
         };
@@ -3699,7 +4130,12 @@ mod local_index_tests {
         let meta_nc = WalkMeta {
             has_symlinks: expanded_nc.has_symlinks,
             has_gitignore: expanded_nc.has_gitignore,
+            has_complete_walk: expanded_nc.has_complete_walk,
             walked_dirs: expanded_nc.walked_dirs,
+            walked_dirs_exact: expanded_nc.walked_dirs_exact,
+            pruned_dirs: expanded_nc.pruned_dirs,
+            nm_dirs: expanded_nc.nm_dirs,
+            ignored_source_files: expanded_nc.ignored_source_files,
             non_source_files: expanded_nc.non_source_files,
             pkg_json_dirs: expanded_nc.pkg_json_dirs,
         };
@@ -4081,7 +4517,12 @@ mod local_index_tests {
         let meta = WalkMeta {
             has_symlinks: expanded.has_symlinks,
             has_gitignore: expanded.has_gitignore,
+            has_complete_walk: expanded.has_complete_walk,
             walked_dirs: expanded.walked_dirs.clone(),
+            walked_dirs_exact: expanded.walked_dirs_exact.clone(),
+            pruned_dirs: expanded.pruned_dirs.clone(),
+            nm_dirs: expanded.nm_dirs.clone(),
+            ignored_source_files: expanded.ignored_source_files.clone(),
             non_source_files: expanded.non_source_files.clone(),
             pkg_json_dirs: expanded.pkg_json_dirs.clone(),
         };

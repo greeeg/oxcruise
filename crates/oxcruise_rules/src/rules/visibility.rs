@@ -286,10 +286,13 @@ impl Rule for Visibility {
         if self.entries.is_empty() {
             return;
         }
+        let (from, to) = (from_mod.path.as_str(), to_mod.path.as_str());
+        if parent_path(from) == parent_path(to) {
+            return;
+        }
         let matches = self.matches(cx.graph());
         // The folders that hold `to` but not `from`, outermost first: those below the folder that
         // the two modules share. Each is the text of `to` up to a `/`, so no list is built.
-        let (from, to) = (from_mod.path.as_str(), to_mod.path.as_str());
         let mut shared = true;
         for (end, _) in to.match_indices('/') {
             // `to` ends with its file name, so every `/` closes a folder
