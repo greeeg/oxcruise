@@ -617,10 +617,18 @@ fn dynamic_import_query_busting_new_url_worker_and_import_meta_resolve() {
 export const a = () => import(`./lazy.js?t=${Date.now()}`);
 export const b = () => import('./concat.mjs?v=' + version);
 export const c = () => import('../hash.ts#frag=' + id);
+export const fragAfterQuery = () => import('./frag-after-query.js?v=1#' + id + '&raw');
+export const fragAfterQueryTpl = () => import(`./frag-after-query-tpl.js?v=1#${id}&raw`);
+export const lazyRawness = () => import('./lazy-rawness.js?v=' + version + '&raw' + 'ness=1');
+export const lazyHeadRawness = () => import('./lazy-head-rawness.js?raw' + 'ness=' + version);
+export const lazyDynSep = () => import('./lazy-dyn-sep.js?v=' + version + '&' + other + 'raw');
 export const ignoredNoExt = () => import(`./noext?t=${Date.now()}`);
 export const ignoredRaw = () => import(`./asset.txt?raw&t=${Date.now()}`);
 export const ignoredRawLater = () => import(`./asset-later.txt?v=1&raw&t=${Date.now()}`);
 export const ignoredRawTrailing = () => import(`./asset-trail.txt?v=${Date.now()}&raw`);
+export const ignoredSplitRaw = () => import('./asset-split.txt?v=' + version + '&' + 'raw');
+export const ignoredHeadSplitRaw = () => import('./asset-head-split.txt?' + 'raw' + '&v=' + version);
+export const ignoredParenSplitRaw = () => import('./asset-paren-split.txt?v=' + version + ('&' + 'raw'));
 export const ignoredWorkerRaw = new Worker('./worker-raw.js?v=1&raw&t=' + buildHash);
 export const ignoredWorkerTrail = new Worker('./worker-trail.js?v=' + buildHash + '&raw');
 export const ignoredSlash = () => import(`./dir.js?p=${x}/more`);
@@ -633,6 +641,7 @@ export const u5 = () => import(String(new URL('./url-fn.js', import.meta.url)));
 export const w1 = new Worker('./worker-static.js');
 export const w2 = new SharedWorker('./worker-query.js?v=' + buildHash);
 export const w3 = new Worker(new URL('./worker-url.js', import.meta.url));
+export const w4 = new Worker('./worker-frag-after-query.js?v=1#' + id + '&raw');
 export const r1 = import.meta.resolve('resolved-pkg/sub');
 export const r2 = import.meta.resolve('./local-resolved.js');
 "#;
@@ -652,18 +661,21 @@ export const r2 = import.meta.resolve('./local-resolved.js');
             .iter()
             .map(|d| (d.specifier.as_str(), d.kinds))
             .collect();
-        assert!(
-            deps.contains(&("./lazy.js", DepKinds::DYNAMIC_IMPORT)),
-            "symbols={symbols}: {deps:?}"
-        );
-        assert!(
-            deps.contains(&("./concat.mjs", DepKinds::DYNAMIC_IMPORT)),
-            "symbols={symbols}: {deps:?}"
-        );
-        assert!(
-            deps.contains(&("../hash.ts", DepKinds::DYNAMIC_IMPORT)),
-            "symbols={symbols}: {deps:?}"
-        );
+        for spec in [
+            "./lazy.js",
+            "./concat.mjs",
+            "../hash.ts",
+            "./frag-after-query.js",
+            "./frag-after-query-tpl.js",
+            "./lazy-rawness.js",
+            "./lazy-head-rawness.js",
+            "./lazy-dyn-sep.js",
+        ] {
+            assert!(
+                deps.contains(&(spec, DepKinds::DYNAMIC_IMPORT)),
+                "symbols={symbols}: missing {spec} in {deps:?}"
+            );
+        }
         assert!(
             !deps.iter().any(|(s, _)| matches!(
                 *s,
@@ -671,6 +683,9 @@ export const r2 = import.meta.resolve('./local-resolved.js');
                     | "./asset.txt"
                     | "./asset-later.txt"
                     | "./asset-trail.txt"
+                    | "./asset-split.txt"
+                    | "./asset-head-split.txt"
+                    | "./asset-paren-split.txt"
                     | "./worker-raw.js"
                     | "./worker-trail.js"
                     | "./dir.js"
@@ -709,6 +724,10 @@ export const r2 = import.meta.resolve('./local-resolved.js');
         );
         assert!(
             deps.contains(&("./worker-url.js", DepKinds::URL | DepKinds::WORKER)),
+            "symbols={symbols}: {deps:?}"
+        );
+        assert!(
+            deps.contains(&("./worker-frag-after-query.js", DepKinds::WORKER)),
             "symbols={symbols}: {deps:?}"
         );
         assert!(

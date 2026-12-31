@@ -1158,22 +1158,11 @@ fn has_trailing_asset_query_param(segment: &str) -> bool {
 }
 
 fn head_ends_in_query(head: &str) -> bool {
-    head.find('?')
-        .is_some_and(|q| head.find('#').is_none_or(|h| q < h))
+    head.contains('?') && !head.contains('#')
 }
 
-/// Extract the static relative path before `?` or `#` when a dynamic import or Worker URL appends
-/// a runtime cache-busting query/hash (e.g. `` `./x.js?t=${Date.now()}` `` or `'./x.js?v=' + n`).
-/// Returns `None` for non-relative paths, paths without a file extension, asset queries (`?raw`,
-/// `?url`, `?inline`, `?worker`), or strings containing `/` after `?`/`#`.
-fn extract_static_path_before_query(head: &str) -> Option<&str> {
-    let sep = head.find(['?', '#'])?;
-    let path = &head[..sep];
-    let after = &head[sep + 1..];
-    if (!path.starts_with("./") && !path.starts_with("../")) || after.contains('/') {
-        return None;
-    }
-    if head.as_bytes()[sep] == b'?' && has_asset_query_param(after) {
+fn validate_static_relative_path(path: &str) -> Option<&str> {
+    if !path.starts_with("./") && !path.starts_with("../") {
         return None;
     }
     let file_name = path.rsplit('/').next()?;
@@ -1182,6 +1171,43 @@ fn extract_static_path_before_query(head: &str) -> Option<&str> {
         return None;
     }
     Some(path)
+}
+
+/// Extract the static relative path before `?` or `#` when a dynamic import or Worker URL appends
+/// a runtime cache-busting query/hash (e.g. `` `./x.js?t=${Date.now()}` `` or `'./x.js?v=' + n`).
+/// Returns `None` for non-relative paths, paths without a file extension, asset queries (`?raw`,
+/// `?url`, `?inline`, `?worker`), or strings containing `/` after `?`/`#`.
+fn extract_static_path_before_query(head: &str) -> Option<&str> {
+    let sep = head.find(['?', '#'])?;
+    let path = validate_static_relative_path(&head[..sep])?;
+    let after = &head[sep + 1..];
+    if after.contains('/') {
+        return None;
+    }
+    if head.as_bytes()[sep] == b'?' && has_asset_query_param(after) {
+        return None;
+    }
+    Some(path)
+}
+
+fn collect_add_operands<'a>(
+    e: &'a Expression<'a>,
+    out: &mut [Option<&'a str>; 9],
+    len: &mut usize,
+) -> bool {
+    match e.without_parentheses() {
+        Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+            collect_add_operands(&b.left, out, len) && collect_add_operands(&b.right, out, len)
+        }
+        other => {
+            if *len >= out.len() {
+                return false;
+            }
+            out[*len] = static_string(other);
+            *len += 1;
+            true
+        }
+    }
 }
 
 fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
@@ -1203,33 +1229,72 @@ fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
             Some(path)
         }
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
-            let mut cur: &Expression<'a> = e.without_parentheses();
-            let mut rights: [&str; 8] = [""; 8];
-            let mut right_len = 0usize;
-            let mut depth = 0u8;
-            while let Expression::BinaryExpression(b) = cur {
-                if b.operator != BinaryOperator::Addition || depth >= 8 {
+            let mut operands: [Option<&'a str>; 9] = [None; 9];
+            let mut len = 0usize;
+            if !collect_add_operands(e, &mut operands, &mut len) || len < 2 {
+                return None;
+            }
+            let head = operands[0]?;
+            let tail = &operands[1..len];
+            for seg in tail.iter().flatten() {
+                if seg.contains('/') {
                     return None;
                 }
-                if let Some(s) = static_string(&b.right) {
-                    if s.contains('/') {
+            }
+
+            // Merge static operands immediately adjacent to `head` so query keys split across
+            // adjacent static strings (e.g. `'./x.js?raw' + 'ness=' + v` or `'./x.js?' + 'raw' + v`)
+            // are classified as complete keys without dropping dynamic operand boundaries.
+            let head_extra = tail.iter().take_while(|o| o.is_some()).count();
+            let (path, mut in_query) = if head_extra == 0 {
+                let path = extract_static_path_before_query(head)?;
+                (path, head_ends_in_query(head))
+            } else {
+                let sep = head.find(['?', '#'])?;
+                let path = validate_static_relative_path(&head[..sep])?;
+                let mut combined_after = String::from(&head[sep + 1..]);
+                for seg in tail[..head_extra].iter().flatten() {
+                    combined_after.push_str(seg);
+                }
+                if combined_after.contains('/') {
+                    return None;
+                }
+                let is_query = head.as_bytes()[sep] == b'?';
+                if is_query && has_asset_query_param(&combined_after) {
+                    return None;
+                }
+                (path, is_query && !combined_after.contains('#'))
+            };
+
+            let mut idx = head_extra;
+            while idx < tail.len() {
+                let Some(first) = tail[idx] else {
+                    idx += 1;
+                    continue;
+                };
+                let start = idx;
+                idx += 1;
+                while idx < tail.len() && tail[idx].is_some() {
+                    idx += 1;
+                }
+                if idx - start == 1 {
+                    if in_query && has_trailing_asset_query_param(first) {
                         return None;
                     }
-                    rights[right_len] = s;
-                    right_len += 1;
-                }
-                cur = b.left.without_parentheses();
-                depth += 1;
-            }
-            let head = static_string(cur)?;
-            let path = extract_static_path_before_query(head)?;
-            let mut in_query = head_ends_in_query(head);
-            for s in rights[..right_len].iter().rev() {
-                if in_query && has_trailing_asset_query_param(s) {
-                    return None;
-                }
-                if s.contains('#') {
-                    in_query = false;
+                    if first.contains('#') {
+                        in_query = false;
+                    }
+                } else {
+                    let mut combined = String::new();
+                    for seg in tail[start..idx].iter().flatten() {
+                        combined.push_str(seg);
+                    }
+                    if in_query && has_trailing_asset_query_param(&combined) {
+                        return None;
+                    }
+                    if combined.contains('#') {
+                        in_query = false;
+                    }
                 }
             }
             Some(path)

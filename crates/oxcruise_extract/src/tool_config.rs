@@ -851,6 +851,7 @@ fn eval_call(
 
     // `@rollup/plugin-babel` / `rollup-plugin-babel` plugin invocation
     if let Expression::Identifier(id) = call.callee.without_parentheses()
+        && !env.locals.is_some_and(|l| l.contains_key(id.name.as_str()))
         && ctx.rollup_babel_fns.contains(id.name.as_str())
         && let Some(first) = call.arguments.first().and_then(Argument::as_expression)
     {
@@ -864,6 +865,7 @@ fn eval_call(
 
     // Call to a local function declaration in the same config file (e.g. `export default buildConfig()`)
     if let Expression::Identifier(id) = call.callee.without_parentheses()
+        && !env.locals.is_some_and(|l| l.contains_key(id.name.as_str()))
         && let Some(&func) = ctx.fns.get(id.name.as_str())
         && let Some(body) = func.body.as_deref()
     {
@@ -3601,5 +3603,21 @@ main = "src/not-a-prod-entry.ts"
         let arr_eval = eval("webpack.config.js", arr_shadow_src);
         let arr_fact = extract_webpack_config("webpack", &arr_eval.value, &arr_eval.imports);
         assert_eq!(arr_fact.entries, ["src/right.js"]);
+
+        // A parameter that shadows a top-level function declaration must not dispatch to the
+        // outer function when invoked inside the body.
+        let fn_shadow_src = r#"
+            function choose() {
+                return { entry: './src/wrong.js' };
+            }
+            function wrap(choose) {
+                return choose();
+            }
+            module.exports = wrap(() => ({ entry: './src/right.js' }));
+        "#;
+        let fn_shadow_eval = eval("webpack.config.js", fn_shadow_src);
+        let fn_shadow_fact =
+            extract_webpack_config("webpack", &fn_shadow_eval.value, &fn_shadow_eval.imports);
+        assert_eq!(fn_shadow_fact.entries, ["src/right.js"]);
     }
 }

@@ -969,3 +969,57 @@ fn diff_tracks_symlinked_inherited_tsconfig_target() {
     );
     assert!(out.stdout.contains("vitest"), "{}", out.stdout);
 }
+
+#[cfg(unix)]
+#[test]
+fn diff_tracks_retargeted_inherited_tsconfig_symlink() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "devDependencies": { "vitest": "2.0.0" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-packages": {
+                  "level": "error",
+                  "sections": ["dependencies", "devDependencies"]
+                }
+              }
+            }"#,
+        ),
+        ("tsconfig.json", r#"{ "extends": "./config/base.json" }"#),
+        (
+            "config/old.actual",
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        ),
+        (
+            "config/new.actual",
+            r#"{ "compilerOptions": { "types": [] } }"#,
+        ),
+        ("src/index.ts", "export const ok = 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("old.actual", d.path().join("config/base.json")).unwrap();
+    init_git_repo(d.path());
+
+    // Retarget ONLY the symlink `config/base.json` from `old.actual` to `new.actual`.
+    // Base must resolve the symlink target (`old.actual`) rather than parsing the raw link text.
+    std::fs::remove_file(d.path().join("config/base.json")).unwrap();
+    std::os::unix::fs::symlink("new.actual", d.path().join("config/base.json")).unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("vitest"), "{}", out.stdout);
+}
