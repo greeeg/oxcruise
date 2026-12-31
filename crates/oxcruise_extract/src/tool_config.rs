@@ -874,8 +874,12 @@ fn eval_call(
             None => EvalEnv::root(env.top),
         };
         let res = eval_function_body(body, fn_env, ctx, depth + 1);
-        let empty_with_unbound =
-            has_unbound_param && matches!(&res, Value::Object(m) if m.is_empty());
+        let empty_with_unbound = has_unbound_param
+            && match &res {
+                Value::Object(m) => m.is_empty(),
+                Value::Array(a) => a.is_empty(),
+                _ => false,
+            };
         if !res.is_null() && !empty_with_unbound {
             return res;
         }
@@ -1020,9 +1024,40 @@ fn is_flat_compat_receiver(expr: &Expression<'_>) -> bool {
     }
 }
 
+fn shadow_pattern_names(pattern: &BindingPattern<'_>, local_env: &mut FxHashMap<String, Value>) {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => {
+            local_env.insert(id.name.to_string(), Value::Null);
+        }
+        BindingPattern::AssignmentPattern(ap) => {
+            shadow_pattern_names(&ap.left, local_env);
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                shadow_pattern_names(&prop.value, local_env);
+            }
+            if let Some(rest) = &obj.rest {
+                shadow_pattern_names(&rest.argument, local_env);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(pat) = el.as_binding_pattern() {
+                    shadow_pattern_names(pat, local_env);
+                }
+            }
+            if let Some(rest) = &arr.rest {
+                shadow_pattern_names(&rest.argument, local_env);
+            }
+        }
+    }
+}
+
 /// Bind evaluated call arguments to a local function declaration's parameters.
 /// Arguments are evaluated in `caller_env`; parameter defaults are evaluated in the function's
 /// lexical scope (`caller_env.top`) overlaid with parameters bound so far.
+/// Every declared parameter name (including rest and destructured patterns that cannot be bound)
+/// shadows same-named top-level bindings with `Null`.
 /// Returns `(Option<call_locals>, has_unbound_param)`.
 fn bind_function_params(
     func: &Function<'_>,
@@ -1052,6 +1087,9 @@ fn bind_function_params(
         ) {
             has_unbound = true;
         }
+    }
+    if let Some(rest) = &func.params.rest {
+        shadow_pattern_names(&rest.rest.argument, &mut local_env);
     }
     (Some(local_env), has_unbound)
 }
@@ -1085,11 +1123,13 @@ fn bind_param_pattern(
         }
         BindingPattern::ObjectPattern(obj) => {
             let Some(Value::Object(mut map)) = val else {
+                shadow_pattern_names(pattern, local_env);
                 return false;
             };
             let mut all_bound = obj.rest.is_none();
             for (idx, prop) in obj.properties.iter().enumerate() {
                 let Some(key) = prop.key.static_name() else {
+                    shadow_pattern_names(&prop.value, local_env);
                     all_bound = false;
                     continue;
                 };
@@ -1110,9 +1150,15 @@ fn bind_param_pattern(
                     all_bound = false;
                 }
             }
+            if let Some(rest) = &obj.rest {
+                shadow_pattern_names(&rest.argument, local_env);
+            }
             all_bound
         }
-        _ => false,
+        _ => {
+            shadow_pattern_names(pattern, local_env);
+            false
+        }
     }
 }
 
@@ -3526,5 +3572,34 @@ main = "src/not-a-prod-entry.ts"
         blowup.push_str("module.exports = { entry: v25 };\n");
         let blowup_eval = eval("webpack.config.js", &blowup);
         assert!(blowup_eval.value.is_null() || blowup_eval.value.is_object());
+
+        // Rest, unresolved object destructuring, and array destructuring parameters must shadow
+        // same-named top-level variables rather than leaking outer values.
+        let rest_shadow_src = r#"
+            const configs = { entry: './src/wrong.js' };
+            function wrap(...configs) { return configs; }
+            module.exports = wrap({ entry: './src/right.js' });
+        "#;
+        let rest_eval = eval("webpack.config.js", rest_shadow_src);
+        let rest_fact = extract_webpack_config("webpack", &rest_eval.value, &rest_eval.imports);
+        assert_eq!(rest_fact.entries, ["src/right.js"]);
+
+        let obj_shadow_src = r#"
+            const entry = './src/wrong.js';
+            function wrap({ entry }) { return { entry }; }
+            module.exports = wrap(JSON.parse(raw));
+        "#;
+        let obj_eval = eval("webpack.config.js", obj_shadow_src);
+        let obj_fact = extract_webpack_config("webpack", &obj_eval.value, &obj_eval.imports);
+        assert!(obj_fact.entries.is_empty(), "{obj_fact:?}");
+
+        let arr_shadow_src = r#"
+            const cfg = { entry: './src/wrong.js' };
+            function wrap([cfg]) { return cfg; }
+            module.exports = wrap({ entry: './src/right.js' });
+        "#;
+        let arr_eval = eval("webpack.config.js", arr_shadow_src);
+        let arr_fact = extract_webpack_config("webpack", &arr_eval.value, &arr_eval.imports);
+        assert_eq!(arr_fact.entries, ["src/right.js"]);
     }
 }

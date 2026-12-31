@@ -3,6 +3,7 @@
 //! Runs once per manifest directory inside `attach_manifests` (only when
 //! `opts.manifest_tool_configs` is set).
 
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -176,8 +177,9 @@ fn collect_extended_tsconfig_facts(
 ) {
     let mut resolved: FxHashSet<PathBuf> = FxHashSet::default();
     let mut missing: FxHashSet<PathBuf> = FxHashSet::default();
-    let mut stack: Vec<(PathBuf, Value, u8)> = vec![(start_dir.to_path_buf(), initial.clone(), 0)];
-    while let Some((cur_dir, val, depth)) = stack.pop() {
+    let mut queue: VecDeque<(PathBuf, Value, u8)> =
+        VecDeque::from([(start_dir.to_path_buf(), initial.clone(), 0)]);
+    while let Some((cur_dir, val, depth)) = queue.pop_front() {
         if depth >= 4 {
             continue;
         }
@@ -196,8 +198,8 @@ fn collect_extended_tsconfig_facts(
             let candidates = tsconfig_extends_candidates(&cur_dir, raw);
             for cand in candidates {
                 if resolved.contains(&cand) {
-                    // Already resolved and processed this winning candidate; do not fall through
-                    // to a lower-priority candidate (such as `<path>/tsconfig.json`).
+                    // Already resolved and processed this winning candidate at an equal or
+                    // shallower depth; do not fall through to a lower-priority candidate.
                     break;
                 }
                 if missing.contains(&cand) {
@@ -213,7 +215,7 @@ fn collect_extended_tsconfig_facts(
                 };
                 push_fact(extract_tsconfig(&ext_val));
                 if let Some(parent) = cand.parent() {
-                    stack.push((parent.to_path_buf(), ext_val, depth + 1));
+                    queue.push_back((parent.to_path_buf(), ext_val, depth + 1));
                 }
                 break;
             }
@@ -847,6 +849,34 @@ mod tests {
             !ts.packages.contains(&"solid-js".to_string()),
             "second reference to `./base` must not fall through to lower-priority `base/tsconfig.json`: {ts:?}"
         );
+    }
+
+    #[test]
+    fn shared_tsconfig_extends_expands_at_shallowest_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // `long` reaches `shared` at depth 4, while `short` reaches `shared` at depth 2 so
+        // `shared -> leaf` (depth 3) must still be expanded regardless of `extends` order.
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": ["./short", "./long"] }"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("short.json"), r#"{ "extends": "./shared" }"#).unwrap();
+        std::fs::write(root.join("long.json"), r#"{ "extends": "./a" }"#).unwrap();
+        std::fs::write(root.join("a.json"), r#"{ "extends": "./b" }"#).unwrap();
+        std::fs::write(root.join("b.json"), r#"{ "extends": "./shared" }"#).unwrap();
+        std::fs::write(root.join("shared.json"), r#"{ "extends": "./leaf" }"#).unwrap();
+        std::fs::write(
+            root.join("leaf.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "solid-js" } }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(ts.packages.contains(&"solid-js".to_string()), "{ts:?}");
     }
 
     #[test]

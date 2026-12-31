@@ -1134,6 +1134,34 @@ fn static_string<'a>(e: &Expression<'a>) -> Option<&'a str> {
     }
 }
 
+fn is_asset_query_key(key: &str) -> bool {
+    matches!(key, "raw" | "url" | "inline" | "worker" | "sharedworker")
+}
+
+fn has_asset_query_param(query: &str) -> bool {
+    query
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('&')
+        .any(|part| is_asset_query_key(part.split('=').next().unwrap_or("")))
+}
+
+fn has_trailing_asset_query_param(segment: &str) -> bool {
+    segment
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('&')
+        .skip(1)
+        .any(|part| is_asset_query_key(part.split('=').next().unwrap_or("")))
+}
+
+fn head_ends_in_query(head: &str) -> bool {
+    head.find('?')
+        .is_some_and(|q| head.find('#').is_none_or(|h| q < h))
+}
+
 /// Extract the static relative path before `?` or `#` when a dynamic import or Worker URL appends
 /// a runtime cache-busting query/hash (e.g. `` `./x.js?t=${Date.now()}` `` or `'./x.js?v=' + n`).
 /// Returns `None` for non-relative paths, paths without a file extension, asset queries (`?raw`,
@@ -1145,11 +1173,7 @@ fn extract_static_path_before_query(head: &str) -> Option<&str> {
     if (!path.starts_with("./") && !path.starts_with("../")) || after.contains('/') {
         return None;
     }
-    let query_head = after.split(['&', '=']).next().unwrap_or("");
-    if matches!(
-        query_head,
-        "raw" | "url" | "inline" | "worker" | "sharedworker"
-    ) {
+    if head.as_bytes()[sep] == b'?' && has_asset_query_param(after) {
         return None;
     }
     let file_name = path.rsplit('/').next()?;
@@ -1165,32 +1189,50 @@ fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
         Expression::TemplateLiteral(t) if !t.expressions.is_empty() => {
             let head = t.quasis.first()?.value.cooked.as_ref()?.as_str()?;
             let path = extract_static_path_before_query(head)?;
-            if t.quasis[1..].iter().any(|q| {
-                q.value
-                    .cooked
-                    .as_ref()
-                    .and_then(|c| c.as_str())
-                    .is_some_and(|s| s.contains('/'))
-            }) {
-                return None;
+            let mut in_query = head_ends_in_query(head);
+            for q in &t.quasis[1..] {
+                if let Some(s) = q.value.cooked.as_ref().and_then(|c| c.as_str()) {
+                    if s.contains('/') || (in_query && has_trailing_asset_query_param(s)) {
+                        return None;
+                    }
+                    if s.contains('#') {
+                        in_query = false;
+                    }
+                }
             }
             Some(path)
         }
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
             let mut cur: &Expression<'a> = e.without_parentheses();
+            let mut rights: [&str; 8] = [""; 8];
+            let mut right_len = 0usize;
             let mut depth = 0u8;
             while let Expression::BinaryExpression(b) = cur {
                 if b.operator != BinaryOperator::Addition || depth >= 8 {
                     return None;
                 }
-                if static_string(&b.right).is_some_and(|s| s.contains('/')) {
-                    return None;
+                if let Some(s) = static_string(&b.right) {
+                    if s.contains('/') {
+                        return None;
+                    }
+                    rights[right_len] = s;
+                    right_len += 1;
                 }
                 cur = b.left.without_parentheses();
                 depth += 1;
             }
             let head = static_string(cur)?;
-            extract_static_path_before_query(head)
+            let path = extract_static_path_before_query(head)?;
+            let mut in_query = head_ends_in_query(head);
+            for s in rights[..right_len].iter().rev() {
+                if in_query && has_trailing_asset_query_param(s) {
+                    return None;
+                }
+                if s.contains('#') {
+                    in_query = false;
+                }
+            }
+            Some(path)
         }
         _ => None,
     }

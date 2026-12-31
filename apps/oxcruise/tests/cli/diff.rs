@@ -905,6 +905,7 @@ fn diff_skips_submodule_gitlink_with_source_like_path() {
         &["commit", "-q", "-m", "bump submodule and add unused export"],
     );
 
+    std::fs::create_dir_all(d.path().join("vendor/chart.js")).unwrap();
     let out = run_in(d.path(), &["--diff=HEAD~1"]);
     assert_eq!(
         out.result,

@@ -619,6 +619,10 @@ export const b = () => import('./concat.mjs?v=' + version);
 export const c = () => import('../hash.ts#frag=' + id);
 export const ignoredNoExt = () => import(`./noext?t=${Date.now()}`);
 export const ignoredRaw = () => import(`./asset.txt?raw&t=${Date.now()}`);
+export const ignoredRawLater = () => import(`./asset-later.txt?v=1&raw&t=${Date.now()}`);
+export const ignoredRawTrailing = () => import(`./asset-trail.txt?v=${Date.now()}&raw`);
+export const ignoredWorkerRaw = new Worker('./worker-raw.js?v=1&raw&t=' + buildHash);
+export const ignoredWorkerTrail = new Worker('./worker-trail.js?v=' + buildHash + '&raw');
 export const ignoredSlash = () => import(`./dir.js?p=${x}/more`);
 export const ignoredBare = () => import(`pkg/file.js?t=${Date.now()}`);
 export const u1 = () => import(new URL('./url-direct.js', import.meta.url));
@@ -661,9 +665,17 @@ export const r2 = import.meta.resolve('./local-resolved.js');
             "symbols={symbols}: {deps:?}"
         );
         assert!(
-            !deps
-                .iter()
-                .any(|(s, _)| matches!(*s, "./noext" | "./asset.txt" | "./dir.js" | "pkg/file.js")),
+            !deps.iter().any(|(s, _)| matches!(
+                *s,
+                "./noext"
+                    | "./asset.txt"
+                    | "./asset-later.txt"
+                    | "./asset-trail.txt"
+                    | "./worker-raw.js"
+                    | "./worker-trail.js"
+                    | "./dir.js"
+                    | "pkg/file.js"
+            )),
             "symbols={symbols}: unexpected query extraction in {deps:?}"
         );
         for spec in [

@@ -957,81 +957,54 @@ fn bytes_to_git_config_key(bytes: Vec<u8>) -> Result<OsString, String> {
     }
 }
 
-/// Enumerate repository-local (`local` / `worktree` scope) Git clean/process filter drivers as
-/// `(GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n)` overrides so `git diff` cannot execute untrusted
-/// filter commands from `.git/config` — including driver names containing `=`, empty driver names
-/// (`filter..clean`), and raw non-UTF-8 driver names — while preserving user-global filters.
-fn local_filter_disable_overrides(cwd: &Path) -> Result<Vec<(OsString, OsString)>, String> {
+/// Sentinel config key injected via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` when enumerating
+/// local filters so we can verify in the same `git config --list` call that the installed Git
+/// supports the env-var config channel (Git 2.31+) before running `git diff`.
+const ENV_CONFIG_PROBE_KEY: &str = "oxcruise.envconfigprobe";
+
+fn extract_filter_driver(key: &[u8]) -> Option<&[u8]> {
+    let rest = key.strip_prefix(b"filter.")?;
+    rest.strip_suffix(b".clean")
+        .or_else(|| rest.strip_suffix(b".process"))
+}
+
+fn parse_scoped_git_config_list(stdout: &[u8]) -> (Vec<Vec<u8>>, bool) {
     let mut drivers: Vec<Vec<u8>> = Vec::new();
     let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
-    let mut push_key = |key: &[u8]| {
-        if let Some(rest) = key.strip_prefix(b"filter.")
-            && let Some(driver) = rest
-                .strip_suffix(b".clean")
-                .or_else(|| rest.strip_suffix(b".process"))
+    let mut env_config_supported = false;
+    let mut parts = stdout.split(|&b| b == 0);
+    while let Some(scope_bytes) = parts.next() {
+        if scope_bytes.is_empty() {
+            continue;
+        }
+        let Some(key_bytes) = parts.next() else {
+            break;
+        };
+        if scope_bytes == b"command" && key_bytes == ENV_CONFIG_PROBE_KEY.as_bytes() {
+            env_config_supported = true;
+        } else if matches!(scope_bytes, b"local" | b"worktree")
+            && let Some(driver) = extract_filter_driver(key_bytes)
             && seen.insert(driver.to_vec())
         {
             drivers.push(driver.to_vec());
         }
-    };
-
-    // Use `--list` rather than `--get-regexp` so non-UTF-8 driver names cannot be silently skipped
-    // by locale-aware regex engines.
-    let list_out = git_command(cwd)
-        .args([
-            "config",
-            "--includes",
-            "--null",
-            "--show-scope",
-            "--name-only",
-            "--list",
-        ])
-        .output()
-        .map_err(|e| format!("failed to run `git config --list`: {e}"))?;
-    if list_out.status.success() {
-        let mut parts = list_out.stdout.split(|&b| b == 0);
-        while let Some(scope_bytes) = parts.next() {
-            if scope_bytes.is_empty() {
-                continue;
-            }
-            let Some(key_bytes) = parts.next() else {
-                break;
-            };
-            if matches!(scope_bytes, b"local" | b"worktree") {
-                push_key(key_bytes);
-            }
-        }
-    } else {
-        let fallback = git_command(cwd)
-            .args([
-                "config",
-                "--local",
-                "--includes",
-                "--null",
-                "--name-only",
-                "--list",
-            ])
-            .output()
-            .map_err(|e| format!("failed to run `git config --local --list`: {e}"))?;
-        if fallback.status.success() {
-            for key_bytes in fallback.stdout.split(|&b| b == 0) {
-                if !key_bytes.is_empty() {
-                    push_key(key_bytes);
-                }
-            }
-        } else {
-            let stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
-            return Err(if stderr.is_empty() {
-                format!(
-                    "`git config --local --list` failed with {}",
-                    fallback.status
-                )
-            } else {
-                format!("`git config --local --list` failed: {stderr}")
-            });
-        }
     }
+    (drivers, env_config_supported)
+}
 
+fn build_filter_disable_overrides(
+    drivers: Vec<Vec<u8>>,
+    env_config_supported: bool,
+) -> Result<Vec<(OsString, OsString)>, String> {
+    if drivers.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !env_config_supported {
+        return Err(
+            "repository defines local Git clean/process filters, which require Git 2.31+ (`GIT_CONFIG_COUNT` support) to safely disable during `--diff`"
+                .to_string(),
+        );
+    }
     let mut overrides = Vec::with_capacity(drivers.len() * 3);
     for driver in drivers {
         let make_key = |suffix: &[u8]| -> Result<OsString, String> {
@@ -1046,6 +1019,73 @@ fn local_filter_disable_overrides(cwd: &Path) -> Result<Vec<(OsString, OsString)
         overrides.push((make_key(b".required")?, OsString::from("false")));
     }
     Ok(overrides)
+}
+
+/// Enumerate repository-local (`local` / `worktree` scope) Git clean/process filter drivers as
+/// `(GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n)` overrides so `git diff` cannot execute untrusted
+/// filter commands from `.git/config` — including driver names containing `=`, empty driver names
+/// (`filter..clean`), and raw non-UTF-8 driver names — while preserving user-global filters.
+/// Also verifies that the installed Git respects `GIT_CONFIG_COUNT` (Git 2.31+); if local filters
+/// exist and the env-var config channel is unsupported, returns an error rather than running
+/// `git diff` without the overrides.
+fn local_filter_disable_overrides(cwd: &Path) -> Result<Vec<(OsString, OsString)>, String> {
+    // Use `--list` rather than `--get-regexp` so non-UTF-8 driver names cannot be silently skipped
+    // by locale-aware regex engines. Inject a probe key via `GIT_CONFIG_COUNT` to confirm support.
+    let mut list_cmd = git_command(cwd);
+    apply_git_config_env(
+        &mut list_cmd,
+        &[(OsString::from(ENV_CONFIG_PROBE_KEY), OsString::from("1"))],
+    );
+    let list_out = list_cmd
+        .args([
+            "config",
+            "--includes",
+            "--null",
+            "--show-scope",
+            "--name-only",
+            "--list",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run `git config --list`: {e}"))?;
+    let (drivers, env_config_supported) = if list_out.status.success() {
+        parse_scoped_git_config_list(&list_out.stdout)
+    } else {
+        let mut drivers: Vec<Vec<u8>> = Vec::new();
+        let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
+        let fallback = git_command(cwd)
+            .args([
+                "config",
+                "--local",
+                "--includes",
+                "--null",
+                "--name-only",
+                "--list",
+            ])
+            .output()
+            .map_err(|e| format!("failed to run `git config --local --list`: {e}"))?;
+        if fallback.status.success() {
+            for key_bytes in fallback.stdout.split(|&b| b == 0) {
+                if !key_bytes.is_empty()
+                    && let Some(driver) = extract_filter_driver(key_bytes)
+                    && seen.insert(driver.to_vec())
+                {
+                    drivers.push(driver.to_vec());
+                }
+            }
+        } else {
+            let stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!(
+                    "`git config --local --list` failed with {}",
+                    fallback.status
+                )
+            } else {
+                format!("`git config --local --list` failed: {stderr}")
+            });
+        }
+        (drivers, false)
+    };
+    build_filter_disable_overrides(drivers, env_config_supported)
 }
 
 /// Apply `(key, value)` Git config overrides through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
@@ -1901,5 +1941,37 @@ mod tests {
             &ignore,
             false
         ));
+    }
+
+    #[test]
+    fn filter_disable_overrides_require_git_env_config_support_when_local_filters_exist() {
+        use super::{build_filter_disable_overrides, parse_scoped_git_config_list};
+
+        // Git 2.31+: probe appears under `command` scope alongside local filter.
+        let supported_out = b"local\0filter.evil=x.clean\0global\0filter.lfs.clean\0command\0oxcruise.envconfigprobe\0";
+        let (drivers, env_supported) = parse_scoped_git_config_list(supported_out);
+        assert_eq!(drivers, vec![b"evil=x".to_vec()]);
+        assert!(env_supported);
+        let overrides = build_filter_disable_overrides(drivers, env_supported).unwrap();
+        assert_eq!(overrides.len(), 3);
+
+        // Git <= 2.30: probe is absent, so any local filter must fail closed instead of running diff.
+        let unsupported_out = b"local\0filter.evil.clean\0";
+        let (drivers, env_supported) = parse_scoped_git_config_list(unsupported_out);
+        assert_eq!(drivers, vec![b"evil".to_vec()]);
+        assert!(!env_supported);
+        let err = build_filter_disable_overrides(drivers, env_supported).unwrap_err();
+        assert!(err.contains("GIT_CONFIG_COUNT"), "{err}");
+
+        // Without local filters, older Git without `GIT_CONFIG_COUNT` is still permitted.
+        let no_local_out = b"global\0filter.lfs.clean\0";
+        let (drivers, env_supported) = parse_scoped_git_config_list(no_local_out);
+        assert!(drivers.is_empty());
+        assert!(!env_supported);
+        assert!(
+            build_filter_disable_overrides(drivers, env_supported)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
