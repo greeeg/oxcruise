@@ -2189,12 +2189,18 @@ mod tests {
             "bundledDependencies": ["bundled-a"],
             "scripts": {
                 "build": "wireit",
+                "yarn-tb": "yarn run -TB wireit",
+                "yarn-split": "yarn run -T -B wireit",
                 "fake": "echo wireit",
+                "yarn-fake": "yarn run echo wireit",
                 "dev": "vite"
             },
             "wireit": {
                 "build": { "command": "node -r dotenv/config scripts/build.js && esbuild src/index.ts" },
+                "yarn-tb": { "command": "tsc --noEmit" },
+                "yarn-split": { "command": "oxlint ." },
                 "fake": { "command": "fake-tool run" },
+                "yarn-fake": { "command": "fake-yarn-tool run" },
                 "orphan": { "command": "unused-tool run" }
             }
         }"#;
@@ -2224,6 +2230,16 @@ mod tests {
                 declared.script_bins
             );
             assert!(
+                declared.script_bins.contains(&"tsc".to_string()),
+                "yarn run -TB wireit must credit wireit command: need_doc={need_doc}: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                declared.script_bins.contains(&"oxlint".to_string()),
+                "yarn run -T -B wireit must credit wireit command: need_doc={need_doc}: {:?}",
+                declared.script_bins
+            );
+            assert!(
                 declared.script_bins.contains(&"wireit".to_string()),
                 "need_doc={need_doc}: {:?}",
                 declared.script_bins
@@ -2231,6 +2247,11 @@ mod tests {
             assert!(
                 !declared.script_bins.contains(&"fake-tool".to_string()),
                 "non-executable mention like `echo wireit` must not credit wireit command: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                !declared.script_bins.contains(&"fake-yarn-tool".to_string()),
+                "non-executable mention like `yarn run echo wireit` must not credit wireit command: {:?}",
                 declared.script_bins
             );
             assert!(

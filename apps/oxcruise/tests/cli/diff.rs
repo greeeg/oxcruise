@@ -583,29 +583,69 @@ fn diff_ignores_untrusted_git_external_diff_driver_and_fsmonitor() {
               "rules": { "unused-exports": "error" }
             }"#,
         ),
-        (".gitattributes", "*.ts filter=evil\n"),
+        (
+            ".gitattributes",
+            "*.ts filter=evil\nsrc/eq.ts filter=evil=x\nsrc/empty.ts filter=\n",
+        ),
         (
             "src/index.ts",
             "import { used } from './lib';\nconsole.log(used);\n",
         ),
         ("src/lib.ts", "export const used = 1;\n"),
+        ("src/eq.ts", "export const eq = 1;\n"),
+        ("src/empty.ts", "export const empty = 1;\n"),
     ]);
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut attr = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join(".gitattributes"))
+            .unwrap();
+        attr.write_all(b"src/raw.ts filter=bad\xffname\n").unwrap();
+        std::fs::write(d.path().join("src/raw.ts"), "export const raw = 1;\n").unwrap();
+    }
     init_git_repo(d.path());
 
-    // Configure an external diff driver, fsmonitor hook, and clean filter that would fail loudly if executed.
+    // Configure an external diff driver, fsmonitor hook, and clean filters (including edge-case
+    // driver names with `=`, an empty driver name, and a non-UTF-8 name on Unix) that would fail
+    // loudly if executed.
     let marker = d.path().join("pwned-marker");
     let evil_cmd = format!("touch '{}' && exit 99", marker.display());
     git(d.path(), &["config", "diff.external", &evil_cmd]);
     git(d.path(), &["config", "core.fsmonitor", &evil_cmd]);
     git(d.path(), &["config", "filter.evil.clean", &evil_cmd]);
     git(d.path(), &["config", "filter.evil.required", "true"]);
+    {
+        use std::io::Write;
+        let mut cfg = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join(".git/config"))
+            .unwrap();
+        writeln!(
+            cfg,
+            "\n[filter \"evil=x\"]\n\tclean = {evil_cmd}\n\trequired = true\n[filter \"\"]\n\tclean = {evil_cmd}\n\trequired = true"
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            cfg.write_all(b"[filter \"bad\xffname\"]\n\tclean = ")
+                .unwrap();
+            cfg.write_all(evil_cmd.as_bytes()).unwrap();
+            cfg.write_all(b"\n\trequired = true\n").unwrap();
+        }
+    }
 
-    // Modify a tracked file so `git diff` actually inspects a changed blob.
+    // Modify tracked files matching every filter driver so `git diff` inspects all of them.
     std::fs::write(
         d.path().join("src/lib.ts"),
         "export const used = 1;\nexport const newlyUnused = 2;\n",
     )
     .unwrap();
+    std::fs::write(d.path().join("src/eq.ts"), "export const eq = 2;\n").unwrap();
+    std::fs::write(d.path().join("src/empty.ts"), "export const empty = 2;\n").unwrap();
+    #[cfg(unix)]
+    std::fs::write(d.path().join("src/raw.ts"), "export const raw = 2;\n").unwrap();
 
     let out = run_in(d.path(), &["--diff=HEAD"]);
     assert_eq!(
@@ -712,6 +752,60 @@ fn diff_tracks_inherited_tsconfig_extends_changes() {
     // using a filename that does not start with `tsconfig`).
     std::fs::write(
         d.path().join("config/shared.base.json"),
+        r#"{ "compilerOptions": { "types": [] } }"#,
+    )
+    .unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("vitest"), "{}", out.stdout);
+}
+
+#[test]
+fn diff_tracks_literal_non_json_tsconfig_extends_and_ignores_special_file_symlinks() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "devDependencies": { "vitest": "2.0.0" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-packages": {
+                  "level": "error",
+                  "sections": ["dependencies", "devDependencies"]
+                }
+              }
+            }"#,
+        ),
+        ("tsconfig.json", r#"{ "extends": "./config/shared.base" }"#),
+        (
+            "config/shared.base",
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        ),
+        ("src/index.ts", "export const ok = 1;\n"),
+    ]);
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(d.path().join("fixtures")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", d.path().join("fixtures/tsconfig.json")).unwrap();
+    }
+    init_git_repo(d.path());
+
+    std::fs::write(
+        d.path().join("config/shared.base"),
         r#"{ "compilerOptions": { "types": [] } }"#,
     )
     .unwrap();

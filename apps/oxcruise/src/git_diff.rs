@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -92,7 +93,7 @@ pub fn resolve_git_diff(
     // Single git rev-parse call for repo root, base commit SHA, HEAD SHA, and current branch label,
     // overlapped with collecting repo-local clean/process filter overrides for `git diff`.
     let commit_spec = format!("{target_ref}^{{commit}}");
-    let (rev_out, filter_disable_args) = std::thread::scope(|s| {
+    let (rev_out, filter_disable_env) = std::thread::scope(|s| {
         let rev_h = s.spawn(|| {
             run_git(
                 cwd,
@@ -106,13 +107,14 @@ pub fn resolve_git_diff(
                 ],
             )
         });
-        let filter_h = s.spawn(|| local_filter_disable_args(cwd));
+        let filter_h = s.spawn(|| local_filter_disable_overrides(cwd));
         (
             rev_h.join().expect("git rev-parse thread panicked"),
             filter_h.join().expect("git filter config thread panicked"),
         )
     });
     let rev_out = rev_out?;
+    let filter_disable_env = filter_disable_env?;
     let mut lines = rev_out.lines();
     let repo_root_raw = lines
         .next()
@@ -153,7 +155,8 @@ pub fn resolve_git_diff(
     let (diff_bytes, untracked_bytes, tracked_dirty_vs_head) = std::thread::scope(|s| {
         let diff_h = s.spawn(|| {
             let mut cmd = git_command(&repo_root);
-            cmd.args(&filter_disable_args).args([
+            apply_git_config_env(&mut cmd, &filter_disable_env);
+            cmd.args([
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -174,20 +177,20 @@ pub fn resolve_git_diff(
         });
         let dirty_h = (!comparing_head).then(|| {
             s.spawn(|| {
-                git_command(&repo_root)
-                    .args(&filter_disable_args)
-                    .args([
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--submodule=short",
-                        "--ignore-submodules=dirty",
-                        "--quiet",
-                        "HEAD",
-                    ])
-                    .status()
-                    .map(|st| !st.success())
-                    .unwrap_or(false)
+                let mut cmd = git_command(&repo_root);
+                apply_git_config_env(&mut cmd, &filter_disable_env);
+                cmd.args([
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--submodule=short",
+                    "--ignore-submodules=dirty",
+                    "--quiet",
+                    "HEAD",
+                ])
+                .status()
+                .map(|st| !st.success())
+                .unwrap_or(false)
             })
         });
         (
@@ -374,13 +377,10 @@ pub fn resolve_git_diff(
             load_blobs_batch(&repo_root, &base_sha_full, &extra_blobs, &mut overlay)?;
         }
 
-        // Also track local relative tsconfig `extends` targets (e.g. `./config/base.json`) when
-        // any deferred JSON/extensionless file was modified, added, deleted, or untracked.
-        let has_deferred_tsconfig_ext = deferred_diff_entries
-            .keys()
-            .chain(deferred_untracked.iter())
-            .any(|p| p.extension().is_none_or(|e| e == "json"));
-        if has_deferred_tsconfig_ext {
+        // Also track local relative tsconfig `extends` targets (including literal targets with
+        // non-`.json` extensions such as `./config/shared.base`) when any deferred file was
+        // modified, added, deleted, or untracked.
+        if !deferred_diff_entries.is_empty() || !deferred_untracked.is_empty() {
             track_extended_tsconfig_blobs(
                 &repo_root,
                 &plain_cwd,
@@ -567,6 +567,36 @@ pub(crate) fn is_tool_config_path(path: &Path) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
+/// Maximum tsconfig/jsconfig size read when tracing `extends` targets during `--diff` (2 MiB).
+const MAX_TSCONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Read a tsconfig/jsconfig file only if its canonical target stays inside `canon_repo_root`, is a
+/// regular file (never a FIFO, device, or directory), and fits within [`MAX_TSCONFIG_BYTES`].
+fn read_contained_tsconfig(path: &Path, canon_repo_root: Option<&Path>) -> Option<String> {
+    let canon_root = canon_repo_root?;
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.starts_with(canon_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() > MAX_TSCONFIG_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(&canon).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut out = String::new();
+    let n = file
+        .take(MAX_TSCONFIG_BYTES + 1)
+        .read_to_string(&mut out)
+        .ok()?;
+    if n as u64 > MAX_TSCONFIG_BYTES {
+        return None;
+    }
+    Some(out)
+}
+
 fn track_extended_tsconfig_blobs(
     repo_root: &Path,
     plain_cwd: &Path,
@@ -576,6 +606,7 @@ fn track_extended_tsconfig_blobs(
     deferred_diff_entries: &mut FxHashMap<PathBuf, (u8, String)>,
     deferred_untracked: &mut FxHashSet<PathBuf>,
 ) -> Result<(), String> {
+    let canon_repo_root = std::fs::canonicalize(repo_root).ok();
     let mut seed_configs: FxHashSet<PathBuf> = FxHashSet::default();
     if let Ok(ts_bytes) = run_git_bytes(
         repo_root,
@@ -617,7 +648,7 @@ fn track_extended_tsconfig_blobs(
                 continue;
             };
             let head_src = if visited_head.insert(cfg_path.clone()) {
-                std::fs::read_to_string(&cfg_path).ok()
+                read_contained_tsconfig(&cfg_path, canon_repo_root.as_deref())
             } else {
                 None
             };
@@ -625,7 +656,7 @@ fn track_extended_tsconfig_blobs(
                 match overlay.read_str(&cfg_path) {
                     Some(Ok(s)) => Some(s.to_string()),
                     Some(Err(_)) => None,
-                    None => std::fs::read_to_string(&cfg_path).ok(),
+                    None => read_contained_tsconfig(&cfg_path, canon_repo_root.as_deref()),
                 }
             } else {
                 None
@@ -775,38 +806,54 @@ fn load_blobs_batch(
     Ok(())
 }
 
-/// Enumerate repository-local (`local` / `worktree` scope) Git clean/process filter drivers so
-/// `git diff` cannot execute untrusted filter commands from `.git/config` while preserving
-/// user-global filters (such as global `git-lfs`).
-fn local_filter_disable_args(cwd: &Path) -> Vec<String> {
-    let mut drivers: Vec<String> = Vec::new();
-    let mut seen: FxHashSet<String> = FxHashSet::default();
-    let mut push_key = |key: &str| {
-        if let Some(rest) = key.strip_prefix("filter.")
+fn bytes_to_git_config_key(bytes: Vec<u8>) -> Result<OsString, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes).map(OsString::from).map_err(|_| {
+            "repository defines a non-UTF-8 local git filter that cannot be safely disabled"
+                .to_string()
+        })
+    }
+}
+
+/// Enumerate repository-local (`local` / `worktree` scope) Git clean/process filter drivers as
+/// `(GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n)` overrides so `git diff` cannot execute untrusted
+/// filter commands from `.git/config` — including driver names containing `=`, empty driver names
+/// (`filter..clean`), and raw non-UTF-8 driver names — while preserving user-global filters.
+fn local_filter_disable_overrides(cwd: &Path) -> Result<Vec<(OsString, OsString)>, String> {
+    let mut drivers: Vec<Vec<u8>> = Vec::new();
+    let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut push_key = |key: &[u8]| {
+        if let Some(rest) = key.strip_prefix(b"filter.")
             && let Some(driver) = rest
-                .strip_suffix(".clean")
-                .or_else(|| rest.strip_suffix(".process"))
-            && !driver.is_empty()
-            && seen.insert(driver.to_string())
+                .strip_suffix(b".clean")
+                .or_else(|| rest.strip_suffix(b".process"))
+            && seen.insert(driver.to_vec())
         {
-            drivers.push(driver.to_string());
+            drivers.push(driver.to_vec());
         }
     };
 
-    if let Ok(out) = git_command(cwd)
+    // Use `--list` rather than `--get-regexp` so non-UTF-8 driver names cannot be silently skipped
+    // by locale-aware regex engines.
+    let list_out = git_command(cwd)
         .args([
             "config",
             "--includes",
             "--null",
             "--show-scope",
             "--name-only",
-            "--get-regexp",
-            r"^filter\..*\.(clean|process)$",
+            "--list",
         ])
         .output()
-        && out.status.success()
-    {
-        let mut parts = out.stdout.split(|&b| b == 0);
+        .map_err(|e| format!("failed to run `git config --list`: {e}"))?;
+    if list_out.status.success() {
+        let mut parts = list_out.stdout.split(|&b| b == 0);
         while let Some(scope_bytes) = parts.next() {
             if scope_bytes.is_empty() {
                 continue;
@@ -814,48 +861,84 @@ fn local_filter_disable_args(cwd: &Path) -> Vec<String> {
             let Some(key_bytes) = parts.next() else {
                 break;
             };
-            if matches!(scope_bytes, b"local" | b"worktree")
-                && let Ok(key) = std::str::from_utf8(key_bytes)
-            {
-                push_key(key);
+            if matches!(scope_bytes, b"local" | b"worktree") {
+                push_key(key_bytes);
             }
         }
-    } else if let Ok(out) = git_command(cwd)
-        .args([
-            "config",
-            "--local",
-            "--includes",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\..*\.(clean|process)$",
-        ])
-        .output()
-        && out.status.success()
-    {
-        for key_bytes in out.stdout.split(|&b| b == 0) {
-            if let Ok(key) = std::str::from_utf8(key_bytes) {
-                push_key(key);
+    } else {
+        let fallback = git_command(cwd)
+            .args([
+                "config",
+                "--local",
+                "--includes",
+                "--null",
+                "--name-only",
+                "--list",
+            ])
+            .output()
+            .map_err(|e| format!("failed to run `git config --local --list`: {e}"))?;
+        if fallback.status.success() {
+            for key_bytes in fallback.stdout.split(|&b| b == 0) {
+                if !key_bytes.is_empty() {
+                    push_key(key_bytes);
+                }
             }
+        } else {
+            let stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!(
+                    "`git config --local --list` failed with {}",
+                    fallback.status
+                )
+            } else {
+                format!("`git config --local --list` failed: {stderr}")
+            });
         }
     }
 
-    let mut args = Vec::with_capacity(drivers.len() * 6);
+    let mut overrides = Vec::with_capacity(drivers.len() * 3);
     for driver in drivers {
-        args.push("-c".to_string());
-        args.push(format!("filter.{driver}.clean="));
-        args.push("-c".to_string());
-        args.push(format!("filter.{driver}.process="));
-        args.push("-c".to_string());
-        args.push(format!("filter.{driver}.required=false"));
+        let make_key = |suffix: &[u8]| -> Result<OsString, String> {
+            let mut key = Vec::with_capacity(7 + driver.len() + suffix.len());
+            key.extend_from_slice(b"filter.");
+            key.extend_from_slice(&driver);
+            key.extend_from_slice(suffix);
+            bytes_to_git_config_key(key)
+        };
+        overrides.push((make_key(b".clean")?, OsString::new()));
+        overrides.push((make_key(b".process")?, OsString::new()));
+        overrides.push((make_key(b".required")?, OsString::from("false")));
     }
-    args
+    Ok(overrides)
+}
+
+/// Apply `(key, value)` Git config overrides through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
+/// `GIT_CONFIG_VALUE_n` so keys containing `=` or arbitrary bytes are passed verbatim without
+/// `-c key=value` parsing ambiguity.
+fn apply_git_config_env(cmd: &mut Command, overrides: &[(OsString, OsString)]) {
+    if overrides.is_empty() {
+        return;
+    }
+    let base_count = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    for (idx, (key, val)) in overrides.iter().enumerate() {
+        let n = base_count + idx;
+        cmd.env(format!("GIT_CONFIG_KEY_{n}"), key);
+        cmd.env(format!("GIT_CONFIG_VALUE_{n}"), val);
+    }
+    cmd.env(
+        "GIT_CONFIG_COUNT",
+        (base_count + overrides.len()).to_string(),
+    );
 }
 
 /// Build a hardened `git` command that disables pagers, fsmonitor daemons, external diff drivers,
 /// commit signature checks, submodule execution, interactive prompts, and lazy partial-clone
 /// fetches from untrusted repository configs. `git diff` invocations additionally pass
-/// [`local_filter_disable_args`] to disable repository-local clean/process filters.
+/// [`local_filter_disable_overrides`] via [`apply_git_config_env`] to disable repository-local
+/// clean/process filters.
 fn git_command(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args([

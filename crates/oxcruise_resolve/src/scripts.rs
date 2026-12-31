@@ -442,6 +442,38 @@ impl Ctx<'_> {
             }
             return;
         }
+        if sub == "run" {
+            let mut j = i + 1;
+            let mut binaries_only = false;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if a == "--" {
+                    j += 1;
+                    break;
+                }
+                if a == "--binaries-only" || a == "-B" {
+                    binaries_only = true;
+                    j += 1;
+                    continue;
+                }
+                if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('B') {
+                    binaries_only = true;
+                    j += 1;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if let Some(target) = args.get(j).map(String::as_str)
+                && (binaries_only || !self.own_scripts.contains(target))
+            {
+                self.analyze_command(&args[j..], depth + 1);
+            }
+            return;
+        }
         if matches!(sub, "exec" | "dlx") {
             self.unwrap_exec(&args[i + 1..], depth);
             return;

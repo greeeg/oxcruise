@@ -100,7 +100,7 @@ These dependencies need no setting:
 
 - JSDoc imports: `@import` tags and `import("x")` types
 - Triple-slash directives
-- `new URL("./x", import.meta.url)`, `new Worker(...)`, `new SharedWorker(...)`, and `import.meta.resolve("x")`
+- `new URL("./x", import.meta.url)`, `new Worker("./x")` and `new SharedWorker("./x")` (with `new URL(...)` or a relative path; see [Dependency kinds](/features/languages#dependency-kinds)), and `import.meta.resolve("x")`
 
 ## Architecture templates (`oxcruise/presets`)
 

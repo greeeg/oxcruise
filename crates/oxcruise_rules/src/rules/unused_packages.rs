@@ -303,7 +303,8 @@ impl Rule for UnusedPackages {
     fn check_graph(&self, cx: &RuleCtx<'_>) {
         let g = cx.graph();
         let manifests = cx.manifests();
-        let track_non_prod_for_fix = self.production && cx.collect_fixes();
+        let collect_fixes = cx.collect_fixes();
+        let track_non_prod_for_fix = self.production && collect_fixes;
         let mut used: Vec<FxHashSet<&str>> = vec![FxHashSet::default(); manifests.len()];
         let mut non_prod_used: Vec<FxHashSet<&str>> = if track_non_prod_for_fix {
             vec![FxHashSet::default(); manifests.len()]
@@ -501,6 +502,39 @@ impl Rule for UnusedPackages {
             }
         }
 
+        // When collecting fixes, protect ancestor-declared packages that a descendant workspace
+        // package imports without re-declaring locally (hoisted usage), so neither `--fix` nor
+        // `--production --fix` removes a root dependency that workspace code or tests still use.
+        let mut fix_protected: Vec<FxHashSet<&str>> = if collect_fixes {
+            vec![FxHashSet::default(); manifests.len()]
+        } else {
+            vec![]
+        };
+        if collect_fixes {
+            for (i, ancestors) in ancestors_by_manifest.iter().enumerate() {
+                for &pkg in &used[i] {
+                    if !declared_sets[i].contains(pkg) {
+                        mark_package_in_ancestors(
+                            &declared_sets,
+                            ancestors,
+                            pkg,
+                            &mut fix_protected,
+                        );
+                    }
+                }
+                if track_non_prod_for_fix {
+                    for &pkg in &non_prod_used[i] {
+                        mark_package_in_ancestors(
+                            &declared_sets,
+                            ancestors,
+                            pkg,
+                            &mut fix_protected,
+                        );
+                    }
+                }
+            }
+        }
+
         for (i, manifest) in manifests.iter().enumerate() {
             let Some(first_module) = owner[i] else {
                 continue;
@@ -532,9 +566,12 @@ impl Rule for UnusedPackages {
             }
             let mut live = used[i].clone();
             expand_peers(&mut live, manifest, &dep_index);
-            let full_live = track_non_prod_for_fix.then(|| {
+            let full_live = collect_fixes.then(|| {
                 let mut merged = live.clone();
-                merged.extend(non_prod_used[i].iter().copied());
+                if track_non_prod_for_fix {
+                    merged.extend(non_prod_used[i].iter().copied());
+                }
+                merged.extend(fix_protected[i].iter().copied());
                 expand_peers(&mut merged, manifest, &dep_index);
                 merged
             });

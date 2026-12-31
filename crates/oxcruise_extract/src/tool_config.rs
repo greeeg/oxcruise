@@ -24,8 +24,11 @@ const PROVIDE_PLUGIN_KEY: &str = "__oxcruiseProvidePlugin";
 const PROVIDE_PLUGIN_LOCAL_KEY: &str = "__oxcruiseProvideLocal";
 const ROLLUP_BABEL_KEY: &str = "__oxcruiseRollupBabel";
 
+/// Maximum total JSON value nodes evaluated/cloned across a single JS/TS config file so chained
+/// local helper calls (e.g. `pair(x) => [x, x]`) cannot grow memory exponentially.
+const MAX_EVAL_NODES: usize = 32_768;
+
 /// Local identifier bindings imported from specific tool packages that carry semantic options.
-#[derive(Default)]
 struct ConfigEvalCtx<'a> {
     fns: FxHashMap<&'a str, &'a Function<'a>>,
     rollup_babel_fns: FxHashSet<&'a str>,
@@ -33,6 +36,96 @@ struct ConfigEvalCtx<'a> {
     import_x_flat_configs: FxHashSet<&'a str>,
     extra_imports: FxHashSet<String>,
     resolved_local_paths: FxHashSet<String>,
+    remaining_nodes: usize,
+}
+
+impl Default for ConfigEvalCtx<'_> {
+    fn default() -> Self {
+        Self {
+            fns: FxHashMap::default(),
+            rollup_babel_fns: FxHashSet::default(),
+            import_x_bindings: FxHashSet::default(),
+            import_x_flat_configs: FxHashSet::default(),
+            extra_imports: FxHashSet::default(),
+            resolved_local_paths: FxHashSet::default(),
+            remaining_nodes: MAX_EVAL_NODES,
+        }
+    }
+}
+
+impl ConfigEvalCtx<'_> {
+    fn charge_nodes(&mut self, n: usize) -> bool {
+        if self.remaining_nodes < n {
+            self.remaining_nodes = 0;
+            return false;
+        }
+        self.remaining_nodes -= n;
+        true
+    }
+
+    fn clone_value(&mut self, val: &Value) -> Value {
+        let n = count_value_nodes(val, self.remaining_nodes.saturating_add(1));
+        if !self.charge_nodes(n) {
+            return Value::Null;
+        }
+        val.clone()
+    }
+}
+
+fn count_value_nodes(val: &Value, limit: usize) -> usize {
+    let mut count = 1usize;
+    if count >= limit {
+        return count;
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                count = count.saturating_add(count_value_nodes(item, limit - count));
+                if count >= limit {
+                    return limit;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                count = count.saturating_add(count_value_nodes(v, limit - count));
+                if count >= limit {
+                    return limit;
+                }
+            }
+        }
+        _ => {}
+    }
+    count
+}
+
+/// Lexical lookup scope: optional per-call local bindings shadowing the module's top-level scope.
+#[derive(Clone, Copy)]
+struct EvalEnv<'a> {
+    top: &'a FxHashMap<String, Value>,
+    locals: Option<&'a FxHashMap<String, Value>>,
+}
+
+impl<'a> EvalEnv<'a> {
+    fn root(top: &'a FxHashMap<String, Value>) -> Self {
+        Self { top, locals: None }
+    }
+
+    fn with_locals(
+        top: &'a FxHashMap<String, Value>,
+        locals: &'a FxHashMap<String, Value>,
+    ) -> Self {
+        Self {
+            top,
+            locals: Some(locals),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&'a Value> {
+        self.locals
+            .and_then(|l| l.get(name))
+            .or_else(|| self.top.get(name))
+    }
 }
 
 /// Result of statically evaluating a JS/TS configuration file.
@@ -117,7 +210,7 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                         collect_requires(init, &mut import_set);
                         record_cjs_plugin_binding(&d.id, init, &mut ctx);
                         if let Some(id) = d.id.get_binding_identifier() {
-                            let val = eval_expr(init, &env, &mut ctx, 0);
+                            let val = eval_expr(init, EvalEnv::root(&env), &mut ctx, 0);
                             if !val.is_null() {
                                 env.insert(id.name.to_string(), val);
                             }
@@ -130,13 +223,13 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => f
                         .body
                         .as_deref()
-                        .map(|b| eval_function_body(b, &env, &mut ctx, 0))
+                        .map(|b| eval_function_body(b, EvalEnv::root(&env), &mut ctx, 0))
                         .unwrap_or(Value::Null),
                     other => other
                         .as_expression()
                         .map(|e| {
                             collect_requires(e, &mut import_set);
-                            eval_expr(e, &env, &mut ctx, 0)
+                            eval_expr(e, EvalEnv::root(&env), &mut ctx, 0)
                         })
                         .unwrap_or(Value::Null),
                 });
@@ -146,23 +239,28 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                     if spec.exported.name() == "default"
                         && let Some(val) = env.get(spec.local.name().as_str())
                     {
-                        exported = Some(val.clone());
+                        exported = Some(ctx.clone_value(val));
                     }
                 }
             }
             Statement::TSExportAssignment(assign) => {
                 collect_requires(&assign.expression, &mut import_set);
-                exported = Some(eval_expr(&assign.expression, &env, &mut ctx, 0));
+                exported = Some(eval_expr(
+                    &assign.expression,
+                    EvalEnv::root(&env),
+                    &mut ctx,
+                    0,
+                ));
             }
             Statement::ExpressionStatement(expr_stmt) => {
                 collect_requires(&expr_stmt.expression, &mut import_set);
                 if let Expression::AssignmentExpression(assign) = &expr_stmt.expression {
                     if is_cjs_export_target(&assign.left) {
-                        exported = Some(eval_expr(&assign.right, &env, &mut ctx, 0));
+                        exported = Some(eval_expr(&assign.right, EvalEnv::root(&env), &mut ctx, 0));
                     } else if assign.operator == AssignmentOperator::Assign
                         && let Some((root, path)) = static_assignment_path(&assign.left)
                     {
-                        let val = eval_expr(&assign.right, &env, &mut ctx, 0);
+                        let val = eval_expr(&assign.right, EvalEnv::root(&env), &mut ctx, 0);
                         if !val.is_null() {
                             if root == "module" && path.first().is_some_and(|k| k == "exports") {
                                 if path.len() > 1 {
@@ -371,14 +469,14 @@ const MAX_EVAL_DEPTH: u8 = 16;
 
 fn eval_function_body(
     body: &FunctionBody<'_>,
-    env: &FxHashMap<String, Value>,
+    env: EvalEnv<'_>,
     ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
-    if depth >= MAX_EVAL_DEPTH {
+    if depth >= MAX_EVAL_DEPTH || ctx.remaining_nodes == 0 {
         return Value::Null;
     }
-    let mut owned_env: Option<FxHashMap<String, Value>> = None;
+    let mut owned_locals: Option<FxHashMap<String, Value>> = None;
     for stmt in &body.statements {
         match stmt {
             Statement::VariableDeclaration(decl) => {
@@ -386,35 +484,46 @@ fn eval_function_body(
                     if let Some(init) = &d.init
                         && let Some(id) = d.id.get_binding_identifier()
                     {
-                        let current = owned_env.as_ref().unwrap_or(env);
+                        let current = owned_locals
+                            .as_ref()
+                            .map_or(env, |l| EvalEnv::with_locals(env.top, l));
                         let val = eval_expr(init, current, ctx, depth + 1);
                         if !val.is_null() {
-                            owned_env
-                                .get_or_insert_with(|| env.clone())
+                            owned_locals
+                                .get_or_insert_with(|| env.locals.cloned().unwrap_or_default())
                                 .insert(id.name.to_string(), val);
                         }
                     }
                 }
             }
             Statement::ExpressionStatement(e) if body.statements.len() == 1 => {
-                return eval_expr(
-                    &e.expression,
-                    owned_env.as_ref().unwrap_or(env),
-                    ctx,
-                    depth + 1,
-                );
+                let current = owned_locals
+                    .as_ref()
+                    .map_or(env, |l| EvalEnv::with_locals(env.top, l));
+                return eval_expr(&e.expression, current, ctx, depth + 1);
             }
             Statement::ExpressionStatement(e) => {
                 if let Expression::AssignmentExpression(assign) = &e.expression
                     && assign.operator == AssignmentOperator::Assign
                     && let Some((root, path)) = static_assignment_path(&assign.left)
                 {
-                    let current = owned_env.as_ref().unwrap_or(env);
-                    if current.contains_key(root) {
+                    let current = owned_locals
+                        .as_ref()
+                        .map_or(env, |l| EvalEnv::with_locals(env.top, l));
+                    if current.get(root).is_some() {
                         let val = eval_expr(&assign.right, current, ctx, depth + 1);
                         if !val.is_null() {
-                            let env_mut = owned_env.get_or_insert_with(|| env.clone());
-                            if let Some(target) = env_mut.get_mut(root) {
+                            let locals = owned_locals
+                                .get_or_insert_with(|| env.locals.cloned().unwrap_or_default());
+                            if !locals.contains_key(root)
+                                && let Some(top_val) = env.top.get(root)
+                            {
+                                let cloned = ctx.clone_value(top_val);
+                                if !cloned.is_null() {
+                                    locals.insert(root.to_string(), cloned);
+                                }
+                            }
+                            if let Some(target) = locals.get_mut(root) {
                                 set_nested_property(target, &path, val);
                             }
                         }
@@ -422,10 +531,13 @@ fn eval_function_body(
                 }
             }
             Statement::ReturnStatement(r) => {
+                let current = owned_locals
+                    .as_ref()
+                    .map_or(env, |l| EvalEnv::with_locals(env.top, l));
                 return r
                     .argument
                     .as_ref()
-                    .map(|a| eval_expr(a, owned_env.as_ref().unwrap_or(env), ctx, depth + 1))
+                    .map(|a| eval_expr(a, current, ctx, depth + 1))
                     .unwrap_or(Value::Null);
             }
             _ => {}
@@ -436,11 +548,11 @@ fn eval_function_body(
 
 fn eval_expr(
     expr: &Expression<'_>,
-    env: &FxHashMap<String, Value>,
+    env: EvalEnv<'_>,
     ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
-    if depth >= MAX_EVAL_DEPTH {
+    if depth >= MAX_EVAL_DEPTH || !ctx.charge_nodes(1) {
         return Value::Null;
     }
     match expr {
@@ -464,7 +576,9 @@ fn eval_expr(
             if matches!(name, "__dirname" | "rootDir") {
                 return Value::String(".".to_string());
             }
-            env.get(name).cloned().unwrap_or(Value::Null)
+            env.get(name)
+                .map(|v| ctx.clone_value(v))
+                .unwrap_or(Value::Null)
         }
         Expression::TemplateLiteral(tpl) => eval_template(tpl, env, ctx, depth + 1),
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
@@ -554,9 +668,12 @@ fn eval_expr(
                 return Value::String(".".to_string());
             }
             let obj = eval_expr(&s.object, env, ctx, depth + 1);
-            obj.get(s.property.name.as_str())
-                .cloned()
-                .unwrap_or(Value::Null)
+            match obj {
+                Value::Object(mut map) => {
+                    map.remove(s.property.name.as_str()).unwrap_or(Value::Null)
+                }
+                _ => Value::Null,
+            }
         }
         Expression::CallExpression(call) => eval_call(call, env, ctx, depth + 1),
         _ => Value::Null,
@@ -582,7 +699,7 @@ fn is_import_x_typescript_preset(
 
 fn eval_template(
     tpl: &oxc_ast::ast::TemplateLiteral<'_>,
-    env: &FxHashMap<String, Value>,
+    env: EvalEnv<'_>,
     ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
@@ -633,7 +750,7 @@ fn is_dir_anchor(expr: &Expression<'_>) -> bool {
 
 fn eval_new_expr(
     n: &oxc_ast::ast::NewExpression<'_>,
-    env: &FxHashMap<String, Value>,
+    env: EvalEnv<'_>,
     ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
@@ -665,7 +782,7 @@ fn eval_new_expr(
 
 fn eval_new_url(
     n: &oxc_ast::ast::NewExpression<'_>,
-    env: &FxHashMap<String, Value>,
+    env: EvalEnv<'_>,
     ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
@@ -683,7 +800,7 @@ fn eval_new_url(
 
 fn eval_call(
     call: &oxc_ast::ast::CallExpression<'_>,
-    env: &FxHashMap<String, Value>,
+    env: EvalEnv<'_>,
     ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
@@ -750,10 +867,13 @@ fn eval_call(
         && let Some(&func) = ctx.fns.get(id.name.as_str())
         && let Some(body) = func.body.as_deref()
     {
-        let (call_env, has_unbound_param) =
+        let (call_locals, has_unbound_param) =
             bind_function_params(func, &call.arguments, env, ctx, depth + 1);
-        let eval_env = call_env.as_ref().unwrap_or(env);
-        let res = eval_function_body(body, eval_env, ctx, depth + 1);
+        let fn_env = match &call_locals {
+            Some(locals) => EvalEnv::with_locals(env.top, locals),
+            None => EvalEnv::root(env.top),
+        };
+        let res = eval_function_body(body, fn_env, ctx, depth + 1);
         let empty_with_unbound =
             has_unbound_param && matches!(&res, Value::Object(m) if m.is_empty());
         if !res.is_null() && !empty_with_unbound {
@@ -901,26 +1021,35 @@ fn is_flat_compat_receiver(expr: &Expression<'_>) -> bool {
 }
 
 /// Bind evaluated call arguments to a local function declaration's parameters.
-/// Returns `(Option<call_env>, has_unbound_param)`.
+/// Arguments are evaluated in `caller_env`; parameter defaults are evaluated in the function's
+/// lexical scope (`caller_env.top`) overlaid with parameters bound so far.
+/// Returns `(Option<call_locals>, has_unbound_param)`.
 fn bind_function_params(
     func: &Function<'_>,
     args: &[Argument<'_>],
-    env: &FxHashMap<String, Value>,
+    caller_env: EvalEnv<'_>,
     ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> (Option<FxHashMap<String, Value>>, bool) {
     if func.params.items.is_empty() && func.params.rest.is_none() {
         return (None, false);
     }
-    let mut local_env = env.clone();
+    let mut local_env: FxHashMap<String, Value> = FxHashMap::default();
     let mut has_unbound = func.params.rest.is_some();
     for (idx, param) in func.params.items.iter().enumerate() {
         let arg_val = args
             .get(idx)
             .and_then(Argument::as_expression)
-            .map(|e| eval_expr(e, env, ctx, depth))
+            .map(|e| eval_expr(e, caller_env, ctx, depth))
             .filter(|v| !v.is_null());
-        if !bind_param_pattern(&param.pattern, arg_val, &mut local_env, env, ctx, depth) {
+        if !bind_param_pattern(
+            &param.pattern,
+            arg_val,
+            &mut local_env,
+            caller_env.top,
+            ctx,
+            depth,
+        ) {
             has_unbound = true;
         }
     }
@@ -931,7 +1060,7 @@ fn bind_param_pattern(
     pattern: &BindingPattern<'_>,
     val: Option<Value>,
     local_env: &mut FxHashMap<String, Value>,
-    caller_env: &FxHashMap<String, Value>,
+    top_env: &FxHashMap<String, Value>,
     ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> bool {
@@ -941,18 +1070,21 @@ fn bind_param_pattern(
                 local_env.insert(id.name.to_string(), v);
                 true
             } else {
+                // Shadow any same-named top-level binding with `Null` (JS `undefined`).
+                local_env.insert(id.name.to_string(), Value::Null);
                 false
             }
         }
         BindingPattern::AssignmentPattern(ap) => {
             let resolved = val.or_else(|| {
-                let v = eval_expr(&ap.right, caller_env, ctx, depth);
+                let default_env = EvalEnv::with_locals(top_env, local_env);
+                let v = eval_expr(&ap.right, default_env, ctx, depth);
                 (!v.is_null()).then_some(v)
             });
-            bind_param_pattern(&ap.left, resolved, local_env, caller_env, ctx, depth)
+            bind_param_pattern(&ap.left, resolved, local_env, top_env, ctx, depth)
         }
         BindingPattern::ObjectPattern(obj) => {
-            let Some(Value::Object(map)) = val else {
+            let Some(Value::Object(mut map)) = val else {
                 return false;
             };
             let mut all_bound = obj.rest.is_none();
@@ -961,8 +1093,8 @@ fn bind_param_pattern(
                     all_bound = false;
                     continue;
                 };
-                let prop_val = key.as_str().and_then(|k| map.get(k).cloned());
-                if !bind_param_pattern(&prop.value, prop_val, local_env, caller_env, ctx, depth) {
+                let prop_val = key.as_str().and_then(|k| map.remove(k));
+                if !bind_param_pattern(&prop.value, prop_val, local_env, top_env, ctx, depth) {
                     all_bound = false;
                 }
             }
@@ -3332,5 +3464,43 @@ main = "src/not-a-prod-entry.ts"
                 .contains(&"@testing-library/jest-dom".to_string()),
             "{ts_fact:?}"
         );
+    }
+
+    #[test]
+    fn preserves_lexical_scope_param_defaults_and_bounds_exponential_eval() {
+        // Calling a top-level helper from inside a wrapper with a same-named parameter must
+        // resolve free identifiers in the helper's declaration scope, not the caller's params.
+        let lexical_src = r#"
+            const config = { entry: './src/root.js' };
+            function readConfig() { return config; }
+            function wrap(config) { return readConfig(); }
+            module.exports = wrap({ entry: './src/caller.js' });
+        "#;
+        let lexical_eval = eval("webpack.config.js", lexical_src);
+        let lexical_fact =
+            extract_webpack_config("webpack", &lexical_eval.value, &lexical_eval.imports);
+        assert_eq!(lexical_fact.entries, ["src/root.js"]);
+
+        // Parameter defaults must see earlier parameters bound in the same call rather than
+        // outer same-named variables.
+        let default_src = r#"
+            const base = { entry: './src/wrong.js' };
+            function wrap(base, config = base) { return config; }
+            module.exports = wrap({ entry: './src/right.js' });
+        "#;
+        let default_eval = eval("webpack.config.js", default_src);
+        let default_fact =
+            extract_webpack_config("webpack", &default_eval.value, &default_eval.imports);
+        assert_eq!(default_fact.entries, ["src/right.js"]);
+
+        // Exponential value doubling across top-level declarations must hit the node budget
+        // cleanly without exhausting memory.
+        let mut blowup = String::from("function pair(x) { return [x, x]; }\nconst v0 = 'leaf';\n");
+        for i in 1..=25 {
+            blowup.push_str(&format!("const v{i} = pair(v{});\n", i - 1));
+        }
+        blowup.push_str("module.exports = { entry: v25 };\n");
+        let blowup_eval = eval("webpack.config.js", &blowup);
+        assert!(blowup_eval.value.is_null() || blowup_eval.value.is_object());
     }
 }

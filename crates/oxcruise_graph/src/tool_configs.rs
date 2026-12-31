@@ -3,6 +3,7 @@
 //! Runs once per manifest directory inside `attach_manifests` (only when
 //! `opts.manifest_tool_configs` is set).
 
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use oxc_allocator::Allocator;
@@ -33,6 +34,9 @@ fn read_dir_names(dir: &Path, overlay: Option<&OverlayFs>) -> Vec<String> {
     names.sort();
     names
 }
+
+/// Maximum tool config file size read from disk (2 MiB).
+const MAX_TOOL_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 
 fn read_file_to_string(
     path: &Path,
@@ -66,7 +70,30 @@ fn read_file_to_string(
             "tool config path is not a regular file",
         ));
     }
-    std::fs::read_to_string(&canon)
+    if meta.len() > MAX_TOOL_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tool config file exceeds maximum supported size",
+        ));
+    }
+    let file = std::fs::File::open(&canon)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tool config path is not a regular file",
+        ));
+    }
+    let mut out = String::new();
+    let n = file
+        .take(MAX_TOOL_CONFIG_BYTES + 1)
+        .read_to_string(&mut out)?;
+    if n as u64 > MAX_TOOL_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tool config file exceeds maximum supported size",
+        ));
+    }
+    Ok(out)
 }
 
 fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
@@ -136,7 +163,8 @@ fn collect_extended_tsconfig_facts(
     overlay: Option<&OverlayFs>,
     push_fact: &mut impl FnMut(ToolConfigFact),
 ) {
-    let mut visited: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut resolved: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut missing: FxHashSet<PathBuf> = FxHashSet::default();
     let mut stack: Vec<(PathBuf, Value, u8)> = vec![(start_dir.to_path_buf(), initial.clone(), 0)];
     while let Some((cur_dir, val, depth)) = stack.pop() {
         if depth >= 4 {
@@ -156,12 +184,19 @@ fn collect_extended_tsconfig_facts(
             }
             let candidates = tsconfig_extends_candidates(&cur_dir, raw);
             for cand in candidates {
-                if !visited.insert(cand.clone()) {
+                if resolved.contains(&cand) {
+                    // Already resolved and processed this winning candidate; do not fall through
+                    // to a lower-priority candidate (such as `<path>/tsconfig.json`).
+                    break;
+                }
+                if missing.contains(&cand) {
                     continue;
                 }
                 let Ok(source) = read_file_to_string(&cand, canon_root, canon_dir, overlay) else {
+                    missing.insert(cand);
                     continue;
                 };
+                resolved.insert(cand.clone());
                 let Ok(ext_val) = serde_json::from_str::<Value>(&strip_jsonc(&source)) else {
                     break;
                 };
@@ -770,5 +805,36 @@ mod tests {
         let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
         let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
         assert!(ts.packages.contains(&"preact".to_string()), "{ts:?}");
+    }
+
+    #[test]
+    fn duplicate_tsconfig_extends_preserves_candidate_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("base")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": ["./base", "./base"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("base.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "preact" } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("base/tsconfig.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "solid-js" } }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(ts.packages.contains(&"preact".to_string()), "{ts:?}");
+        assert!(
+            !ts.packages.contains(&"solid-js".to_string()),
+            "second reference to `./base` must not fall through to lower-priority `base/tsconfig.json`: {ts:?}"
+        );
     }
 }

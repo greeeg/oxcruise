@@ -1901,3 +1901,127 @@ fn unused_exports_skips_duplicate_exports_consumed_by_framework_conventions() {
         "non-route file must still report GET/HEAD duplicate export: {route_dups:?}"
     );
 }
+
+#[test]
+fn unused_packages_fix_withholds_root_dep_imported_by_workspace_tests() {
+    use oxcruise_config::OxcruiseConfig;
+    use oxcruise_core::{DeclaredDep, DeclaredManifest, DepSection, Loc};
+    use oxcruise_rules::Engine;
+
+    let root_pkg = r#"{"dependencies":{"vitest":"2.0.0","dead-pkg":"1.0.0"}}"#;
+    let dep_range = |name: &str| {
+        let needle = format!("\"{name}\":\"");
+        let start = root_pkg.find(&needle).unwrap();
+        let end = start
+            + root_pkg[start..]
+                .find("\",\"")
+                .map_or_else(|| root_pkg[start..].find("\"}}").unwrap() + 1, |i| i + 1);
+        (start as u32, end as u32)
+    };
+    let root_manifest = DeclaredManifest {
+        rel_path: "package.json".into(),
+        rel_dir: String::new(),
+        name: Some("root".into()),
+        deps: vec![
+            DeclaredDep {
+                name: "vitest".into(),
+                section: DepSection::Dependencies,
+                loc: Loc { line: 1, col: 1 },
+                range: dep_range("vitest"),
+                peers: vec![],
+                bins: vec![],
+                installed: true,
+            },
+            DeclaredDep {
+                name: "dead-pkg".into(),
+                section: DepSection::Dependencies,
+                loc: Loc { line: 1, col: 1 },
+                range: dep_range("dead-pkg"),
+                peers: vec![],
+                bins: vec![],
+                installed: true,
+            },
+        ],
+        declared: vec!["dead-pkg".into(), "vitest".into()],
+        entry_files: vec![],
+        browser_entries: vec![],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![],
+    };
+    let pkg_a_manifest = DeclaredManifest {
+        rel_path: "packages/a/package.json".into(),
+        rel_dir: "packages/a".into(),
+        name: Some("pkg-a".into()),
+        deps: vec![],
+        declared: vec![],
+        entry_files: vec![],
+        browser_entries: vec![],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![],
+    };
+
+    let mut graph = Tester::config(json!({})).graph(&[
+        "scripts/x.ts",
+        "packages/a/src/a.test.ts -> vitest [npm-no-pkg]",
+    ]);
+    let mut modules = graph.modules().to_vec();
+    for m in &mut modules {
+        if m.path == "scripts/x.ts" {
+            m.manifest = Some(0);
+        } else if m.path == "packages/a/src/a.test.ts" {
+            m.manifest = Some(1);
+        }
+    }
+    graph = oxcruise_core::Graph::build(modules, graph.edges().to_vec());
+
+    for production in [false, true] {
+        let cfg: OxcruiseConfig = serde_json::from_value(json!({
+            "categories": { "correctness": "off", "suspicious": "off" },
+            "rules": { "unused-packages": { "level": "error", "production": production } }
+        }))
+        .unwrap();
+        let engine = Engine::new(&cfg, None).unwrap();
+        let res = engine.run(
+            &graph,
+            std::path::Path::new("/"),
+            &[],
+            &[root_manifest.clone(), pkg_a_manifest.clone()],
+            None,
+            true,
+        );
+
+        let vitest = res
+            .violations
+            .iter()
+            .find(|v| v.message.contains("`vitest`"))
+            .expect("vitest should still be reported on root package.json");
+        assert!(
+            vitest.fix.is_none(),
+            "production={production}: root vitest imported by workspace test must not be auto-removed"
+        );
+
+        let dead = res
+            .violations
+            .iter()
+            .find(|v| v.message.contains("`dead-pkg`"))
+            .expect("dead-pkg should be reported");
+        let fix = dead
+            .fix
+            .as_ref()
+            .expect("dead-pkg should still receive a safe fix");
+        let mut patched = root_pkg.to_string();
+        for &(s, e, ref repl) in fix.edits.iter().rev() {
+            patched.replace_range(s as usize..e as usize, repl);
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&patched).expect("patched package.json must stay valid JSON");
+        assert!(parsed["dependencies"].get("vitest").is_some());
+        assert!(parsed["dependencies"].get("dead-pkg").is_none());
+    }
+}
