@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{WalkBuilder, WalkState};
 use rayon::prelude::*;
 
@@ -26,9 +27,23 @@ pub struct Expanded {
     pub has_symlinks: bool,
     /// Whether `.gitignore` or git exclude rules could have hidden files during the walk.
     pub has_gitignore: bool,
+    /// Whether every walked entry directory was traversed with complete directory visibility
+    /// (recording all walked dirs, pruned dirs, `node_modules` parents, `package.json` dirs,
+    /// non-source files, and ignored source files) so `LocalIndex` is sound even with `.gitignore`
+    /// or `ignorePatterns`.
+    pub has_complete_walk: bool,
     /// Entry directories whose full source set was added to `sources`.
     pub walked_dirs: Vec<PathBuf>,
-    /// Non-source regular files seen while walking `walked_dirs`.
+    /// Every directory actually read during `walked_dirs` traversal.
+    pub walked_dirs_exact: Vec<PathBuf>,
+    /// Subdirectories skipped (due to `ignorePatterns`, `.gitignore`, or `node_modules`/`.git`).
+    pub pruned_dirs: Vec<PathBuf>,
+    /// Directories that contain a `node_modules` child entry.
+    pub nm_dirs: Vec<PathBuf>,
+    /// Source files inside `walked_dirs_exact` that were excluded by `ignorePatterns` or `.gitignore`.
+    pub ignored_source_files: Vec<PathBuf>,
+    /// Non-source regular files seen while walking `walked_dirs` (including ignored ones when
+    /// `has_complete_walk` is true).
     pub non_source_files: Vec<PathBuf>,
     /// Directories containing a `package.json` seen while walking `walked_dirs`.
     pub pkg_json_dirs: Vec<PathBuf>,
@@ -41,7 +56,10 @@ pub struct Expanded {
 /// of the root. Otherwise the folders above the entry folders are listed one level deep: their
 /// own files are in the tree, and their other folders are `unlisted`.
 pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
-    let mut out = Expanded::default();
+    let mut out = Expanded {
+        has_complete_walk: true,
+        ..Expanded::default()
+    };
     let mut glob_patterns = vec![];
     let mut walked_root = false;
     let mut entry_files = vec![];
@@ -78,10 +96,15 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
             out.has_tsconfig |= w.saw_tsconfig;
             out.has_symlinks |= w.saw_symlink;
             out.has_gitignore |= w.saw_gitignore;
+            out.has_complete_walk &= w.complete_walk;
             out.sources.extend(w.sources);
             out.files.extend(w.files);
             out.non_source_files.extend(w.non_source_files);
             out.pkg_json_dirs.extend(w.pkg_json_dirs);
+            out.walked_dirs_exact.extend(w.walked_dirs_exact);
+            out.pruned_dirs.extend(w.pruned_dirs);
+            out.nm_dirs.extend(w.nm_dirs);
+            out.ignored_source_files.extend(w.ignored_source_files);
             out.walked_dirs.push(abs);
         } else if std::fs::symlink_metadata(&abs).is_ok() {
             errors.push(format!("entry `{e}` is not a regular file or directory"));
@@ -256,7 +279,12 @@ pub fn patch_expanded_for_overlay(
         has_tsconfig,
         has_symlinks: head.has_symlinks,
         has_gitignore: head.has_gitignore,
+        has_complete_walk: false,
         walked_dirs: vec![],
+        walked_dirs_exact: vec![],
+        pruned_dirs: vec![],
+        nm_dirs: vec![],
+        ignored_source_files: vec![],
         non_source_files: vec![],
         pkg_json_dirs: vec![],
     }
@@ -490,9 +518,14 @@ struct WalkDirResult {
     files: Vec<PathBuf>,
     non_source_files: Vec<PathBuf>,
     pkg_json_dirs: Vec<PathBuf>,
+    walked_dirs_exact: Vec<PathBuf>,
+    pruned_dirs: Vec<PathBuf>,
+    nm_dirs: Vec<PathBuf>,
+    ignored_source_files: Vec<PathBuf>,
     saw_tsconfig: bool,
     saw_symlink: bool,
     saw_gitignore: bool,
+    complete_walk: bool,
 }
 
 #[derive(Default)]
@@ -513,7 +546,115 @@ fn walk_dir(dir: &Path, opts: &CruiseOptions) -> WalkDirResult {
     {
         return fast;
     }
+    if let Some(fast_git) = fast_walk_dir_with_gitignore(dir, opts, in_git) {
+        return fast_git;
+    }
     walk_dir_ignore(dir, opts, in_git, in_git || has_gi_ancestor)
+}
+
+struct GitignoreChain {
+    /// Deepest `.gitignore` first, up to shallowest `.gitignore`.
+    files: Vec<Arc<Gitignore>>,
+    /// `.git/info/exclude`, checked after all `.gitignore` files.
+    exclude: Option<Arc<Gitignore>>,
+}
+
+impl GitignoreChain {
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        for gi in &self.files {
+            match gi.matched(path, is_dir) {
+                ignore::Match::Ignore(_) => return true,
+                ignore::Match::Whitelist(_) => return false,
+                ignore::Match::None => {}
+            }
+        }
+        if let Some(ex) = &self.exclude {
+            match ex.matched(path, is_dir) {
+                ignore::Match::Ignore(_) => return true,
+                ignore::Match::Whitelist(_) => return false,
+                ignore::Match::None => {}
+            }
+        }
+        false
+    }
+
+    fn with_dir_gitignore(&self, dir: &Path) -> Arc<Self> {
+        let mut builder = GitignoreBuilder::new(dir);
+        let _ = builder.add(dir.join(".gitignore"));
+        let Ok(gi) = builder.build() else {
+            return Arc::new(Self {
+                files: self.files.clone(),
+                exclude: self.exclude.clone(),
+            });
+        };
+        let mut files = Vec::with_capacity(self.files.len() + 1);
+        files.push(Arc::new(gi));
+        files.extend(self.files.iter().cloned());
+        Arc::new(Self {
+            files,
+            exclude: self.exclude.clone(),
+        })
+    }
+
+    /// Start a fresh ignore chain at a nested repository boundary (`dir/.git` directory),
+    /// dropping outer repository `.gitignore` and `.git/info/exclude` rules.
+    fn for_nested_repo(dir: &Path, has_local_gitignore: bool) -> Arc<Self> {
+        let mut files = Vec::new();
+        if has_local_gitignore {
+            let mut builder = GitignoreBuilder::new(dir);
+            let _ = builder.add(dir.join(".gitignore"));
+            if let Ok(gi) = builder.build() {
+                files.push(Arc::new(gi));
+            }
+        }
+        let ex_path = dir.join(".git").join("info").join("exclude");
+        let exclude = if ex_path.is_file() {
+            let mut b = GitignoreBuilder::new(dir);
+            let _ = b.add(&ex_path);
+            b.build().ok().map(Arc::new)
+        } else {
+            None
+        };
+        Arc::new(Self { files, exclude })
+    }
+}
+
+/// Build the initial `.gitignore` + `.git/info/exclude` chain from ancestors of `dir`.
+/// Returns `None` if `.git` is a file (submodule/worktree) so the caller falls back to `WalkBuilder`.
+fn build_initial_gitignore_chain(dir: &Path, in_git: bool) -> Option<Arc<GitignoreChain>> {
+    let mut files = Vec::new();
+    let mut exclude = None;
+    for ancestor in dir.ancestors() {
+        if ancestor != dir {
+            let gi_path = ancestor.join(".gitignore");
+            if gi_path.is_file() {
+                let mut b = GitignoreBuilder::new(ancestor);
+                let _ = b.add(&gi_path);
+                if let Ok(gi) = b.build() {
+                    files.push(Arc::new(gi));
+                }
+            }
+        }
+        if in_git {
+            let git_path = ancestor.join(".git");
+            if let Ok(meta) = std::fs::symlink_metadata(&git_path) {
+                if !meta.is_dir() {
+                    // Worktree or submodule `.git` file: fall back to `ignore::WalkBuilder`.
+                    return None;
+                }
+                let ex_path = git_path.join("info").join("exclude");
+                if ex_path.is_file() {
+                    let mut b = GitignoreBuilder::new(ancestor);
+                    let _ = b.add(&ex_path);
+                    if let Ok(gi) = b.build() {
+                        exclude = Some(Arc::new(gi));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Some(Arc::new(GitignoreChain { files, exclude }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,41 +665,55 @@ fn read_fast_dir(
     files: &mut Vec<PathBuf>,
     non_source_files: &mut Vec<PathBuf>,
     pkg_json_dirs: &mut Vec<PathBuf>,
+    walked_dirs_exact: &mut Vec<PathBuf>,
+    pruned_dirs: &mut Vec<PathBuf>,
+    nm_dirs: &mut Vec<PathBuf>,
+    ignored_source_files: &mut Vec<PathBuf>,
     saw_tsconfig: &mut bool,
     saw_symlink: &mut bool,
+    saw_read_error: &mut bool,
     subdirs: &mut Vec<PathBuf>,
 ) -> bool {
     let Ok(rd) = std::fs::read_dir(cur_dir) else {
+        *saw_read_error = true;
         return true;
     };
+    walked_dirs_exact.push(cur_dir.to_path_buf());
     let has_ignore = !opts.ignore.is_empty();
     let tree = opts.file_tree;
     for entry in rd {
         let Ok(entry) = entry else {
+            *saw_read_error = true;
             continue;
         };
         let path = entry.path();
         let Some(name) = path.file_name() else {
             continue;
         };
-        if name == ".gitignore" {
+        if name == ".gitignore" || name == ".git" {
             return false;
         }
-        if name == "node_modules" || name == ".git" {
-            continue;
-        }
         let Ok(ft) = entry.file_type() else {
+            *saw_read_error = true;
             continue;
         };
-        let is_dir = ft.is_dir();
-        if has_ignore && !is_path_allowed(&path, is_dir, &opts.root, &opts.ignore) {
-            continue;
-        }
         if ft.is_symlink() {
             *saw_symlink = true;
             continue;
         }
+        let is_dir = ft.is_dir();
+        if name == "node_modules" {
+            if is_dir {
+                nm_dirs.push(cur_dir.to_path_buf());
+                pruned_dirs.push(path);
+            }
+            continue;
+        }
         if is_dir {
+            if has_ignore && !is_path_allowed(&path, true, &opts.root, &opts.ignore) {
+                pruned_dirs.push(path);
+                continue;
+            }
             subdirs.push(path);
         } else if ft.is_file() {
             if !*saw_tsconfig && is_tsconfig_name(name) {
@@ -567,8 +722,15 @@ fn read_fast_dir(
             if name == "package.json" {
                 pkg_json_dirs.push(cur_dir.to_path_buf());
             }
+            let ignored = has_ignore && !is_path_allowed(&path, false, &opts.root, &opts.ignore);
             let source = oxcruise_extract::is_source_path(&path);
-            if source && tree {
+            if ignored {
+                if source {
+                    ignored_source_files.push(path);
+                } else {
+                    non_source_files.push(path);
+                }
+            } else if source && tree {
                 files.push(path.clone());
                 sources.push(path);
             } else if source {
@@ -584,6 +746,380 @@ fn read_fast_dir(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
+fn read_git_dir(
+    cur_dir: &Path,
+    walk_root: &Path,
+    chain: &Arc<GitignoreChain>,
+    opts: &CruiseOptions,
+    raw_entries: &mut Vec<(PathBuf, std::fs::FileType)>,
+    sources: &mut Vec<PathBuf>,
+    files: &mut Vec<PathBuf>,
+    non_source_files: &mut Vec<PathBuf>,
+    pkg_json_dirs: &mut Vec<PathBuf>,
+    walked_dirs_exact: &mut Vec<PathBuf>,
+    pruned_dirs: &mut Vec<PathBuf>,
+    nm_dirs: &mut Vec<PathBuf>,
+    ignored_source_files: &mut Vec<PathBuf>,
+    saw_tsconfig: &mut bool,
+    saw_symlink: &mut bool,
+    saw_read_error: &mut bool,
+    subdirs: &mut Vec<(PathBuf, Arc<GitignoreChain>)>,
+) -> bool {
+    let Ok(rd) = std::fs::read_dir(cur_dir) else {
+        *saw_read_error = true;
+        return true;
+    };
+    walked_dirs_exact.push(cur_dir.to_path_buf());
+    raw_entries.clear();
+    let mut has_local_gitignore = false;
+    let mut has_nested_git_dir = false;
+    for entry in rd {
+        let Ok(entry) = entry else {
+            *saw_read_error = true;
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            *saw_read_error = true;
+            continue;
+        };
+        let path = entry.path();
+        if let Some(name) = path.file_name() {
+            if !has_local_gitignore && name == ".gitignore" {
+                if ft.is_file() {
+                    has_local_gitignore = true;
+                } else if ft.is_symlink() {
+                    // Symlinked `.gitignore`: fall back to `WalkBuilder`, which resolves symlinks.
+                    return false;
+                }
+            } else if cur_dir != walk_root && name == ".git" {
+                if ft.is_dir() {
+                    has_nested_git_dir = true;
+                } else {
+                    // Nested submodule/worktree `.git` file or symlink: fall back to `WalkBuilder`.
+                    return false;
+                }
+            }
+        }
+        raw_entries.push((path, ft));
+    }
+
+    let active_chain = if has_nested_git_dir {
+        GitignoreChain::for_nested_repo(cur_dir, has_local_gitignore)
+    } else if has_local_gitignore {
+        chain.with_dir_gitignore(cur_dir)
+    } else {
+        Arc::clone(chain)
+    };
+
+    let has_ignore = !opts.ignore.is_empty();
+    let tree = opts.file_tree;
+    for (path, ft) in raw_entries.drain(..) {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            *saw_symlink = true;
+            continue;
+        }
+        let is_dir = ft.is_dir();
+        if name == "node_modules" {
+            if is_dir {
+                nm_dirs.push(cur_dir.to_path_buf());
+                pruned_dirs.push(path);
+            }
+            continue;
+        }
+        if name == ".git" {
+            if is_dir {
+                pruned_dirs.push(path);
+            }
+            continue;
+        }
+        if is_dir {
+            if (has_ignore && !is_path_allowed(&path, true, &opts.root, &opts.ignore))
+                || active_chain.is_ignored(&path, true)
+            {
+                pruned_dirs.push(path);
+                continue;
+            }
+            subdirs.push((path, Arc::clone(&active_chain)));
+        } else if ft.is_file() {
+            if !*saw_tsconfig && is_tsconfig_name(name) {
+                *saw_tsconfig = true;
+            }
+            if name == "package.json" {
+                pkg_json_dirs.push(cur_dir.to_path_buf());
+            }
+            let ignored = (has_ignore && !is_path_allowed(&path, false, &opts.root, &opts.ignore))
+                || active_chain.is_ignored(&path, false);
+            let source = oxcruise_extract::is_source_path(&path);
+            if ignored {
+                if source {
+                    ignored_source_files.push(path);
+                } else {
+                    non_source_files.push(path);
+                }
+            } else if source && tree {
+                files.push(path.clone());
+                sources.push(path);
+            } else if source {
+                sources.push(path);
+            } else if tree {
+                non_source_files.push(path.clone());
+                files.push(path);
+            } else {
+                non_source_files.push(path);
+            }
+        }
+    }
+    true
+}
+
+/// Fast parallel `std::fs::read_dir` walk with `.gitignore` and `.git/info/exclude` matching.
+/// Records complete directory visibility (`walked_dirs_exact`, `pruned_dirs`, `nm_dirs`,
+/// `ignored_source_files`, `non_source_files`, `pkg_json_dirs`) so `LocalIndex` and manifest
+/// attachment stay sound without extra syscalls.
+fn fast_walk_dir_with_gitignore(
+    dir: &Path,
+    opts: &CruiseOptions,
+    in_git: bool,
+) -> Option<WalkDirResult> {
+    if let Some(name) = dir.file_name()
+        && (name == "node_modules" || name == ".git")
+    {
+        return Some(WalkDirResult {
+            saw_gitignore: true,
+            complete_walk: true,
+            pruned_dirs: vec![dir.to_path_buf()],
+            ..WalkDirResult::default()
+        });
+    }
+    if !opts.ignore.is_empty() && !is_path_allowed(dir, true, &opts.root, &opts.ignore) {
+        return Some(WalkDirResult {
+            saw_gitignore: true,
+            complete_walk: true,
+            pruned_dirs: vec![dir.to_path_buf()],
+            ..WalkDirResult::default()
+        });
+    }
+    let root_chain = build_initial_gitignore_chain(dir, in_git)?;
+
+    let in_rayon = rayon::current_thread_index().is_some();
+    let worker_count = fast_walk_threads(opts.threads);
+    let effective_workers = if in_rayon {
+        worker_count.min(rayon::current_num_threads())
+    } else {
+        worker_count
+    };
+
+    if effective_workers <= 1 {
+        let mut stack = vec![(dir.to_path_buf(), root_chain)];
+        let mut out = WalkDirResult {
+            saw_gitignore: true,
+            complete_walk: true,
+            ..WalkDirResult::default()
+        };
+        let mut raw_entries = Vec::new();
+        let mut subdirs = Vec::new();
+        let mut saw_read_error = false;
+        while let Some((cur_dir, chain)) = stack.pop() {
+            subdirs.clear();
+            if !read_git_dir(
+                &cur_dir,
+                dir,
+                &chain,
+                opts,
+                &mut raw_entries,
+                &mut out.sources,
+                &mut out.files,
+                &mut out.non_source_files,
+                &mut out.pkg_json_dirs,
+                &mut out.walked_dirs_exact,
+                &mut out.pruned_dirs,
+                &mut out.nm_dirs,
+                &mut out.ignored_source_files,
+                &mut out.saw_tsconfig,
+                &mut out.saw_symlink,
+                &mut saw_read_error,
+                &mut subdirs,
+            ) {
+                return None;
+            }
+            stack.append(&mut subdirs);
+        }
+        out.complete_walk = !saw_read_error;
+        return Some(out);
+    }
+
+    struct GitQueueState {
+        dirs: Vec<(PathBuf, Arc<GitignoreChain>)>,
+        active: usize,
+        done: bool,
+    }
+
+    struct GitQueue {
+        state: Mutex<GitQueueState>,
+        cond: Condvar,
+    }
+
+    let queue = GitQueue {
+        state: Mutex::new(GitQueueState {
+            dirs: vec![(dir.to_path_buf(), root_chain)],
+            active: 0,
+            done: false,
+        }),
+        cond: Condvar::new(),
+    };
+    let abort = AtomicBool::new(false);
+    let shared = Mutex::new(WalkDirResult {
+        saw_gitignore: true,
+        complete_walk: true,
+        ..WalkDirResult::default()
+    });
+
+    let run_worker = || {
+        let mut local_sources = Vec::new();
+        let mut local_files = Vec::new();
+        let mut local_non_source = Vec::new();
+        let mut local_pkg_json_dirs = Vec::new();
+        let mut local_walked_dirs_exact = Vec::new();
+        let mut local_pruned_dirs = Vec::new();
+        let mut local_nm_dirs = Vec::new();
+        let mut local_ignored_source = Vec::new();
+        let mut local_saw_tsconfig = false;
+        let mut local_saw_symlink = false;
+        let mut local_saw_read_error = false;
+        let mut raw_entries = Vec::new();
+        let mut subdirs = Vec::new();
+        let mut current: Option<(PathBuf, Arc<GitignoreChain>)> = None;
+
+        'outer: loop {
+            if abort.load(Ordering::Relaxed) {
+                break 'outer;
+            }
+            let (cur_dir, chain) = match current.take() {
+                Some(item) => item,
+                None => {
+                    let mut st = queue.state.lock().expect("poisoned");
+                    loop {
+                        if st.done || abort.load(Ordering::Relaxed) {
+                            break 'outer;
+                        }
+                        if let Some(item) = st.dirs.pop() {
+                            st.active += 1;
+                            break item;
+                        }
+                        if st.active == 0 {
+                            st.done = true;
+                            queue.cond.notify_all();
+                            break 'outer;
+                        }
+                        st = queue.cond.wait(st).expect("poisoned");
+                    }
+                }
+            };
+
+            subdirs.clear();
+            if !read_git_dir(
+                &cur_dir,
+                dir,
+                &chain,
+                opts,
+                &mut raw_entries,
+                &mut local_sources,
+                &mut local_files,
+                &mut local_non_source,
+                &mut local_pkg_json_dirs,
+                &mut local_walked_dirs_exact,
+                &mut local_pruned_dirs,
+                &mut local_nm_dirs,
+                &mut local_ignored_source,
+                &mut local_saw_tsconfig,
+                &mut local_saw_symlink,
+                &mut local_saw_read_error,
+                &mut subdirs,
+            ) {
+                abort.store(true, Ordering::Relaxed);
+                let mut st = queue.state.lock().expect("poisoned");
+                st.done = true;
+                queue.cond.notify_all();
+                return;
+            }
+
+            if let Some(next) = subdirs.pop() {
+                current = Some(next);
+                if !subdirs.is_empty() {
+                    let mut st = queue.state.lock().expect("poisoned");
+                    st.dirs.append(&mut subdirs);
+                    if st.dirs.len() == 1 {
+                        queue.cond.notify_one();
+                    } else {
+                        queue.cond.notify_all();
+                    }
+                }
+            } else {
+                let mut st = queue.state.lock().expect("poisoned");
+                if st.done || abort.load(Ordering::Relaxed) {
+                    st.active -= 1;
+                    if st.active == 0 {
+                        st.done = true;
+                        queue.cond.notify_all();
+                    }
+                    break 'outer;
+                }
+                if let Some(item) = st.dirs.pop() {
+                    current = Some(item);
+                } else {
+                    st.active -= 1;
+                    if st.active == 0 {
+                        st.done = true;
+                        queue.cond.notify_all();
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        if abort.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut guard = shared.lock().expect("poisoned");
+        guard.sources.append(&mut local_sources);
+        guard.files.append(&mut local_files);
+        guard.non_source_files.append(&mut local_non_source);
+        guard.pkg_json_dirs.append(&mut local_pkg_json_dirs);
+        guard.walked_dirs_exact.append(&mut local_walked_dirs_exact);
+        guard.pruned_dirs.append(&mut local_pruned_dirs);
+        guard.nm_dirs.append(&mut local_nm_dirs);
+        guard.ignored_source_files.append(&mut local_ignored_source);
+        guard.saw_tsconfig |= local_saw_tsconfig;
+        guard.saw_symlink |= local_saw_symlink;
+        guard.complete_walk &= !local_saw_read_error;
+    };
+
+    if in_rayon {
+        rayon::scope(|s| {
+            for _ in 1..effective_workers {
+                s.spawn(|_| run_worker());
+            }
+            run_worker();
+        });
+    } else {
+        std::thread::scope(|s| {
+            for _ in 1..effective_workers {
+                s.spawn(run_worker);
+            }
+            run_worker();
+        });
+    }
+
+    if abort.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(shared.into_inner().expect("poisoned"))
+}
+
 /// Fast parallel `std::fs::read_dir` walk when no `.git` or `.gitignore` ancestor exists.
 /// Aborts and returns `None` if any nested `.gitignore` is encountered, falling back to
 /// `ignore::WalkBuilder`.
@@ -591,10 +1127,18 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
     if let Some(name) = dir.file_name()
         && (name == "node_modules" || name == ".git")
     {
-        return Some(WalkDirResult::default());
+        return Some(WalkDirResult {
+            complete_walk: true,
+            pruned_dirs: vec![dir.to_path_buf()],
+            ..WalkDirResult::default()
+        });
     }
     if !opts.ignore.is_empty() && !is_path_allowed(dir, true, &opts.root, &opts.ignore) {
-        return Some(WalkDirResult::default());
+        return Some(WalkDirResult {
+            complete_walk: true,
+            pruned_dirs: vec![dir.to_path_buf()],
+            ..WalkDirResult::default()
+        });
     }
 
     let in_rayon = rayon::current_thread_index().is_some();
@@ -607,8 +1151,12 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
 
     if effective_workers <= 1 {
         let mut stack = vec![dir.to_path_buf()];
-        let mut out = WalkDirResult::default();
+        let mut out = WalkDirResult {
+            complete_walk: true,
+            ..WalkDirResult::default()
+        };
         let mut subdirs = Vec::new();
+        let mut saw_read_error = false;
         while let Some(cur_dir) = stack.pop() {
             subdirs.clear();
             if !read_fast_dir(
@@ -618,14 +1166,20 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
                 &mut out.files,
                 &mut out.non_source_files,
                 &mut out.pkg_json_dirs,
+                &mut out.walked_dirs_exact,
+                &mut out.pruned_dirs,
+                &mut out.nm_dirs,
+                &mut out.ignored_source_files,
                 &mut out.saw_tsconfig,
                 &mut out.saw_symlink,
+                &mut saw_read_error,
                 &mut subdirs,
             ) {
                 return None;
             }
             stack.append(&mut subdirs);
         }
+        out.complete_walk = !saw_read_error;
         return Some(out);
     }
 
@@ -649,15 +1203,23 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
         cond: Condvar::new(),
     };
     let abort = AtomicBool::new(false);
-    let shared = Mutex::new(WalkDirResult::default());
+    let shared = Mutex::new(WalkDirResult {
+        complete_walk: true,
+        ..WalkDirResult::default()
+    });
 
     let run_worker = || {
         let mut local_sources = Vec::new();
         let mut local_files = Vec::new();
         let mut local_non_source = Vec::new();
         let mut local_pkg_json_dirs = Vec::new();
+        let mut local_walked_dirs_exact = Vec::new();
+        let mut local_pruned_dirs = Vec::new();
+        let mut local_nm_dirs = Vec::new();
+        let mut local_ignored_source = Vec::new();
         let mut local_saw_tsconfig = false;
         let mut local_saw_symlink = false;
+        let mut local_saw_read_error = false;
         let mut subdirs = Vec::new();
         let mut current: Option<PathBuf> = None;
 
@@ -695,8 +1257,13 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
                 &mut local_files,
                 &mut local_non_source,
                 &mut local_pkg_json_dirs,
+                &mut local_walked_dirs_exact,
+                &mut local_pruned_dirs,
+                &mut local_nm_dirs,
+                &mut local_ignored_source,
                 &mut local_saw_tsconfig,
                 &mut local_saw_symlink,
+                &mut local_saw_read_error,
                 &mut subdirs,
             ) {
                 abort.store(true, Ordering::Relaxed);
@@ -747,8 +1314,10 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
             && local_files.is_empty()
             && local_non_source.is_empty()
             && local_pkg_json_dirs.is_empty()
+            && local_walked_dirs_exact.is_empty()
             && !local_saw_tsconfig
             && !local_saw_symlink
+            && !local_saw_read_error
         {
             return;
         }
@@ -757,8 +1326,13 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
         guard.files.append(&mut local_files);
         guard.non_source_files.append(&mut local_non_source);
         guard.pkg_json_dirs.append(&mut local_pkg_json_dirs);
+        guard.walked_dirs_exact.append(&mut local_walked_dirs_exact);
+        guard.pruned_dirs.append(&mut local_pruned_dirs);
+        guard.nm_dirs.append(&mut local_nm_dirs);
+        guard.ignored_source_files.append(&mut local_ignored_source);
         guard.saw_tsconfig |= local_saw_tsconfig;
         guard.saw_symlink |= local_saw_symlink;
+        guard.complete_walk &= !local_saw_read_error;
     };
 
     if in_rayon {
@@ -880,9 +1454,14 @@ fn walk_dir_ignore(
         files: lists.files,
         non_source_files: lists.non_source_files,
         pkg_json_dirs: lists.pkg_json_dirs,
+        walked_dirs_exact: vec![],
+        pruned_dirs: vec![],
+        nm_dirs: vec![],
+        ignored_source_files: vec![],
         saw_tsconfig: saw_tsconfig.load(Ordering::Relaxed),
         saw_symlink: saw_symlink.load(Ordering::Relaxed),
         saw_gitignore: saw_gitignore.load(Ordering::Relaxed),
+        complete_walk: false,
     }
 }
 
@@ -1005,6 +1584,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn fast_walk_with_gitignore_matches_ignore_walk_across_thread_counts() {
+        let root = mk_temp_dir("git_walk_parity");
+        let git_info = root.join(".git/info");
+        let sub = root.join("src/nested");
+        let kept_dir = root.join("src/kept");
+        let nm = root.join("src/node_modules/pkg");
+        std::fs::create_dir_all(&git_info).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&kept_dir).unwrap();
+        std::fs::create_dir_all(&nm).unwrap();
+
+        std::fs::write(root.join(".gitignore"), "*.gen.ts\nignored_dir/\n").unwrap();
+        std::fs::write(git_info.join("exclude"), "excluded.ts\n").unwrap();
+        std::fs::write(sub.join(".gitignore"), "local_secret.ts\n!keep.gen.ts\n").unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(root.join("excluded.ts"), "export const e = 1;\n").unwrap();
+        std::fs::write(kept_dir.join("app.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(kept_dir.join("foo.gen.ts"), "export const g = 1;\n").unwrap();
+        std::fs::write(kept_dir.join("logo.png"), "png").unwrap();
+        std::fs::write(sub.join("local_secret.ts"), "export const s = 1;\n").unwrap();
+        std::fs::write(sub.join("keep.gen.ts"), "export const k = 1;\n").unwrap();
+        std::fs::write(sub.join("ok.ts"), "export const o = 1;\n").unwrap();
+        std::fs::write(nm.join("index.js"), "module.exports = {};\n").unwrap();
+
+        for tree in [false, true] {
+            let mut opts = CruiseOptions::new(root.clone(), vec![".".to_string()]);
+            opts.file_tree = tree;
+            opts.ignore = PathMatcher::new(&["src/kept/foo.gen.ts".to_string()]).unwrap();
+
+            let expected = normalize_result(walk_dir_ignore(&root, &opts, true, true));
+            for threads in [1usize, 2, 4] {
+                opts.threads = Some(threads);
+                let fast =
+                    fast_walk_dir_with_gitignore(&root, &opts, true).expect("standard .git dir");
+                assert!(fast.complete_walk);
+                assert!(fast.nm_dirs.contains(&root.join("src")));
+                assert!(fast.pkg_json_dirs.contains(&root));
+                assert!(
+                    fast.ignored_source_files
+                        .contains(&sub.join("local_secret.ts"))
+                );
+                assert!(fast.non_source_files.contains(&kept_dir.join("logo.png")));
+                assert_eq!(
+                    normalize_result(fast),
+                    expected,
+                    "git walk mismatch (tree={tree}, threads={threads})"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn is_path_allowed_handles_double_slash_root() {
@@ -1027,5 +1661,127 @@ mod tests {
             Path::new("//"),
             &ignore
         ));
+    }
+
+    #[test]
+    fn fast_walk_with_gitignore_resets_rules_at_nested_git_repo_and_records_pruned_entry() {
+        let root = mk_temp_dir("nested_git_and_pruned");
+        let outer_git = root.join(".git/info");
+        let nested_git = root.join("nested/.git/info");
+        let hidden = root.join("hidden");
+        let src = root.join("src");
+        std::fs::create_dir_all(&outer_git).unwrap();
+        std::fs::create_dir_all(&nested_git).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+
+        std::fs::write(root.join(".gitignore"), "*.generated.ts\n").unwrap();
+        std::fs::write(nested_git.join("exclude"), "inner_excluded.ts\n").unwrap();
+        std::fs::write(root.join("src/outer.generated.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(
+            root.join("nested/keep.generated.ts"),
+            "export const b = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("nested/inner_excluded.ts"),
+            "export const c = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(hidden.join("value.ts"), "export const h = 1;\n").unwrap();
+
+        let mut opts = CruiseOptions::new(root.clone(), vec![".".to_string()]);
+        for threads in [1usize, 2] {
+            opts.threads = Some(threads);
+            let fast = fast_walk_dir_with_gitignore(&root, &opts, true).expect("nested .git dir");
+            assert!(
+                !fast.sources.contains(&root.join("src/outer.generated.ts")),
+                "outer gitignore must still ignore outer files"
+            );
+            assert!(
+                fast.sources
+                    .contains(&root.join("nested/keep.generated.ts")),
+                "outer gitignore must not ignore files inside nested git repo (threads={threads})"
+            );
+            assert!(
+                !fast
+                    .sources
+                    .contains(&root.join("nested/inner_excluded.ts")),
+                "nested .git/info/exclude must be applied inside nested git repo (threads={threads})"
+            );
+        }
+
+        // Ignored entry directory must be recorded in `pruned_dirs`.
+        let mut ignored_opts =
+            CruiseOptions::new(root.clone(), vec!["hidden".to_string(), "src".to_string()]);
+        ignored_opts.ignore = PathMatcher::new(&["hidden/**".to_string()]).unwrap();
+        let skipped = fast_walk_dir_with_gitignore(&hidden, &ignored_opts, true).unwrap();
+        assert!(
+            skipped.pruned_dirs.contains(&hidden),
+            "skipped ignored entry dir must be recorded as pruned: {:?}",
+            skipped.pruned_dirs
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_disables_complete_walk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = mk_temp_dir("unreadable_dir");
+        let git_dir = root.join(".git");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("a.ts"), "export const a = 1;\n").unwrap();
+
+        // Execute-only directory: `read_dir` fails while direct file access still works.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        let mut opts = CruiseOptions::new(root.clone(), vec![".".to_string()]);
+        for threads in [1usize, 2] {
+            opts.threads = Some(threads);
+            let res = fast_walk_dir_with_gitignore(&root, &opts, true).unwrap();
+            // Root users can still read mode 0111 directories; only assert when `read_dir` failed.
+            if std::fs::read_dir(&locked).is_err() {
+                assert!(
+                    !res.complete_walk,
+                    "read_dir failure must invalidate complete_walk (threads={threads})"
+                );
+            }
+        }
+
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_gitignore_is_respected() {
+        let root = mk_temp_dir("symlink_gitignore");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("config/shared.gitignore"), "secret.ts\n").unwrap();
+        std::os::unix::fs::symlink(
+            root.join("config/shared.gitignore"),
+            root.join(".gitignore"),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/keep.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.join("src/secret.ts"), "export const s = 2;\n").unwrap();
+
+        let opts = CruiseOptions::new(root.clone(), vec![".".to_string()]);
+        let expanded = expand_entries(&opts).unwrap();
+        assert!(expanded.sources.contains(&root.join("src/keep.ts")));
+        assert!(
+            !expanded.sources.contains(&root.join("src/secret.ts")),
+            "symlinked .gitignore must exclude secret.ts: {:?}",
+            expanded.sources
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

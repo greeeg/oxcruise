@@ -29,12 +29,12 @@ Values show the best wall time of 3 runs (1 run at 50,000 modules and above) and
 
 | Target | Oxcruise (time / peak RSS) | dependency-cruiser 18.9.1 | Speedup |
 | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.34 s / 230 MB | 35.41 s / 1655 MB | 105.3x |
-| 1,000 modules (synthetic JS) | 0.01 s / 19 MB | 0.41 s / 149 MB | 30x |
-| 5,000 modules (synthetic JS) | 0.05 s / 49 MB | 1.25 s / 336 MB | 28x |
-| 20,000 modules (synthetic JS) | 0.20 s / 103 MB | 4.39 s / 969 MB | 22x |
-| 50,000 modules (synthetic JS, 1 run) | 0.72 s / 204 MB | not run | |
-| 100,000 modules (synthetic JS, 1 run) | 1.82 s / 358 MB | not run | |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.25 s / 211 MB | 35.22 s / 1671 MB | 138.8x |
+| 1,000 modules (synthetic JS) | 0.01 s / 20 MB | 0.35 s / 147 MB | 23x |
+| 5,000 modules (synthetic JS) | 0.05 s / 48 MB | 1.10 s / 335 MB | 24x |
+| 20,000 modules (synthetic JS) | 0.18 s / 105 MB | 3.61 s / 967 MB | 20x |
+| 50,000 modules (synthetic JS, 1 run) | 0.53 s / 205 MB | not run | |
+| 100,000 modules (synthetic JS, 1 run) | 2.02 s / 358 MB | not run | |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 
@@ -48,7 +48,7 @@ See [Performance](/features/performance) for architecture details and micro-benc
 * **Dual packages.** Oxcruise resolves them by import syntax, as Node.js does. See [Conformance with dependency-cruiser](#conformance-with-dependency-cruiser).
 * **Merged syntax kinds.** A module that both imports and re-exports one module has both kinds on that dependency.
 * **No TypeScript install.** Oxcruise parses TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro, and MDX directly.
-* **Always extracted.** Oxcruise extracts JSDoc imports, triple-slash directives, `new URL("./x", import.meta.url)`, and `new Worker(new URL(...))` by default.
+* **Always extracted.** Oxcruise extracts JSDoc imports, triple-slash directives, `new URL("./x", import.meta.url)`, `new Worker("./x")` and `new SharedWorker("./x")` (relative paths or `new URL(...)`), and `import.meta.resolve("x")` by default.
 * **`calls` replaces `exoticRequireStrings`.** The first string argument of the function becomes a dependency. It resolves as an ES import unless the function name starts with `require`.
 * **AMD.** Ids without a leading `./` resolve like package specifiers. Oxcruise does not read the requirejs `baseUrl` and `paths` config.
 

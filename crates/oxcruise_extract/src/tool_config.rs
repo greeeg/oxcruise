@@ -8,16 +8,193 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentTarget, BinaryOperator,
-    ExportDefaultDeclarationKind, Expression, FunctionBody, ObjectPropertyKind, PropertyKey,
-    Statement,
+    Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget,
+    BinaryOperator, BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression,
+    FormalParameters, Function, FunctionBody, MemberExpression, ObjectPropertyKind, PropertyKey,
+    Statement, VariableDeclaration,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
+use oxc_syntax::module_record::ImportImportName;
 use oxcruise_core::ToolConfigFact;
 pub use oxcruise_core::bare_package_name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Value};
+
+const PROVIDE_PLUGIN_KEY: &str = "__oxcruiseProvidePlugin";
+const PROVIDE_PLUGIN_LOCAL_KEY: &str = "__oxcruiseProvideLocal";
+const ROLLUP_BABEL_KEY: &str = "__oxcruiseRollupBabel";
+
+/// Maximum total JSON value nodes evaluated/cloned across a single JS/TS config file so chained
+/// local helper calls (e.g. `pair(x) => [x, x]`) cannot grow memory exponentially.
+const MAX_EVAL_NODES: usize = 32_768;
+/// Maximum total string bytes allocated/cloned across a single JS/TS config file so repeated
+/// string concatenation (`s1 = s0 + s0`) or large local clones cannot OOM.
+const MAX_EVAL_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum expression nodes visited while scanning `require(...)` calls.
+const MAX_REQUIRE_SCAN_NODES: usize = 65_536;
+
+/// Local identifier bindings imported from specific tool packages that carry semantic options.
+struct ConfigEvalCtx<'a> {
+    fns: FxHashMap<&'a str, &'a Function<'a>>,
+    rollup_babel_fns: FxHashSet<&'a str>,
+    import_x_bindings: FxHashSet<&'a str>,
+    import_x_flat_configs: FxHashSet<&'a str>,
+    extra_imports: FxHashSet<String>,
+    /// Variable bindings whose evaluated value came from a resolved-local path expression
+    /// (`path.resolve`, `path.join`, `new URL`, `__dirname`, `require.resolve("./...")`).
+    local_path_vars: FxHashSet<String>,
+    /// Set whenever evaluating the current expression touches a resolved-local path expression.
+    saw_local_path: bool,
+    remaining_nodes: usize,
+    remaining_bytes: usize,
+}
+
+impl Default for ConfigEvalCtx<'_> {
+    fn default() -> Self {
+        Self {
+            fns: FxHashMap::default(),
+            rollup_babel_fns: FxHashSet::default(),
+            import_x_bindings: FxHashSet::default(),
+            import_x_flat_configs: FxHashSet::default(),
+            extra_imports: FxHashSet::default(),
+            local_path_vars: FxHashSet::default(),
+            saw_local_path: false,
+            remaining_nodes: MAX_EVAL_NODES,
+            remaining_bytes: MAX_EVAL_BYTES,
+        }
+    }
+}
+
+impl ConfigEvalCtx<'_> {
+    fn charge_nodes(&mut self, n: usize) -> bool {
+        if self.remaining_nodes < n {
+            self.remaining_nodes = 0;
+            return false;
+        }
+        self.remaining_nodes -= n;
+        true
+    }
+
+    fn charge_bytes(&mut self, n: usize) -> bool {
+        if self.remaining_bytes < n {
+            self.remaining_bytes = 0;
+            return false;
+        }
+        self.remaining_bytes -= n;
+        true
+    }
+
+    fn exhausted(&self) -> bool {
+        self.remaining_nodes == 0 || self.remaining_bytes == 0
+    }
+
+    fn clone_value(&mut self, val: &Value) -> Value {
+        let (nodes, bytes) = count_value_cost(
+            val,
+            self.remaining_nodes.saturating_add(1),
+            self.remaining_bytes.saturating_add(1),
+        );
+        if !self.charge_nodes(nodes) || !self.charge_bytes(bytes) {
+            return Value::Null;
+        }
+        val.clone()
+    }
+
+    fn clone_locals(
+        &mut self,
+        locals: Option<&FxHashMap<String, Value>>,
+    ) -> Option<FxHashMap<String, Value>> {
+        let Some(map) = locals else {
+            return Some(FxHashMap::default());
+        };
+        let mut out = FxHashMap::with_capacity_and_hasher(map.len(), Default::default());
+        for (k, v) in map {
+            if !self.charge_bytes(k.len()) {
+                return None;
+            }
+            let cloned = if v.is_null() {
+                Value::Null
+            } else {
+                let c = self.clone_value(v);
+                if c.is_null() && self.exhausted() {
+                    return None;
+                }
+                c
+            };
+            out.insert(k.clone(), cloned);
+        }
+        Some(out)
+    }
+}
+
+fn count_value_cost(val: &Value, node_limit: usize, byte_limit: usize) -> (usize, usize) {
+    let mut nodes = 1usize;
+    let mut bytes = match val {
+        Value::String(s) => s.len(),
+        _ => 0,
+    };
+    if nodes >= node_limit || bytes >= byte_limit {
+        return (nodes.min(node_limit), bytes.min(byte_limit));
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                let (n, b) = count_value_cost(item, node_limit - nodes, byte_limit - bytes);
+                nodes = nodes.saturating_add(n);
+                bytes = bytes.saturating_add(b);
+                if nodes >= node_limit || bytes >= byte_limit {
+                    return (nodes.min(node_limit), bytes.min(byte_limit));
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                bytes = bytes.saturating_add(k.len());
+                if bytes >= byte_limit {
+                    return (nodes.min(node_limit), byte_limit);
+                }
+                let (n, b) = count_value_cost(v, node_limit - nodes, byte_limit - bytes);
+                nodes = nodes.saturating_add(n);
+                bytes = bytes.saturating_add(b);
+                if nodes >= node_limit || bytes >= byte_limit {
+                    return (nodes.min(node_limit), bytes.min(byte_limit));
+                }
+            }
+        }
+        _ => {}
+    }
+    (nodes, bytes)
+}
+
+/// Lexical lookup scope: optional per-call local bindings shadowing the module's top-level scope.
+#[derive(Clone, Copy)]
+struct EvalEnv<'a> {
+    top: &'a FxHashMap<String, Value>,
+    locals: Option<&'a FxHashMap<String, Value>>,
+}
+
+impl<'a> EvalEnv<'a> {
+    fn root(top: &'a FxHashMap<String, Value>) -> Self {
+        Self { top, locals: None }
+    }
+
+    fn with_locals(
+        top: &'a FxHashMap<String, Value>,
+        locals: &'a FxHashMap<String, Value>,
+    ) -> Self {
+        Self {
+            top,
+            locals: Some(locals),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&'a Value> {
+        self.locals
+            .and_then(|l| l.get(name))
+            .or_else(|| self.top.get(name))
+    }
+}
 
 /// Result of statically evaluating a JS/TS configuration file.
 #[derive(Debug, Default, Clone)]
@@ -39,30 +216,107 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
     }
 
     let mut import_set: FxHashSet<String> = FxHashSet::default();
+    let mut ctx = ConfigEvalCtx::default();
     if let Some(record) = &ret.module_record {
         for spec in record.requested_modules.keys() {
             if let Some(pkg) = bare_package_name(spec.as_str()) {
                 import_set.insert(pkg);
             }
         }
+        for entry in &record.import_entries {
+            let spec = entry.module_request.name.as_str();
+            let local = entry.local_name.name.as_str();
+            if matches!(
+                bare_package_name(spec).as_deref(),
+                Some("@rollup/plugin-babel" | "rollup-plugin-babel")
+            ) {
+                match &entry.import_name {
+                    ImportImportName::Default(_) => {
+                        ctx.rollup_babel_fns.insert(local);
+                    }
+                    ImportImportName::Name(n)
+                        if matches!(
+                            n.name.as_str(),
+                            "babel" | "getBabelOutputPlugin" | "default"
+                        ) =>
+                    {
+                        ctx.rollup_babel_fns.insert(local);
+                    }
+                    _ => {}
+                }
+            } else if bare_package_name(spec).as_deref() == Some("eslint-plugin-import-x") {
+                match &entry.import_name {
+                    ImportImportName::Default(_) | ImportImportName::NamespaceObject => {
+                        ctx.import_x_bindings.insert(local);
+                    }
+                    ImportImportName::Name(n) if n.name.as_str() == "flatConfigs" => {
+                        ctx.import_x_flat_configs.insert(local);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for stmt in &ret.program.body {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id
+                    && f.body.is_some()
+                {
+                    ctx.fns.insert(id.name.as_str(), f.as_ref());
+                }
+            }
+            Statement::ExportDeclaration(exp) => {
+                if let Declaration::FunctionDeclaration(f) = &exp.declaration
+                    && let Some(id) = &f.id
+                    && f.body.is_some()
+                {
+                    ctx.fns.insert(id.name.as_str(), f.as_ref());
+                }
+            }
+            _ => {}
+        }
     }
 
     let mut env: FxHashMap<String, Value> = FxHashMap::default();
     let mut exported: Option<Value> = None;
 
+    fn eval_top_var_decl<'a>(
+        decl: &VariableDeclaration<'a>,
+        env: &mut FxHashMap<String, Value>,
+        import_set: &mut FxHashSet<String>,
+        ctx: &mut ConfigEvalCtx<'a>,
+    ) {
+        for d in &decl.declarations {
+            if let Some(init) = &d.init {
+                collect_requires(init, import_set);
+                record_cjs_plugin_binding(&d.id, init, ctx);
+                if let Some(id) = d.id.get_binding_identifier() {
+                    let prev_local = std::mem::replace(&mut ctx.saw_local_path, false);
+                    let val = eval_expr(init, EvalEnv::root(env), ctx, 0);
+                    let was_local = std::mem::replace(&mut ctx.saw_local_path, prev_local);
+                    if !val.is_null() {
+                        env.insert(id.name.to_string(), val);
+                        if was_local {
+                            ctx.local_path_vars.insert(id.name.to_string());
+                        } else {
+                            ctx.local_path_vars.remove(id.name.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for stmt in &ret.program.body {
         match stmt {
             Statement::VariableDeclaration(decl) => {
-                for d in &decl.declarations {
-                    if let Some(init) = &d.init {
-                        collect_requires(init, &mut import_set);
-                        if let Some(id) = d.id.get_binding_identifier() {
-                            let val = eval_expr(init, &env, 0);
-                            if !val.is_null() {
-                                env.insert(id.name.to_string(), val);
-                            }
-                        }
-                    }
+                eval_top_var_decl(decl, &mut env, &mut import_set, &mut ctx);
+            }
+            Statement::ExportDeclaration(exp) => {
+                if let Declaration::VariableDeclaration(decl) = &exp.declaration {
+                    eval_top_var_decl(decl, &mut env, &mut import_set, &mut ctx);
                 }
             }
             Statement::ExportDefaultDeclaration(decl) => {
@@ -70,34 +324,171 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => f
                         .body
                         .as_deref()
-                        .map(|b| eval_function_body(b, &env, 0))
+                        .map(|b| {
+                            eval_body_with_shadowed_params(
+                                &f.params,
+                                b,
+                                EvalEnv::root(&env),
+                                &mut ctx,
+                                0,
+                            )
+                        })
                         .unwrap_or(Value::Null),
                     other => other
                         .as_expression()
                         .map(|e| {
                             collect_requires(e, &mut import_set);
-                            eval_expr(e, &env, 0)
+                            eval_expr(e, EvalEnv::root(&env), &mut ctx, 0)
                         })
                         .unwrap_or(Value::Null),
                 });
             }
+            Statement::ExportNamedDeclaration(decl) => {
+                for spec in &decl.specifiers {
+                    if spec.exported.name() == "default"
+                        && let Some(val) = env.get(spec.local.name().as_str())
+                    {
+                        exported = Some(ctx.clone_value(val));
+                    }
+                }
+            }
+            Statement::TSExportAssignment(assign) => {
+                collect_requires(&assign.expression, &mut import_set);
+                exported = Some(eval_expr(
+                    &assign.expression,
+                    EvalEnv::root(&env),
+                    &mut ctx,
+                    0,
+                ));
+            }
             Statement::ExpressionStatement(expr_stmt) => {
                 collect_requires(&expr_stmt.expression, &mut import_set);
-                if let Expression::AssignmentExpression(assign) = &expr_stmt.expression
-                    && is_cjs_export_target(&assign.left)
-                {
-                    exported = Some(eval_expr(&assign.right, &env, 0));
+                if let Expression::AssignmentExpression(assign) = &expr_stmt.expression {
+                    if is_cjs_export_target(&assign.left) {
+                        exported = Some(eval_expr(&assign.right, EvalEnv::root(&env), &mut ctx, 0));
+                    } else if assign.operator == AssignmentOperator::Assign
+                        && let Some((root, path)) = static_assignment_path(&assign.left)
+                    {
+                        let val = eval_expr(&assign.right, EvalEnv::root(&env), &mut ctx, 0);
+                        if !val.is_null() {
+                            if root == "module" && path.first().is_some_and(|k| k == "exports") {
+                                if path.len() > 1 {
+                                    let target =
+                                        exported.get_or_insert_with(|| Value::Object(Map::new()));
+                                    set_nested_property(target, &path[1..], val);
+                                }
+                            } else if let Some(target) = env.get_mut(root) {
+                                set_nested_property(target, &path, val);
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
 
+    import_set.extend(ctx.extra_imports);
     let mut imports: Vec<String> = import_set.into_iter().collect();
     imports.sort();
     JsConfigEval {
         value: exported.unwrap_or(Value::Null),
         imports,
+    }
+}
+
+fn record_cjs_plugin_binding<'a>(
+    id: &oxc_ast::ast::BindingPattern<'a>,
+    init: &Expression<'a>,
+    ctx: &mut ConfigEvalCtx<'a>,
+) {
+    let Expression::CallExpression(call) = init.without_parentheses() else {
+        return;
+    };
+    let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+        return;
+    };
+    if callee.name != "require" {
+        return;
+    }
+    let Some(Argument::StringLiteral(s)) = call.arguments.first() else {
+        return;
+    };
+    let Some(pkg) = s.value.as_str().and_then(bare_package_name) else {
+        return;
+    };
+    if pkg == "@rollup/plugin-babel" || pkg == "rollup-plugin-babel" {
+        if let Some(bind) = id.get_binding_identifier() {
+            ctx.rollup_babel_fns.insert(bind.name.as_str());
+        } else if let oxc_ast::ast::BindingPattern::ObjectPattern(obj) = id {
+            for prop in &obj.properties {
+                if let Some(key) = prop.key.static_name()
+                    && matches!(
+                        key.as_str(),
+                        Some("babel" | "getBabelOutputPlugin" | "default")
+                    )
+                    && let Some(bind) = prop.value.get_binding_identifier()
+                {
+                    ctx.rollup_babel_fns.insert(bind.name.as_str());
+                }
+            }
+        }
+    } else if pkg == "eslint-plugin-import-x" {
+        if let Some(bind) = id.get_binding_identifier() {
+            ctx.import_x_bindings.insert(bind.name.as_str());
+        } else if let oxc_ast::ast::BindingPattern::ObjectPattern(obj) = id {
+            for prop in &obj.properties {
+                if let Some(key) = prop.key.static_name()
+                    && key.as_str() == Some("flatConfigs")
+                    && let Some(bind) = prop.value.get_binding_identifier()
+                {
+                    ctx.import_x_flat_configs.insert(bind.name.as_str());
+                }
+            }
+        }
+    }
+}
+
+fn static_assignment_path<'a>(target: &'a AssignmentTarget<'a>) -> Option<(&'a str, Vec<String>)> {
+    let mut keys: Vec<String> = Vec::new();
+    let MemberExpression::StaticMemberExpression(first) = target.as_member_expression()? else {
+        return None;
+    };
+    let mut cur: &oxc_ast::ast::StaticMemberExpression<'a> = first;
+    keys.push(cur.property.name.to_string());
+    while keys.len() < 8 {
+        match cur.object.without_parentheses() {
+            Expression::Identifier(id) => {
+                keys.reverse();
+                return Some((id.name.as_str(), keys));
+            }
+            Expression::StaticMemberExpression(next) => {
+                keys.push(next.property.name.to_string());
+                cur = next;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn set_nested_property(target: &mut Value, path: &[String], val: Value) {
+    let Some((first, rest)) = path.split_first() else {
+        return;
+    };
+    let Value::Object(map) = target else {
+        return;
+    };
+    if rest.is_empty() {
+        map.insert(first.clone(), val);
+    } else {
+        let entry = map
+            .entry(first.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        set_nested_property(entry, rest, val);
     }
 }
 
@@ -115,106 +506,195 @@ fn is_cjs_export_target(target: &AssignmentTarget<'_>) -> bool {
         || (obj.name == "exports" && s.property.name == "default")
 }
 
-/// Collect bare package specifiers from `require("...")` calls inside an expression.
+/// Collect bare package specifiers from `require("...")` calls inside an expression iteratively
+/// so deeply nested postfix chains (`f()()()...`, `a!!!!...`) cannot overflow the call stack.
 fn collect_requires(expr: &Expression<'_>, out: &mut FxHashSet<String>) {
-    match expr {
-        Expression::CallExpression(call) => {
-            if let Expression::Identifier(id) = &call.callee
-                && id.name == "require"
-                && let Some(Argument::StringLiteral(s)) = call.arguments.first()
-                && let Some(raw) = s.value.as_str()
-                && let Some(pkg) = bare_package_name(raw)
-            {
-                out.insert(pkg);
-            }
-            collect_requires(&call.callee, out);
-            for arg in &call.arguments {
-                if let Some(e) = arg.as_expression() {
-                    collect_requires(e, out);
-                }
-            }
+    let mut stack: Vec<&Expression<'_>> = vec![expr];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > MAX_REQUIRE_SCAN_NODES {
+            break;
         }
-        Expression::ArrayExpression(arr) => {
-            for el in &arr.elements {
-                match el {
-                    ArrayExpressionElement::SpreadElement(s) => collect_requires(&s.argument, out),
-                    other => {
-                        if let Some(e) = other.as_expression() {
-                            collect_requires(e, out);
+        match cur {
+            Expression::CallExpression(call) => {
+                if let Expression::Identifier(id) = &call.callee
+                    && id.name == "require"
+                    && let Some(Argument::StringLiteral(s)) = call.arguments.first()
+                    && let Some(raw) = s.value.as_str()
+                    && let Some(pkg) = bare_package_name(raw)
+                {
+                    out.insert(pkg);
+                }
+                for arg in call.arguments.iter().rev() {
+                    if let Some(e) = arg.as_expression() {
+                        stack.push(e);
+                    }
+                }
+                stack.push(&call.callee);
+            }
+            Expression::ArrayExpression(arr) => {
+                for el in arr.elements.iter().rev() {
+                    match el {
+                        ArrayExpressionElement::SpreadElement(s) => stack.push(&s.argument),
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                stack.push(e);
+                            }
                         }
                     }
                 }
             }
-        }
-        Expression::ObjectExpression(obj) => {
-            for prop in &obj.properties {
-                match prop {
-                    ObjectPropertyKind::ObjectProperty(p) => collect_requires(&p.value, out),
-                    ObjectPropertyKind::SpreadProperty(s) => collect_requires(&s.argument, out),
-                    ObjectPropertyKind::MethodProperty(_) => {}
-                }
-            }
-        }
-        Expression::ParenthesizedExpression(p) => collect_requires(&p.expression, out),
-        Expression::TSAsExpression(e) => collect_requires(&e.expression, out),
-        Expression::TSSatisfiesExpression(e) => collect_requires(&e.expression, out),
-        Expression::TSNonNullExpression(e) => collect_requires(&e.expression, out),
-        Expression::TSTypeAssertion(e) => collect_requires(&e.expression, out),
-        Expression::AssignmentExpression(a) => collect_requires(&a.right, out),
-        Expression::ArrowFunctionExpression(f) => match &f.body {
-            ArrowFunctionBody::FunctionBody(b) => {
-                for stmt in &b.statements {
-                    if let Statement::ReturnStatement(r) = stmt
-                        && let Some(arg) = &r.argument
-                    {
-                        collect_requires(arg, out);
-                    } else if let Statement::ExpressionStatement(e) = stmt {
-                        collect_requires(&e.expression, out);
+            Expression::ObjectExpression(obj) => {
+                for prop in obj.properties.iter().rev() {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => stack.push(&p.value),
+                        ObjectPropertyKind::SpreadProperty(s) => stack.push(&s.argument),
+                        ObjectPropertyKind::MethodProperty(_) => {}
                     }
                 }
             }
-            other => {
-                if let Some(e) = other.as_expression() {
-                    collect_requires(e, out);
+            Expression::ParenthesizedExpression(p) => stack.push(&p.expression),
+            Expression::TSAsExpression(e) => stack.push(&e.expression),
+            Expression::TSSatisfiesExpression(e) => stack.push(&e.expression),
+            Expression::TSNonNullExpression(e) => stack.push(&e.expression),
+            Expression::TSTypeAssertion(e) => stack.push(&e.expression),
+            Expression::AssignmentExpression(a) => stack.push(&a.right),
+            Expression::ArrowFunctionExpression(f) => match &f.body {
+                ArrowFunctionBody::FunctionBody(b) => {
+                    for stmt in b.statements.iter().rev() {
+                        if let Statement::ReturnStatement(r) = stmt
+                            && let Some(arg) = &r.argument
+                        {
+                            stack.push(arg);
+                        } else if let Statement::ExpressionStatement(e) = stmt {
+                            stack.push(&e.expression);
+                        }
+                    }
                 }
-            }
-        },
-        _ => {}
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        stack.push(e);
+                    }
+                }
+            },
+            _ => {}
+        }
     }
 }
 
 const MAX_EVAL_DEPTH: u8 = 16;
 
-fn eval_function_body(body: &FunctionBody<'_>, env: &FxHashMap<String, Value>, depth: u8) -> Value {
-    if depth >= MAX_EVAL_DEPTH {
+fn eval_body_with_shadowed_params(
+    params: &FormalParameters<'_>,
+    body: &FunctionBody<'_>,
+    env: EvalEnv<'_>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> Value {
+    if params.items.is_empty() && params.rest.is_none() {
+        return eval_function_body(body, env, ctx, depth);
+    }
+    let Some(mut locals) = ctx.clone_locals(env.locals) else {
+        return Value::Null;
+    };
+    for p in &params.items {
+        shadow_pattern_names(&p.pattern, &mut locals);
+    }
+    if let Some(rest) = &params.rest {
+        shadow_pattern_names(&rest.rest.argument, &mut locals);
+    }
+    eval_function_body(body, EvalEnv::with_locals(env.top, &locals), ctx, depth)
+}
+
+fn eval_function_body(
+    body: &FunctionBody<'_>,
+    env: EvalEnv<'_>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> Value {
+    if depth >= MAX_EVAL_DEPTH || ctx.exhausted() {
         return Value::Null;
     }
-    let mut owned_env: Option<FxHashMap<String, Value>> = None;
+    let mut owned_locals: Option<FxHashMap<String, Value>> = None;
     for stmt in &body.statements {
         match stmt {
             Statement::VariableDeclaration(decl) => {
                 for d in &decl.declarations {
-                    if let Some(init) = &d.init
-                        && let Some(id) = d.id.get_binding_identifier()
-                    {
-                        let current = owned_env.as_ref().unwrap_or(env);
-                        let val = eval_expr(init, current, depth + 1);
-                        if !val.is_null() {
-                            owned_env
-                                .get_or_insert_with(|| env.clone())
-                                .insert(id.name.to_string(), val);
+                    let current = owned_locals
+                        .as_ref()
+                        .map_or(env, |l| EvalEnv::with_locals(env.top, l));
+                    let val = d
+                        .init
+                        .as_ref()
+                        .map(|init| eval_expr(init, current, ctx, depth + 1))
+                        .unwrap_or(Value::Null);
+                    let locals = match &mut owned_locals {
+                        Some(l) => l,
+                        None => {
+                            let Some(cloned) = ctx.clone_locals(env.locals) else {
+                                return Value::Null;
+                            };
+                            owned_locals.insert(cloned)
                         }
+                    };
+                    if let Some(id) = d.id.get_binding_identifier() {
+                        // Always insert (even `Value::Null`) so dynamic locals shadow top-level bindings.
+                        locals.insert(id.name.to_string(), val);
+                    } else {
+                        shadow_pattern_names(&d.id, locals);
                     }
                 }
             }
             Statement::ExpressionStatement(e) if body.statements.len() == 1 => {
-                return eval_expr(&e.expression, owned_env.as_ref().unwrap_or(env), depth + 1);
+                let current = owned_locals
+                    .as_ref()
+                    .map_or(env, |l| EvalEnv::with_locals(env.top, l));
+                return eval_expr(&e.expression, current, ctx, depth + 1);
+            }
+            Statement::ExpressionStatement(e) => {
+                if let Expression::AssignmentExpression(assign) = &e.expression
+                    && assign.operator == AssignmentOperator::Assign
+                    && let Some((root, path)) = static_assignment_path(&assign.left)
+                {
+                    let current = owned_locals
+                        .as_ref()
+                        .map_or(env, |l| EvalEnv::with_locals(env.top, l));
+                    if current.get(root).is_some() {
+                        let val = eval_expr(&assign.right, current, ctx, depth + 1);
+                        if !val.is_null() {
+                            let locals = match &mut owned_locals {
+                                Some(l) => l,
+                                None => {
+                                    let Some(cloned) = ctx.clone_locals(env.locals) else {
+                                        return Value::Null;
+                                    };
+                                    owned_locals.insert(cloned)
+                                }
+                            };
+                            if !locals.contains_key(root)
+                                && let Some(top_val) = env.top.get(root)
+                            {
+                                let cloned = ctx.clone_value(top_val);
+                                if !cloned.is_null() {
+                                    locals.insert(root.to_string(), cloned);
+                                }
+                            }
+                            if let Some(target) = locals.get_mut(root) {
+                                set_nested_property(target, &path, val);
+                            }
+                        }
+                    }
+                }
             }
             Statement::ReturnStatement(r) => {
+                let current = owned_locals
+                    .as_ref()
+                    .map_or(env, |l| EvalEnv::with_locals(env.top, l));
                 return r
                     .argument
                     .as_ref()
-                    .map(|a| eval_expr(a, owned_env.as_ref().unwrap_or(env), depth + 1))
+                    .map(|a| eval_expr(a, current, ctx, depth + 1))
                     .unwrap_or(Value::Null);
             }
             _ => {}
@@ -223,20 +703,26 @@ fn eval_function_body(body: &FunctionBody<'_>, env: &FxHashMap<String, Value>, d
     Value::Null
 }
 
-fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -> Value {
-    if depth >= MAX_EVAL_DEPTH {
+fn eval_expr(
+    expr: &Expression<'_>,
+    env: EvalEnv<'_>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> Value {
+    if depth >= MAX_EVAL_DEPTH || ctx.exhausted() || !ctx.charge_nodes(1) {
         return Value::Null;
     }
     match expr {
-        Expression::ParenthesizedExpression(p) => eval_expr(&p.expression, env, depth + 1),
-        Expression::TSAsExpression(e) => eval_expr(&e.expression, env, depth + 1),
-        Expression::TSSatisfiesExpression(e) => eval_expr(&e.expression, env, depth + 1),
-        Expression::TSNonNullExpression(e) => eval_expr(&e.expression, env, depth + 1),
-        Expression::TSTypeAssertion(e) => eval_expr(&e.expression, env, depth + 1),
-        Expression::TSInstantiationExpression(e) => eval_expr(&e.expression, env, depth + 1),
+        Expression::ParenthesizedExpression(p) => eval_expr(&p.expression, env, ctx, depth + 1),
+        Expression::TSAsExpression(e) => eval_expr(&e.expression, env, ctx, depth + 1),
+        Expression::TSSatisfiesExpression(e) => eval_expr(&e.expression, env, ctx, depth + 1),
+        Expression::TSNonNullExpression(e) => eval_expr(&e.expression, env, ctx, depth + 1),
+        Expression::TSTypeAssertion(e) => eval_expr(&e.expression, env, ctx, depth + 1),
+        Expression::TSInstantiationExpression(e) => eval_expr(&e.expression, env, ctx, depth + 1),
         Expression::StringLiteral(s) => s
             .value
             .as_str()
+            .filter(|v| ctx.charge_bytes(v.len()))
             .map(|v| Value::String(v.to_string()))
             .unwrap_or(Value::Null),
         Expression::BooleanLiteral(b) => Value::Bool(b.value),
@@ -248,15 +734,37 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
             if matches!(name, "__dirname" | "rootDir") {
                 return Value::String(".".to_string());
             }
-            env.get(name).cloned().unwrap_or(Value::Null)
+            if !env.locals.is_some_and(|l| l.contains_key(name))
+                && ctx.local_path_vars.contains(name)
+            {
+                ctx.saw_local_path = true;
+            }
+            env.get(name)
+                .map(|v| ctx.clone_value(v))
+                .unwrap_or(Value::Null)
         }
-        Expression::TemplateLiteral(tpl) => eval_template(tpl, env, depth + 1),
+        Expression::TemplateLiteral(tpl) => eval_template(tpl, env, ctx, depth + 1),
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
-            let left = eval_expr(&bin.left, env, depth + 1);
-            let right = eval_expr(&bin.right, env, depth + 1);
+            let left = eval_expr(&bin.left, env, ctx, depth + 1);
+            let right = eval_expr(&bin.right, env, ctx, depth + 1);
             match (left.as_str(), right.as_str()) {
-                (Some("."), Some(r)) => Value::String(normalize_rel_path(r)),
-                (Some(l), Some(r)) => Value::String(format!("{l}{r}")),
+                (Some("."), Some(r)) => {
+                    if !ctx.charge_bytes(r.len()) {
+                        return Value::Null;
+                    }
+                    let norm = normalize_rel_path(r);
+                    ctx.saw_local_path = true;
+                    Value::String(norm)
+                }
+                (Some(l), Some(r)) => {
+                    let Some(total) = l.len().checked_add(r.len()) else {
+                        return Value::Null;
+                    };
+                    if !ctx.charge_bytes(total) {
+                        return Value::Null;
+                    }
+                    Value::String(format!("{l}{r}"))
+                }
                 _ => Value::Null,
             }
         }
@@ -265,13 +773,13 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
             for el in &arr.elements {
                 match el {
                     ArrayExpressionElement::SpreadElement(s) => {
-                        if let Value::Array(items) = eval_expr(&s.argument, env, depth + 1) {
+                        if let Value::Array(items) = eval_expr(&s.argument, env, ctx, depth + 1) {
                             out.extend(items);
                         }
                     }
                     other => {
                         if let Some(e) = other.as_expression() {
-                            let v = eval_expr(e, env, depth + 1);
+                            let v = eval_expr(e, env, ctx, depth + 1);
                             if !v.is_null() {
                                 out.push(v);
                             }
@@ -286,7 +794,7 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
             for prop in &obj.properties {
                 match prop {
                     ObjectPropertyKind::SpreadProperty(s) => {
-                        if let Value::Object(other) = eval_expr(&s.argument, env, depth + 1) {
+                        if let Value::Object(other) = eval_expr(&s.argument, env, ctx, depth + 1) {
                             for (k, v) in other {
                                 map.insert(k, v);
                             }
@@ -296,7 +804,7 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
                         let Some(key) = static_property_key(&p.key) else {
                             continue;
                         };
-                        let val = eval_expr(&p.value, env, depth + 1);
+                        let val = eval_expr(&p.value, env, ctx, depth + 1);
                         if !val.is_null() {
                             map.insert(key, val);
                         }
@@ -307,65 +815,117 @@ fn eval_expr(expr: &Expression<'_>, env: &FxHashMap<String, Value>, depth: u8) -
             Value::Object(map)
         }
         Expression::ArrowFunctionExpression(f) => match &f.body {
-            ArrowFunctionBody::FunctionBody(b) => eval_function_body(b, env, depth + 1),
-            other => other
-                .as_expression()
-                .map(|e| eval_expr(e, env, depth + 1))
-                .unwrap_or(Value::Null),
+            ArrowFunctionBody::FunctionBody(b) => {
+                eval_body_with_shadowed_params(&f.params, b, env, ctx, depth + 1)
+            }
+            other => {
+                let Some(e) = other.as_expression() else {
+                    return Value::Null;
+                };
+                if f.params.items.is_empty() && f.params.rest.is_none() {
+                    eval_expr(e, env, ctx, depth + 1)
+                } else {
+                    let Some(mut locals) = ctx.clone_locals(env.locals) else {
+                        return Value::Null;
+                    };
+                    for p in &f.params.items {
+                        shadow_pattern_names(&p.pattern, &mut locals);
+                    }
+                    if let Some(rest) = &f.params.rest {
+                        shadow_pattern_names(&rest.rest.argument, &mut locals);
+                    }
+                    eval_expr(e, EvalEnv::with_locals(env.top, &locals), ctx, depth + 1)
+                }
+            }
         },
         Expression::FunctionExpression(f) => f
             .body
             .as_deref()
-            .map(|b| eval_function_body(b, env, depth + 1))
+            .map(|b| eval_body_with_shadowed_params(&f.params, b, env, ctx, depth + 1))
             .unwrap_or(Value::Null),
-        Expression::NewExpression(n) => eval_new_url(n, env, depth + 1),
+        Expression::NewExpression(n) => eval_new_expr(n, env, ctx, depth + 1),
         Expression::StaticMemberExpression(s) => {
+            if is_import_x_typescript_preset(s, ctx) {
+                ctx.extra_imports
+                    .insert("eslint-import-resolver-typescript".to_string());
+                return Value::Null;
+            }
             if s.property.name == "pathname"
                 && let Expression::NewExpression(n) = &s.object
             {
-                return eval_new_url(n, env, depth + 1);
+                return eval_new_url(n, env, ctx, depth + 1);
             }
             if s.property.name == "dirname" && matches!(&s.object, Expression::ImportMeta(_)) {
                 return Value::String(".".to_string());
             }
-            let obj = eval_expr(&s.object, env, depth + 1);
-            obj.get(s.property.name.as_str())
-                .cloned()
-                .unwrap_or(Value::Null)
+            let obj = eval_expr(&s.object, env, ctx, depth + 1);
+            match obj {
+                Value::Object(mut map) => {
+                    map.remove(s.property.name.as_str()).unwrap_or(Value::Null)
+                }
+                _ => Value::Null,
+            }
         }
-        Expression::CallExpression(call) => eval_call(call, env, depth + 1),
+        Expression::CallExpression(call) => eval_call(call, env, ctx, depth + 1),
         _ => Value::Null,
+    }
+}
+
+fn is_import_x_typescript_preset(
+    s: &oxc_ast::ast::StaticMemberExpression<'_>,
+    ctx: &ConfigEvalCtx<'_>,
+) -> bool {
+    if s.property.name != "typescript" {
+        return false;
+    }
+    match s.object.without_parentheses() {
+        Expression::Identifier(id) => ctx.import_x_flat_configs.contains(id.name.as_str()),
+        Expression::StaticMemberExpression(inner) if inner.property.name == "flatConfigs" => {
+            matches!(inner.object.without_parentheses(), Expression::Identifier(id)
+                if ctx.import_x_bindings.contains(id.name.as_str()))
+        }
+        _ => false,
     }
 }
 
 fn eval_template(
     tpl: &oxc_ast::ast::TemplateLiteral<'_>,
-    env: &FxHashMap<String, Value>,
+    env: EvalEnv<'_>,
+    ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
     let mut out = String::new();
     for (i, quasi) in tpl.quasis.iter().enumerate() {
-        out.push_str(
-            quasi
-                .value
-                .cooked
-                .as_ref()
-                .and_then(|c| c.as_str())
-                .unwrap_or(quasi.value.raw.as_str()),
-        );
+        let q = quasi
+            .value
+            .cooked
+            .as_ref()
+            .and_then(|c| c.as_str())
+            .unwrap_or(quasi.value.raw.as_str());
+        if !ctx.charge_bytes(q.len()) {
+            return Value::Null;
+        }
+        out.push_str(q);
         if let Some(expr) = tpl.expressions.get(i) {
             if is_dir_anchor(expr) {
                 continue;
             }
-            match eval_expr(expr, env, depth + 1) {
+            match eval_expr(expr, env, ctx, depth + 1) {
                 Value::String(s) if s == "." => {}
-                Value::String(s) => out.push_str(&s),
+                Value::String(s) => {
+                    if !ctx.charge_bytes(s.len()) {
+                        return Value::Null;
+                    }
+                    out.push_str(&s);
+                }
                 _ => return Value::Null,
             }
         }
     }
     if !tpl.expressions.is_empty() && tpl.expressions.iter().any(is_dir_anchor) {
-        Value::String(normalize_rel_path(&out))
+        let norm = normalize_rel_path(&out);
+        ctx.saw_local_path = true;
+        Value::String(norm)
     } else {
         Value::String(out)
     }
@@ -386,24 +946,103 @@ fn is_dir_anchor(expr: &Expression<'_>) -> bool {
     }
 }
 
+fn eval_new_expr(
+    n: &oxc_ast::ast::NewExpression<'_>,
+    env: EvalEnv<'_>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> Value {
+    let is_provide_plugin = match n.callee.without_parentheses() {
+        Expression::Identifier(id) => id.name == "ProvidePlugin",
+        Expression::StaticMemberExpression(s) => s.property.name == "ProvidePlugin",
+        _ => false,
+    };
+    if is_provide_plugin && let Some(first) = n.arguments.first().and_then(Argument::as_expression)
+    {
+        let mut local_keys: Vec<Value> = Vec::new();
+        let arg = if let Expression::ObjectExpression(obj) = first.without_parentheses() {
+            let mut obj_map = Map::new();
+            for prop in &obj.properties {
+                match prop {
+                    ObjectPropertyKind::SpreadProperty(s) => {
+                        let prev_local = std::mem::replace(&mut ctx.saw_local_path, false);
+                        let spread_val = eval_expr(&s.argument, env, ctx, depth + 1);
+                        let was_local = std::mem::replace(&mut ctx.saw_local_path, prev_local);
+                        if let Value::Object(other) = spread_val {
+                            for (k, v) in other {
+                                if was_local {
+                                    local_keys.push(Value::String(k.clone()));
+                                }
+                                obj_map.insert(k, v);
+                            }
+                        }
+                    }
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        let Some(key) = static_property_key(&p.key) else {
+                            continue;
+                        };
+                        let prev_local = std::mem::replace(&mut ctx.saw_local_path, false);
+                        let val = eval_expr(&p.value, env, ctx, depth + 1);
+                        let was_local = std::mem::replace(&mut ctx.saw_local_path, prev_local);
+                        if !val.is_null() {
+                            if was_local {
+                                local_keys.push(Value::String(key.clone()));
+                            }
+                            obj_map.insert(key, val);
+                        }
+                    }
+                    ObjectPropertyKind::MethodProperty(_) => {}
+                }
+            }
+            Value::Object(obj_map)
+        } else {
+            let prev_local = std::mem::replace(&mut ctx.saw_local_path, false);
+            let val = eval_expr(first, env, ctx, depth + 1);
+            let was_local = std::mem::replace(&mut ctx.saw_local_path, prev_local);
+            if was_local && let Value::Object(ref obj_map) = val {
+                for k in obj_map.keys() {
+                    local_keys.push(Value::String(k.clone()));
+                }
+            }
+            val
+        };
+        if arg.is_object() {
+            let mut map = Map::new();
+            map.insert(PROVIDE_PLUGIN_KEY.to_string(), arg);
+            if !local_keys.is_empty() {
+                map.insert(
+                    PROVIDE_PLUGIN_LOCAL_KEY.to_string(),
+                    Value::Array(local_keys),
+                );
+            }
+            return Value::Object(map);
+        }
+    }
+    eval_new_url(n, env, ctx, depth + 1)
+}
+
 fn eval_new_url(
     n: &oxc_ast::ast::NewExpression<'_>,
-    env: &FxHashMap<String, Value>,
+    env: EvalEnv<'_>,
+    ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
     if let Expression::Identifier(id) = &n.callee
         && id.name == "URL"
         && let Some(first) = n.arguments.first().and_then(Argument::as_expression)
-        && let Value::String(spec) = eval_expr(first, env, depth + 1)
+        && let Value::String(spec) = eval_expr(first, env, ctx, depth + 1)
     {
-        return Value::String(normalize_rel_path(&spec));
+        let norm = normalize_rel_path(&spec);
+        ctx.saw_local_path = true;
+        return Value::String(norm);
     }
     Value::Null
 }
 
 fn eval_call(
     call: &oxc_ast::ast::CallExpression<'_>,
-    env: &FxHashMap<String, Value>,
+    env: EvalEnv<'_>,
+    ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> Value {
     // `process.cwd()` -> "."
@@ -414,25 +1053,104 @@ fn eval_call(
         return Value::String(".".to_string());
     }
 
+    // `Object.assign({}, a, b)` -> shallow object merge
+    if let Expression::StaticMemberExpression(s) = &call.callee
+        && matches!(&s.object, Expression::Identifier(o) if o.name == "Object")
+        && s.property.name == "assign"
+    {
+        let mut map = Map::new();
+        for arg in &call.arguments {
+            if let Some(e) = arg.as_expression()
+                && let Value::Object(obj) = eval_expr(e, env, ctx, depth + 1)
+            {
+                for (k, v) in obj {
+                    map.insert(k, v);
+                }
+            }
+        }
+        return if map.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(map)
+        };
+    }
+
     // `require.resolve("...")` -> "..."
     if let Expression::StaticMemberExpression(s) = &call.callee
         && matches!(&s.object, Expression::Identifier(o) if o.name == "require")
         && s.property.name == "resolve"
         && let Some(first) = call.arguments.first().and_then(Argument::as_expression)
     {
-        return eval_expr(first, env, depth + 1);
+        let val = eval_expr(first, env, ctx, depth + 1);
+        if let Value::String(ref spec) = val
+            && (spec.starts_with("./") || spec.starts_with("../"))
+        {
+            ctx.saw_local_path = true;
+        }
+        return val;
+    }
+
+    // `@rollup/plugin-babel` / `rollup-plugin-babel` plugin invocation
+    if let Expression::Identifier(id) = call.callee.without_parentheses()
+        && !env.locals.is_some_and(|l| l.contains_key(id.name.as_str()))
+        && ctx.rollup_babel_fns.contains(id.name.as_str())
+        && let Some(first) = call.arguments.first().and_then(Argument::as_expression)
+    {
+        let arg = eval_expr(first, env, ctx, depth + 1);
+        if arg.is_object() {
+            let mut map = Map::new();
+            map.insert(ROLLUP_BABEL_KEY.to_string(), arg);
+            return Value::Object(map);
+        }
+    }
+
+    // Call to a local function declaration in the same config file (e.g. `export default buildConfig()`)
+    if let Expression::Identifier(id) = call.callee.without_parentheses()
+        && !env.locals.is_some_and(|l| l.contains_key(id.name.as_str()))
+        && let Some(&func) = ctx.fns.get(id.name.as_str())
+        && let Some(body) = func.body.as_deref()
+    {
+        let (call_locals, has_unbound_param) =
+            bind_function_params(func, &call.arguments, env, ctx, depth + 1);
+        let fn_env = match &call_locals {
+            Some(locals) => EvalEnv::with_locals(env.top, locals),
+            None => EvalEnv::root(env.top),
+        };
+        let res = eval_function_body(body, fn_env, ctx, depth + 1);
+        let empty_with_unbound = has_unbound_param
+            && match &res {
+                Value::Object(m) => m.is_empty(),
+                Value::Array(a) => a.is_empty(),
+                _ => false,
+            };
+        if !res.is_null() && !empty_with_unbound {
+            return res;
+        }
     }
 
     // `path.resolve(...)` / `resolve(...)` / `path.join(...)` / `join(...)`
+    // Only match member calls on path-like receivers so `Promise.resolve({...})` and
+    // `arr.join(",")` are not misclassified.
     let is_path_join = match &call.callee {
         Expression::Identifier(id) => matches!(id.name.as_str(), "resolve" | "join"),
-        Expression::StaticMemberExpression(s) => {
-            matches!(s.property.name.as_str(), "resolve" | "join")
+        Expression::StaticMemberExpression(s)
+            if matches!(s.property.name.as_str(), "resolve" | "join") =>
+        {
+            match s.object.without_parentheses() {
+                Expression::Identifier(o) => {
+                    matches!(o.name.as_str(), "path" | "posix" | "win32" | "upath")
+                }
+                Expression::StaticMemberExpression(inner) => {
+                    matches!(inner.property.name.as_str(), "posix" | "win32" | "path")
+                }
+                _ => false,
+            }
         }
         _ => false,
     };
     if is_path_join {
         let mut parts: Vec<String> = vec![];
+        let mut total_bytes = 0usize;
         for arg in &call.arguments {
             let Some(e) = arg.as_expression() else {
                 return Value::Null;
@@ -440,16 +1158,24 @@ fn eval_call(
             if is_dir_anchor(e) {
                 continue;
             }
-            match eval_expr(e, env, depth + 1) {
+            match eval_expr(e, env, ctx, depth + 1) {
                 Value::String(s) if s == "." => {}
-                Value::String(s) => parts.push(s),
+                Value::String(s) => {
+                    total_bytes = total_bytes.saturating_add(s.len()).saturating_add(1);
+                    if !ctx.charge_bytes(total_bytes) {
+                        return Value::Null;
+                    }
+                    parts.push(s);
+                }
                 _ => return Value::Null,
             }
         }
         if parts.is_empty() {
             return Value::Null;
         }
-        return Value::String(normalize_rel_path(&parts.join("/")));
+        let norm = normalize_rel_path(&parts.join("/"));
+        ctx.saw_local_path = true;
+        return Value::String(norm);
     }
 
     // ESLint `FlatCompat`: `compat.extends(...)`, `compat.plugins(...)`, `compat.config(...)`.
@@ -461,7 +1187,7 @@ fn eval_call(
                 let mut items = Vec::new();
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression()
-                        && let Value::String(st) = eval_expr(e, env, depth + 1)
+                        && let Value::String(st) = eval_expr(e, env, ctx, depth + 1)
                     {
                         items.push(Value::String(st));
                     }
@@ -476,7 +1202,7 @@ fn eval_call(
                 let mut items = Vec::new();
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression()
-                        && let Value::String(st) = eval_expr(e, env, depth + 1)
+                        && let Value::String(st) = eval_expr(e, env, ctx, depth + 1)
                     {
                         items.push(Value::String(st));
                     }
@@ -491,7 +1217,7 @@ fn eval_call(
                 let mut items = Vec::new();
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression() {
-                        match eval_expr(e, env, depth + 1) {
+                        match eval_expr(e, env, ctx, depth + 1) {
                             Value::Object(map) => items.push(Value::Object(map)),
                             Value::Array(arr) => items.extend(arr),
                             _ => {}
@@ -515,7 +1241,7 @@ fn eval_call(
     if callee_name == Some("fileURLToPath")
         && let Some(first) = call.arguments.first().and_then(Argument::as_expression)
     {
-        return eval_expr(first, env, depth + 1);
+        return eval_expr(first, env, ctx, depth + 1);
     }
 
     // `mergeConfig(a, b)`
@@ -523,7 +1249,7 @@ fn eval_call(
         let mut acc = Value::Null;
         for arg in &call.arguments {
             if let Some(e) = arg.as_expression() {
-                let v = eval_expr(e, env, depth + 1);
+                let v = eval_expr(e, env, ctx, depth + 1);
                 acc = deep_merge(acc, v);
             }
         }
@@ -533,7 +1259,7 @@ fn eval_call(
     // Config wrapper calls: `defineConfig(...)`, `defineProject(...)`, `defineWorkspace(...)`,
     // `createJestConfig(...)`, or any generic wrapper taking an object/array/factory config.
     if let Some(first) = call.arguments.first().and_then(Argument::as_expression) {
-        let v = eval_expr(first, env, depth + 1);
+        let v = eval_expr(first, env, ctx, depth + 1);
         if matches!(v, Value::Object(_) | Value::Array(_)) {
             return v;
         }
@@ -541,7 +1267,7 @@ fn eval_call(
     if call.arguments.len() > 1
         && let Some(last) = call.arguments.last().and_then(Argument::as_expression)
     {
-        let v = eval_expr(last, env, depth + 1);
+        let v = eval_expr(last, env, ctx, depth + 1);
         if matches!(v, Value::Object(_) | Value::Array(_)) {
             return v;
         }
@@ -557,6 +1283,144 @@ fn is_flat_compat_receiver(expr: &Expression<'_>) -> bool {
         }
         Expression::ParenthesizedExpression(p) => is_flat_compat_receiver(&p.expression),
         _ => false,
+    }
+}
+
+fn shadow_pattern_names(pattern: &BindingPattern<'_>, local_env: &mut FxHashMap<String, Value>) {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => {
+            local_env.insert(id.name.to_string(), Value::Null);
+        }
+        BindingPattern::AssignmentPattern(ap) => {
+            shadow_pattern_names(&ap.left, local_env);
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                shadow_pattern_names(&prop.value, local_env);
+            }
+            if let Some(rest) = &obj.rest {
+                shadow_pattern_names(&rest.argument, local_env);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                if let Some(pat) = el.as_binding_pattern() {
+                    shadow_pattern_names(pat, local_env);
+                }
+            }
+            if let Some(rest) = &arr.rest {
+                shadow_pattern_names(&rest.argument, local_env);
+            }
+        }
+    }
+}
+
+/// Bind evaluated call arguments to a local function declaration's parameters.
+/// Arguments are evaluated in `caller_env`; parameter defaults are evaluated in the function's
+/// lexical scope (`caller_env.top`) overlaid with parameters bound so far.
+/// Every declared parameter name (including rest and destructured patterns that cannot be bound)
+/// shadows same-named top-level bindings with `Null`.
+/// Returns `(Option<call_locals>, has_unbound_param)`.
+fn bind_function_params(
+    func: &Function<'_>,
+    args: &[Argument<'_>],
+    caller_env: EvalEnv<'_>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> (Option<FxHashMap<String, Value>>, bool) {
+    if func.params.items.is_empty() && func.params.rest.is_none() {
+        return (None, false);
+    }
+    let mut local_env: FxHashMap<String, Value> = FxHashMap::default();
+    let mut has_unbound = func.params.rest.is_some();
+    for (idx, param) in func.params.items.iter().enumerate() {
+        let arg_val = args
+            .get(idx)
+            .and_then(Argument::as_expression)
+            .map(|e| eval_expr(e, caller_env, ctx, depth))
+            .filter(|v| !v.is_null());
+        if !bind_param_pattern(
+            &param.pattern,
+            arg_val,
+            &mut local_env,
+            caller_env.top,
+            ctx,
+            depth,
+        ) {
+            has_unbound = true;
+        }
+    }
+    if let Some(rest) = &func.params.rest {
+        shadow_pattern_names(&rest.rest.argument, &mut local_env);
+    }
+    (Some(local_env), has_unbound)
+}
+
+fn bind_param_pattern(
+    pattern: &BindingPattern<'_>,
+    val: Option<Value>,
+    local_env: &mut FxHashMap<String, Value>,
+    top_env: &FxHashMap<String, Value>,
+    ctx: &mut ConfigEvalCtx<'_>,
+    depth: u8,
+) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => {
+            if let Some(v) = val {
+                local_env.insert(id.name.to_string(), v);
+                true
+            } else {
+                // Shadow any same-named top-level binding with `Null` (JS `undefined`).
+                local_env.insert(id.name.to_string(), Value::Null);
+                false
+            }
+        }
+        BindingPattern::AssignmentPattern(ap) => {
+            let resolved = val.or_else(|| {
+                let default_env = EvalEnv::with_locals(top_env, local_env);
+                let v = eval_expr(&ap.right, default_env, ctx, depth);
+                (!v.is_null()).then_some(v)
+            });
+            bind_param_pattern(&ap.left, resolved, local_env, top_env, ctx, depth)
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            let Some(Value::Object(mut map)) = val else {
+                shadow_pattern_names(pattern, local_env);
+                return false;
+            };
+            let mut all_bound = obj.rest.is_none();
+            for (idx, prop) in obj.properties.iter().enumerate() {
+                let Some(key) = prop.key.static_name() else {
+                    shadow_pattern_names(&prop.value, local_env);
+                    all_bound = false;
+                    continue;
+                };
+                let prop_val = key.as_str().and_then(|k| {
+                    let read_again = obj.properties[idx + 1..].iter().any(|later| {
+                        later
+                            .key
+                            .static_name()
+                            .is_some_and(|later_key| later_key.as_str() == Some(k))
+                    });
+                    if read_again {
+                        map.get(k).map(|v| ctx.clone_value(v))
+                    } else {
+                        map.remove(k)
+                    }
+                });
+                if !bind_param_pattern(&prop.value, prop_val, local_env, top_env, ctx, depth) {
+                    all_bound = false;
+                }
+            }
+            if let Some(rest) = &obj.rest {
+                shadow_pattern_names(&rest.argument, local_env);
+            }
+            all_bound
+        }
+        _ => {
+            shadow_pattern_names(pattern, local_env);
+            false
+        }
     }
 }
 
@@ -1409,9 +2273,9 @@ pub fn extract_tsconfig(val: &Value) -> ToolConfigFact {
                 if let Some(s) = t.as_str() {
                     if s.starts_with('@') {
                         push_pkg(&mut packages, s);
-                    } else if !s.is_empty() && !s.starts_with('.') {
-                        packages.push(format!("@types/{s}"));
-                        packages.push(s.to_string());
+                    } else if let Some(pkg) = bare_package_name(s) {
+                        packages.push(format!("@types/{pkg}"));
+                        packages.push(pkg);
                     }
                 }
             }
@@ -1457,8 +2321,8 @@ fn finish_fact(
     }
 }
 
-/// Extract entries (`entry`) and loader packages (`module.rules[].loader` / `use`) from
-/// `webpack.config.*` or `rspack.config.*`.
+/// Extract entries (`entry`), loader packages (`module.rules[].loader` / `use`), `babel-loader`
+/// preset/plugin options, and `ProvidePlugin` modules from `webpack.config.*` or `rspack.config.*`.
 pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String]) -> ToolConfigFact {
     let mut entries: Vec<String> = Vec::new();
     let mut packages: Vec<String> = imports.to_vec();
@@ -1496,6 +2360,13 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
         }
     }
 
+    fn is_babel_loader(raw: &str) -> bool {
+        let stripped = raw.split('?').next().unwrap_or(raw).trim();
+        stripped == "babel-loader"
+            || stripped.ends_with("/babel-loader")
+            || bare_package_name(stripped).as_deref() == Some("babel-loader")
+    }
+
     fn push_loader(raw: &str, out: &mut Vec<String>) {
         let stripped = raw.split('?').next().unwrap_or(raw).trim();
         if stripped.is_empty() || stripped.starts_with('.') || stripped.starts_with('/') {
@@ -1506,24 +2377,35 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
         }
     }
 
-    fn collect_use(v: &Value, out: &mut Vec<String>) {
+    fn collect_loader_obj(
+        map: &Map<String, Value>,
+        entries: &mut Vec<String>,
+        packages: &mut Vec<String>,
+    ) {
+        if let Some(Value::String(loader)) = map.get("loader") {
+            push_loader(loader, packages);
+            if is_babel_loader(loader)
+                && let Some(opts) = map.get("options").or_else(|| map.get("query"))
+            {
+                extract_babel_object(opts, entries, packages, 0);
+            }
+        }
+    }
+
+    fn collect_use(v: &Value, entries: &mut Vec<String>, packages: &mut Vec<String>) {
         match v {
-            Value::String(s) => push_loader(s, out),
+            Value::String(s) => push_loader(s, packages),
             Value::Array(arr) => {
                 for item in arr {
-                    collect_use(item, out);
+                    collect_use(item, entries, packages);
                 }
             }
-            Value::Object(map) => {
-                if let Some(Value::String(loader)) = map.get("loader") {
-                    push_loader(loader, out);
-                }
-            }
+            Value::Object(map) => collect_loader_obj(map, entries, packages),
             _ => {}
         }
     }
 
-    fn collect_rules(v: &Value, out: &mut Vec<String>) {
+    fn collect_rules(v: &Value, entries: &mut Vec<String>, packages: &mut Vec<String>) {
         let Some(arr) = v.as_array() else {
             return;
         };
@@ -1531,17 +2413,72 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
             let Some(obj) = rule.as_object() else {
                 continue;
             };
-            if let Some(Value::String(loader)) = obj.get("loader") {
-                push_loader(loader, out);
-            }
+            collect_loader_obj(obj, entries, packages);
             if let Some(u) = obj.get("use") {
-                collect_use(u, out);
+                collect_use(u, entries, packages);
             }
             if let Some(one_of) = obj.get("oneOf") {
-                collect_rules(one_of, out);
+                collect_rules(one_of, entries, packages);
             }
             if let Some(nested) = obj.get("rules") {
-                collect_rules(nested, out);
+                collect_rules(nested, entries, packages);
+            }
+        }
+    }
+
+    fn collect_provide_value(
+        raw: &str,
+        is_local: bool,
+        entries: &mut Vec<String>,
+        packages: &mut Vec<String>,
+    ) {
+        let parts: Vec<&str> = raw.split('!').filter(|s| !s.is_empty()).collect();
+        let Some((&target, loaders)) = parts.split_last() else {
+            return;
+        };
+        for loader in loaders {
+            push_loader(loader, packages);
+        }
+        let target = target.trim();
+        if target.is_empty() {
+            return;
+        }
+        let norm = normalize_rel_path(target);
+        if is_local {
+            if !norm.is_empty() && !norm.starts_with("..") {
+                entries.push(norm);
+            }
+        } else if target.starts_with("./") || target.starts_with("../") || target.starts_with('/') {
+            // Bare relative requests in ProvidePlugin resolve from each consumer module, not config dir.
+        } else if let Some(pkg) = bare_package_name(target) {
+            packages.push(pkg);
+        }
+    }
+
+    fn collect_plugins(v: &Value, entries: &mut Vec<String>, packages: &mut Vec<String>) {
+        let Some(arr) = v.as_array() else {
+            return;
+        };
+        for item in arr {
+            let Some(provide) = item.get(PROVIDE_PLUGIN_KEY).and_then(Value::as_object) else {
+                continue;
+            };
+            let local_keys: FxHashSet<&str> = item
+                .get(PROVIDE_PLUGIN_LOCAL_KEY)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            for (key, val) in provide {
+                let raw = val.as_str().or_else(|| {
+                    val.as_array()
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                });
+                if let Some(s) = raw {
+                    collect_provide_value(s, local_keys.contains(key.as_str()), entries, packages);
+                }
             }
         }
     }
@@ -1552,7 +2489,10 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
                 collect_entry(entry, entries);
             }
             if let Some(rules) = obj.get("module").and_then(|m| m.get("rules")) {
-                collect_rules(rules, packages);
+                collect_rules(rules, entries, packages);
+            }
+            if let Some(plugins) = obj.get("plugins") {
+                collect_plugins(plugins, entries, packages);
             }
         };
 
@@ -1571,20 +2511,66 @@ pub fn extract_webpack_config(convention: &str, val: &Value, imports: &[String])
     finish_fact(convention, entries, packages)
 }
 
-/// Extract `extends`, `plugins`, and `parser` packages from `eslint.config.*` and `.eslintrc.*`.
+/// Extract entries (`input`) and `@rollup/plugin-babel` / `rollup-plugin-babel` Babel options from
+/// `rollup.config.*` or `rolldown.config.*`.
+pub fn extract_rollup_config(convention: &str, val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut fact = extract_generic_config(convention, val, imports, &["input"], &[]);
+
+    fn collect_plugins(v: &Value, entries: &mut Vec<String>, packages: &mut Vec<String>) {
+        let Some(arr) = v.as_array() else {
+            return;
+        };
+        for item in arr {
+            if let Some(opts) = item.get(ROLLUP_BABEL_KEY) {
+                extract_babel_object(opts, entries, packages, 0);
+            }
+        }
+    }
+
+    match val {
+        Value::Object(map) => {
+            if let Some(plugins) = map.get("plugins") {
+                collect_plugins(plugins, &mut fact.entries, &mut fact.packages);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(plugins) = item.get("plugins") {
+                    collect_plugins(plugins, &mut fact.entries, &mut fact.packages);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    finish_fact(convention, fact.entries, fact.packages)
+}
+
+/// Extract `extends`, `plugins`, `parser`, `parserOptions`, and `import/resolver` packages from
+/// `eslint.config.*` and `.eslintrc.*`.
 pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut entries: Vec<String> = Vec::new();
     let mut packages: Vec<String> = imports.to_vec();
 
-    fn normalize_eslint_pkg(raw: &str, prefix: &str) -> Option<String> {
-        let s = raw.trim();
+    fn normalize_eslint_pkg(raw: &str, mut prefix: &str) -> Option<String> {
+        let mut s = raw.trim();
         if s.is_empty() || s.starts_with('.') || s.starts_with('/') || s.starts_with("eslint:") {
             return None;
         }
         if let Some(rest) = s.strip_prefix("plugin:") {
+            // Reject nested/malformed `plugin:plugin:...` prefixes without recursing.
+            if rest.is_empty()
+                || rest.starts_with('.')
+                || rest.starts_with('/')
+                || rest.starts_with("eslint:")
+                || rest.starts_with("plugin:")
+            {
+                return None;
+            }
             // Unscoped: `plugin:react/recommended` -> `react` -> `eslint-plugin-react`.
             // Scoped with 2 segments: `plugin:@typescript-eslint/recommended` -> `@typescript-eslint` -> `@typescript-eslint/eslint-plugin`.
             // Scoped with 3+ segments: `plugin:@next/next/recommended` -> `@next/next` -> `@next/eslint-plugin-next`.
-            let plugin = if rest.starts_with('@') {
+            s = if rest.starts_with('@') {
                 let mut parts = rest.split('/');
                 let scope = parts.next()?;
                 let second = parts.next()?;
@@ -1597,7 +2583,7 @@ pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact 
             } else {
                 rest.split('/').next()?
             };
-            return normalize_eslint_pkg(plugin, "eslint-plugin-");
+            prefix = "eslint-plugin-";
         }
         if let Some(rest) = s.strip_prefix('@') {
             let mut parts = rest.splitn(2, '/');
@@ -1622,7 +2608,56 @@ pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact 
         }
     }
 
-    fn inspect(obj: &Map<String, Value>, packages: &mut Vec<String>) {
+    fn push_parser_value(v: &Value, packages: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                if s != "espree"
+                    && let Some(pkg) = bare_package_name(s)
+                {
+                    packages.push(pkg);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    if let Some(s) = item.as_str()
+                        && s != "espree"
+                        && let Some(pkg) = bare_package_name(s)
+                    {
+                        packages.push(pkg);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn inspect_parser_options(
+        po: &Map<String, Value>,
+        entries: &mut Vec<String>,
+        packages: &mut Vec<String>,
+    ) {
+        if let Some(parser) = po.get("parser") {
+            push_parser_value(parser, packages);
+        }
+        if let Some(tokenizer) = po.get("templateTokenizer") {
+            push_parser_value(tokenizer, packages);
+        }
+        if let Some(babel_opts) = po.get("babelOptions") {
+            extract_babel_object(babel_opts, entries, packages, 0);
+        }
+    }
+
+    fn push_import_resolver(raw: &str, packages: &mut Vec<String>) {
+        let s = raw.trim();
+        if s.is_empty() || s == "node" || s.starts_with('.') || s.starts_with('/') {
+            return;
+        }
+        if let Some(pkg) = normalize_eslint_pkg(s, "eslint-import-resolver-") {
+            packages.push(pkg);
+        }
+    }
+
+    fn inspect(obj: &Map<String, Value>, entries: &mut Vec<String>, packages: &mut Vec<String>) {
         if let Some(ext) = obj.get("extends") {
             let items: Vec<&str> = match ext {
                 Value::String(s) => vec![s.as_str()],
@@ -1630,6 +2665,9 @@ pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact 
                 _ => vec![],
             };
             for item in items {
+                if item == "plugin:import-x/typescript" {
+                    packages.push("eslint-import-resolver-typescript".to_string());
+                }
                 if let Some(pkg) = normalize_eslint_pkg(item, "eslint-config-") {
                     packages.push(pkg);
                 }
@@ -1645,32 +2683,58 @@ pub fn extract_eslint_config(val: &Value, imports: &[String]) -> ToolConfigFact 
             }
         }
         if let Some(Value::String(parser)) = obj.get("parser")
+            && parser != "espree"
             && let Some(pkg) = bare_package_name(parser)
         {
             packages.push(pkg);
         }
+        if let Some(Value::Object(po)) = obj.get("parserOptions") {
+            inspect_parser_options(po, entries, packages);
+        }
+        if let Some(Value::Object(lo)) = obj.get("languageOptions")
+            && let Some(Value::Object(po)) = lo.get("parserOptions")
+        {
+            inspect_parser_options(po, entries, packages);
+        }
+        if let Some(Value::Object(settings)) = obj.get("settings") {
+            for key in ["import/resolver", "import-x/resolver"] {
+                if let Some(res) = settings.get(key) {
+                    match res {
+                        Value::String(s) => push_import_resolver(s, packages),
+                        Value::Object(map) => {
+                            for (k, v) in map {
+                                if v != &Value::Bool(false) {
+                                    push_import_resolver(k, packages);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         if let Some(Value::Array(overrides)) = obj.get("overrides") {
             for ov in overrides {
                 if let Value::Object(map) = ov {
-                    inspect(map, packages);
+                    inspect(map, entries, packages);
                 }
             }
         }
     }
 
     match val {
-        Value::Object(map) => inspect(map, &mut packages),
+        Value::Object(map) => inspect(map, &mut entries, &mut packages),
         Value::Array(arr) => {
             for item in arr {
                 if let Value::Object(map) = item {
-                    inspect(map, &mut packages);
+                    inspect(map, &mut entries, &mut packages);
                 }
             }
         }
         _ => {}
     }
 
-    finish_fact("eslint", vec![], packages)
+    finish_fact("eslint", entries, packages)
 }
 
 /// Extract spec and support file entries from `cypress.config.*`.
@@ -1778,31 +2842,148 @@ pub fn extract_wrangler_json(val: &Value) -> ToolConfigFact {
     finish_fact("wrangler", entries, vec![])
 }
 
+/// Strip a trailing `#` comment from a TOML line while respecting single/double-quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'#' if !in_double && !in_single => return &line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Extract a TOML string value (basic, literal, or single-line triple-quoted) and report whether
+/// it opens an unclosed multiline string (`"""` or `'''`).
+fn parse_toml_string_rhs(v: &str) -> (Option<&str>, Option<&'static str>) {
+    if let Some(rest) = v.strip_prefix("\"\"\"") {
+        if let Some((inner, _)) = rest.split_once("\"\"\"") {
+            (Some(inner), None)
+        } else {
+            (None, Some("\"\"\""))
+        }
+    } else if let Some(rest) = v.strip_prefix("'''") {
+        if let Some((inner, _)) = rest.split_once("'''") {
+            (Some(inner), None)
+        } else {
+            (None, Some("'''"))
+        }
+    } else if let Some(rest) = v.strip_prefix('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return (Some(&rest[..i]), None);
+            }
+            i += 1;
+        }
+        (None, None)
+    } else if let Some(rest) = v.strip_prefix('\'') {
+        (rest.split_once('\'').map(|(s, _)| s), None)
+    } else {
+        (None, None)
+    }
+}
+
+/// Advance multiline string state (`"""` / `'''`) across a line that is not a `main = ...` value.
+fn update_toml_multiline_state(line: &str, open: &mut Option<&'static str>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(delim) = *open {
+            if delim == "\"\"\"" && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if line[i..].starts_with(delim) {
+                *open = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+        } else if bytes[i] == b'#' {
+            break;
+        } else if line[i..].starts_with("\"\"\"") {
+            *open = Some("\"\"\"");
+            i += 3;
+        } else if line[i..].starts_with("'''") {
+            *open = Some("'''");
+            i += 3;
+        } else if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Extract entry points (`main` and `[env.*]` `main`) from `wrangler.toml`.
 pub fn extract_wrangler_toml(source: &str) -> ToolConfigFact {
     let mut entries = Vec::new();
     let mut in_allowed_section = true;
+    let mut open_multiline: Option<&'static str> = None;
     for raw_line in source.lines() {
+        if open_multiline.is_some() {
+            update_toml_multiline_state(raw_line, &mut open_multiline);
+            continue;
+        }
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line.starts_with('[') {
-            let header = line.split('#').next().unwrap_or(line).trim();
-            // Accept only direct `[env.<name>]` tables, excluding descendant tables such as
-            // `[env.production.vars]` where `main` is an environment variable, not an entry point.
+            let header = strip_toml_comment(line).trim();
+            // Accept only direct `[env.<name>]` tables (including spaced `[ env . prod ]` and
+            // quoted `[env."prod#1"]`), excluding descendant tables such as `[env.production.vars]`.
             in_allowed_section = !header.starts_with("[[")
                 && header
-                    .strip_prefix("[env.")
+                    .strip_prefix('[')
                     .and_then(|s| s.strip_suffix(']'))
+                    .map(str::trim)
+                    .and_then(|inner| inner.strip_prefix("env"))
+                    .map(str::trim_start)
+                    .and_then(|after_env| after_env.strip_prefix('.'))
                     .map(str::trim)
                     .is_some_and(|name| {
                         if let Some(rest) = name.strip_prefix('"') {
                             rest.strip_suffix('"')
-                                .is_some_and(|inner| !inner.contains('"'))
+                                .is_some_and(|inner| !inner.is_empty() && !inner.contains('"'))
                         } else if let Some(rest) = name.strip_prefix('\'') {
                             rest.strip_suffix('\'')
-                                .is_some_and(|inner| !inner.contains('\''))
+                                .is_some_and(|inner| !inner.is_empty() && !inner.contains('\''))
                         } else {
                             !name.is_empty()
                                 && !name.contains('.')
@@ -1811,25 +2992,19 @@ pub fn extract_wrangler_toml(source: &str) -> ToolConfigFact {
                     });
             continue;
         }
-        if !in_allowed_section {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim() == "main"
-        {
-            let v = v.trim();
-            let unquoted = if let Some(rest) = v.strip_prefix('"') {
-                rest.split('"').next()
-            } else if let Some(rest) = v.strip_prefix('\'') {
-                rest.split('\'').next()
-            } else {
-                None
-            };
-            if let Some(main) = unquoted {
-                let norm = normalize_rel_path(main);
-                if !norm.is_empty() && !norm.starts_with("..") {
-                    entries.push(norm);
+        if let Some((k, v)) = line.split_once('=') {
+            let v_trimmed = v.trim();
+            if in_allowed_section && k.trim() == "main" {
+                let (unquoted, next_multi) = parse_toml_string_rhs(v_trimmed);
+                open_multiline = next_multi;
+                if let Some(main) = unquoted {
+                    let norm = normalize_rel_path(main);
+                    if !norm.is_empty() && !norm.starts_with("..") {
+                        entries.push(norm);
+                    }
                 }
+            } else {
+                update_toml_multiline_state(v_trimmed, &mut open_multiline);
             }
         }
     }
@@ -2443,5 +3618,505 @@ main = "src/not-a-prod-entry.ts"
                 "turbo run build && vite build".into()
             )
         );
+    }
+
+    #[test]
+    fn eval_js_config_supports_named_default_ts_export_assign_object_assign_and_mutations() {
+        let named_default = eval(
+            "vite.config.ts",
+            r#"
+                const cfg = { build: { lib: { entry: './src/entry.ts' } } };
+                export { cfg as default };
+            "#,
+        );
+        assert_eq!(
+            extract_vite_config(&named_default.value, &named_default.imports).entries,
+            ["src/entry.ts"]
+        );
+
+        let ts_export_eq = eval(
+            "webpack.config.ts",
+            r#"
+                const base = { entry: './src/app.ts' };
+                const merged = Object.assign({}, base, {
+                    module: { rules: [{ loader: 'ts-loader' }] },
+                });
+                export = merged;
+            "#,
+        );
+        let wp = extract_webpack_config("webpack", &ts_export_eq.value, &ts_export_eq.imports);
+        assert_eq!(wp.entries, ["src/app.ts"]);
+        assert_eq!(wp.packages, ["ts-loader"]);
+
+        let mutated = eval(
+            "webpack.config.js",
+            r#"
+                const config = {
+                    entry: './src/main.js',
+                    module: { rules: [{ loader: 'css-loader' }] },
+                };
+                config.entry = './src/override.js';
+                module.exports = config;
+            "#,
+        );
+        let wp_mut = extract_webpack_config("webpack", &mutated.value, &mutated.imports);
+        assert_eq!(wp_mut.entries, ["src/override.js"]);
+        assert_eq!(wp_mut.packages, ["css-loader"]);
+
+        let fn_call = eval(
+            "vite.config.ts",
+            r#"
+                function makeConfig() {
+                    const c = { build: { lib: { entry: './src/a.ts' } } };
+                    c.build.lib.entry = './src/b.ts';
+                    return c;
+                }
+                export default makeConfig();
+            "#,
+        );
+        assert_eq!(
+            extract_vite_config(&fn_call.value, &fn_call.imports).entries,
+            ["src/b.ts"]
+        );
+    }
+
+    #[test]
+    fn extracts_webpack_babel_loader_provide_plugin_rollup_babel_and_eslint_parser_options() {
+        let wp_src = r#"
+            const path = require('node:path');
+            const webpack = require('webpack');
+            module.exports = {
+                entry: './src/index.js',
+                module: {
+                    rules: [
+                        {
+                            test: /\.js$/,
+                            use: {
+                                loader: 'babel-loader',
+                                options: {
+                                    presets: ['@babel/env', 'react'],
+                                    plugins: ['@babel/transform-runtime', ['styled-components', {}]],
+                                },
+                            },
+                        },
+                        {
+                            test: /\.jsx$/,
+                            loader: 'babel-loader',
+                            query: { presets: ['@acme/custom'] },
+                        },
+                    ],
+                },
+                plugins: [
+                    new webpack.ProvidePlugin({
+                        Buffer: ['buffer', 'Buffer'],
+                        $: 'jquery',
+                        helper: path.resolve(__dirname, 'src/global-helper.js'),
+                        raw: 'raw-loader!text-pkg/data',
+                        rel: './ignored-relative.js',
+                    }),
+                ],
+            };
+        "#;
+        let wp_eval = eval("webpack.config.js", wp_src);
+        let wp_fact = extract_webpack_config("webpack", &wp_eval.value, &wp_eval.imports);
+        assert_eq!(wp_fact.entries, ["src/global-helper.js", "src/index.js"]);
+        assert_eq!(
+            wp_fact.packages,
+            [
+                "@acme/babel-preset-custom",
+                "@babel/plugin-transform-runtime",
+                "@babel/preset-env",
+                "babel-loader",
+                "babel-plugin-styled-components",
+                "babel-preset-react",
+                "buffer",
+                "jquery",
+                "raw-loader",
+                "text-pkg",
+                "webpack",
+            ]
+        );
+
+        let rollup_src = r#"
+            import { babel, getBabelOutputPlugin } from '@rollup/plugin-babel';
+            export default [
+                {
+                    input: 'src/index.ts',
+                    plugins: [
+                        babel({ presets: ['@babel/typescript'], plugins: ['lodash'] }),
+                        getBabelOutputPlugin({ presets: ['@babel/env'] }),
+                    ],
+                },
+            ];
+        "#;
+        let rollup_eval = eval("rollup.config.mjs", rollup_src);
+        let rollup_fact = extract_rollup_config("rollup", &rollup_eval.value, &rollup_eval.imports);
+        assert_eq!(rollup_fact.entries, ["src/index.ts"]);
+        assert_eq!(
+            rollup_fact.packages,
+            [
+                "@babel/preset-env",
+                "@babel/preset-typescript",
+                "@rollup/plugin-babel",
+                "babel-plugin-lodash",
+            ]
+        );
+
+        let eslint_src = r#"
+            import importX from 'eslint-plugin-import-x';
+            export default [
+                importX.flatConfigs.typescript,
+                {
+                    languageOptions: {
+                        parserOptions: {
+                            parser: { ts: '@typescript-eslint/parser', js: 'espree' },
+                            templateTokenizer: { pug: 'vue-eslint-parser-pug' },
+                            babelOptions: {
+                                presets: ['@babel/react'],
+                                plugins: ['@babel/syntax-decorators'],
+                            },
+                        },
+                    },
+                    settings: {
+                        'import/resolver': {
+                            node: true,
+                            webpack: { config: './webpack.config.js' },
+                            disabled: false,
+                        },
+                    },
+                },
+            ];
+        "#;
+        let es_eval = eval("eslint.config.mjs", eslint_src);
+        let es_fact = extract_eslint_config(&es_eval.value, &es_eval.imports);
+        assert_eq!(
+            es_fact.packages,
+            [
+                "@babel/plugin-syntax-decorators",
+                "@babel/preset-react",
+                "@typescript-eslint/parser",
+                "eslint-import-resolver-typescript",
+                "eslint-import-resolver-webpack",
+                "eslint-plugin-import-x",
+                "vue-eslint-parser-pug",
+            ]
+        );
+
+        let legacy_eslint = serde_json::json!({
+            "extends": ["plugin:import-x/typescript"],
+            "parser": "vue-eslint-parser",
+            "parserOptions": {
+                "parser": "@babel/eslint-parser",
+                "babelOptions": { "presets": ["@babel/env"] }
+            }
+        });
+        let legacy_fact = extract_eslint_config(&legacy_eslint, &[]);
+        assert_eq!(
+            legacy_fact.packages,
+            [
+                "@babel/eslint-parser",
+                "@babel/preset-env",
+                "eslint-import-resolver-typescript",
+                "eslint-plugin-import-x",
+                "vue-eslint-parser",
+            ]
+        );
+    }
+
+    #[test]
+    fn binds_local_wrapper_function_params_and_preserves_provide_plugin_provenance() {
+        // Local function wrapper spreading its parameter must bind `config` before evaluating.
+        let wrapper_src = r#"
+            function wrap(config) {
+                return { ...config, mode: 'production' };
+            }
+            module.exports = wrap({
+                entry: './src/main.js',
+                module: { rules: [{ loader: 'ts-loader' }] },
+            });
+        "#;
+        let wrapper_eval = eval("webpack.config.js", wrapper_src);
+        let wrapper_fact =
+            extract_webpack_config("webpack", &wrapper_eval.value, &wrapper_eval.imports);
+        assert_eq!(wrapper_fact.entries, ["src/main.js"]);
+        assert!(
+            wrapper_fact.packages.contains(&"ts-loader".to_string()),
+            "{:?}",
+            wrapper_fact.packages
+        );
+
+        // ProvidePlugin must treat bare package subpaths (e.g. `jquery/dist/jquery.js`) as
+        // package facts while keeping resolved local paths (`path.resolve`, `require.resolve`)
+        // as entries and ignoring bare consumer-relative `./...` paths.
+        let provide_src = r#"
+            const path = require('path');
+            const webpack = require('webpack');
+            const helper = path.resolve(__dirname, 'src/helper.js');
+            module.exports = {
+                plugins: [
+                    new webpack.ProvidePlugin({
+                        $: 'jquery/dist/jquery.js',
+                        Helper: helper,
+                        ReqLocal: require.resolve('./src/req-local.js'),
+                        ReqPkg: require.resolve('lodash/fp.js'),
+                        ConsumerRel: './consumer-relative.js',
+                    }),
+                ],
+            };
+        "#;
+        let provide_eval = eval("webpack.config.js", provide_src);
+        let provide_fact =
+            extract_webpack_config("webpack", &provide_eval.value, &provide_eval.imports);
+        assert_eq!(provide_fact.entries, ["src/helper.js", "src/req-local.js"]);
+        assert!(
+            provide_fact.packages.contains(&"jquery".to_string()),
+            "{:?}",
+            provide_fact.packages
+        );
+        assert!(
+            provide_fact.packages.contains(&"lodash".to_string()),
+            "{:?}",
+            provide_fact.packages
+        );
+
+        // `extract_tsconfig` normalizes `compilerOptions.types` subpaths to owning package names.
+        let ts_val = serde_json::json!({
+            "compilerOptions": {
+                "types": ["vitest/globals", "node", "@testing-library/jest-dom/vitest"]
+            }
+        });
+        let ts_fact = extract_tsconfig(&ts_val);
+        assert!(
+            ts_fact.packages.contains(&"vitest".to_string()),
+            "{ts_fact:?}"
+        );
+        assert!(
+            !ts_fact.packages.contains(&"vitest/globals".to_string()),
+            "{ts_fact:?}"
+        );
+        assert!(
+            ts_fact.packages.contains(&"@types/node".to_string()),
+            "{ts_fact:?}"
+        );
+        assert!(
+            ts_fact
+                .packages
+                .contains(&"@testing-library/jest-dom".to_string()),
+            "{ts_fact:?}"
+        );
+    }
+
+    #[test]
+    fn preserves_lexical_scope_param_defaults_and_bounds_exponential_eval() {
+        // Calling a top-level helper from inside a wrapper with a same-named parameter must
+        // resolve free identifiers in the helper's declaration scope, not the caller's params.
+        let lexical_src = r#"
+            const config = { entry: './src/root.js' };
+            function readConfig() { return config; }
+            function wrap(config) { return readConfig(); }
+            module.exports = wrap({ entry: './src/caller.js' });
+        "#;
+        let lexical_eval = eval("webpack.config.js", lexical_src);
+        let lexical_fact =
+            extract_webpack_config("webpack", &lexical_eval.value, &lexical_eval.imports);
+        assert_eq!(lexical_fact.entries, ["src/root.js"]);
+
+        // Parameter defaults must see earlier parameters bound in the same call rather than
+        // outer same-named variables.
+        let default_src = r#"
+            const base = { entry: './src/wrong.js' };
+            function wrap(base, config = base) { return config; }
+            module.exports = wrap({ entry: './src/right.js' });
+        "#;
+        let default_eval = eval("webpack.config.js", default_src);
+        let default_fact =
+            extract_webpack_config("webpack", &default_eval.value, &default_eval.imports);
+        assert_eq!(default_fact.entries, ["src/right.js"]);
+
+        // Destructuring the same property more than once in an object pattern must preserve the
+        // value for subsequent bindings rather than consuming it on the first read.
+        let dup_destructure_src = r#"
+            function wrap({ config: first, config: selected }) {
+                return selected;
+            }
+            module.exports = wrap({ config: { entry: './src/main.js' } });
+        "#;
+        let dup_eval = eval("webpack.config.js", dup_destructure_src);
+        let dup_fact = extract_webpack_config("webpack", &dup_eval.value, &dup_eval.imports);
+        assert_eq!(dup_fact.entries, ["src/main.js"]);
+
+        // Exponential value doubling across top-level declarations must hit the node budget
+        // cleanly without exhausting memory.
+        let mut blowup = String::from("function pair(x) { return [x, x]; }\nconst v0 = 'leaf';\n");
+        for i in 1..=25 {
+            blowup.push_str(&format!("const v{i} = pair(v{});\n", i - 1));
+        }
+        blowup.push_str("module.exports = { entry: v25 };\n");
+        let blowup_eval = eval("webpack.config.js", &blowup);
+        assert!(blowup_eval.value.is_null() || blowup_eval.value.is_object());
+
+        // Rest, unresolved object destructuring, and array destructuring parameters must shadow
+        // same-named top-level variables rather than leaking outer values.
+        let rest_shadow_src = r#"
+            const configs = { entry: './src/wrong.js' };
+            function wrap(...configs) { return configs; }
+            module.exports = wrap({ entry: './src/right.js' });
+        "#;
+        let rest_eval = eval("webpack.config.js", rest_shadow_src);
+        let rest_fact = extract_webpack_config("webpack", &rest_eval.value, &rest_eval.imports);
+        assert_eq!(rest_fact.entries, ["src/right.js"]);
+
+        let obj_shadow_src = r#"
+            const entry = './src/wrong.js';
+            function wrap({ entry }) { return { entry }; }
+            module.exports = wrap(JSON.parse(raw));
+        "#;
+        let obj_eval = eval("webpack.config.js", obj_shadow_src);
+        let obj_fact = extract_webpack_config("webpack", &obj_eval.value, &obj_eval.imports);
+        assert!(obj_fact.entries.is_empty(), "{obj_fact:?}");
+
+        let arr_shadow_src = r#"
+            const cfg = { entry: './src/wrong.js' };
+            function wrap([cfg]) { return cfg; }
+            module.exports = wrap({ entry: './src/right.js' });
+        "#;
+        let arr_eval = eval("webpack.config.js", arr_shadow_src);
+        let arr_fact = extract_webpack_config("webpack", &arr_eval.value, &arr_eval.imports);
+        assert_eq!(arr_fact.entries, ["src/right.js"]);
+
+        // A parameter that shadows a top-level function declaration must not dispatch to the
+        // outer function when invoked inside the body.
+        let fn_shadow_src = r#"
+            function choose() {
+                return { entry: './src/wrong.js' };
+            }
+            function wrap(choose) {
+                return choose();
+            }
+            module.exports = wrap(() => ({ entry: './src/right.js' }));
+        "#;
+        let fn_shadow_eval = eval("webpack.config.js", fn_shadow_src);
+        let fn_shadow_fact =
+            extract_webpack_config("webpack", &fn_shadow_eval.value, &fn_shadow_eval.imports);
+        assert_eq!(fn_shadow_fact.entries, ["src/right.js"]);
+    }
+
+    #[test]
+    fn eval_js_config_bounds_string_doubling() {
+        let mut doubling = String::from("const s0 = 'a';\n");
+        for i in 1..=35 {
+            doubling.push_str(&format!("const s{i} = s{} + s{};\n", i - 1, i - 1));
+        }
+        doubling.push_str("module.exports = { entry: s35 };\n");
+        let res = eval("webpack.config.js", &doubling);
+        assert!(res.value.get("entry").is_none() || res.value["entry"].is_null());
+    }
+
+    #[test]
+    fn eval_js_config_bounds_postfix_recursion() {
+        let mut non_null = String::from("const x = a");
+        for _ in 0..2_000 {
+            non_null.push('!');
+        }
+        non_null.push(';');
+        let _ = eval("vite.config.ts", &non_null);
+
+        let mut calls = String::from("module.exports = f");
+        for _ in 0..2_000 {
+            calls.push_str("()");
+        }
+        calls.push(';');
+        let _ = eval("webpack.config.js", &calls);
+    }
+
+    #[test]
+    fn eval_js_config_bounds_local_clones() {
+        let big_elem = "x".repeat(4096);
+        let mut local_clone_src = format!("const big = [\"{big_elem}\", \"{big_elem}\"];\n");
+        local_clone_src.push_str("function f(x) { return [\n");
+        for _ in 0..1000 {
+            local_clone_src.push_str("  () => { const a = 1; return a; },\n");
+        }
+        local_clone_src.push_str("]; }\nmodule.exports = f(big);\n");
+        let _ = eval("webpack.config.js", &local_clone_src);
+    }
+
+    #[test]
+    fn extract_eslint_config_bounds_repeated_plugin_prefix() {
+        let nested_plugin = format!("{}foo", "plugin:".repeat(10_000));
+        let eslint_val = serde_json::json!({ "extends": nested_plugin });
+        let es_fact = extract_eslint_config(&eslint_val, &[]);
+        assert!(es_fact.packages.is_empty(), "{es_fact:?}");
+    }
+
+    #[test]
+    fn eval_js_config_handles_export_decl_promise_resolve_provide_provenance_and_shadowing() {
+        // `export const` and `export function` (`Statement::ExportDeclaration`).
+        let exp_src = r#"
+            export const config = { build: { lib: { entry: './src/index.ts' } } };
+            export function makeEntry() { return './src/fn.ts'; }
+            export default { ...config, extra: makeEntry() };
+        "#;
+        let exp_eval = eval("vite.config.ts", exp_src);
+        let exp_fact = extract_vite_config(&exp_eval.value, &exp_eval.imports);
+        assert_eq!(exp_fact.entries, ["src/index.ts"]);
+        assert_eq!(exp_eval.value["extra"], "./src/fn.ts");
+
+        // `Promise.resolve({...})` must not be eaten by `path.resolve`.
+        let prom_src = r#"
+            module.exports = Promise.resolve({
+                entry: './src/main.ts',
+                module: { rules: [{ loader: 'ts-loader' }] },
+            });
+        "#;
+        let prom_eval = eval("webpack.config.js", prom_src);
+        let prom_fact = extract_webpack_config("webpack", &prom_eval.value, &prom_eval.imports);
+        assert_eq!(prom_fact.entries, ["src/main.ts"]);
+        assert_eq!(prom_fact.packages, ["ts-loader"]);
+
+        // `ProvidePlugin` provenance must not collide with unrelated `path.resolve(__dirname, 'react')`.
+        let prov_src = r#"
+            const path = require('node:path');
+            const webpack = require('webpack');
+            module.exports = {
+                resolve: { alias: { react: path.resolve(__dirname, 'react') } },
+                plugins: [new webpack.ProvidePlugin({ React: 'react' })],
+            };
+        "#;
+        let prov_eval = eval("webpack.config.js", prov_src);
+        let prov_fact = extract_webpack_config("webpack", &prov_eval.value, &prov_eval.imports);
+        assert!(prov_fact.entries.is_empty(), "{prov_fact:?}");
+        assert!(
+            prov_fact.packages.contains(&"react".to_string()),
+            "{prov_fact:?}"
+        );
+
+        // Dynamic local variable shadows same-named top-level binding.
+        let dyn_shadow_src = r#"
+            const entry = './src/wrong.js';
+            function makeConfig() {
+                const entry = getDynamicEntry();
+                return { entry };
+            }
+            module.exports = makeConfig();
+        "#;
+        let dyn_eval = eval("webpack.config.js", dyn_shadow_src);
+        let dyn_fact = extract_webpack_config("webpack", &dyn_eval.value, &dyn_eval.imports);
+        assert!(dyn_fact.entries.is_empty(), "{dyn_fact:?}");
+
+        // Wrangler TOML multiline strings, spaced headers, and `#` inside quoted env names.
+        let toml = r#"
+            main = """src/root.ts"""
+            [vars]
+            desc = """
+            [env.fake]
+            main = "src/fake.ts"
+            """
+            main = "src/var-not-entry.ts"
+            [ env . "prod#1" ] # trailing comment
+            main = "src/prod.ts"
+        "#;
+        let wrangler_fact = extract_wrangler_toml(toml);
+        assert_eq!(wrangler_fact.entries, ["src/prod.ts", "src/root.ts"]);
     }
 }

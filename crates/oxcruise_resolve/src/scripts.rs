@@ -105,7 +105,7 @@ impl Ctx<'_> {
         let raw_cmd = tokens[i].as_str();
         let rest = &tokens[i + 1..];
 
-        // Handle `./node_modules/.bin/<cmd>` or `node_modules/.bin/<cmd>`.
+        // Handle `./node_modules/.bin/<cmd>`, `node_modules\.bin\<cmd>.cmd`, and bare `<cmd>.cmd`.
         let (cmd, explicit_bin) = if let Some(bin) = strip_node_modules_bin(raw_cmd) {
             (bin, true)
         } else if raw_cmd.ends_with("/env") {
@@ -114,7 +114,7 @@ impl Ctx<'_> {
             // Local script path or absolute binary path, not an npm package binary.
             return;
         } else {
-            (raw_cmd, false)
+            (strip_windows_exe_ext(raw_cmd), false)
         };
 
         if cmd.is_empty() || cmd.starts_with(['$', '-', '`']) || cmd.contains(char::is_whitespace) {
@@ -439,6 +439,38 @@ impl Ctx<'_> {
                 if j < args.len() {
                     self.handle_yarn(&args[j..], depth + 1);
                 }
+            }
+            return;
+        }
+        if sub == "run" {
+            let mut j = i + 1;
+            let mut binaries_only = false;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if a == "--" {
+                    j += 1;
+                    break;
+                }
+                if a == "--binaries-only" || a == "-B" {
+                    binaries_only = true;
+                    j += 1;
+                    continue;
+                }
+                if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('B') {
+                    binaries_only = true;
+                    j += 1;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if let Some(target) = args.get(j).map(String::as_str)
+                && (binaries_only || !self.own_scripts.contains(target))
+            {
+                self.analyze_command(&args[j..], depth + 1);
             }
             return;
         }
@@ -1168,6 +1200,12 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
                         }
                     }
                     if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                        if bytes.get(i + 2) == Some(&b'(') {
+                            let end = scan_arith_subst(input, i + 3);
+                            token.push_str(&input[i..end]);
+                            i = end;
+                            continue;
+                        }
                         let (inner, end) = scan_cmd_subst(input, i + 2);
                         ctx.parse_script(inner, depth + 1);
                         token.push_str(&input[i..end]);
@@ -1191,9 +1229,36 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
             }
             b'\\' => {
                 if i + 1 < len {
-                    if bytes[i + 1] == b'\n' {
+                    let next = bytes[i + 1];
+                    if next == b'\n' {
                         i += 2;
+                    } else if matches!(
+                        next,
+                        b' ' | b'\t'
+                            | b'"'
+                            | b'\''
+                            | b'\\'
+                            | b';'
+                            | b'&'
+                            | b'|'
+                            | b'('
+                            | b')'
+                            | b'<'
+                            | b'>'
+                            | b'$'
+                            | b'`'
+                            | b'#'
+                    ) {
+                        has_token = true;
+                        token.push(next as char);
+                        i += 2;
+                    } else if is_windows_path_backslash(&token, &bytes[i + 1..]) {
+                        // Preserve Windows path separators such as `node_modules\.bin\vite.cmd`.
+                        has_token = true;
+                        token.push('\\');
+                        i += 1;
                     } else {
+                        // Unquoted POSIX escape (e.g. `\eslint` to bypass a shell alias).
                         has_token = true;
                         let ch = input[i + 1..].chars().next().unwrap();
                         token.push(ch);
@@ -1205,10 +1270,16 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
             }
             b'$' if bytes.get(i + 1) == Some(&b'(') => {
                 has_token = true;
-                let (inner, end) = scan_cmd_subst(input, i + 2);
-                ctx.parse_script(inner, depth + 1);
-                token.push_str(&input[i..end]);
-                i = end;
+                if bytes.get(i + 2) == Some(&b'(') {
+                    let end = scan_arith_subst(input, i + 3);
+                    token.push_str(&input[i..end]);
+                    i = end;
+                } else {
+                    let (inner, end) = scan_cmd_subst(input, i + 2);
+                    ctx.parse_script(inner, depth + 1);
+                    token.push_str(&input[i..end]);
+                    i = end;
+                }
             }
             b'`' => {
                 has_token = true;
@@ -1233,6 +1304,32 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
     );
     flush_cmd(&mut current, &mut skip_next_token, &mut commands);
     commands
+}
+
+/// Scan POSIX arithmetic expansion `$((...))` starting right after `$((`; returns index after
+/// closing `))`. Never parses arithmetic tokens as shell commands.
+fn scan_arith_subst(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut nested = 0u32;
+    while i < len {
+        match bytes[i] {
+            b'(' => {
+                nested += 1;
+                i += 1;
+            }
+            b')' => {
+                if nested == 0 && bytes.get(i + 1) == Some(&b')') {
+                    return i + 2;
+                }
+                nested = nested.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    len
 }
 
 /// Scan `$(...)` starting right after `$(`; returns `(inner, index_after_closing_paren)`.
@@ -1413,11 +1510,55 @@ fn resolve_babel_shorthand(raw: &str, kind: &str) -> Option<String> {
     }
 }
 
+/// Returns true when an unquoted `\` followed by a non-metacharacter is likely a Windows path
+/// separator (e.g. `node_modules\.bin\vite.cmd`, `.\scripts\build.js`, `\dir\tool.exe`) rather
+/// than a POSIX leading command escape (e.g. `\eslint`).
+fn is_windows_path_backslash(prefix: &str, rest: &[u8]) -> bool {
+    if !prefix.is_empty() {
+        return true;
+    }
+    for &b in rest {
+        if b == b'\\' {
+            return true;
+        }
+        if matches!(
+            b,
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+        ) {
+            break;
+        }
+    }
+    false
+}
+
+fn strip_windows_exe_ext(cmd: &str) -> &str {
+    for ext in [".cmd", ".bat", ".exe", ".ps1"] {
+        if let Some(split) = cmd.len().checked_sub(ext.len())
+            && split > 0
+            && cmd.as_bytes()[split..].eq_ignore_ascii_case(ext.as_bytes())
+        {
+            // Safe: `ext` is ASCII, so a matching suffix always starts on a UTF-8 char boundary.
+            return &cmd[..split];
+        }
+    }
+    cmd
+}
+
 fn strip_node_modules_bin(cmd: &str) -> Option<&str> {
-    let rest = cmd
-        .strip_prefix("./node_modules/.bin/")
-        .or_else(|| cmd.strip_prefix("node_modules/.bin/"))?;
-    (!rest.is_empty() && !rest.contains('/')).then_some(rest)
+    let mut cur = cmd;
+    while let Some(rest) = cur
+        .strip_prefix("./")
+        .or_else(|| cur.strip_prefix(".\\"))
+        .or_else(|| cur.strip_prefix("../"))
+        .or_else(|| cur.strip_prefix("..\\"))
+    {
+        cur = rest;
+    }
+    let rest = cur
+        .strip_prefix("node_modules/.bin/")
+        .or_else(|| cur.strip_prefix("node_modules\\.bin\\"))?;
+    let bin = strip_windows_exe_ext(rest);
+    (!bin.is_empty() && !bin.contains('/') && !bin.contains('\\')).then_some(bin)
 }
 
 /// Extract package name from `-p pkg@1.0.0` or `-p @scope/pkg@^2`.
@@ -1605,6 +1746,7 @@ fn is_builtin_or_system(cmd: &str) -> bool {
             // Standard POSIX / OS utilities
             | "rm"
             | "rmdir"
+            | "unlink"
             | "cp"
             | "mv"
             | "mkdir"
@@ -2064,5 +2206,37 @@ mod tests {
             ("explicit", "./node_modules/.bin/file src/index.ts"),
         ]);
         assert_eq!(extra.bins, ["file", "vitest"]);
+
+        // Windows `.cmd`/`.exe` suffixes, backslash `node_modules\.bin\` paths, and delete commands
+        // must credit the real binary without crediting deleted `node_modules/.bin/*` targets.
+        let win_and_rm = uses(&[
+            ("a", r"node_modules\.bin\vite.cmd build && tsc.cmd --noEmit"),
+            ("b", r"..\node_modules\.bin\eslint.CMD ."),
+            (
+                "c",
+                "rm -rf node_modules/.bin/esbuild && unlink node_modules/.bin/rollup",
+            ),
+            ("d", "rimraf node_modules/.bin/terser dist"),
+        ]);
+        assert_eq!(win_and_rm.bins, ["eslint", "rimraf", "tsc", "vite"]);
+        assert!(win_and_rm.packages.is_empty(), "{:?}", win_and_rm.packages);
+
+        // POSIX leading escapes (`\eslint .`) still unescape to `eslint`, while Windows paths
+        // remain paths, and multi-byte UTF-8 command names never panic in suffix stripping.
+        let posix_and_unicode = uses(&[
+            ("a", r"\eslint . && .\scripts\build.js"),
+            ("b", "éabc --flag && é.cmd && 日本語.exe"),
+        ]);
+        assert_eq!(posix_and_unicode.bins, ["eslint", "é", "éabc", "日本語"]);
+
+        // POSIX arithmetic expansion `$((...))` must not be parsed as command substitution.
+        let arith = uses(&[
+            (
+                "a",
+                "N=$((COUNT + 1)) && echo $((1 + (2 * 3))) && echo \"$((FOO + BAR))\"",
+            ),
+            ("b", "vite --port $((3000 + OFFSET))"),
+        ]);
+        assert_eq!(arith.bins, ["vite"]);
     }
 }

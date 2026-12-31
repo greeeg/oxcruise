@@ -35,10 +35,11 @@ pub(crate) fn collect_module_record(
     let total_entries = record.import_entries.len()
         + record.indirect_export_entries.len()
         + record.star_export_entries.len();
-    let mut stmt_entries: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
-    if any_type && total_entries > 16 {
+    let stmt_entries: FxHashMap<u32, (u32, u32)> = if any_type && total_entries > 16 {
+        let mut map: FxHashMap<u32, (u32, u32)> =
+            FxHashMap::with_capacity_and_hasher(record.requested_modules.len(), Default::default());
         for e in &record.import_entries {
-            let c = stmt_entries.entry(e.statement_span.start).or_default();
+            let c = map.entry(e.statement_span.start).or_default();
             c.0 += 1;
             c.1 += u32::from(e.is_type);
         }
@@ -48,13 +49,19 @@ pub(crate) fn collect_module_record(
             .chain(record.star_export_entries.iter())
         {
             if e.module_request.is_some() {
-                let c = stmt_entries.entry(e.statement_span.start).or_default();
+                let c = map.entry(e.statement_span.start).or_default();
                 c.0 += 1;
                 c.1 += u32::from(e.is_type);
             }
         }
-    }
+        map
+    } else {
+        FxHashMap::default()
+    };
 
+    if !record.requested_modules.is_empty() {
+        b.deps.reserve(record.requested_modules.len());
+    }
     for (specifier, occurrences) in &record.requested_modules {
         for occ in occurrences.iter() {
             let all_specifiers_type = !occ.is_type
@@ -88,6 +95,9 @@ pub(crate) fn collect_module_record(
         return;
     }
 
+    if !record.import_entries.is_empty() {
+        b.imports.reserve(record.import_entries.len());
+    }
     for e in &record.import_entries {
         let imported = match &e.import_name {
             ImportImportName::Name(n) => n.name.to_string(),
@@ -148,6 +158,15 @@ pub(crate) fn collect_module_record(
         }
         b.exports.push(f);
     };
+    let total_exports = record.local_export_entries.len()
+        + record.indirect_export_entries.len()
+        + record.star_export_entries.len();
+    if total_exports > 0 {
+        b.exports.reserve(total_exports);
+        if symbols {
+            b.export_pos.reserve(total_exports);
+        }
+    }
     for e in &record.local_export_entries {
         let mut f = ExportFact::new(export_name(e), ExportKind::Local, None, e.is_type);
         if symbols {
@@ -238,6 +257,7 @@ pub(crate) fn collect_ast_stmts<'a>(
             b,
             offset,
             stmt_start: None,
+            skip_url_new: None,
         };
         for st in stmts {
             v.visit_statement(st);
@@ -249,6 +269,7 @@ pub(crate) fn collect_ast_stmts<'a>(
         b,
         offset,
         stmt_start: None,
+        skip_url_new: None,
         symbols,
     };
     for st in stmts {
@@ -437,14 +458,17 @@ impl<'a> Symbols<'a> {
                 None
             };
         // Count top-level `export <declaration>` bindings only (namespace-local `export`
-        // declarations do not merge with module-scope bindings).
+        // declarations do not merge with module-scope bindings). When there is at most one
+        // `export <declaration>` statement, no two declarations can merge, so skip allocating
+        // the map entirely.
         let mut decl_export_counts: FxHashMap<&str, u32> = FxHashMap::default();
-        if !b.exports[exports..].is_empty() {
+        if self.keyword_fixes.len() > 1 && !b.exports[exports..].is_empty() {
+            decl_export_counts.reserve(self.keyword_fixes.len());
             for stmt in stmts {
                 if let Statement::ExportDeclaration(x) = stmt {
-                    for (name, _) in declaration_names(&x.declaration) {
+                    for_each_declaration_name(&x.declaration, |name, _| {
                         *decl_export_counts.entry(name).or_default() += 1;
-                    }
+                    });
                 }
             }
         }
@@ -559,14 +583,14 @@ fn declared_members(
                 let entry = out.entry(n.id.name.to_string()).or_default();
                 for inner in &block.body {
                     if let Statement::ExportDeclaration(x) = inner {
-                        entry.extend(declaration_names(&x.declaration).into_iter().map(
-                            |(name, start)| ExportMember {
+                        for_each_declaration_name(&x.declaration, |name, start| {
+                            entry.push(ExportMember {
                                 name: name.to_string(),
                                 kind: MemberKind::Namespace,
                                 loc: li.loc(start + offset),
                                 suppressed: vec![],
-                            },
-                        ));
+                            });
+                        });
                     }
                 }
             }
@@ -650,29 +674,30 @@ fn enum_initializer_sibling_refs<'a>(e: &TSEnumDeclaration<'a>) -> FxHashSet<&'a
     visitor.used
 }
 
-fn declaration_names<'a>(d: &Declaration<'a>) -> Vec<(&'a str, u32)> {
+fn for_each_declaration_name<'a>(d: &Declaration<'a>, mut f: impl FnMut(&'a str, u32)) {
     match d {
-        Declaration::VariableDeclaration(v) => v
-            .declarations
-            .iter()
-            .flat_map(|d| d.id.get_binding_identifiers())
-            .map(|i| (i.name.as_str(), i.span.start))
-            .collect(),
-        Declaration::FunctionDeclaration(f) => {
-            f.id.iter()
-                .map(|i| (i.name.as_str(), i.span.start))
-                .collect()
+        Declaration::VariableDeclaration(v) => {
+            for decl in &v.declarations {
+                for id in decl.id.get_binding_identifiers() {
+                    f(id.name.as_str(), id.span.start);
+                }
+            }
+        }
+        Declaration::FunctionDeclaration(func) => {
+            if let Some(i) = &func.id {
+                f(i.name.as_str(), i.span.start);
+            }
         }
         Declaration::ClassDeclaration(c) => {
-            c.id.iter()
-                .map(|i| (i.name.as_str(), i.span.start))
-                .collect()
+            if let Some(i) = &c.id {
+                f(i.name.as_str(), i.span.start);
+            }
         }
-        Declaration::TSTypeAliasDeclaration(t) => vec![(t.id.name.as_str(), t.id.span.start)],
-        Declaration::TSInterfaceDeclaration(t) => vec![(t.id.name.as_str(), t.id.span.start)],
-        Declaration::TSEnumDeclaration(t) => vec![(t.id.name.as_str(), t.id.span.start)],
-        Declaration::TSNamespaceDeclaration(t) => vec![(t.id.name.as_str(), t.id.span.start)],
-        _ => vec![],
+        Declaration::TSTypeAliasDeclaration(t) => f(t.id.name.as_str(), t.id.span.start),
+        Declaration::TSInterfaceDeclaration(t) => f(t.id.name.as_str(), t.id.span.start),
+        Declaration::TSEnumDeclaration(t) => f(t.id.name.as_str(), t.id.span.start),
+        Declaration::TSNamespaceDeclaration(t) => f(t.id.name.as_str(), t.id.span.start),
+        _ => {}
     }
 }
 
@@ -682,6 +707,7 @@ struct DepsVisitor<'b, 's> {
     b: &'b mut FactsBuilder<'s>,
     offset: u32,
     stmt_start: Option<u32>,
+    skip_url_new: Option<oxc_span::Span>,
 }
 
 impl DepsVisitor<'_, '_> {
@@ -712,15 +738,12 @@ impl<'a> Visit<'a> for DepsVisitor<'_, '_> {
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        if let Some(s) = static_string(&it.source) {
-            self.push(
-                s,
-                DepKinds::DYNAMIC_IMPORT,
-                ModuleSystem::Esm,
-                it.source.span(),
-            );
+        let prev_skip = self.skip_url_new;
+        if let Some(span) = visit_import_expr_deps(it, self.b, self.offset, self.stmt_start) {
+            self.skip_url_new = Some(span);
         }
         walk::walk_import_expression(self, it);
+        self.skip_url_new = prev_skip;
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
@@ -729,7 +752,9 @@ impl<'a> Visit<'a> for DepsVisitor<'_, '_> {
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        visit_new_deps(it, self.b, self.offset, self.stmt_start);
+        if self.skip_url_new != Some(it.span) {
+            visit_new_deps(it, self.b, self.offset, self.stmt_start);
+        }
         walk::walk_new_expression(self, it);
     }
 
@@ -796,6 +821,23 @@ fn visit_call_deps(
         );
         return;
     }
+    if let Expression::StaticMemberExpression(m) = it.callee.without_parentheses()
+        && m.property.name == "resolve"
+        && matches!(m.object.without_parentheses(), Expression::ImportMeta(_))
+        && let Some(first) = it.arguments.first().and_then(|a| a.as_expression())
+        && let Some(spec) = static_string(first)
+    {
+        push_dep_at(
+            b,
+            offset,
+            stmt_start,
+            spec,
+            DepKinds::CALL,
+            ModuleSystem::Esm,
+            first.span(),
+        );
+        return;
+    }
     let opts = b.opts;
     if !opts.calls.is_empty() {
         let first = it.arguments.first().and_then(|a| a.as_expression());
@@ -853,21 +895,81 @@ fn visit_new_deps(
             span,
         );
     } else if matches!(&it.callee, Expression::Identifier(i) if i.name == "Worker" || i.name == "SharedWorker")
-        && let Some(Expression::NewExpression(inner)) =
-            it.arguments.first().and_then(|a| a.as_expression())
-        && let Some(t) = url_target(inner)
+        && let Some(first) = it.arguments.first().and_then(|a| a.as_expression())
     {
-        let span = inner.arguments[0].span();
+        if let Expression::NewExpression(inner) = first.without_parentheses()
+            && let Some(t) = url_target(inner)
+        {
+            let span = inner.arguments[0].span();
+            push_dep_at(
+                b,
+                offset,
+                stmt_start,
+                &relative(t),
+                DepKinds::URL | DepKinds::WORKER,
+                ModuleSystem::Esm,
+                span,
+            );
+        } else if let Some(s) = static_or_query_busted_relative_path(first) {
+            push_dep_at(
+                b,
+                offset,
+                stmt_start,
+                &s,
+                DepKinds::WORKER,
+                ModuleSystem::Esm,
+                first.span(),
+            );
+        }
+    }
+}
+
+/// Extract a dynamic `import(...)` target. Returns the span of the inner `new URL(...,
+/// import.meta.url)` expression when matched so the caller can suppress a duplicate bare
+/// `DepKinds::URL` edge while still visiting `it.source` (for symbol refs) and `it.options`.
+fn visit_import_expr_deps(
+    it: &ImportExpression<'_>,
+    b: &mut FactsBuilder<'_>,
+    offset: u32,
+    stmt_start: Option<u32>,
+) -> Option<oxc_span::Span> {
+    if let Some(s) = static_string(&it.source) {
+        push_dep_at(
+            b,
+            offset,
+            stmt_start,
+            s,
+            DepKinds::DYNAMIC_IMPORT,
+            ModuleSystem::Esm,
+            it.source.span(),
+        );
+        return None;
+    }
+    if let Some(s) = runtime_query_static_path(&it.source) {
+        push_dep_at(
+            b,
+            offset,
+            stmt_start,
+            &s,
+            DepKinds::DYNAMIC_IMPORT,
+            ModuleSystem::Esm,
+            it.source.span(),
+        );
+        return None;
+    }
+    if let Some((t, span, new_span)) = import_url_target(&it.source) {
         push_dep_at(
             b,
             offset,
             stmt_start,
             &relative(t),
-            DepKinds::URL | DepKinds::WORKER,
+            DepKinds::DYNAMIC_IMPORT | DepKinds::URL,
             ModuleSystem::Esm,
             span,
         );
+        return Some(new_span);
     }
+    None
 }
 
 fn visit_ts_import_equals_deps(
@@ -900,6 +1002,7 @@ struct AstVisitor<'a, 'b, 's> {
     offset: u32,
     /// Start of the innermost enclosing statement, if any.
     stmt_start: Option<u32>,
+    skip_url_new: Option<oxc_span::Span>,
     symbols: Symbols<'a>,
 }
 
@@ -1026,6 +1129,249 @@ fn static_string<'a>(e: &Expression<'a>) -> Option<&'a str> {
         Expression::StringLiteral(s) => s.value.as_str(),
         Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
             t.quasis[0].value.cooked.as_ref().and_then(|c| c.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn is_asset_query_key(key: &str) -> bool {
+    matches!(key, "raw" | "url" | "inline" | "worker" | "sharedworker")
+}
+
+fn has_asset_query_param(query: &str) -> bool {
+    query
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('&')
+        .any(|part| is_asset_query_key(part.split('=').next().unwrap_or("")))
+}
+
+fn has_trailing_asset_query_param(segment: &str) -> bool {
+    segment
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('&')
+        .skip(1)
+        .any(|part| is_asset_query_key(part.split('=').next().unwrap_or("")))
+}
+
+fn head_ends_in_query(head: &str) -> bool {
+    head.contains('?') && !head.contains('#')
+}
+
+fn validate_static_relative_path(path: &str) -> Option<&str> {
+    if !path.starts_with("./") && !path.starts_with("../") {
+        return None;
+    }
+    let file_name = path.rsplit('/').next()?;
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Extract the static relative path before `?` or `#` when a dynamic import or Worker URL appends
+/// a runtime cache-busting query/hash (e.g. `` `./x.js?t=${Date.now()}` `` or `'./x.js?v=' + n`).
+/// Returns `None` for non-relative paths, paths without a file extension, asset queries (`?raw`,
+/// `?url`, `?inline`, `?worker`), or strings containing `/` after `?`/`#`.
+fn extract_static_path_before_query(head: &str) -> Option<&str> {
+    let sep = head.find(['?', '#'])?;
+    let path = validate_static_relative_path(&head[..sep])?;
+    let after = &head[sep + 1..];
+    if after.contains('/') {
+        return None;
+    }
+    if head.as_bytes()[sep] == b'?' && has_asset_query_param(after) {
+        return None;
+    }
+    Some(path)
+}
+
+fn collect_add_operands<'a>(
+    e: &'a Expression<'a>,
+    out: &mut [Option<&'a str>; 9],
+    len: &mut usize,
+) -> bool {
+    let mut stack: Vec<&'a Expression<'a>> = Vec::with_capacity(out.len());
+    stack.push(e);
+    while let Some(cur) = stack.pop() {
+        match cur.without_parentheses() {
+            Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+                // Each binary `+` increases total leaf count by 1; bail early on deep/long chains.
+                if *len + stack.len() + 2 > out.len() {
+                    return false;
+                }
+                stack.push(&b.right);
+                stack.push(&b.left);
+            }
+            other => {
+                if *len >= out.len() {
+                    return false;
+                }
+                out[*len] = static_string(other);
+                *len += 1;
+            }
+        }
+    }
+    true
+}
+
+fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<std::borrow::Cow<'a, str>> {
+    match e.without_parentheses() {
+        Expression::TemplateLiteral(t) if !t.expressions.is_empty() => {
+            let head = t.quasis.first()?.value.cooked.as_ref()?.as_str()?;
+            let path = extract_static_path_before_query(head)?;
+            let mut in_query = head_ends_in_query(head);
+            for q in &t.quasis[1..] {
+                if let Some(s) = q.value.cooked.as_ref().and_then(|c| c.as_str()) {
+                    if s.contains('/') || (in_query && has_trailing_asset_query_param(s)) {
+                        return None;
+                    }
+                    if s.contains('#') {
+                        in_query = false;
+                    }
+                }
+            }
+            Some(std::borrow::Cow::Borrowed(path))
+        }
+        Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
+            let mut operands: [Option<&'a str>; 9] = [None; 9];
+            let mut len = 0usize;
+            if !collect_add_operands(e, &mut operands, &mut len) || len < 2 {
+                return None;
+            }
+            let head = operands[0]?;
+            let tail = &operands[1..len];
+
+            // Merge static operands immediately adjacent to `head` so split query prefixes and
+            // query keys (e.g. `'./x.js' + '?v=' + v`, `'./x.js?raw' + 'ness=' + v`,
+            // `'./x.js?' + 'raw' + v`) are classified as complete tokens without dropping dynamic
+            // operand boundaries.
+            let head_extra = tail.iter().take_while(|o| o.is_some()).count();
+            for seg in tail[head_extra..].iter().flatten() {
+                if seg.contains('/') {
+                    return None;
+                }
+            }
+            let (path, mut in_query): (std::borrow::Cow<'a, str>, bool) = if head_extra == 0 {
+                let path = extract_static_path_before_query(head)?;
+                (std::borrow::Cow::Borrowed(path), head_ends_in_query(head))
+            } else if let Some(sep) = head.find(['?', '#']) {
+                let path = validate_static_relative_path(&head[..sep])?;
+                let mut combined_after = String::from(&head[sep + 1..]);
+                for seg in tail[..head_extra].iter().flatten() {
+                    combined_after.push_str(seg);
+                }
+                if combined_after.contains('/') {
+                    return None;
+                }
+                let is_query = head.as_bytes()[sep] == b'?';
+                if is_query && has_asset_query_param(&combined_after) {
+                    return None;
+                }
+                (
+                    std::borrow::Cow::Borrowed(path),
+                    is_query && !combined_after.contains('#'),
+                )
+            } else {
+                let mut combined = String::from(head);
+                for seg in tail[..head_extra].iter().flatten() {
+                    combined.push_str(seg);
+                }
+                let sep = combined.find(['?', '#'])?;
+                let path_str = validate_static_relative_path(&combined[..sep])?.to_string();
+                let after = &combined[sep + 1..];
+                if after.contains('/') {
+                    return None;
+                }
+                let is_query = combined.as_bytes()[sep] == b'?';
+                if is_query && has_asset_query_param(after) {
+                    return None;
+                }
+                (
+                    std::borrow::Cow::Owned(path_str),
+                    is_query && !after.contains('#'),
+                )
+            };
+
+            let mut idx = head_extra;
+            while idx < tail.len() {
+                let Some(first) = tail[idx] else {
+                    idx += 1;
+                    continue;
+                };
+                let start = idx;
+                idx += 1;
+                while idx < tail.len() && tail[idx].is_some() {
+                    idx += 1;
+                }
+                if idx - start == 1 {
+                    if in_query && has_trailing_asset_query_param(first) {
+                        return None;
+                    }
+                    if first.contains('#') {
+                        in_query = false;
+                    }
+                } else {
+                    let mut combined = String::new();
+                    for seg in tail[start..idx].iter().flatten() {
+                        combined.push_str(seg);
+                    }
+                    if in_query && has_trailing_asset_query_param(&combined) {
+                        return None;
+                    }
+                    if combined.contains('#') {
+                        in_query = false;
+                    }
+                }
+            }
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn static_or_query_busted_relative_path<'a>(
+    e: &'a Expression<'a>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(s) = static_string(e) {
+        return (s.starts_with("./") || s.starts_with("../"))
+            .then_some(std::borrow::Cow::Borrowed(s));
+    }
+    runtime_query_static_path(e)
+}
+
+/// Unwrap `new URL("./x.js", import.meta.url)` (and `.href`, `.pathname`, `.toString()`,
+/// `String(...)`) used as the source of a dynamic `import(...)`.
+/// Returns `(target, arg0_span, new_expr_span)`.
+fn import_url_target<'a>(
+    e: &'a Expression<'a>,
+) -> Option<(&'a str, oxc_span::Span, oxc_span::Span)> {
+    match e.without_parentheses() {
+        Expression::NewExpression(ne) => {
+            url_target(ne).map(|t| (t, ne.arguments[0].span(), ne.span))
+        }
+        Expression::StaticMemberExpression(m)
+            if matches!(m.property.name.as_str(), "href" | "pathname") =>
+        {
+            import_url_target(&m.object)
+        }
+        Expression::CallExpression(c) => {
+            if c.arguments.is_empty()
+                && let Expression::StaticMemberExpression(m) = c.callee.without_parentheses()
+                && m.property.name == "toString"
+            {
+                return import_url_target(&m.object);
+            }
+            if c.arguments.len() == 1
+                && matches!(c.callee.without_parentheses(), Expression::Identifier(i) if i.name == "String")
+            {
+                return c.arguments[0].as_expression().and_then(import_url_target);
+            }
+            None
         }
         _ => None,
     }
@@ -1207,15 +1553,12 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        if let Some(s) = static_string(&it.source) {
-            self.push(
-                s,
-                DepKinds::DYNAMIC_IMPORT,
-                ModuleSystem::Esm,
-                it.source.span(),
-            );
+        let prev_skip = self.skip_url_new;
+        if let Some(span) = visit_import_expr_deps(it, self.b, self.offset, self.stmt_start) {
+            self.skip_url_new = Some(span);
         }
         walk::walk_import_expression(self, it);
+        self.skip_url_new = prev_skip;
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
@@ -1224,7 +1567,9 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        visit_new_deps(it, self.b, self.offset, self.stmt_start);
+        if self.skip_url_new != Some(it.span) {
+            visit_new_deps(it, self.b, self.offset, self.stmt_start);
+        }
         walk::walk_new_expression(self, it);
     }
 

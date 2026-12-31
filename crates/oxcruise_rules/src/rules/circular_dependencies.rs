@@ -3,8 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use oxcruise_config::Paths;
 use oxcruise_core::{
-    CycleStep, EDGE_FLAG_TYPE_ONLY, Edge, EdgeId, Graph, ModuleId, ModuleKind, Violation,
-    parent_path,
+    CycleStep, EDGE_FLAG_TYPE_ONLY, EdgeId, Graph, ModuleId, ModuleKind, Violation, parent_path,
 };
 use oxcruise_graph::analyses::{
     BitSet, Scc, components_csr, shortest_cycle_compact, strongly_connected_compact,
@@ -135,10 +134,6 @@ impl CircularDependencies {
             max_per_component: self.max_per_component,
             plan: OnceLock::new(),
         }
-    }
-    fn keeps(&self, edge: &Edge, removed: Option<&BitSet>) -> bool {
-        (self.include_type_only || !edge.is_type_only())
-            && removed.is_none_or(|r| !r.contains(edge.from.idx()) && !r.contains(edge.to.idx()))
     }
 
     fn prune(&self, g: &Graph, ignore: &PathPatterns) -> (Scc, BitSet) {
@@ -283,26 +278,42 @@ impl Rule for CircularDependencies {
                 None => (cx.analyses().scc(!self.include_type_only), None),
             };
             let runtime_only = !self.include_type_only;
-            let found: Vec<(EdgeId, String, Vec<CycleStep>)> = plan
+            let rule_name = cx.rule;
+            let level = cx.level;
+            let found: Vec<Violation> = plan
                 .searched
                 .par_iter()
                 .filter_map(|&e| {
                     let cycle = shortest_cycle_compact(g, scc, e, runtime_only, removed)?;
-                    let mut names: Vec<&str> = cycle
-                        .iter()
-                        .map(|s| g.module(s.module).path.as_str())
-                        .collect();
-                    names.push(names[0]);
-                    Some((
-                        e,
-                        format!("circular dependency: {}", names.join(" → ")),
-                        cycle,
-                    ))
+                    let first = g.module(cycle[0].module).path.as_str();
+                    let mut cap = "circular dependency: ".len() + first.len() + cycle.len() * 5;
+                    for step in &cycle {
+                        cap += g.module(step.module).path.len();
+                    }
+                    let mut msg = String::with_capacity(cap);
+                    msg.push_str("circular dependency: ");
+                    for step in &cycle {
+                        msg.push_str(g.module(step.module).path.as_str());
+                        msg.push_str(" → ");
+                    }
+                    msg.push_str(first);
+                    let edge = g.edge(e);
+                    Some(Violation {
+                        rule: rule_name.to_string(),
+                        level,
+                        from: edge.from,
+                        to: Some(edge.to),
+                        edge: Some(e),
+                        message: msg,
+                        loc: edge.loc,
+                        path: cycle,
+                        subject: oxcruise_core::Subject::Module,
+                        detail: None,
+                        fix: None,
+                    })
                 })
                 .collect();
-            for (e, msg, cycle) in found {
-                cx.report_edge_with_path(e, msg, cycle);
-            }
+            cx.extend(found);
         }
         if self.folders.is_empty() {
             return;
@@ -377,28 +388,56 @@ impl CircularDependencies {
             names: vec![],
             memo: FxHashMap::default(),
         };
-        let folder_of: Vec<Option<u32>> = g
-            .modules()
-            .iter()
-            .map(|m| {
-                (m.kind == ModuleKind::Local)
-                    .then(|| map.folder_of_dir(parent_path(&m.path)))
-                    .flatten()
-            })
-            .collect();
+        let mut folder_of: Vec<u32> = Vec::with_capacity(g.module_count());
+        let mut last_dir: Option<&str> = None;
+        let mut last_folder: u32 = NONE;
+        for m in g.modules() {
+            if m.kind != ModuleKind::Local {
+                folder_of.push(NONE);
+                continue;
+            }
+            let dir = parent_path(&m.path);
+            let f = if last_dir == Some(dir) {
+                last_folder
+            } else {
+                let res = map.folder_of_dir(dir).unwrap_or(NONE);
+                last_dir = Some(dir);
+                last_folder = res;
+                res
+            };
+            folder_of.push(f);
+        }
         let n = map.names.len();
 
         let covers = |list: &[String]| list.iter().any(|r| r == "*" || r == cx.rule);
+        let runtime_only = !self.include_type_only;
         let mut hops: Vec<(u32, u32, bool, EdgeId)> = vec![];
-        for id in (0..g.edge_count() as u32).map(EdgeId) {
-            let e = g.edge(id);
-            if !self.keeps(e, removed) {
+        for from in g.module_ids() {
+            let a = folder_of[from.idx()];
+            if a == NONE {
                 continue;
             }
-            if let (Some(a), Some(b)) = (folder_of[e.from.idx()], folder_of[e.to.idx()])
-                && a != b
-            {
-                let suppressed = covers(&e.suppressed) || covers(&g.module(e.from).suppressed);
+            if removed.is_some_and(|r| r.contains(from.idx())) {
+                continue;
+            }
+            let range = g.out_edge_range(from);
+            let targets = g.out_targets(from);
+            let flags = g.out_flags(from);
+            let mut from_suppressed: Option<bool> = None;
+            for (offset, &to) in targets.iter().enumerate() {
+                let b = folder_of[to.idx()];
+                if b == NONE || a == b {
+                    continue;
+                }
+                if runtime_only && (flags[offset] & EDGE_FLAG_TYPE_ONLY) != 0 {
+                    continue;
+                }
+                if removed.is_some_and(|r| r.contains(to.idx())) {
+                    continue;
+                }
+                let id = EdgeId((range.start + offset) as u32);
+                let fs = *from_suppressed.get_or_insert_with(|| covers(&g.module(from).suppressed));
+                let suppressed = fs || covers(&g.edge(id).suppressed);
                 hops.push((a, b, suppressed, id));
             }
         }
@@ -423,28 +462,36 @@ impl CircularDependencies {
         // One search per dependency inside a component, for its shortest cycle. The cycles are
         // kept as the folders in order, starting at the smallest, so one cycle is found once.
         let mut cycles: BTreeSet<Vec<u32>> = BTreeSet::new();
-        let mut searched: FxHashMap<u32, u32> = FxHashMap::default();
-        let mut left_out: FxHashMap<u32, u32> = FxHashMap::default();
+        let comp_count = components.sizes.len();
+        let mut searched = vec![0u32; comp_count];
+        let mut left_out = vec![0u32; comp_count];
+        let mut any_left_out = false;
         let mut prev = vec![NONE; n];
+        let mut bfs_queue: Vec<u32> = Vec::new();
         for from in 0..n as u32 {
-            let c = components.comp[from as usize];
-            if components.sizes[c as usize] < 2 {
+            let c = components.comp[from as usize] as usize;
+            if components.sizes[c] < 2 {
                 continue;
             }
             for i in graph.edges_of(from) {
                 let to = graph.targets[i];
-                if components.comp[to as usize] != c {
+                if components.comp[to as usize] as usize != c {
                     continue;
                 }
-                let done = searched.entry(c).or_default();
-                if self.max_per_component != 0 && *done >= self.max_per_component {
-                    *left_out.entry(c).or_default() += 1;
+                if self.max_per_component != 0 && searched[c] >= self.max_per_component {
+                    left_out[c] += 1;
+                    any_left_out = true;
                     continue;
                 }
-                *done += 1;
-                if let Some(mut cycle) =
-                    shortest_folder_path(&graph, &components.comp, to, from, &mut prev)
-                {
+                searched[c] += 1;
+                if let Some(mut cycle) = shortest_folder_path(
+                    &graph,
+                    &components.comp,
+                    to,
+                    from,
+                    &mut prev,
+                    &mut bfs_queue,
+                ) {
                     // `to .. from` closes with the dependency `from -> to`
                     let last = cycle.len() - 1;
                     cycle.rotate_left(last);
@@ -456,20 +503,23 @@ impl CircularDependencies {
         }
         // Reported as for modules: on the first module of each cut-short group, which module ids
         // (in path order) find first.
-        if !left_out.is_empty() {
+        if any_left_out {
             for m in g.module_ids() {
-                let Some(f) = folder_of[m.idx()] else {
+                let f = folder_of[m.idx()];
+                if f == NONE {
                     continue;
-                };
-                let c = components.comp[f as usize];
-                if let Some(n) = left_out.remove(&c) {
+                }
+                let c = components.comp[f as usize] as usize;
+                let count = left_out[c];
+                if count > 0 {
+                    left_out[c] = 0;
                     cx.report_module(
                         m,
                         format!(
-                            "circular dependencies: {n} more dependencies in this group of {} \
+                            "circular dependencies: {count} more dependencies in this group of {} \
                              folders were not searched for their cycle \
                              (maxCyclesPerComponent: {}); fix the cycles reported first, or raise the limit",
-                            components.sizes[c as usize], self.max_per_component
+                            components.sizes[c], self.max_per_component
                         ),
                     );
                 }
@@ -504,21 +554,48 @@ impl CircularDependencies {
                 std::borrow::Cow::Owned(format!("folders:{}", names.join("->")));
             // Every dependency of the cycle reports it, as for modules, so a comment on any one
             // of them silences the whole cycle. `to` is empty: a pair of folders has no one target.
-            for &e in &vias {
+            // Fast path: when no override scopes this rule to a subset of modules and no module or
+            // edge in `vias` has any suppression directive, `dedupe_cycles` will keep only the
+            // single edge with minimum `(from, edge)`. Emit that one directly to avoid O(|vias|)
+            // clones of `message`, `detail`, and `path`.
+            let any_suppressed = vias.iter().any(|&e| {
                 let edge = g.edge(e);
-                cx.push(Violation {
-                    rule: cx.rule.to_string(),
-                    level: cx.level,
-                    from: edge.from,
-                    to: None,
-                    edge: Some(e),
-                    message: message.clone(),
-                    loc: edge.loc,
-                    path: path.clone(),
-                    subject: oxcruise_core::Subject::Module,
-                    detail: Some(detail.clone()),
-                    fix: None,
-                });
+                !edge.suppressed.is_empty() || !g.module(edge.from).suppressed.is_empty()
+            });
+            if !cx.has_module_scope && !any_suppressed {
+                if let Some(&best) = vias.iter().min_by_key(|&&e| (g.edge(e).from, e)) {
+                    let edge = g.edge(best);
+                    cx.push(Violation {
+                        rule: cx.rule.to_string(),
+                        level: cx.level,
+                        from: edge.from,
+                        to: None,
+                        edge: Some(best),
+                        message,
+                        loc: edge.loc,
+                        path,
+                        subject: oxcruise_core::Subject::Module,
+                        detail: Some(detail),
+                        fix: None,
+                    });
+                }
+            } else {
+                for &e in &vias {
+                    let edge = g.edge(e);
+                    cx.push(Violation {
+                        rule: cx.rule.to_string(),
+                        level: cx.level,
+                        from: edge.from,
+                        to: None,
+                        edge: Some(e),
+                        message: message.clone(),
+                        loc: edge.loc,
+                        path: path.clone(),
+                        subject: oxcruise_core::Subject::Module,
+                        detail: Some(detail.clone()),
+                        fix: None,
+                    });
+                }
             }
         }
     }
@@ -535,9 +612,11 @@ fn shortest_folder_path(
     start: u32,
     goal: u32,
     prev: &mut [u32],
+    queue: &mut Vec<u32>,
 ) -> Option<Vec<u32>> {
     // the queue keeps what it has visited, so `prev` can be cleared from it
-    let mut queue = vec![start];
+    queue.clear();
+    queue.push(start);
     prev[start as usize] = start;
     let mut head = 0;
     let mut found = false;
@@ -566,7 +645,7 @@ fn shortest_folder_path(
         path.reverse();
         path
     });
-    for v in queue {
+    for &v in queue.iter() {
         prev[v as usize] = NONE;
     }
     path

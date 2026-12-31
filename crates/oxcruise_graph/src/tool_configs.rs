@@ -3,6 +3,8 @@
 //! Runs once per manifest directory inside `attach_manifests` (only when
 //! `opts.manifest_tool_configs` is set).
 
+use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use oxc_allocator::Allocator;
@@ -10,9 +12,10 @@ use oxcruise_core::{DeclaredManifest, ToolConfigFact, strip_jsonc};
 use oxcruise_extract::tool_config::{
     JsConfigEval, eval_js_config, extract_babel_config, extract_cypress_config,
     extract_eslint_config, extract_generic_config, extract_html_script_entries,
-    extract_jest_config, extract_next_config, extract_playwright_config, extract_storybook_config,
-    extract_tsconfig, extract_vercel_scripts, extract_vite_config, extract_vitest_config,
-    extract_webpack_config, extract_wrangler_json, extract_wrangler_toml, vite_root,
+    extract_jest_config, extract_next_config, extract_playwright_config, extract_rollup_config,
+    extract_storybook_config, extract_tsconfig, extract_vercel_scripts, extract_vite_config,
+    extract_vitest_config, extract_webpack_config, extract_wrangler_json, extract_wrangler_toml,
+    vite_root,
 };
 use oxcruise_resolve::OverlayFs;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -33,6 +36,20 @@ fn read_dir_names(dir: &Path, overlay: Option<&OverlayFs>) -> Vec<String> {
     names
 }
 
+/// Maximum tool config file size read from disk or an overlay (2 MiB).
+const MAX_TOOL_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+fn check_tool_config_size(res: std::io::Result<&str>) -> std::io::Result<String> {
+    let s = res?;
+    if s.len() as u64 > MAX_TOOL_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tool config file exceeds maximum supported size",
+        ));
+    }
+    Ok(s.to_string())
+}
+
 fn read_file_to_string(
     path: &Path,
     canon_root: Option<&Path>,
@@ -42,7 +59,7 @@ fn read_file_to_string(
     if let Some(ov) = overlay
         && let Some(res) = ov.read_str(path)
     {
-        return res.map(str::to_string);
+        return check_tool_config_size(res);
     }
     let canon = std::fs::canonicalize(path)?;
     let contained = canon_root.is_some_and(|r| canon.starts_with(r))
@@ -56,7 +73,7 @@ fn read_file_to_string(
     if let Some(ov) = overlay
         && let Some(res) = ov.read_str(&canon)
     {
-        return res.map(str::to_string);
+        return check_tool_config_size(res);
     }
     let meta = std::fs::metadata(&canon)?;
     if !meta.is_file() {
@@ -65,7 +82,30 @@ fn read_file_to_string(
             "tool config path is not a regular file",
         ));
     }
-    std::fs::read_to_string(&canon)
+    if meta.len() > MAX_TOOL_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tool config file exceeds maximum supported size",
+        ));
+    }
+    let file = std::fs::File::open(&canon)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tool config path is not a regular file",
+        ));
+    }
+    let mut out = String::new();
+    let n = file
+        .take(MAX_TOOL_CONFIG_BYTES + 1)
+        .read_to_string(&mut out)?;
+    if n as u64 > MAX_TOOL_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tool config file exceeds maximum supported size",
+        ));
+    }
+    Ok(out)
 }
 
 fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
@@ -84,6 +124,103 @@ fn join_normalized(dir: &Path, rel: &str) -> PathBuf {
         }
     }
     out
+}
+
+/// Candidate filesystem paths for a relative tsconfig `extends` target (`./...` or `../...`),
+/// following TypeScript resolution order: literal path, `<path>.json`, then `<path>/tsconfig.json`.
+fn tsconfig_extends_candidates(cur_dir: &Path, raw: &str) -> Vec<PathBuf> {
+    let base = join_normalized(cur_dir, raw);
+    if base.extension().is_some_and(|ext| ext == "json") {
+        vec![base]
+    } else {
+        vec![
+            base.clone(),
+            PathBuf::from(format!("{}.json", base.display())),
+            base.join("tsconfig.json"),
+        ]
+    }
+}
+
+/// Extract candidate filesystem paths for direct local relative `extends` entries declared in a
+/// JSONC tsconfig source file located in `cur_dir`.
+pub fn tsconfig_extends_candidates_from_source(cur_dir: &Path, source: &str) -> Vec<PathBuf> {
+    let Ok(val) = serde_json::from_str::<Value>(&strip_jsonc(source)) else {
+        return Vec::new();
+    };
+    let Some(ext) = val.get("extends") else {
+        return Vec::new();
+    };
+    let specs: Vec<&str> = match ext {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for raw in specs {
+        if raw.starts_with("./") || raw.starts_with("../") {
+            out.extend(tsconfig_extends_candidates(cur_dir, raw));
+        }
+    }
+    out
+}
+
+/// Follow local relative `tsconfig` `extends` targets (including shared configs whose filename
+/// does not start with `tsconfig.`, such as `./base.json` or `../configs/ts.json`) up to 4 hops
+/// so packages referenced in their `extends` or `compilerOptions` are credited.
+fn collect_extended_tsconfig_facts(
+    start_dir: &Path,
+    initial: &Value,
+    canon_root: Option<&Path>,
+    canon_dir: Option<&Path>,
+    overlay: Option<&OverlayFs>,
+    push_fact: &mut impl FnMut(ToolConfigFact),
+) {
+    let mut resolved: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut missing: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut queue: VecDeque<(PathBuf, Value, u8)> =
+        VecDeque::from([(start_dir.to_path_buf(), initial.clone(), 0)]);
+    while let Some((cur_dir, val, depth)) = queue.pop_front() {
+        if depth >= 4 {
+            continue;
+        }
+        let Some(ext) = val.get("extends") else {
+            continue;
+        };
+        let specs: Vec<&str> = match ext {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+            _ => continue,
+        };
+        for raw in specs {
+            if !raw.starts_with("./") && !raw.starts_with("../") {
+                continue;
+            }
+            let candidates = tsconfig_extends_candidates(&cur_dir, raw);
+            for cand in candidates {
+                if resolved.contains(&cand) {
+                    // Already resolved and processed this winning candidate at an equal or
+                    // shallower depth; do not fall through to a lower-priority candidate.
+                    break;
+                }
+                if missing.contains(&cand) {
+                    continue;
+                }
+                let Ok(source) = read_file_to_string(&cand, canon_root, canon_dir, overlay) else {
+                    missing.insert(cand);
+                    continue;
+                };
+                resolved.insert(cand.clone());
+                let Ok(ext_val) = serde_json::from_str::<Value>(&strip_jsonc(&source)) else {
+                    break;
+                };
+                push_fact(extract_tsconfig(&ext_val));
+                if let Some(parent) = cand.parent() {
+                    queue.push_back((parent.to_path_buf(), ext_val, depth + 1));
+                }
+                break;
+            }
+        }
+    }
 }
 
 /// Statically discover tool config facts in `dir` (and embedded keys in `pkg_json`).
@@ -202,9 +339,24 @@ pub(crate) fn discover(
             }
             ConfigKind::Tsconfig => {
                 push_fact(extract_tsconfig(&eval.value));
+                collect_extended_tsconfig_facts(
+                    dir,
+                    &eval.value,
+                    canon_root.as_deref(),
+                    canon_dir.as_deref(),
+                    overlay,
+                    &mut push_fact,
+                );
             }
             ConfigKind::Webpack { convention } => {
                 push_fact(extract_webpack_config(
+                    convention,
+                    &eval.value,
+                    &eval.imports,
+                ));
+            }
+            ConfigKind::Rollup { convention } => {
+                push_fact(extract_rollup_config(
                     convention,
                     &eval.value,
                     &eval.imports,
@@ -341,6 +493,9 @@ enum ConfigKind {
     Webpack {
         convention: &'static str,
     },
+    Rollup {
+        convention: &'static str,
+    },
     Eslint,
     Cypress,
     Next,
@@ -417,14 +572,12 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
         })
     } else if is_js_config_stem(name, "rollup.config") || is_js_config_stem(name, "rolldown.config")
     {
-        Some(ConfigKind::Generic {
+        Some(ConfigKind::Rollup {
             convention: if name.starts_with("rolldown") {
                 "rolldown"
             } else {
                 "rollup"
             },
-            entry_keys: &["input"],
-            pkg_keys: &[],
         })
     } else if is_js_config_stem(name, "tsup.config") || is_js_config_stem(name, "tsdown.config") {
         Some(ConfigKind::Generic {
@@ -597,5 +750,171 @@ mod tests {
         assert_eq!(facts_ov.len(), 1);
         assert_eq!(facts_ov[0].convention, "wrangler");
         assert_eq!(facts_ov[0].entries, vec!["src/worker.ts"]);
+    }
+
+    #[test]
+    fn follows_local_relative_tsconfig_extends_with_non_standard_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "./config/base" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/base.json"),
+            r#"{
+                "extends": "@acme/tsconfig/base.json",
+                "compilerOptions": {
+                    "types": ["vitest/globals"],
+                    "jsxImportSource": "@emotion/react",
+                    "plugins": [{ "name": "typescript-plugin-css-modules" }]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(
+            ts.packages.contains(&"@acme/tsconfig".to_string()),
+            "{ts:?}"
+        );
+        assert!(
+            ts.packages.contains(&"@emotion/react".to_string()),
+            "{ts:?}"
+        );
+        assert!(
+            ts.packages
+                .contains(&"typescript-plugin-css-modules".to_string()),
+            "{ts:?}"
+        );
+        assert!(ts.packages.contains(&"vitest".to_string()), "{ts:?}");
+        assert!(
+            !ts.packages.contains(&"vitest/globals".to_string()),
+            "{ts:?}"
+        );
+    }
+
+    #[test]
+    fn discovers_dotted_relative_tsconfig_extends_without_json_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "./config/tsconfig.base" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/tsconfig.base.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "preact" } }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(ts.packages.contains(&"preact".to_string()), "{ts:?}");
+    }
+
+    #[test]
+    fn duplicate_tsconfig_extends_preserves_candidate_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("base")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": ["./base", "./base"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("base.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "preact" } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("base/tsconfig.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "solid-js" } }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(ts.packages.contains(&"preact".to_string()), "{ts:?}");
+        assert!(
+            !ts.packages.contains(&"solid-js".to_string()),
+            "second reference to `./base` must not fall through to lower-priority `base/tsconfig.json`: {ts:?}"
+        );
+    }
+
+    #[test]
+    fn shared_tsconfig_extends_expands_at_shallowest_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // `long` reaches `shared` at depth 4, while `short` reaches `shared` at depth 2 so
+        // `shared -> leaf` (depth 3) must still be expanded regardless of `extends` order.
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": ["./short", "./long"] }"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("short.json"), r#"{ "extends": "./shared" }"#).unwrap();
+        std::fs::write(root.join("long.json"), r#"{ "extends": "./a" }"#).unwrap();
+        std::fs::write(root.join("a.json"), r#"{ "extends": "./b" }"#).unwrap();
+        std::fs::write(root.join("b.json"), r#"{ "extends": "./shared" }"#).unwrap();
+        std::fs::write(root.join("shared.json"), r#"{ "extends": "./leaf" }"#).unwrap();
+        std::fs::write(
+            root.join("leaf.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "solid-js" } }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(ts.packages.contains(&"solid-js".to_string()), "{ts:?}");
+    }
+
+    #[test]
+    fn enforces_max_tool_config_size_for_disk_and_overlay_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("tsconfig.json");
+        let ok_bytes = " ".repeat(MAX_TOOL_CONFIG_BYTES as usize);
+        let too_big_bytes = " ".repeat(MAX_TOOL_CONFIG_BYTES as usize + 1);
+
+        std::fs::write(&path, &ok_bytes).unwrap();
+        assert!(read_file_to_string(&path, Some(&root), Some(&root), None).is_ok());
+        std::fs::write(&path, &too_big_bytes).unwrap();
+        let disk_err = read_file_to_string(&path, Some(&root), Some(&root), None).unwrap_err();
+        assert_eq!(disk_err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut ok_overlay = OverlayFs::default();
+        ok_overlay
+            .files
+            .insert(path.clone(), std::sync::Arc::from(ok_bytes.as_bytes()));
+        assert!(read_file_to_string(&path, Some(&root), Some(&root), Some(&ok_overlay)).is_ok());
+
+        let mut big_overlay = OverlayFs::default();
+        big_overlay
+            .files
+            .insert(path.clone(), std::sync::Arc::from(too_big_bytes.as_bytes()));
+        let ov_err =
+            read_file_to_string(&path, Some(&root), Some(&root), Some(&big_overlay)).unwrap_err();
+        assert_eq!(ov_err.kind(), std::io::ErrorKind::InvalidData);
+
+        #[cfg(unix)]
+        {
+            let link = root.join("tsconfig.link.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let canon_err =
+                read_file_to_string(&link, Some(&root), Some(&root), Some(&big_overlay))
+                    .unwrap_err();
+            assert_eq!(canon_err.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 }

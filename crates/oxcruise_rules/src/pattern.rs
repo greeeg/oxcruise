@@ -29,8 +29,10 @@ pub struct PathPatterns {
     positive: Vec<Item>,
     negative: Vec<Item>,
     /// Combined automaton when `positive` has 2+ non-capturing static regexes.
+    /// Those regexes are omitted from `positive` to avoid compiling them twice.
     positive_set: Option<RegexSet>,
     /// Combined automaton when `negative` has 2+ static regexes.
+    /// Those regexes are omitted from `negative` to avoid compiling them twice.
     negative_set: Option<RegexSet>,
     /// The text that every path matching a positive glob starts with.
     prefix: String,
@@ -39,6 +41,17 @@ pub struct PathPatterns {
 #[derive(Debug)]
 enum Item {
     Static(Regex),
+    /// Plain literal path with no wildcards or captures: matched by direct byte comparison.
+    PlainLiteral {
+        text: String,
+        exact: bool,
+    },
+    /// Exact glob containing a single `*` wildcard (e.g. `m*.ts`, `*.tsx`): matched by prefix +
+    /// suffix + no `/` in the wildcard span, with zero regex engine overhead.
+    SingleStarExact {
+        prefix: String,
+        suffix: String,
+    },
     Template(Template),
     /// Text and references only, so it names one path once the captures are known: compared as
     /// text, with no regex to compile per capture.
@@ -62,38 +75,137 @@ struct Template {
     exact: bool,
 }
 
+enum CompiledPart<'a> {
+    Ready(Item),
+    /// Non-capturing static regex source, deferred so 2+ of them compile straight into a
+    /// `RegexSet` without first compiling each individual `Regex`.
+    StaticRegex(&'a str, String),
+}
+
 impl Item {
-    fn compile(glob: &str, capturing: bool, exact: bool) -> Result<Item, String> {
+    fn prepare<'a>(
+        glob: &'a str,
+        capturing: bool,
+        exact: bool,
+    ) -> Result<CompiledPart<'a>, String> {
         let src = glob.strip_prefix("./").unwrap_or(glob);
         if !capturing && placeholder_spans(src).next().is_some() {
             if let Some(literal) = Literal::parse(src) {
-                return Ok(Item::Literal { literal, exact });
+                return Ok(CompiledPart::Ready(Item::Literal { literal, exact }));
             }
             if let Some(prefix) = src.strip_suffix("/**")
                 && !prefix.is_empty()
                 && let Some(literal) = Literal::parse(prefix)
             {
-                return Ok(Item::GlobstarLiteral { literal });
+                return Ok(CompiledPart::Ready(Item::GlobstarLiteral { literal }));
             }
-            return Ok(Item::Template(Template {
+            return Ok(CompiledPart::Ready(Item::Template(Template {
                 id: NEXT_TEMPLATE_ID.fetch_add(1, Ordering::Relaxed),
                 source: src.to_string(),
                 exact,
-            }));
+            })));
         }
-        Regex::new(&glob_regex(src, capturing, exact))
-            .map(Item::Static)
+        if !capturing && !src.is_empty() {
+            if !src.contains(['*', '?', '[', ']', '{', '}', '\\']) {
+                let text = if !exact && src.len() > 1 {
+                    src.trim_end_matches('/')
+                } else {
+                    src
+                };
+                return Ok(CompiledPart::Ready(Item::PlainLiteral {
+                    text: text.to_string(),
+                    exact,
+                }));
+            }
+            if exact
+                && !src.contains(['?', '[', ']', '{', '}', '\\'])
+                && let Some((pre, suf)) = src.split_once('*')
+                && !suf.contains('*')
+            {
+                return Ok(CompiledPart::Ready(Item::SingleStarExact {
+                    prefix: pre.to_string(),
+                    suffix: suf.to_string(),
+                }));
+            }
+        }
+        let re_src = glob_regex(src, capturing, exact);
+        if !capturing || placeholder_spans(src).next().is_none() {
+            return Ok(CompiledPart::StaticRegex(glob, re_src));
+        }
+        Regex::new(&re_src)
+            .map(|re| CompiledPart::Ready(Item::Static(re)))
             .map_err(|e| format!("invalid pattern `{glob}`: {e}"))
     }
 
+    #[inline]
     fn is_match(&self, path: &str, caps: &Captures) -> bool {
         match self {
             Item::Static(re) => re.is_match(path),
+            Item::PlainLiteral { text, exact } => {
+                if *exact {
+                    path == text.as_str()
+                } else {
+                    path == text.as_str()
+                        || path
+                            .strip_prefix(text.as_str())
+                            .is_some_and(|r| r.starts_with('/'))
+                }
+            }
+            Item::SingleStarExact { prefix, suffix } => {
+                path.len() >= prefix.len() + suffix.len()
+                    && path.starts_with(prefix.as_str())
+                    && path.ends_with(suffix.as_str())
+                    && !path[prefix.len()..path.len() - suffix.len()].contains('/')
+            }
             Item::Template(t) => t.regex(caps).is_some_and(|re| re.is_match(path)),
             Item::Literal { literal, exact } => literal.names(path, caps, *exact),
             Item::GlobstarLiteral { literal } => literal.names_descendant(path, caps),
         }
     }
+}
+
+fn finalize_parts(parts: Vec<CompiledPart<'_>>) -> Result<(Vec<Item>, Option<RegexSet>), String> {
+    let mut static_count = 0usize;
+    let mut any_capturing = false;
+    for part in &parts {
+        match part {
+            CompiledPart::StaticRegex(..) => static_count += 1,
+            CompiledPart::Ready(Item::Static(re)) if re.captures_len() > 1 => {
+                any_capturing = true;
+            }
+            CompiledPart::Ready(_) => {}
+        }
+    }
+    if !any_capturing && static_count >= 2 {
+        let mut items = Vec::with_capacity(parts.len() - static_count);
+        let mut static_srcs: Vec<(&str, String)> = Vec::with_capacity(static_count);
+        for part in parts {
+            match part {
+                CompiledPart::Ready(item) => items.push(item),
+                CompiledPart::StaticRegex(glob, src) => static_srcs.push((glob, src)),
+            }
+        }
+        if let Ok(set) = RegexSet::new(static_srcs.iter().map(|(_, s)| s.as_str())) {
+            return Ok((items, Some(set)));
+        }
+        for (glob, src) in static_srcs {
+            let re = Regex::new(&src).map_err(|e| format!("invalid pattern `{glob}`: {e}"))?;
+            items.push(Item::Static(re));
+        }
+        return Ok((items, None));
+    }
+    // Preserve original glob order when capturing patterns are present or no `RegexSet` is built.
+    let mut items = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            CompiledPart::Ready(item) => items.push(item),
+            CompiledPart::StaticRegex(glob, src) => {
+                let re = Regex::new(&src).map_err(|e| format!("invalid pattern `{glob}`: {e}"))?;
+                items.push(Item::Static(re));
+            }
+        }
+    }
+    Ok((items, None))
 }
 
 impl PathPatterns {
@@ -109,14 +221,20 @@ impl PathPatterns {
     }
 
     fn build(globs: &[String], role: Role, exact: bool) -> Result<Self, String> {
-        let (mut positive, mut negative) = (vec![], vec![]);
+        let mut pos_parts = Vec::new();
+        let mut neg_parts = Vec::new();
         let mut prefix: Option<&str> = None;
+        let capturing = role == Role::Capturing;
         for g in globs {
             match g.strip_prefix('!') {
-                Some(neg) => negative.push(Item::compile(neg, false, exact)?),
+                Some(neg) => neg_parts.push(Item::prepare(neg, false, exact)?),
                 None => {
-                    positive.push(Item::compile(g, role == Role::Capturing, exact)?);
-                    let literal = literal_prefix(g.strip_prefix("./").unwrap_or(g));
+                    pos_parts.push(Item::prepare(g, capturing, exact)?);
+                    let mut stripped = g.strip_prefix("./").unwrap_or(g);
+                    if !exact && stripped.len() > 1 {
+                        stripped = stripped.trim_end_matches('/');
+                    }
+                    let literal = literal_prefix(stripped);
                     prefix = Some(match prefix {
                         Some(p) => common_prefix(p, literal),
                         None => literal,
@@ -124,21 +242,8 @@ impl PathPatterns {
                 }
             }
         }
-        let build_set = |items: &[Item]| -> Option<RegexSet> {
-            if items.len() < 2 {
-                return None;
-            }
-            let mut srcs = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Item::Static(re) if re.captures_len() == 1 => srcs.push(re.as_str()),
-                    _ => return None,
-                }
-            }
-            RegexSet::new(srcs).ok()
-        };
-        let positive_set = build_set(&positive);
-        let negative_set = build_set(&negative);
+        let (positive, positive_set) = finalize_parts(pos_parts)?;
+        let (negative, negative_set) = finalize_parts(neg_parts)?;
         Ok(Self {
             positive,
             negative,
@@ -166,15 +271,20 @@ impl PathPatterns {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.positive.is_empty() && self.negative.is_empty()
+        self.positive.is_empty()
+            && self.positive_set.is_none()
+            && self.negative.is_empty()
+            && self.negative_set.is_none()
     }
 
     /// Does some glob refer to a capture? If not, a match depends on the path alone.
     pub fn refers_to_captures(&self) -> bool {
-        self.positive
-            .iter()
-            .chain(&self.negative)
-            .any(|i| matches!(i, Item::Template(_) | Item::Literal { .. }))
+        self.positive.iter().chain(&self.negative).any(|i| {
+            matches!(
+                i,
+                Item::Template(_) | Item::Literal { .. } | Item::GlobstarLiteral { .. }
+            )
+        })
     }
 
     /// Fast check whether `path` can possibly match `self.prefix`.
@@ -191,21 +301,27 @@ impl PathPatterns {
         if self.is_empty() || !self.matches_prefix(path) {
             return false;
         }
-        let included = if self.positive.is_empty() {
+        let included = if self.positive.is_empty() && self.positive_set.is_none() {
             true
-        } else if let Some(set) = &self.positive_set {
-            set.is_match(path)
         } else {
             self.positive.iter().any(|i| i.is_match(path, caps))
+                || self
+                    .positive_set
+                    .as_ref()
+                    .is_some_and(|set| set.is_match(path))
         };
         if !included {
             return false;
         }
-        if let Some(set) = &self.negative_set {
-            !set.is_match(path)
-        } else {
-            !self.negative.iter().any(|i| i.is_match(path, caps))
+        if self.negative.iter().any(|i| i.is_match(path, caps))
+            || self
+                .negative_set
+                .as_ref()
+                .is_some_and(|set| set.is_match(path))
+        {
+            return false;
         }
+        true
     }
 
     /// Captures of the first matching positive glob, or `None` if the list does not match.
@@ -218,35 +334,43 @@ impl PathPatterns {
             return None;
         }
         let mut caps = Captures::default();
-        if !self.positive.is_empty() {
-            if let Some(set) = &self.positive_set {
-                if !set.is_match(path) {
-                    return None;
+        if !self.positive.is_empty() || self.positive_set.is_some() {
+            let found = self.positive.iter().find_map(|i| match i {
+                // no groups: nothing to extract, and `is_match` is cheaper than `captures`
+                Item::Static(re) if re.captures_len() == 1 => {
+                    re.is_match(path).then(Captures::default)
                 }
-            } else {
-                caps = self.positive.iter().find_map(|i| match i {
-                    // no groups: nothing to extract, and `is_match` is cheaper than `captures`
-                    Item::Static(re) if re.captures_len() == 1 => {
-                        re.is_match(path).then(Captures::default)
-                    }
-                    Item::Static(re) => re.captures(path).map(|c| {
-                        let mut caps = Captures::default();
-                        for (idx, name) in re.capture_names().enumerate().skip(1) {
-                            if let (Some(m), Some(n)) = (c.get(idx), name) {
-                                caps.insert(n.to_string(), m.as_str().to_string());
-                            }
+                Item::Static(re) => re.captures(path).map(|c| {
+                    let mut caps = Captures::default();
+                    for (idx, name) in re.capture_names().enumerate().skip(1) {
+                        if let (Some(m), Some(n)) = (c.get(idx), name) {
+                            caps.insert(n.to_string(), m.as_str().to_string());
                         }
-                        caps
-                    }),
-                    Item::Template(_) | Item::Literal { .. } | Item::GlobstarLiteral { .. } => None,
-                })?;
-            }
+                    }
+                    caps
+                }),
+                Item::PlainLiteral { .. } | Item::SingleStarExact { .. } => i
+                    .is_match(path, &Captures::default())
+                    .then(Captures::default),
+                Item::Template(_) | Item::Literal { .. } | Item::GlobstarLiteral { .. } => None,
+            });
+            caps = match found {
+                Some(c) => c,
+                None if self
+                    .positive_set
+                    .as_ref()
+                    .is_some_and(|set| set.is_match(path)) =>
+                {
+                    Captures::default()
+                }
+                None => return None,
+            };
         }
-        let excluded = if let Some(set) = &self.negative_set {
-            set.is_match(path)
-        } else {
-            self.negative.iter().any(|i| i.is_match(path, &caps))
-        };
+        let excluded = self.negative.iter().any(|i| i.is_match(path, &caps))
+            || self
+                .negative_set
+                .as_ref()
+                .is_some_and(|set| set.is_match(path));
         (!excluded).then_some(caps)
     }
 }
@@ -826,5 +950,44 @@ mod tests {
         }
         assert_eq!(fill_captures("{c}.{ts,tsx}", &caps), "Button.{ts,tsx}");
         assert_eq!(fill_captures("{d}.ts", &caps), "{d}.ts");
+    }
+
+    #[test]
+    fn mixed_literals_single_star_and_regex_set_match_regex_semantics() {
+        let p = exact(
+            &["m000.ts", "m*.ts", "**/*.spec.{ts,tsx}", "src/**/index.*"],
+            Role::Referencing,
+        );
+        assert!(p.positive_set.is_some());
+        for (path, want) in [
+            ("m000.ts", true),
+            ("m123.ts", true),
+            ("a/m123.ts", false),
+            ("a/b.spec.tsx", true),
+            ("src/a/index.ts", true),
+            ("src/a/other.ts", false),
+        ] {
+            assert_eq!(p.is_match(path, &none()), want, "exact path={path}");
+        }
+
+        // Capturing pattern listed after a non-capturing wildcard keeps first-match precedence.
+        let cap = exact(&["src/**", "src/{f}/index.ts"], Role::Capturing);
+        assert_eq!(cap.capture("src/auth/index.ts"), Some(Captures::default()));
+        let cap2 = exact(&["src/{f}/index.ts", "src/**"], Role::Capturing);
+        assert_eq!(cap2.capture("src/auth/index.ts").unwrap()["f"], "auth");
+
+        // `GlobstarLiteral` must report `refers_to_captures() == true`.
+        let cap_globstar = pats(&["src/features/{f}/**"], Role::Referencing);
+        assert!(cap_globstar.refers_to_captures());
+        let neg_globstar = pats(
+            &["src/features/**", "!src/features/{f}/**"],
+            Role::Referencing,
+        );
+        assert!(neg_globstar.refers_to_captures());
+
+        // Multiple trailing slashes in non-exact globs must match like `glob_regex` and `glob.ts`.
+        let multi_slash = pats(&["src//"], Role::Referencing);
+        assert!(multi_slash.is_match("src", &none()));
+        assert!(multi_slash.is_match("src/a.ts", &none()));
     }
 }

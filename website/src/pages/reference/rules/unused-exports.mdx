@@ -57,6 +57,7 @@ When no entry point exists, modules that no other module imports count as entry 
 * `types`: set to `false` to skip unused types and interfaces.
 * `members`: set to `false` to skip unused enum and namespace members, or `{ enum, namespace }` to configure each kind.
 * `duplicates`: `"all"` (default) reports all duplicate exports, `"aliases"` skips `default` with one named export, and `"off"` disables duplicate checks.
+  Duplicate pairs where both names belong to an active framework convention (for example Next.js `GET` and `HEAD`) stay allowed unless `conventions` is `false`.
 * `ignore`: globs of modules to skip.
 
 To suppress one export, put `// oxcruise-ignore-next-line unused-exports` above it.

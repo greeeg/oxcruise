@@ -472,6 +472,7 @@ pub struct RuleCtx<'a> {
     pub shared: &'a Shared<'a>,
     pub rule: &'a str,
     pub level: ViolationLevel,
+    pub(crate) has_module_scope: bool,
     out: RefCell<Vec<Violation>>,
 }
 
@@ -481,8 +482,14 @@ impl<'a> RuleCtx<'a> {
             shared,
             rule,
             level,
+            has_module_scope: false,
             out: RefCell::new(vec![]),
         }
+    }
+
+    pub(crate) fn with_module_scope(mut self, has_module_scope: bool) -> Self {
+        self.has_module_scope = has_module_scope;
+        self
     }
 
     pub fn graph(&self) -> &'a Graph {
@@ -681,6 +688,16 @@ impl<'a> RuleCtx<'a> {
     /// Push a fully built violation (for module-level findings that carry a target and path).
     pub fn push(&self, v: Violation) {
         self.out.borrow_mut().push(v);
+    }
+
+    /// Append a batch of pre-built violations, swapping without copying when the buffer is empty.
+    pub fn extend(&self, vs: Vec<Violation>) {
+        let mut out = self.out.borrow_mut();
+        if out.is_empty() {
+            *out = vs;
+        } else {
+            out.extend(vs);
+        }
     }
 
     pub fn into_violations(self) -> Vec<Violation> {

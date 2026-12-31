@@ -87,9 +87,10 @@ declare_rule! {
     /// The `package.json` that governs a module is the nearest one above the module.
     /// The subpath of the import does not matter. These packages also count as used:
     ///
-    /// * Packages whose binaries run in `package.json` `scripts`, or that runtime flags preload (`node -r`, `--require`, `--import`, `--loader`).
+    /// * Packages whose binaries run in `package.json` `scripts` (including `wireit.<name>.command` for scripts that run `wireit`), or that runtime flags preload (`node -r`, `--require`, `--import`, `--loader`).
     ///   The parser handles `&&`, `||`, `;`, `|`, subshells, env prefixes, and wrappers such as `npx`, `pnpm exec`, `cross-env`, and `dotenv`.
     /// * Packages that [tool configuration files](/reference/rules#tool-configuration-files) reference, when `conventions` allows that tool.
+    /// * Packages that `bundledDependencies` or `bundleDependencies` list (or all `dependencies` when the key is `true`).
     /// * Replacement packages in `package.json` `browser` maps, and packages in `overrides`, `resolutions`, `pnpm.overrides`, `pnpm.patchedDependencies`, or root `pnpm-workspace.yaml` `overrides` and `patchedDependencies`.
     /// * `less` when the project has `.less` modules, and `stylus` when it has `.styl` or `.stylus` modules.
     /// * Packages that a workspace package uses from a hoisted ancestor `package.json` through `scripts`, tool configuration files, or `.less` and `.styl` stylesheets.
@@ -132,6 +133,8 @@ declare_rule! {
     /// ### Fix
     ///
     /// This rule is fixable. `oxcruise --fix` removes the entry from the `package.json`.
+    /// Under `--production --fix`, the rule reports dependencies used only by tests or dev entries,
+    /// but it does not fix them.
     UnusedPackages, category = suspicious, version = "0.1.0", config = UnusedPackagesConfig
 }
 
@@ -195,6 +198,18 @@ fn types_target(name: &str) -> Option<String> {
         Some((scope, pkg)) => format!("@{scope}/{pkg}"),
         None => rest.to_string(),
     })
+}
+
+fn types_package_name(pkg: &str) -> Option<String> {
+    if pkg.starts_with("@types/") {
+        return None;
+    }
+    if let Some(rest) = pkg.strip_prefix('@') {
+        let (scope, name) = rest.split_once('/')?;
+        Some(format!("@types/{scope}__{name}"))
+    } else {
+        Some(format!("@types/{pkg}"))
+    }
 }
 
 /// Precompute ancestor manifest indices (self first, then nearest ancestor upward) for every
@@ -300,8 +315,20 @@ impl Rule for UnusedPackages {
     fn check_graph(&self, cx: &RuleCtx<'_>) {
         let g = cx.graph();
         let manifests = cx.manifests();
+        let collect_fixes = cx.collect_fixes();
+        let track_non_prod_for_fix = self.production && collect_fixes;
         let mut used: Vec<FxHashSet<&str>> = vec![FxHashSet::default(); manifests.len()];
+        let mut non_prod_used: Vec<FxHashSet<&str>> = if track_non_prod_for_fix {
+            vec![FxHashSet::default(); manifests.len()]
+        } else {
+            vec![]
+        };
         let mut stylesheet_preprocessors: Vec<u8> = vec![0; manifests.len()];
+        let mut non_prod_preprocessors: Vec<u8> = if track_non_prod_for_fix {
+            vec![0; manifests.len()]
+        } else {
+            vec![]
+        };
         let mut owner: Vec<Option<ModuleId>> = vec![None; manifests.len()];
         for m in g.module_ids() {
             let module = g.module(m);
@@ -330,8 +357,8 @@ impl Rule for UnusedPackages {
             let Some(i) = module.manifest else {
                 continue;
             };
-            if self.production {
-                let skip = if let Some(non_prod) = default_non_prod {
+            let is_non_prod = self.production
+                && if let Some(non_prod) = default_non_prod {
                     non_prod.contains(m.idx())
                 } else {
                     dev_declared.is_some_and(|d| d.contains(m.idx()))
@@ -339,26 +366,36 @@ impl Rule for UnusedPackages {
                         || extra_test.is_some_and(|t| t.is_match(&module.path, &none))
                         || dev_entries.is_some_and(|p| p.is_match(&module.path, &none))
                 };
-                if skip {
-                    continue;
-                }
+            if is_non_prod && !track_non_prod_for_fix {
+                continue;
             }
+            let (target_used, target_pre) = if is_non_prod {
+                (
+                    &mut non_prod_used[i as usize],
+                    &mut non_prod_preprocessors[i as usize],
+                )
+            } else {
+                (
+                    &mut used[i as usize],
+                    &mut stylesheet_preprocessors[i as usize],
+                )
+            };
             if module.path.ends_with(".less") {
-                stylesheet_preprocessors[i as usize] |= 1;
+                *target_pre |= 1;
             } else if module.path.ends_with(".styl") || module.path.ends_with(".stylus") {
-                stylesheet_preprocessors[i as usize] |= 2;
+                *target_pre |= 2;
             }
             for id in g.out_edge_ids(m) {
                 let e = g.edge(id);
                 let bare = !e.specifier.starts_with(['.', '/']);
                 if e.kinds.contains(DepKinds::CORE) {
-                    used[i as usize].insert("@types/node");
+                    target_used.insert("@types/node");
                 } else if e
                     .kinds
                     .intersects(DepKinds::NPM_ANY | DepKinds::ALIASED_WORKSPACE)
                     || (e.kinds.contains(DepKinds::UNKNOWN) && bare)
                 {
-                    used[i as usize].insert(package_name(&e.specifier));
+                    target_used.insert(package_name(&e.specifier));
                 }
             }
         }
@@ -372,7 +409,8 @@ impl Rule for UnusedPackages {
             .collect();
         let any_script_bins = manifests.iter().any(|m| {
             !m.script_bins.is_empty()
-                || (!self.production && m.tool_configs.iter().any(|tc| !tc.bins.is_empty()))
+                || ((!self.production || track_non_prod_for_fix)
+                    && m.tool_configs.iter().any(|tc| !tc.bins.is_empty()))
         });
         let bin_maps: Vec<FxHashMap<&str, Vec<&str>>> = if any_script_bins {
             manifests
@@ -397,10 +435,17 @@ impl Rule for UnusedPackages {
         };
         let ancestors_by_manifest = all_ancestor_manifests(manifests);
         for (i, manifest) in manifests.iter().enumerate() {
+            let np_pre = if track_non_prod_for_fix {
+                non_prod_preprocessors[i]
+            } else {
+                0
+            };
             if manifest.script_bins.is_empty()
                 && manifest.script_packages.is_empty()
                 && stylesheet_preprocessors[i] == 0
-                && (self.production || manifest.tool_configs.is_empty())
+                && np_pre == 0
+                && ((self.production && !track_non_prod_for_fix)
+                    || manifest.tool_configs.is_empty())
             {
                 continue;
             }
@@ -410,6 +455,24 @@ impl Rule for UnusedPackages {
             }
             if (stylesheet_preprocessors[i] & 2) != 0 {
                 mark_package_in_ancestors(&declared_sets, ancestors, "stylus", &mut used);
+            }
+            if track_non_prod_for_fix {
+                if (np_pre & 1) != 0 {
+                    mark_package_in_ancestors(
+                        &declared_sets,
+                        ancestors,
+                        "less",
+                        &mut non_prod_used,
+                    );
+                }
+                if (np_pre & 2) != 0 {
+                    mark_package_in_ancestors(
+                        &declared_sets,
+                        ancestors,
+                        "stylus",
+                        &mut non_prod_used,
+                    );
+                }
             }
             for bin in &manifest.script_bins {
                 for &anc in ancestors {
@@ -424,7 +487,12 @@ impl Rule for UnusedPackages {
             for pkg in &manifest.script_packages {
                 mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut used);
             }
-            if !self.production {
+            if !self.production || track_non_prod_for_fix {
+                let target = if self.production {
+                    &mut non_prod_used
+                } else {
+                    &mut used
+                };
                 for tc in &manifest.tool_configs {
                     if !self.conventions.allows(&tc.convention) {
                         continue;
@@ -433,14 +501,88 @@ impl Rule for UnusedPackages {
                         for &anc in ancestors {
                             if let Some(providers) = bin_maps[anc].get(bin.as_str()) {
                                 for &name in providers {
-                                    used[anc].insert(name);
+                                    target[anc].insert(name);
                                 }
                                 break;
                             }
                         }
                     }
                     for pkg in &tc.packages {
-                        mark_package_in_ancestors(&declared_sets, ancestors, pkg, &mut used);
+                        mark_package_in_ancestors(&declared_sets, ancestors, pkg, target);
+                    }
+                }
+            }
+        }
+
+        fn build_dep_index(
+            manifest: &oxcruise_core::DeclaredManifest,
+        ) -> FxHashMap<&str, Vec<usize>> {
+            let mut dep_index: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+            for (idx, d) in manifest.deps.iter().enumerate() {
+                if !d.peers.is_empty() {
+                    dep_index.entry(d.name.as_str()).or_default().push(idx);
+                }
+            }
+            dep_index
+        }
+
+        fn expand_peers<'a>(
+            live: &mut FxHashSet<&'a str>,
+            manifest: &'a oxcruise_core::DeclaredManifest,
+            dep_index: &FxHashMap<&str, Vec<usize>>,
+        ) {
+            let mut queue: Vec<&'a str> = live.iter().copied().collect();
+            while let Some(name) = queue.pop() {
+                if let Some(indices) = dep_index.get(name) {
+                    for &idx in indices {
+                        for peer in &manifest.deps[idx].peers {
+                            if live.insert(peer.as_str()) {
+                                queue.push(peer.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let dep_indices: Vec<FxHashMap<&str, Vec<usize>>> =
+            manifests.iter().map(build_dep_index).collect();
+
+        // When collecting fixes, protect ancestor-declared packages (including hoisted `@types/*`
+        // and hoisted peer dependencies) that a descendant workspace relies on, so neither `--fix`
+        // nor `--production --fix` removes a root dependency that workspace code or tests still use.
+        let mut fix_protected: Vec<FxHashSet<&str>> = if collect_fixes {
+            vec![FxHashSet::default(); manifests.len()]
+        } else {
+            vec![]
+        };
+        if collect_fixes {
+            for (i, ancestors) in ancestors_by_manifest.iter().enumerate() {
+                let mut ws_live: FxHashSet<&str> = used[i].clone();
+                if track_non_prod_for_fix {
+                    ws_live.extend(non_prod_used[i].iter().copied());
+                }
+                expand_peers(&mut ws_live, &manifests[i], &dep_indices[i]);
+                for &pkg in &ws_live {
+                    if !declared_sets[i].contains(pkg)
+                        || (track_non_prod_for_fix && non_prod_used[i].contains(pkg))
+                    {
+                        mark_package_in_ancestors(
+                            &declared_sets,
+                            ancestors,
+                            pkg,
+                            &mut fix_protected,
+                        );
+                    }
+                    if ancestors.len() > 1
+                        && let Some(types_pkg) = types_package_name(pkg)
+                    {
+                        for &anc in &ancestors[1..] {
+                            if declared_sets[anc].contains(types_pkg.as_str()) {
+                                fix_protected[anc].insert(pkg);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -451,25 +593,18 @@ impl Rule for UnusedPackages {
                 continue;
             };
             // `@types/x` follows `x`, and a used package brings the peers it needs
-            let mut dep_index: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-            for (idx, d) in manifest.deps.iter().enumerate() {
-                if !d.peers.is_empty() {
-                    dep_index.entry(d.name.as_str()).or_default().push(idx);
+            let dep_index = &dep_indices[i];
+            let mut live = used[i].clone();
+            expand_peers(&mut live, manifest, dep_index);
+            let full_live = collect_fixes.then(|| {
+                let mut merged = live.clone();
+                if track_non_prod_for_fix {
+                    merged.extend(non_prod_used[i].iter().copied());
                 }
-            }
-            let mut live: FxHashSet<&str> = used[i].clone();
-            let mut queue: Vec<&str> = live.iter().copied().collect();
-            while let Some(name) = queue.pop() {
-                if let Some(indices) = dep_index.get(name) {
-                    for &idx in indices {
-                        for peer in &manifest.deps[idx].peers {
-                            if live.insert(peer) {
-                                queue.push(peer);
-                            }
-                        }
-                    }
-                }
-            }
+                merged.extend(fix_protected[i].iter().copied());
+                expand_peers(&mut merged, manifest, dep_index);
+                merged
+            });
             let filters = [self.conventions.clone()];
             let active_convs: Vec<_> = conventions::active(manifest, &filters)
                 .filter(|c| !c.uses.is_empty())
@@ -488,14 +623,33 @@ impl Rule for UnusedPackages {
                             .is_some_and(|ignore| ignore.is_match(&d.name, &none))
                 })
                 .collect();
-            let ranges = fix_ranges(&manifest.deps, &unused);
+            // Under `--production --fix`, still report dependencies used only by tests/dev
+            // entries, but withhold automatic removal so `--fix` never breaks tests or tooling.
+            let fixable: Vec<bool> = if let Some(full) = &full_live {
+                manifest
+                    .deps
+                    .iter()
+                    .enumerate()
+                    .map(|(k, d)| {
+                        unused[k]
+                            && !full.contains(d.name.as_str())
+                            && !types_target(&d.name).is_some_and(|t| full.contains(t.as_str()))
+                    })
+                    .collect()
+            } else {
+                unused.clone()
+            };
+            let ranges = fix_ranges(&manifest.deps, &fixable);
             for (k, d) in manifest.deps.iter().enumerate() {
                 if !unused[k] {
                     continue;
                 }
-                let fix = Some(ranges[k]).filter(|r| r.1 > r.0).map(|(s, e)| {
-                    Fix::safe(manifest.rel_path.clone(), vec![(s, e, String::new())])
-                });
+                let fix = fixable[k]
+                    .then_some(ranges[k])
+                    .filter(|r| r.1 > r.0)
+                    .map(|(s, e)| {
+                        Fix::safe(manifest.rel_path.clone(), vec![(s, e, String::new())])
+                    });
                 cx.report_file(
                     first_module,
                     &manifest.rel_path,

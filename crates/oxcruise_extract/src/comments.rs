@@ -20,6 +20,9 @@ pub(crate) fn collect_within(
     offset: u32,
     b: &mut FactsBuilder<'_>,
 ) {
+    if program.comments.is_empty() {
+        return;
+    }
     let first_stmt = program.body.first().map(|s| s.span().start);
     for c in &program.comments {
         if c.span.end > limit {
@@ -62,13 +65,37 @@ pub(crate) fn collect_within(
 }
 
 pub(crate) fn parse_suppression(body: &str, start: u32, end: u32) -> Option<PendingSuppression> {
-    let body = body.trim().trim_start_matches('*').trim();
-    let (kind, rest) = if let Some(r) = body.strip_prefix("oxcruise-ignore-next-line") {
+    // Fast ASCII prefix check before full trimming: >99% of comments are not suppressions.
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | 0x09..=0x0d => i += 1,
+            _ => break,
+        }
+    }
+    if i < bytes.len() && bytes[i] < 0x80 {
+        while i < bytes.len() && bytes[i] == b'*' {
+            i += 1;
+        }
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | 0x09..=0x0d => i += 1,
+                _ => break,
+            }
+        }
+        if i >= bytes.len() || (bytes[i] < 0x80 && bytes[i] != b'o') {
+            return None;
+        }
+    }
+    let body = body[i..].trim().trim_start_matches('*').trim();
+    let after = body.strip_prefix("oxcruise-ignore-")?;
+    let (kind, rest) = if let Some(r) = after.strip_prefix("next-line") {
         (SuppressionKind::NextLine, r)
-    } else if let Some(r) = body.strip_prefix("oxcruise-ignore-line") {
+    } else if let Some(r) = after.strip_prefix("line") {
         (SuppressionKind::Line, r)
     } else {
-        let r = body.strip_prefix("oxcruise-ignore-file")?;
+        let r = after.strip_prefix("file")?;
         (SuppressionKind::File, r)
     };
     // `-- reason` ends the rule list.
@@ -280,4 +307,23 @@ fn first_quoted(s: &str) -> Option<(&str, usize, usize)> {
     let rest = &s[qi + 1..];
     let len = rest.find(q)?;
     Some((&rest[..len], qi + 1, qi + 1 + len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_suppression_accepts_vertical_tab_and_form_feed_prefixes() {
+        for body in [
+            "\x0boxcruise-ignore-next-line no-foo",
+            "\x0coxcruise-ignore-next-line no-foo",
+            "\x0b*\x0coxcruise-ignore-line no-foo",
+            "*\x0boxcruise-ignore-file no-foo",
+        ] {
+            let parsed = parse_suppression(body, 0, body.len() as u32)
+                .unwrap_or_else(|| panic!("expected suppression for {body:?}"));
+            assert_eq!(parsed.rules, ["no-foo"]);
+        }
+    }
 }

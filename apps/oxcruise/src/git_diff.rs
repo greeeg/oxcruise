@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -79,51 +80,68 @@ pub fn resolve_git_diff(
     let target_ref = if let Some((left, right)) = git_ref.split_once("...") {
         let left = if left.is_empty() { "HEAD" } else { left };
         let right = if right.is_empty() { "HEAD" } else { right };
+        validate_git_ref_part(left, git_ref)?;
+        validate_git_ref_part(right, git_ref)?;
         let out = run_git(cwd, &["merge-base", left, right])?;
         let sha = out.trim().to_string();
-        if sha.is_empty() {
+        if !is_valid_git_oid(&sha) {
             return Err(format!("could not resolve merge-base for `{git_ref}`"));
         }
         sha
     } else {
+        validate_git_ref_part(git_ref, git_ref)?;
         git_ref.to_string()
     };
 
-    // Single git rev-parse call for repo root, base commit SHA, HEAD SHA, and current branch label.
+    // Resolve repo root, base commit SHA, HEAD SHA, and current branch label safely via
+    // `--verify`, overlapped with collecting repo-local clean/process filter overrides.
     let commit_spec = format!("{target_ref}^{{commit}}");
-    let rev_out = run_git(
-        cwd,
-        &[
-            "rev-parse",
-            "--show-toplevel",
-            &commit_spec,
-            "HEAD",
-            "--abbrev-ref",
-            "HEAD",
-        ],
-    )?;
-    let mut lines = rev_out.lines();
-    let repo_root_raw = lines
-        .next()
-        .ok_or_else(|| "git rev-parse returned no repository root".to_string())?;
-    let mut base_sha_full = lines
-        .next()
-        .ok_or_else(|| format!("invalid git ref `{git_ref}`"))?
-        .trim()
-        .to_string();
-    let head_sha_full = lines.next().unwrap_or("").trim().to_string();
-    let head_branch = lines.next().unwrap_or("HEAD").trim();
+    let (rev_out, filter_disable_env) = std::thread::scope(|s| {
+        let rev_h = s.spawn(|| -> Result<(String, String, String, String), String> {
+            let root = run_git(cwd, &["rev-parse", "--show-toplevel"])?;
+            let base = run_git(cwd, &["rev-parse", "--verify", "--quiet", &commit_spec])
+                .map_err(|_| format!("invalid git ref `{git_ref}`"))?;
+            let head =
+                run_git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).unwrap_or_default();
+            let branch = run_git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap_or_else(|_| "HEAD".to_string());
+            Ok((
+                root.trim_end_matches(['\r', '\n']).to_string(),
+                base.trim().to_string(),
+                head.trim().to_string(),
+                branch.trim().to_string(),
+            ))
+        });
+        let filter_h = s.spawn(|| local_filter_disable_overrides(cwd));
+        (
+            rev_h.join().expect("git rev-parse thread panicked"),
+            filter_h.join().expect("git filter config thread panicked"),
+        )
+    });
+    let (repo_root_raw, mut base_sha_full, head_sha_full, head_branch) = rev_out?;
+    let filter_disable_env = filter_disable_env?;
+    if repo_root_raw.is_empty() {
+        return Err("git rev-parse returned no repository root".to_string());
+    }
+    if !is_valid_git_oid(&base_sha_full) {
+        return Err(format!("invalid git ref `{git_ref}`"));
+    }
+    let head_sha_full = if is_valid_git_oid(&head_sha_full) {
+        head_sha_full
+    } else {
+        String::new()
+    };
 
     if !explicit_range && !head_sha_full.is_empty() && base_sha_full != head_sha_full {
         match run_git(cwd, &["merge-base", &base_sha_full, &head_sha_full]) {
             Ok(out) => {
                 let mb = out.trim();
-                if !mb.is_empty() {
+                if is_valid_git_oid(mb) {
                     base_sha_full = mb.to_string();
                 }
             }
             Err(_) => {
-                let short = &base_sha_full[..7.min(base_sha_full.len())];
+                let short = short_sha(&base_sha_full);
                 warnings.push(format!(
                     "--diff={git_ref}: could not find a merge-base with HEAD (shallow clone or unrelated history); comparing directly against `{git_ref}` ({short})"
                 ));
@@ -131,9 +149,9 @@ pub fn resolve_git_diff(
         }
     }
 
-    let repo_root = std::fs::canonicalize(repo_root_raw)
+    let repo_root = std::fs::canonicalize(&repo_root_raw)
         .map(|p| oxcruise_resolve::simplify_path(&p))
-        .unwrap_or_else(|_| PathBuf::from(repo_root_raw));
+        .unwrap_or_else(|_| PathBuf::from(&repo_root_raw));
     let plain_cwd = oxcruise_resolve::simplify_path(cwd);
     let comparing_head = base_sha_full == head_sha_full;
 
@@ -141,16 +159,21 @@ pub fn resolve_git_diff(
     // in parallel so `head_label` accurately reflects whether the working tree is dirty.
     let (diff_bytes, untracked_bytes, tracked_dirty_vs_head) = std::thread::scope(|s| {
         let diff_h = s.spawn(|| {
-            run_git_bytes(
-                &repo_root,
-                &[
-                    "diff",
-                    "--name-status",
-                    "-z",
-                    "--no-renames",
-                    &base_sha_full,
-                ],
-            )
+            let mut cmd = git_command(&repo_root);
+            apply_git_config_env(&mut cmd, &filter_disable_env);
+            cmd.args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                "--ignore-submodules=dirty",
+                "--raw",
+                "-z",
+                "--no-renames",
+                &base_sha_full,
+                "--",
+            ]);
+            run_git_cmd_bytes(cmd, "diff")
         });
         let ls_h = s.spawn(|| {
             run_git_bytes(
@@ -160,12 +183,20 @@ pub fn resolve_git_diff(
         });
         let dirty_h = (!comparing_head).then(|| {
             s.spawn(|| {
-                Command::new("git")
-                    .args(["diff", "--quiet", "HEAD"])
-                    .current_dir(&repo_root)
-                    .status()
-                    .map(|st| !st.success())
-                    .unwrap_or(false)
+                let mut cmd = git_command(&repo_root);
+                apply_git_config_env(&mut cmd, &filter_disable_env);
+                cmd.args([
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--submodule=short",
+                    "--ignore-submodules=dirty",
+                    "--quiet",
+                    "HEAD",
+                ])
+                .status()
+                .map(|st| !st.success())
+                .unwrap_or(false)
             })
         });
         (
@@ -179,7 +210,8 @@ pub fn resolve_git_diff(
 
     let mut overlay = OverlayFs::default();
     let mut git_modified_rel = FxHashSet::default();
-    let mut blobs_to_read: Vec<(String, PathBuf)> = Vec::new();
+    let mut blobs_to_read: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut symlink_blobs_to_read: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut has_untracked = false;
 
     // Collect pnpm 12 `include:` catalog YAML paths from any `pnpm-workspace.yaml` at or above
@@ -199,8 +231,9 @@ pub fn resolve_git_diff(
         }
     }
     // Track diffed/untracked entries that might turn out to be referenced by a Base-only
-    // `pnpm-workspace.yaml` (or Base-only nested catalog include) once Base blobs are loaded.
-    let mut deferred_diff_entries: FxHashMap<PathBuf, (u8, String)> = FxHashMap::default();
+    // `pnpm-workspace.yaml` (or Base-only nested catalog include) or an inherited tsconfig once
+    // Base blobs are loaded. Stores `(status_code, git_rel, old_is_symlink)`.
+    let mut deferred_diff_entries: FxHashMap<PathBuf, (u8, String, bool)> = FxHashMap::default();
     let mut deferred_untracked: FxHashSet<PathBuf> = FxHashSet::default();
 
     for raw in untracked_bytes.split(|&b| b == 0) {
@@ -229,28 +262,55 @@ pub fn resolve_git_diff(
             is_res_cfg || is_tool_cfg,
             wants_file_tree,
         ) {
-            overlay.absent.insert(abs);
-        } else if !is_res_cfg {
+            overlay.absent.insert(abs.clone());
+        }
+        if !is_res_cfg {
             deferred_untracked.insert(abs);
         }
     }
 
     let mut has_base_diff = false;
     let mut parts = diff_bytes.split(|&b| b == 0);
-    while let Some(status_bytes) = parts.next() {
-        if status_bytes.is_empty() {
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
             continue;
         }
         has_base_diff = true;
         let Some(path_bytes) = parts.next() else {
             break;
         };
-        let Ok(status) = std::str::from_utf8(status_bytes) else {
+        let Ok(meta) = std::str::from_utf8(meta_bytes) else {
+            continue;
+        };
+        let Some((old_mode, new_mode, status)) = parse_raw_diff_meta(meta) else {
             continue;
         };
         let Ok(git_rel) = std::str::from_utf8(path_bytes) else {
             continue;
         };
+        let old_is_gitlink = old_mode == "160000";
+        let new_is_gitlink = new_mode == "160000";
+        let old_is_symlink = old_mode == "120000";
+        let mut code = status.as_bytes().first().copied().unwrap_or(0);
+        // Submodule gitlinks (mode 160000) have no blob in the superproject object store.
+        if old_is_gitlink && new_is_gitlink {
+            continue;
+        }
+        match code {
+            b'A' if new_is_gitlink => continue,
+            b'D' if old_is_gitlink => continue,
+            b'T' if old_is_gitlink => {
+                // Base had a submodule, Head has a regular file/symlink: absent in Base.
+                code = b'A';
+            }
+            b'T' if new_is_gitlink => {
+                // Base had a regular file/symlink, Head has a submodule: deleted in Head.
+                code = b'D';
+            }
+            _ if old_is_gitlink || new_is_gitlink => continue,
+            _ => {}
+        }
+
         let abs = repo_root.join(git_rel);
         let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
         let is_res_cfg = (is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs))
@@ -264,13 +324,13 @@ pub fn resolve_git_diff(
         }
         let is_cfg = is_res_cfg || is_tool_cfg;
 
-        let code = status.as_bytes().first().copied().unwrap_or(0);
         match code {
             b'A' => {
                 if should_mark_absent(&abs, &plain_cwd, in_cwd, is_cfg, wants_file_tree) {
-                    overlay.absent.insert(abs);
-                } else if !is_res_cfg {
-                    deferred_diff_entries.insert(abs, (code, git_rel.to_string()));
+                    overlay.absent.insert(abs.clone());
+                }
+                if !is_res_cfg {
+                    deferred_diff_entries.insert(abs, (code, git_rel.to_string(), false));
                 }
             }
             b'D' => {
@@ -279,17 +339,40 @@ pub fn resolve_git_diff(
                 }
                 if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
                     overlay.deleted.insert(abs.clone());
-                    blobs_to_read.push((git_rel.to_string(), abs));
+                    if old_is_symlink {
+                        symlink_blobs_to_read.push((git_rel.to_string(), abs, true));
+                    } else {
+                        blobs_to_read.push((git_rel.to_string(), abs, true));
+                    }
                 } else if !is_res_cfg {
-                    deferred_diff_entries.insert(abs, (code, git_rel.to_string()));
+                    deferred_diff_entries.insert(abs, (code, git_rel.to_string(), old_is_symlink));
                 }
             }
             b'M' | b'T' | b'U' | b'C' if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) => {
                 git_modified_rel.insert(oxcruise_resolve::relative_to(&plain_cwd, &abs));
-                blobs_to_read.push((git_rel.to_string(), abs));
+                let base_is_symlink = if code == b'U' {
+                    match base_tree_entry_info(&repo_root, &base_sha_full, git_rel)? {
+                        Some((mode, obj_type, _)) if obj_type == "blob" => mode == "120000",
+                        Some(_) => {
+                            overlay.absent.insert(abs);
+                            continue;
+                        }
+                        None => {
+                            overlay.absent.insert(abs);
+                            continue;
+                        }
+                    }
+                } else {
+                    old_is_symlink
+                };
+                if base_is_symlink {
+                    symlink_blobs_to_read.push((git_rel.to_string(), abs, code != b'U'));
+                } else {
+                    blobs_to_read.push((git_rel.to_string(), abs, code != b'U'));
+                }
             }
             b'M' | b'T' | b'U' | b'C' if !is_res_cfg => {
-                deferred_diff_entries.insert(abs, (code, git_rel.to_string()));
+                deferred_diff_entries.insert(abs, (code, git_rel.to_string(), old_is_symlink));
             }
             _ => {}
         }
@@ -297,6 +380,14 @@ pub fn resolve_git_diff(
 
     if !blobs_to_read.is_empty() {
         load_blobs_batch(&repo_root, &base_sha_full, &blobs_to_read, &mut overlay)?;
+    }
+    if !symlink_blobs_to_read.is_empty() {
+        load_base_symlink_blobs(
+            &repo_root,
+            &base_sha_full,
+            &symlink_blobs_to_read,
+            &mut overlay,
+        )?;
     }
 
     // Also follow `include:` references inside Base blobs of `pnpm-workspace.yaml` so catalog
@@ -315,7 +406,8 @@ pub fn resolve_git_diff(
             }
             dir = d.parent();
         }
-        let mut extra_blobs: Vec<(String, PathBuf)> = Vec::new();
+        let mut extra_blobs: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut extra_symlinks: Vec<(String, PathBuf, bool)> = Vec::new();
         for ws_root in &ws_roots {
             let pnpm_path = ws_root.join("pnpm-workspace.yaml");
             let Some(yaml) =
@@ -328,7 +420,9 @@ pub fn resolve_git_diff(
                     if deferred_untracked.remove(&inc) {
                         overlay.resolve_config_changed = true;
                         overlay.absent.insert(inc);
-                    } else if let Some((code, git_rel)) = deferred_diff_entries.remove(&inc) {
+                    } else if let Some((code, git_rel, old_is_symlink)) =
+                        deferred_diff_entries.remove(&inc)
+                    {
                         overlay.resolve_config_changed = true;
                         match code {
                             b'A' => {
@@ -336,12 +430,20 @@ pub fn resolve_git_diff(
                             }
                             b'D' => {
                                 overlay.deleted.insert(inc.clone());
-                                extra_blobs.push((git_rel, inc));
+                                if old_is_symlink {
+                                    extra_symlinks.push((git_rel, inc, true));
+                                } else {
+                                    extra_blobs.push((git_rel, inc, true));
+                                }
                             }
                             _ => {
                                 git_modified_rel
                                     .insert(oxcruise_resolve::relative_to(&plain_cwd, &inc));
-                                extra_blobs.push((git_rel, inc));
+                                if old_is_symlink {
+                                    extra_symlinks.push((git_rel, inc, code != b'U'));
+                                } else {
+                                    extra_blobs.push((git_rel, inc, code != b'U'));
+                                }
                             }
                         }
                     }
@@ -351,6 +453,24 @@ pub fn resolve_git_diff(
         if !extra_blobs.is_empty() {
             load_blobs_batch(&repo_root, &base_sha_full, &extra_blobs, &mut overlay)?;
         }
+        if !extra_symlinks.is_empty() {
+            load_base_symlink_blobs(&repo_root, &base_sha_full, &extra_symlinks, &mut overlay)?;
+        }
+
+        // Also track local relative tsconfig `extends` targets (including literal targets with
+        // non-`.json` extensions such as `./config/shared.base`) when any deferred file was
+        // modified, added, deleted, or untracked.
+        if !deferred_diff_entries.is_empty() || !deferred_untracked.is_empty() {
+            track_extended_tsconfig_blobs(
+                &repo_root,
+                &plain_cwd,
+                &base_sha_full,
+                &mut overlay,
+                &mut git_modified_rel,
+                &mut deferred_diff_entries,
+                &mut deferred_untracked,
+            )?;
+        }
     }
     overlay.finalize_deleted(&repo_root);
 
@@ -359,7 +479,7 @@ pub fn resolve_git_diff(
     } else {
         has_untracked || tracked_dirty_vs_head.unwrap_or(false)
     };
-    let base_sha = base_sha_full[..7.min(base_sha_full.len())].to_string();
+    let base_sha = short_sha(&base_sha_full).to_string();
     let head_label = if dirty_working_tree {
         if head_branch == "HEAD" || head_branch.is_empty() {
             "working tree".to_string()
@@ -380,6 +500,36 @@ pub fn resolve_git_diff(
         git_modified_rel,
         warnings,
     })
+}
+
+fn validate_git_ref_part(part: &str, full_ref: &str) -> Result<(), String> {
+    if part.is_empty()
+        || part.starts_with('-')
+        || part.contains("..")
+        || part.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("invalid git ref `{full_ref}`"));
+    }
+    Ok(())
+}
+
+fn is_valid_git_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+fn parse_raw_diff_meta(meta: &str) -> Option<(&str, &str, &str)> {
+    let rest = meta.strip_prefix(':')?;
+    let mut toks = rest.split_ascii_whitespace();
+    let old_mode = toks.next()?;
+    let new_mode = toks.next()?;
+    let _old_oid = toks.next()?;
+    let _new_oid = toks.next()?;
+    let status = toks.next()?;
+    Some((old_mode, new_mode, status))
 }
 
 fn is_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
@@ -448,6 +598,13 @@ fn is_tool_config_for_cwd(
     is_tool_config_path(abs)
 }
 
+fn is_tsconfig_or_jsconfig_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.ends_with(".json") && (name.starts_with("tsconfig") || name.starts_with("jsconfig"))
+}
+
 /// Files that affect module resolution, workspace discovery, or declared `package.json` manifests.
 pub(crate) fn is_resolve_config_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -456,8 +613,7 @@ pub(crate) fn is_resolve_config_path(path: &Path) -> bool {
     name == "package.json"
         || name == "pnpm-workspace.yaml"
         || name == ".gitignore"
-        || (name.ends_with(".json")
-            && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
+        || is_tsconfig_or_jsconfig_path(path)
 }
 
 /// Static tool configs read by `oxcruise_graph::tool_configs::discover`.
@@ -521,70 +677,713 @@ pub(crate) fn is_tool_config_path(path: &Path) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
+/// Maximum tsconfig/jsconfig size read when tracing `extends` targets during `--diff` (2 MiB).
+const MAX_TSCONFIG_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum Base blob size loaded into `OverlayFs` during `--diff` (16 MiB).
+const MAX_OVERLAY_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Canonicalize `path` and simplify it only when its target stays inside `canon_repo_root`.
+fn canonical_contained_path(path: &Path, canon_repo_root: Option<&Path>) -> Option<PathBuf> {
+    let canon_root = canon_repo_root?;
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.starts_with(canon_root) {
+        return None;
+    }
+    Some(oxcruise_resolve::simplify_path(&canon))
+}
+
+/// Resolve a dangling on-disk symlink chain lexically inside `repo_root` so a Base-deleted
+/// symlink target can still be matched against `deferred_diff_entries` and `overlay.files`.
+fn resolve_contained_head_target(
+    path: &Path,
+    repo_root: &Path,
+    canon_repo_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(canon) = canonical_contained_path(path, canon_repo_root) {
+        return Some(canon);
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut cur = path.to_path_buf();
+    let mut visited: FxHashSet<PathBuf> = FxHashSet::default();
+    for _ in 0..MAX_BASE_SYMLINK_HOPS {
+        if !visited.insert(cur.clone()) {
+            return None;
+        }
+        let target = std::fs::read_link(&cur).ok()?;
+        let next = if target.is_absolute() {
+            let simplified = oxcruise_resolve::simplify_path(&target);
+            if !simplified.starts_with(repo_root) || simplified == repo_root {
+                return None;
+            }
+            simplified
+        } else {
+            let parent = cur.parent()?;
+            resolve_contained_symlink_target(parent, target.to_str()?, repo_root)?
+        };
+        if let Some(canon) = canonical_contained_path(&next, canon_repo_root) {
+            return Some(canon);
+        }
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => cur = next,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(next),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Read an already-validated canonical file only if it is a regular file (never a FIFO, device, or
+/// directory) and fits within [`MAX_TSCONFIG_BYTES`].
+fn read_contained_file(canon: &Path) -> Option<String> {
+    let meta = std::fs::metadata(canon).ok()?;
+    if !meta.is_file() || meta.len() > MAX_TSCONFIG_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(canon).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut out = String::new();
+    let n = file
+        .take(MAX_TSCONFIG_BYTES + 1)
+        .read_to_string(&mut out)
+        .ok()?;
+    if n as u64 > MAX_TSCONFIG_BYTES {
+        return None;
+    }
+    Some(out)
+}
+
+/// Read a tsconfig/jsconfig file only if its canonical target stays inside `canon_repo_root`, is a
+/// regular file (never a FIFO, device, or directory), and fits within [`MAX_TSCONFIG_BYTES`].
+fn read_contained_tsconfig(path: &Path, canon_repo_root: Option<&Path>) -> Option<String> {
+    let canon = canonical_contained_path(path, canon_repo_root)?;
+    read_contained_file(&canon)
+}
+
+fn read_overlay_tsconfig(overlay: &OverlayFs, path: &Path) -> Option<Option<String>> {
+    overlay.read_str(path).map(|res| {
+        res.ok()
+            .filter(|s| s.len() as u64 <= MAX_TSCONFIG_BYTES)
+            .map(str::to_string)
+    })
+}
+
+/// Read a Base tsconfig/jsconfig source, checking the overlay for both the lexical path and its
+/// contained canonical (or dangling symlink) target before falling back to disk.
+fn read_base_tsconfig(
+    path: &Path,
+    repo_root: &Path,
+    canon_repo_root: Option<&Path>,
+    overlay: &OverlayFs,
+) -> Option<String> {
+    if let Some(res) = read_overlay_tsconfig(overlay, path) {
+        return res;
+    }
+    let target = resolve_contained_head_target(path, repo_root, canon_repo_root)?;
+    if let Some(res) = read_overlay_tsconfig(overlay, &target) {
+        return res;
+    }
+    read_contained_file(&target)
+}
+
+/// Maximum symlink hops followed when resolving a Base tsconfig symlink in Git trees.
+const MAX_BASE_SYMLINK_HOPS: usize = 8;
+
+/// Lexically resolve a relative symlink target `rel` against `base_dir` while ensuring the
+/// resulting path stays strictly inside `repo_root`.
+fn resolve_contained_symlink_target(
+    base_dir: &Path,
+    rel: &str,
+    repo_root: &Path,
+) -> Option<PathBuf> {
+    if rel.is_empty() || Path::new(rel).is_absolute() {
+        return None;
+    }
+    let mut out = base_dir.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() || !out.starts_with(repo_root) {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if out == repo_root || !out.starts_with(repo_root) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Resolve the `git cat-file --batch` object specifier for `(base_sha, git_rel)`.
+/// When `git_rel` contains `\n` or `\r` (which would split the newline-delimited batch protocol),
+/// resolves the entry's exact blob OID via `git ls-tree -z` instead.
+fn cat_file_object_spec(
+    repo_root: &Path,
+    base_sha: &str,
+    git_rel: &str,
+) -> Result<Option<String>, String> {
+    if !git_rel.contains(['\n', '\r']) {
+        return Ok(Some(format!("{base_sha}:{git_rel}")));
+    }
+    match base_tree_entry_info(repo_root, base_sha, git_rel)? {
+        Some((_, obj_type, oid)) if obj_type == "blob" => Ok(Some(oid)),
+        _ => Ok(None),
+    }
+}
+
+/// Read a single Base blob from Git up to `max_bytes`. Returns `Ok(None)` if the object is not a
+/// blob or exceeds `max_bytes` (without allocating oversized buffers), and returns `Err` when a
+/// required blob is missing in a partial/shallow clone.
+fn read_base_blob_limited(
+    repo_root: &Path,
+    base_sha: &str,
+    git_rel: &str,
+    max_bytes: u64,
+    required: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(spec) = cat_file_object_spec(repo_root, base_sha, git_rel)? else {
+        if required {
+            let short = short_sha(base_sha);
+            return Err(format!(
+                "base blob `{git_rel}` is unavailable in commit `{short}` (partial or shallow clone); fetch the missing objects (e.g. `git fetch --refetch`) before running `--diff`"
+            ));
+        }
+        return Ok(None);
+    };
+
+    let mut child = git_command(repo_root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to run `git cat-file --batch`: {e}"))?;
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut needs_kill = false;
+
+    let res = (|| -> Result<Option<Vec<u8>>, String> {
+        writeln!(stdin, "{spec}")
+            .map_err(|e| format!("failed writing to git cat-file stdin: {e}"))?;
+        drop(stdin);
+
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        let n = reader
+            .read_line(&mut header)
+            .map_err(|e| format!("failed reading git cat-file header: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = header.trim_end_matches(['\r', '\n']);
+        if trimmed.ends_with(" missing") {
+            if required {
+                let short = short_sha(base_sha);
+                return Err(format!(
+                    "base blob `{git_rel}` is unavailable in commit `{short}` (partial or shallow clone); fetch the missing objects (e.g. `git fetch --refetch`) before running `--diff`"
+                ));
+            }
+            return Ok(None);
+        }
+        let mut toks = trimmed.split_whitespace();
+        let _oid = toks.next();
+        let obj_type = toks.next().unwrap_or("");
+        let size: u64 = toks
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("unexpected git cat-file header: `{trimmed}`"))?;
+        if obj_type != "blob" || size > max_bytes {
+            needs_kill = true;
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; size as usize];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("failed reading git cat-file blob: {e}"))?;
+        // Consume the trailing newline written by `git cat-file --batch` so closing stdout does
+        // not race and kill the child with SIGPIPE on larger blobs.
+        let mut nl = [0u8; 1];
+        let _ = reader.read_exact(&mut nl);
+        Ok(Some(buf))
+    })();
+
+    if needs_kill || res.is_err() {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for git cat-file: {e}"))?;
+    let out = res?;
+    if !needs_kill && !status.success() {
+        return Err(format!("`git cat-file --batch` exited with {status}"));
+    }
+    Ok(out)
+}
+
+/// Inspect the Base tree entry for `git_rel`, returning `(mode, obj_type, oid)` when present.
+/// Propagates `git ls-tree` failures (e.g. treeless partial clones) instead of swallowing them.
+fn base_tree_entry_info(
+    repo_root: &Path,
+    base_sha: &str,
+    git_rel: &str,
+) -> Result<Option<(String, String, String)>, String> {
+    let out = run_git_bytes(
+        repo_root,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            base_sha,
+            "--",
+            git_rel,
+        ],
+    )?;
+    let Some(entry) = out.split(|&b| b == 0).find(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Ok(entry_str) = std::str::from_utf8(entry) else {
+        return Ok(None);
+    };
+    let Some((meta, path)) = entry_str.split_once('\t') else {
+        return Ok(None);
+    };
+    if path != git_rel {
+        return Ok(None);
+    }
+    let mut toks = meta.split_ascii_whitespace();
+    let Some(mode) = toks.next() else {
+        return Ok(None);
+    };
+    let Some(obj_type) = toks.next() else {
+        return Ok(None);
+    };
+    let Some(oid) = toks.next() else {
+        return Ok(None);
+    };
+    Ok(Some((
+        mode.to_string(),
+        obj_type.to_string(),
+        oid.to_string(),
+    )))
+}
+
+/// Resolve Base symlink entries (`mode 120000`) relative to each link's directory inside the Base
+/// tree, loading the final regular-file target's content under `link_abs` in `overlay.files`.
+/// Retains containment, size, and hop (`MAX_BASE_SYMLINK_HOPS`) limits; broken, escaping, cyclic,
+/// non-regular, or oversized targets are marked absent in Base rather than storing raw symlink
+/// text or falling back to Head disk files.
+fn load_base_symlink_blobs(
+    repo_root: &Path,
+    base_sha: &str,
+    symlinks: &[(String, PathBuf, bool)],
+    overlay: &mut OverlayFs,
+) -> Result<(), String> {
+    for (git_rel, link_abs, required) in symlinks {
+        let max_bytes = if is_tsconfig_or_jsconfig_path(link_abs) {
+            MAX_TSCONFIG_BYTES
+        } else {
+            MAX_OVERLAY_BLOB_BYTES
+        };
+        let mut cur_rel = git_rel.clone();
+        let mut cur_abs = link_abs.clone();
+        let mut visited: FxHashSet<String> = FxHashSet::default();
+        let mut resolved: Option<Vec<u8>> = None;
+
+        for _ in 0..MAX_BASE_SYMLINK_HOPS {
+            if !visited.insert(cur_rel.clone()) {
+                break;
+            }
+            let Some(link_bytes) = read_base_blob_limited(
+                repo_root,
+                base_sha,
+                &cur_rel,
+                MAX_TSCONFIG_BYTES,
+                *required,
+            )?
+            else {
+                break;
+            };
+            let Ok(target_str) = std::str::from_utf8(&link_bytes) else {
+                break;
+            };
+            let Some(parent) = cur_abs.parent() else {
+                break;
+            };
+            let Some(next_abs) = resolve_contained_symlink_target(parent, target_str, repo_root)
+            else {
+                break;
+            };
+            let next_rel = oxcruise_resolve::relative_to(repo_root, &next_abs);
+            let Some((mode, obj_type, _oid)) =
+                base_tree_entry_info(repo_root, base_sha, &next_rel)?
+            else {
+                break;
+            };
+            if obj_type != "blob" {
+                break;
+            }
+            if mode == "120000" {
+                cur_rel = next_rel;
+                cur_abs = next_abs;
+                continue;
+            }
+            if mode == "100644" || mode == "100755" {
+                resolved =
+                    read_base_blob_limited(repo_root, base_sha, &next_rel, max_bytes, *required)?;
+            }
+            break;
+        }
+
+        if let Some(buf) = resolved {
+            overlay.files.insert(link_abs.clone(), Arc::from(buf));
+        } else {
+            overlay.deleted.remove(link_abs);
+            overlay.absent.insert(link_abs.clone());
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_deferred_tsconfig(
+    target: &Path,
+    plain_cwd: &Path,
+    overlay: &mut OverlayFs,
+    git_modified_rel: &mut FxHashSet<String>,
+    deferred_diff_entries: &mut FxHashMap<PathBuf, (u8, String, bool)>,
+    deferred_untracked: &mut FxHashSet<PathBuf>,
+    extra_blobs: &mut Vec<(String, PathBuf, bool)>,
+    extra_symlinks: &mut Vec<(String, PathBuf, bool)>,
+) -> bool {
+    if deferred_untracked.remove(target) {
+        overlay.resolve_config_changed = true;
+        overlay.tool_config_changed = true;
+        overlay.absent.insert(target.to_path_buf());
+        true
+    } else if let Some((code, git_rel, old_is_symlink)) = deferred_diff_entries.remove(target) {
+        overlay.resolve_config_changed = true;
+        overlay.tool_config_changed = true;
+        match code {
+            b'A' => {
+                overlay.absent.insert(target.to_path_buf());
+            }
+            b'D' => {
+                overlay.deleted.insert(target.to_path_buf());
+                if old_is_symlink {
+                    extra_symlinks.push((git_rel, target.to_path_buf(), true));
+                } else {
+                    extra_blobs.push((git_rel, target.to_path_buf(), true));
+                }
+            }
+            _ => {
+                git_modified_rel.insert(oxcruise_resolve::relative_to(plain_cwd, target));
+                if old_is_symlink {
+                    extra_symlinks.push((git_rel, target.to_path_buf(), code != b'U'));
+                } else {
+                    extra_blobs.push((git_rel, target.to_path_buf(), code != b'U'));
+                }
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn track_extended_tsconfig_blobs(
+    repo_root: &Path,
+    plain_cwd: &Path,
+    base_sha_full: &str,
+    overlay: &mut OverlayFs,
+    git_modified_rel: &mut FxHashSet<String>,
+    deferred_diff_entries: &mut FxHashMap<PathBuf, (u8, String, bool)>,
+    deferred_untracked: &mut FxHashSet<PathBuf>,
+) -> Result<(), String> {
+    let canon_repo_root = std::fs::canonicalize(repo_root).ok();
+    let mut seed_configs: FxHashSet<PathBuf> = FxHashSet::default();
+    if let Ok(ts_bytes) = run_git_bytes(
+        repo_root,
+        &["ls-files", "-z", "--", "*tsconfig*.json", "*jsconfig*.json"],
+    ) {
+        for raw in ts_bytes.split(|&b| b == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            if let Ok(rel) = std::str::from_utf8(raw) {
+                let abs = repo_root.join(rel);
+                if is_tsconfig_or_jsconfig_path(&abs) {
+                    seed_configs.insert(abs);
+                }
+            }
+        }
+    }
+    for p in overlay.absent.iter().chain(overlay.files.keys()) {
+        if is_tsconfig_or_jsconfig_path(p) {
+            seed_configs.insert(p.clone());
+        }
+    }
+
+    // If a seed tsconfig itself is a symlink (including dangling in Head) to a changed deferred
+    // target, load its Base blob before reading Base contents.
+    let mut seed_blobs: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut seed_symlinks: Vec<(String, PathBuf, bool)> = Vec::new();
+    for cfg in &seed_configs {
+        if let Some(target) =
+            resolve_contained_head_target(cfg, repo_root, canon_repo_root.as_deref())
+            && target != *cfg
+        {
+            claim_deferred_tsconfig(
+                &target,
+                plain_cwd,
+                overlay,
+                git_modified_rel,
+                deferred_diff_entries,
+                deferred_untracked,
+                &mut seed_blobs,
+                &mut seed_symlinks,
+            );
+        }
+    }
+    if !seed_blobs.is_empty() {
+        load_blobs_batch(repo_root, base_sha_full, &seed_blobs, overlay)?;
+    }
+    if !seed_symlinks.is_empty() {
+        load_base_symlink_blobs(repo_root, base_sha_full, &seed_symlinks, overlay)?;
+    }
+
+    let mut visited_head: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut visited_base: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut frontier: Vec<PathBuf> = seed_configs.into_iter().collect();
+
+    for _ in 0..4 {
+        if frontier.is_empty()
+            || (deferred_diff_entries.is_empty() && deferred_untracked.is_empty())
+        {
+            break;
+        }
+        let mut next_frontier: Vec<PathBuf> = Vec::new();
+        let mut extra_blobs: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut extra_symlinks: Vec<(String, PathBuf, bool)> = Vec::new();
+
+        for cfg_path in frontier.drain(..) {
+            let Some(cfg_dir) = cfg_path.parent() else {
+                continue;
+            };
+            let head_src = if visited_head.insert(cfg_path.clone()) {
+                read_contained_tsconfig(&cfg_path, canon_repo_root.as_deref())
+            } else {
+                None
+            };
+            let base_src = if visited_base.insert(cfg_path.clone()) {
+                read_base_tsconfig(&cfg_path, repo_root, canon_repo_root.as_deref(), overlay)
+            } else {
+                None
+            };
+
+            let mut process_source = |src: &str, is_base: bool, visited: &FxHashSet<PathBuf>| {
+                for cand in oxcruise_graph::tsconfig_extends_candidates_from_source(cfg_dir, src) {
+                    if !cand.starts_with(repo_root) {
+                        continue;
+                    }
+                    let mut claimed = claim_deferred_tsconfig(
+                        &cand,
+                        plain_cwd,
+                        overlay,
+                        git_modified_rel,
+                        deferred_diff_entries,
+                        deferred_untracked,
+                        &mut extra_blobs,
+                        &mut extra_symlinks,
+                    );
+                    let target = if claimed {
+                        None
+                    } else {
+                        resolve_contained_head_target(&cand, repo_root, canon_repo_root.as_deref())
+                    };
+                    if !claimed
+                        && let Some(ref resolved_target) = target
+                        && resolved_target != &cand
+                    {
+                        claimed = claim_deferred_tsconfig(
+                            resolved_target,
+                            plain_cwd,
+                            overlay,
+                            git_modified_rel,
+                            deferred_diff_entries,
+                            deferred_untracked,
+                            &mut extra_blobs,
+                            &mut extra_symlinks,
+                        );
+                    }
+                    if claimed {
+                        next_frontier.push(cand);
+                    } else if !visited.contains(&cand) {
+                        let exists = if is_base {
+                            overlay.files.contains_key(&cand)
+                                || target
+                                    .as_ref()
+                                    .is_some_and(|c| overlay.files.contains_key(c))
+                                || (!overlay.absent.contains(&cand) && cand.is_file())
+                        } else {
+                            cand.is_file()
+                        };
+                        if exists {
+                            next_frontier.push(cand);
+                        }
+                    }
+                }
+            };
+
+            if let Some(src) = head_src {
+                process_source(&src, false, &visited_head);
+            }
+            if let Some(src) = base_src {
+                process_source(&src, true, &visited_base);
+            }
+        }
+
+        if !extra_blobs.is_empty() {
+            load_blobs_batch(repo_root, base_sha_full, &extra_blobs, overlay)?;
+        }
+        if !extra_symlinks.is_empty() {
+            load_base_symlink_blobs(repo_root, base_sha_full, &extra_symlinks, overlay)?;
+        }
+        frontier = next_frontier;
+    }
+    Ok(())
+}
+
 fn load_blobs_batch(
     repo_root: &Path,
     base_sha: &str,
-    blobs: &[(String, PathBuf)],
+    blobs: &[(String, PathBuf, bool)],
     overlay: &mut OverlayFs,
 ) -> Result<(), String> {
-    let mut child = Command::new("git")
+    // Resolve safe `cat-file --batch` object specs up front so filenames containing `\n`/`\r`
+    // use their OID instead of desynchronizing the newline-delimited batch protocol.
+    let mut queued: Vec<(String, &str, &PathBuf, bool, u64)> = Vec::with_capacity(blobs.len());
+    for (git_rel, abs, required) in blobs {
+        let Some(spec) = cat_file_object_spec(repo_root, base_sha, git_rel)? else {
+            if *required {
+                let short = short_sha(base_sha);
+                return Err(format!(
+                    "base blob `{git_rel}` is unavailable in commit `{short}` (partial or shallow clone); fetch the missing objects (e.g. `git fetch --refetch`) before running `--diff`"
+                ));
+            }
+            overlay.absent.insert(abs.clone());
+            continue;
+        };
+        let max_bytes = if is_tsconfig_or_jsconfig_path(abs) || is_tool_config_path(abs) {
+            MAX_TSCONFIG_BYTES
+        } else {
+            MAX_OVERLAY_BLOB_BYTES
+        };
+        queued.push((spec, git_rel.as_str(), abs, *required, max_bytes));
+    }
+    if queued.is_empty() {
+        return Ok(());
+    }
+
+    let mut child = git_command(repo_root)
         .args(["cat-file", "--batch"])
-        .current_dir(repo_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to run `git cat-file --batch`: {e}"))?;
 
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
 
-    overlay.files.reserve(blobs.len());
+    overlay.files.reserve(queued.len());
 
     let read_res = std::thread::scope(|scope| {
+        let specs: Vec<&str> = queued.iter().map(|(s, ..)| s.as_str()).collect();
         let writer = scope.spawn(move || -> Result<(), String> {
             let mut w = std::io::BufWriter::with_capacity(64 * 1024, &mut stdin);
-            for (git_rel, _) in blobs {
-                writeln!(w, "{base_sha}:{git_rel}")
+            for spec in specs {
+                writeln!(w, "{spec}")
                     .map_err(|e| format!("failed writing to git cat-file stdin: {e}"))?;
             }
             w.flush()
                 .map_err(|e| format!("failed flushing git cat-file stdin: {e}"))
         });
 
-        let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-        let mut header = String::new();
-        for (_, abs) in blobs {
-            header.clear();
-            let n = reader
-                .read_line(&mut header)
-                .map_err(|e| format!("failed reading git cat-file header: {e}"))?;
-            if n == 0 {
-                break;
+        let loop_res = (|| -> Result<Option<String>, String> {
+            let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+            let mut header = String::new();
+            let mut missing_required: Option<String> = None;
+            for (_, git_rel, abs, required, max_bytes) in &queued {
+                header.clear();
+                let n = reader
+                    .read_line(&mut header)
+                    .map_err(|e| format!("failed reading git cat-file header: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                let trimmed = header.trim_end_matches(['\r', '\n']);
+                if trimmed.ends_with(" missing") {
+                    if *required && missing_required.is_none() {
+                        missing_required = Some((*git_rel).to_string());
+                    } else if !*required {
+                        overlay.absent.insert((*abs).clone());
+                    }
+                    continue;
+                }
+                let mut toks = trimmed.split_whitespace();
+                let _oid = toks.next();
+                let obj_type = toks.next().unwrap_or("");
+                let size: u64 = toks
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("unexpected git cat-file header: `{trimmed}`"))?;
+                if size > *max_bytes {
+                    // Drain oversized object + trailing newline without allocating a huge buffer.
+                    std::io::copy(&mut reader.by_ref().take(size + 1), &mut std::io::sink())
+                        .map_err(|e| format!("failed draining oversized git cat-file blob: {e}"))?;
+                    overlay.deleted.remove(*abs);
+                    overlay.absent.insert((*abs).clone());
+                    continue;
+                }
+                let mut buf = vec![0u8; size as usize];
+                reader
+                    .read_exact(&mut buf)
+                    .map_err(|e| format!("failed reading git cat-file blob: {e}"))?;
+                let mut nl = [0u8; 1];
+                let _ = reader.read_exact(&mut nl);
+                if obj_type == "blob" {
+                    overlay.files.insert((*abs).clone(), Arc::from(buf));
+                }
             }
-            let trimmed = header.trim_end_matches(['\r', '\n']);
-            if trimmed.ends_with(" missing") {
-                continue;
-            }
-            let mut toks = trimmed.split_whitespace();
-            let _oid = toks.next();
-            let obj_type = toks.next().unwrap_or("");
-            let size: usize = toks
-                .next()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| format!("unexpected git cat-file header: `{trimmed}`"))?;
-            let mut buf = vec![0u8; size];
-            reader
-                .read_exact(&mut buf)
-                .map_err(|e| format!("failed reading git cat-file blob: {e}"))?;
-            let mut nl = [0u8; 1];
-            let _ = reader.read_exact(&mut nl);
-            if obj_type == "blob" {
-                overlay.files.insert(abs.clone(), Arc::from(buf));
-            }
-        }
+            Ok(missing_required)
+        })();
 
-        writer.join().expect("git cat-file writer panicked")
+        // On reader failure, kill child before joining `writer` so a full stdin pipe cannot deadlock.
+        let missing_required = match loop_res {
+            Ok(missing) => missing,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = writer.join();
+                return Err(err);
+            }
+        };
+        writer.join().expect("git cat-file writer panicked")?;
+        if let Some(git_rel) = missing_required {
+            let short = short_sha(base_sha);
+            return Err(format!(
+                "base blob `{git_rel}` is unavailable in commit `{short}` (partial or shallow clone); fetch the missing objects (e.g. `git fetch --refetch`) before running `--diff`"
+            ));
+        }
+        Ok(())
     });
 
     let status = child
@@ -597,23 +1396,319 @@ fn load_blobs_batch(
     Ok(())
 }
 
+fn bytes_to_git_config_key(bytes: Vec<u8>) -> Result<OsString, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes).map(OsString::from).map_err(|_| {
+            "repository defines a non-UTF-8 local git filter that cannot be safely disabled"
+                .to_string()
+        })
+    }
+}
+
+/// Sentinel config key injected via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` when enumerating
+/// local filters so we can verify in the same `git config --list` call that the installed Git
+/// supports the env-var config channel (Git 2.31+) before running `git diff`.
+const ENV_CONFIG_PROBE_KEY: &str = "oxcruise.envconfigprobe";
+
+fn extract_filter_driver(key: &[u8]) -> Option<&[u8]> {
+    let rest = key.strip_prefix(b"filter.")?;
+    rest.strip_suffix(b".clean")
+        .or_else(|| rest.strip_suffix(b".process"))
+}
+
+fn parse_scoped_git_config_list(stdout: &[u8]) -> (Vec<Vec<u8>>, bool) {
+    let mut drivers: Vec<Vec<u8>> = Vec::new();
+    let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut env_config_supported = false;
+    let mut parts = stdout.split(|&b| b == 0);
+    while let Some(scope_bytes) = parts.next() {
+        if scope_bytes.is_empty() {
+            continue;
+        }
+        let Some(key_bytes) = parts.next() else {
+            break;
+        };
+        if scope_bytes == b"command" && key_bytes == ENV_CONFIG_PROBE_KEY.as_bytes() {
+            env_config_supported = true;
+        } else if matches!(scope_bytes, b"local" | b"worktree")
+            && let Some(driver) = extract_filter_driver(key_bytes)
+            && seen.insert(driver.to_vec())
+        {
+            drivers.push(driver.to_vec());
+        }
+    }
+    (drivers, env_config_supported)
+}
+
+fn build_filter_disable_overrides(
+    drivers: Vec<Vec<u8>>,
+    env_config_supported: bool,
+) -> Result<Vec<(OsString, OsString)>, String> {
+    if drivers.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !env_config_supported {
+        return Err(
+            "repository defines local Git clean/process filters, which require Git 2.31+ (`GIT_CONFIG_COUNT` support) to safely disable during `--diff`"
+                .to_string(),
+        );
+    }
+    let mut overrides = Vec::with_capacity(drivers.len() * 3);
+    for driver in drivers {
+        let make_key = |suffix: &[u8]| -> Result<OsString, String> {
+            let mut key = Vec::with_capacity(7 + driver.len() + suffix.len());
+            key.extend_from_slice(b"filter.");
+            key.extend_from_slice(&driver);
+            key.extend_from_slice(suffix);
+            bytes_to_git_config_key(key)
+        };
+        overrides.push((make_key(b".clean")?, OsString::new()));
+        overrides.push((make_key(b".process")?, OsString::new()));
+        overrides.push((make_key(b".required")?, OsString::from("false")));
+    }
+    Ok(overrides)
+}
+
+fn local_filter_disable_overrides_fallback(
+    cwd: &Path,
+) -> Result<Vec<(OsString, OsString)>, String> {
+    let mut drivers: Vec<Vec<u8>> = Vec::new();
+    let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut saw_worktree_config_key = false;
+
+    let fallback = git_command(cwd)
+        .args([
+            "config",
+            "--local",
+            "--includes",
+            "--null",
+            "--name-only",
+            "--list",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run `git config --local --list`: {e}"))?;
+    if !fallback.status.success() {
+        let stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!(
+                "`git config --local --list` failed with {}",
+                fallback.status
+            )
+        } else {
+            format!("`git config --local --list` failed: {stderr}")
+        });
+    }
+    for key_bytes in fallback.stdout.split(|&b| b == 0) {
+        if key_bytes.is_empty() {
+            continue;
+        }
+        if key_bytes.eq_ignore_ascii_case(b"extensions.worktreeconfig") {
+            saw_worktree_config_key = true;
+        } else if let Some(driver) = extract_filter_driver(key_bytes)
+            && seen.insert(driver.to_vec())
+        {
+            drivers.push(driver.to_vec());
+        }
+    }
+
+    // On Git 2.20–2.25 (`--show-scope` unsupported), `extensions.worktreeConfig=true` enables
+    // per-worktree config files that `--local` does not list. Inspect `--worktree` too and fail
+    // closed if worktree config is enabled and cannot be inspected.
+    if saw_worktree_config_key {
+        let wt_enabled_out = git_command(cwd)
+            .args([
+                "config",
+                "--local",
+                "--includes",
+                "--bool",
+                "--get",
+                "extensions.worktreeConfig",
+            ])
+            .output()
+            .map_err(|e| format!("failed to check `extensions.worktreeConfig`: {e}"))?;
+        let wt_enabled = if wt_enabled_out.status.success() {
+            String::from_utf8_lossy(&wt_enabled_out.stdout).trim() == "true"
+        } else if wt_enabled_out.status.code() == Some(1) {
+            false
+        } else {
+            let stderr = String::from_utf8_lossy(&wt_enabled_out.stderr)
+                .trim()
+                .to_string();
+            return Err(if stderr.is_empty() {
+                format!(
+                    "failed to inspect `extensions.worktreeConfig` ({})",
+                    wt_enabled_out.status
+                )
+            } else {
+                format!("failed to inspect `extensions.worktreeConfig`: {stderr}")
+            });
+        };
+
+        if wt_enabled {
+            let wt_list = git_command(cwd)
+                .args([
+                    "config",
+                    "--worktree",
+                    "--includes",
+                    "--null",
+                    "--name-only",
+                    "--list",
+                ])
+                .output()
+                .map_err(|e| format!("failed to run `git config --worktree --list`: {e}"))?;
+            if wt_list.status.success() {
+                for key_bytes in wt_list.stdout.split(|&b| b == 0) {
+                    if !key_bytes.is_empty()
+                        && let Some(driver) = extract_filter_driver(key_bytes)
+                        && seen.insert(driver.to_vec())
+                    {
+                        drivers.push(driver.to_vec());
+                    }
+                }
+            } else {
+                // `git config --worktree --list` exits non-zero when `config.worktree` has not
+                // been created yet; only allow that when the resolved worktree config path is
+                // confirmed absent, otherwise fail closed.
+                let wt_path_raw = run_git(cwd, &["rev-parse", "--git-path", "config.worktree"])?;
+                let wt_path = Path::new(wt_path_raw.trim_end_matches(['\r', '\n']));
+                let wt_abs = if wt_path.is_absolute() {
+                    wt_path.to_path_buf()
+                } else {
+                    cwd.join(wt_path)
+                };
+                match std::fs::symlink_metadata(&wt_abs) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => {
+                        let stderr = String::from_utf8_lossy(&wt_list.stderr).trim().to_string();
+                        return Err(if stderr.is_empty() {
+                            format!(
+                                "repository enables `extensions.worktreeConfig`, and `git config --worktree --list` failed with {}",
+                                wt_list.status
+                            )
+                        } else {
+                            format!(
+                                "repository enables `extensions.worktreeConfig`, and `git config --worktree --list` failed: {stderr}"
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    build_filter_disable_overrides(drivers, false)
+}
+
+/// Enumerate repository-local (`local` / `worktree` scope) Git clean/process filter drivers as
+/// `(GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n)` overrides so `git diff` cannot execute untrusted
+/// filter commands from `.git/config` — including driver names containing `=`, empty driver names
+/// (`filter..clean`), and raw non-UTF-8 driver names — while preserving user-global filters.
+/// Also verifies that the installed Git respects `GIT_CONFIG_COUNT` (Git 2.31+); if local filters
+/// exist and the env-var config channel is unsupported, returns an error rather than running
+/// `git diff` without the overrides.
+fn local_filter_disable_overrides(cwd: &Path) -> Result<Vec<(OsString, OsString)>, String> {
+    // Use `--list` rather than `--get-regexp` so non-UTF-8 driver names cannot be silently skipped
+    // by locale-aware regex engines. Inject a probe key via `GIT_CONFIG_COUNT` to confirm support.
+    let mut list_cmd = git_command(cwd);
+    apply_git_config_env(
+        &mut list_cmd,
+        &[(OsString::from(ENV_CONFIG_PROBE_KEY), OsString::from("1"))],
+    );
+    let list_out = list_cmd
+        .args([
+            "config",
+            "--includes",
+            "--null",
+            "--show-scope",
+            "--name-only",
+            "--list",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run `git config --list`: {e}"))?;
+    if list_out.status.success() {
+        let (drivers, env_config_supported) = parse_scoped_git_config_list(&list_out.stdout);
+        build_filter_disable_overrides(drivers, env_config_supported)
+    } else {
+        local_filter_disable_overrides_fallback(cwd)
+    }
+}
+
+/// Apply `(key, value)` Git config overrides through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
+/// `GIT_CONFIG_VALUE_n` so keys containing `=` or arbitrary bytes are passed verbatim without
+/// `-c key=value` parsing ambiguity.
+fn apply_git_config_env(cmd: &mut Command, overrides: &[(OsString, OsString)]) {
+    if overrides.is_empty() {
+        return;
+    }
+    let base_count = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    for (idx, (key, val)) in overrides.iter().enumerate() {
+        let n = base_count + idx;
+        cmd.env(format!("GIT_CONFIG_KEY_{n}"), key);
+        cmd.env(format!("GIT_CONFIG_VALUE_{n}"), val);
+    }
+    cmd.env(
+        "GIT_CONFIG_COUNT",
+        (base_count + overrides.len()).to_string(),
+    );
+}
+
+/// Build a hardened `git` command that disables pagers, fsmonitor daemons, external diff drivers,
+/// commit signature checks, submodule execution, interactive prompts, and lazy partial-clone
+/// fetches from untrusted repository configs. `git diff` invocations additionally pass
+/// [`local_filter_disable_overrides`] via [`apply_git_config_env`] to disable repository-local
+/// clean/process filters.
+fn git_command(cwd: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=",
+        "-c",
+        "diff.external=",
+        "-c",
+        "diff.submodule=short",
+        "-c",
+        "log.showSignature=false",
+    ])
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .env("GIT_ALLOW_PROTOCOL", "none")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .current_dir(cwd);
+    cmd
+}
+
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let bytes = run_git_bytes(cwd, args)?;
     String::from_utf8(bytes).map_err(|e| format!("git output was not valid UTF-8: {e}"))
 }
 
 fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
+    let mut cmd = git_command(cwd);
+    cmd.args(args);
+    run_git_cmd_bytes(cmd, &args.join(" "))
+}
+
+fn run_git_cmd_bytes(mut cmd: Command, label: &str) -> Result<Vec<u8>, String> {
+    let out = cmd
         .output()
-        .map_err(|e| format!("failed to run `git {}`: {e}", args.join(" ")))?;
+        .map_err(|e| format!("failed to run `git {label}`: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("`git {}` failed with {}", args.join(" "), out.status)
+            format!("`git {label}` failed with {}", out.status)
         } else {
-            format!("`git {}` failed: {stderr}", args.join(" "))
+            format!("`git {label}` failed: {stderr}")
         });
     }
     Ok(out.stdout)
@@ -677,9 +1772,10 @@ pub fn collect_package_changes(
             .read_to_string(pkg_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
-        let head_doc: Option<PkgVersionDoc> = std::fs::read_to_string(pkg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
+        let head_doc: Option<PkgVersionDoc> =
+            oxcruise_resolve::read_regular_to_string_capped_io(pkg_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
 
         let ws_label = head_doc
             .as_ref()
@@ -1039,7 +2135,7 @@ pub fn compute_graph_diff(
         .collect();
 
     // 3. O(V + E) reverse BFS blast radius over `head_graph.in_sources`.
-    let mut depth = vec![-1i16; n_head];
+    let mut depth = vec![-1i32; n_head];
     let mut queue = VecDeque::new();
     for &id in added_head_graph_ids
         .iter()
@@ -1051,7 +2147,7 @@ pub fn compute_graph_diff(
         }
     }
     while let Some(cur) = queue.pop_front() {
-        let next_d = depth[cur.idx()] + 1;
+        let next_d = depth[cur.idx()].saturating_add(1);
         for &importer in head_graph.in_sources(cur) {
             if head_mods[importer.idx()].kind == ModuleKind::Unresolved {
                 continue;
@@ -1065,7 +2161,7 @@ pub fn compute_graph_diff(
     let impacted_head_graph_ids: Vec<(u32, u16)> = depth
         .iter()
         .enumerate()
-        .filter_map(|(i, &d)| (d > 0).then_some((i as u32, d as u16)))
+        .filter_map(|(i, &d)| (d > 0).then_some((i as u32, d.min(i32::from(u16::MAX)) as u16)))
         .collect();
 
     // 4. Violation diff using borrowed keys directly from `(Graph, Violation)` — avoids
@@ -1397,5 +2493,236 @@ mod tests {
             &ignore,
             false
         ));
+    }
+
+    #[test]
+    fn filter_disable_overrides_require_git_env_config_support_when_local_filters_exist() {
+        use super::{build_filter_disable_overrides, parse_scoped_git_config_list};
+
+        // Git 2.31+: probe appears under `command` scope alongside local filter.
+        let supported_out = b"local\0filter.evil=x.clean\0global\0filter.lfs.clean\0command\0oxcruise.envconfigprobe\0";
+        let (drivers, env_supported) = parse_scoped_git_config_list(supported_out);
+        assert_eq!(drivers, vec![b"evil=x".to_vec()]);
+        assert!(env_supported);
+        let overrides = build_filter_disable_overrides(drivers, env_supported).unwrap();
+        assert_eq!(overrides.len(), 3);
+
+        // Git <= 2.30: probe is absent, so any local filter must fail closed instead of running diff.
+        let unsupported_out = b"local\0filter.evil.clean\0";
+        let (drivers, env_supported) = parse_scoped_git_config_list(unsupported_out);
+        assert_eq!(drivers, vec![b"evil".to_vec()]);
+        assert!(!env_supported);
+        let err = build_filter_disable_overrides(drivers, env_supported).unwrap_err();
+        assert!(err.contains("GIT_CONFIG_COUNT"), "{err}");
+
+        // Without local filters, older Git without `GIT_CONFIG_COUNT` is still permitted.
+        let no_local_out = b"global\0filter.lfs.clean\0";
+        let (drivers, env_supported) = parse_scoped_git_config_list(no_local_out);
+        assert!(drivers.is_empty());
+        assert!(!env_supported);
+        assert!(
+            build_filter_disable_overrides(drivers, env_supported)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn filter_fallback_detects_worktree_only_filters_and_fails_closed() {
+        use super::local_filter_disable_overrides_fallback;
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed: {st}");
+        };
+
+        run(&["init", "-q"]);
+        run(&["config", "extensions.worktreeConfig", "true"]);
+
+        // `extensions.worktreeConfig=true` before `config.worktree` exists has no filters.
+        assert!(
+            local_filter_disable_overrides_fallback(dir.path())
+                .unwrap()
+                .is_empty()
+        );
+
+        // Non-filter worktree settings are allowed.
+        run(&["config", "--worktree", "core.sparseCheckout", "false"]);
+        assert!(
+            local_filter_disable_overrides_fallback(dir.path())
+                .unwrap()
+                .is_empty()
+        );
+
+        // A worktree-only filter must fail closed on the Git < 2.26 fallback path.
+        run(&["config", "--worktree", "filter.wt-evil.clean", "echo pwned"]);
+        let err = local_filter_disable_overrides_fallback(dir.path()).unwrap_err();
+        assert!(err.contains("GIT_CONFIG_COUNT"), "{err}");
+
+        // Disabling `extensions.worktreeConfig` ignores the unused worktree file.
+        run(&["config", "extensions.worktreeConfig", "false"]);
+        assert!(
+            local_filter_disable_overrides_fallback(dir.path())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolve_git_diff_rejects_option_injection_two_dot_ranges_and_non_ascii_flags() {
+        use super::resolve_git_diff;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed: {st}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        let sentinel = root.join("must-not-be-created");
+        let ignore = oxcruise_graph::PathMatcher::default();
+        let injected_output = format!("--output={}\n", sentinel.display());
+        for bad_ref in [
+            injected_output.as_str(),
+            "--output=/tmp/should-not-create",
+            "--exclude=x",
+            "--independent...HEAD",
+            "HEAD...--all",
+            "HEAD~0..HEAD",
+            "-aaaaaé",
+        ] {
+            let err = resolve_git_diff(root, bad_ref, &ignore, false, false)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for `{bad_ref:?}`"));
+            assert!(err.contains("invalid git ref"), "{bad_ref:?}: {err}");
+        }
+        assert!(
+            !sentinel.exists(),
+            "injected --output must not create or touch target file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_git_diff_handles_newline_filenames_retargeted_symlinks_and_dangling_extended_tsconfig()
+     {
+        use super::resolve_git_diff;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed: {st}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        // Filename containing a literal newline plus a sibling file to catch batch desync.
+        std::fs::write(root.join("src/a\nb.ts"), "export const nl = 'base';\n").unwrap();
+        std::fs::write(root.join("src/c.ts"), "export const c = 'base';\n").unwrap();
+        // Symlinked non-tsconfig source file whose target changes in Head.
+        std::fs::write(root.join("src/old.ts"), "export const v = 'old';\n").unwrap();
+        std::fs::write(root.join("src/new.ts"), "export const v = 'new';\n").unwrap();
+        symlink("old.ts", root.join("src/link.ts")).unwrap();
+        // Unchanged tsconfig -> symlink -> target deleted in Head (dangling in Head).
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "./config/base.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/real.json"),
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        )
+        .unwrap();
+        symlink("real.json", root.join("config/base.json")).unwrap();
+        // Extended tsconfig with non-.json name added untracked under `wants_file_tree = true`.
+        std::fs::write(
+            root.join("tsconfig.app.json"),
+            r#"{ "extends": "./config/shared.base" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/shared.base.json"),
+            r#"{ "compilerOptions": { "types": ["node"] } }"#,
+        )
+        .unwrap();
+
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "base"]);
+
+        // Modify newline file + sibling, retarget symlink, delete dangling target, add untracked override.
+        std::fs::write(root.join("src/a\nb.ts"), "export const nl = 'head';\n").unwrap();
+        std::fs::write(root.join("src/c.ts"), "export const c = 'head';\n").unwrap();
+        std::fs::remove_file(root.join("src/link.ts")).unwrap();
+        symlink("new.ts", root.join("src/link.ts")).unwrap();
+        std::fs::remove_file(root.join("config/real.json")).unwrap();
+        std::fs::write(
+            root.join("config/shared.base"),
+            r#"{ "compilerOptions": {} }"#,
+        )
+        .unwrap();
+
+        let ignore = oxcruise_graph::PathMatcher::default();
+        let diff = resolve_git_diff(&root, "HEAD", &ignore, true, true).unwrap();
+        assert_eq!(
+            diff.overlay
+                .read_str(&root.join("src/a\nb.ts"))
+                .unwrap()
+                .unwrap(),
+            "export const nl = 'base';\n"
+        );
+        assert_eq!(
+            diff.overlay
+                .read_str(&root.join("src/c.ts"))
+                .unwrap()
+                .unwrap(),
+            "export const c = 'base';\n"
+        );
+        assert_eq!(
+            diff.overlay
+                .read_str(&root.join("src/link.ts"))
+                .unwrap()
+                .unwrap(),
+            "export const v = 'old';\n"
+        );
+        assert!(
+            diff.overlay
+                .read_str(&root.join("config/real.json"))
+                .unwrap()
+                .unwrap()
+                .contains("vitest/globals"),
+            "dangling Head symlink target must load Base blob"
+        );
+        assert!(diff.overlay.resolve_config_changed);
+        assert!(diff.overlay.tool_config_changed);
+        assert!(
+            diff.overlay
+                .absent
+                .contains(&root.join("config/shared.base"))
+        );
     }
 }

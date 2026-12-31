@@ -1554,7 +1554,7 @@ fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> Vec<Violation> {
 
     if hooks.contains(Hooks::GRAPH) {
         // Whole-graph findings belong to the module they are reported on.
-        let cx = new_cx();
+        let cx = new_cx().with_module_scope(r.modules.is_some());
         r.rule.check_graph(&cx);
         out.extend(
             cx.into_violations()
@@ -1726,6 +1726,81 @@ impl Engine {
     }
 }
 
+/// Inline-first canonical rotated module-id sequence for cycle deduplication.
+/// Avoids heap allocations for cycles of length <= 8 (the vast majority of shortest cycles).
+#[derive(PartialEq, Eq, Hash)]
+enum CycleIds {
+    Inline { len: u8, buf: [u32; 8] },
+    Heap(Vec<u32>),
+}
+
+impl CycleIds {
+    #[inline]
+    fn from_path(path: &[oxcruise_core::CycleStep]) -> Self {
+        let len = path.len();
+        let mut min_pos = 0usize;
+        let mut min_id = u32::MAX;
+        for (i, step) in path.iter().enumerate() {
+            let id = step.module.0;
+            if id < min_id {
+                min_id = id;
+                min_pos = i;
+            }
+        }
+        if len <= 8 {
+            let mut buf = [0u32; 8];
+            for (dst_i, dst) in buf[..len].iter_mut().enumerate() {
+                let src_i = if min_pos + dst_i < len {
+                    min_pos + dst_i
+                } else {
+                    min_pos + dst_i - len
+                };
+                *dst = path[src_i].module.0;
+            }
+            Self::Inline {
+                len: len as u8,
+                buf,
+            }
+        } else {
+            let mut ids = Vec::with_capacity(len);
+            for step in &path[min_pos..] {
+                ids.push(step.module.0);
+            }
+            for step in &path[..min_pos] {
+                ids.push(step.module.0);
+            }
+            Self::Heap(ids)
+        }
+    }
+}
+
+#[inline]
+fn is_cycle_violation_suppressed(
+    g: &Graph,
+    v: &Violation,
+    mut used: Option<&mut UsedDirectives>,
+) -> bool {
+    let mut sup = is_suppressed(g, v, used.as_deref_mut());
+    for step in &v.path {
+        if let Some(e) = step.edge {
+            let suppressed_list = &g.edge(e).suppressed;
+            if !suppressed_list.is_empty() {
+                for (idx, r) in suppressed_list.iter().enumerate() {
+                    if r == "*" || *r == v.rule {
+                        sup = true;
+                        if let Some(u) = used.as_deref_mut() {
+                            u.edge.insert((e, idx));
+                        } else {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sup
+}
+
 /// Every edge of a cycle is reported by its own violation, all describing the same cycle.
 /// Keep one per distinct cycle (the one starting at the alphabetically first module). A cycle
 /// is suppressed when *any* of its edges is: annotate one import to accept the whole cycle.
@@ -1735,46 +1810,152 @@ fn dedupe_cycles(
     violations: Vec<Violation>,
     mut used: Option<&mut UsedDirectives>,
 ) -> (Vec<Violation>, usize) {
-    // a cycle between folders (no `to`) is not the cycle between modules that has the same steps
-    let mut groups: rustc_hash::FxHashMap<(String, bool, Vec<u32>), Vec<Violation>> =
-        rustc_hash::FxHashMap::default();
-    for v in violations {
-        let mut ids: Vec<u32> = v.path.iter().map(|s| s.module.0).collect();
-        // module ids follow path order, so the minimum id is the alphabetically first module
-        let start = ids
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, id)| **id)
-            .map_or(0, |(i, _)| i);
-        ids.rotate_left(start);
-        groups
-            .entry((v.rule.clone(), v.to.is_none(), ids))
-            .or_default()
-            .push(v);
+    if violations.is_empty() {
+        return (vec![], 0);
     }
-    let (mut kept, mut suppressed) = (vec![], 0);
-    for (_, group) in groups {
-        let mut any_suppressed = false;
-        for v in &group {
-            if is_suppressed(g, v, used.as_deref_mut()) {
-                any_suppressed = true;
+
+    // Fast parallel sharded deduplication when there are many cycle violations and we don't need
+    // to record per-directive usage in `UsedDirectives`.
+    if violations.len() >= 2048 && used.is_none() {
+        use std::hash::{Hash as _, Hasher as _};
+        const SHARDS: usize = 32;
+        const SHARD_MASK: usize = SHARDS - 1;
+
+        // Intern distinct rule names (typically 1: `"circular-dependencies"`).
+        let mut rule_names: Vec<String> = Vec::new();
+        for v in &violations {
+            if !rule_names.iter().any(|r| r == &v.rule) {
+                rule_names.push(v.rule.clone());
             }
-            for step in &v.path {
-                if let Some(e) = step.edge {
-                    for (idx, r) in g.edge(e).suppressed.iter().enumerate() {
-                        if r == "*" || *r == v.rule {
-                            any_suppressed = true;
-                            if let Some(u) = used.as_deref_mut() {
-                                u.edge.insert((e, idx));
+        }
+        let rule_id_of =
+            |name: &str| -> u32 { rule_names.iter().position(|r| r == name).unwrap_or(0) as u32 };
+
+        type Key = (u32, bool, CycleIds);
+        type ShardItem = (Key, bool, Violation);
+
+        // Parallel pass 1: canonicalize each cycle and check suppression into per-thread sharded
+        // buckets so the main thread never hashes/canonicalizes all violations sequentially.
+        let shard_batches: Vec<Vec<Vec<ShardItem>>> = violations
+            .into_par_iter()
+            .fold(
+                || {
+                    (0..SHARDS)
+                        .map(|_| Vec::<ShardItem>::new())
+                        .collect::<Vec<_>>()
+                },
+                |mut buckets, v| {
+                    let rule_id = rule_id_of(&v.rule);
+                    let is_folder = v.to.is_none();
+                    let ids = CycleIds::from_path(&v.path);
+                    let sup = is_cycle_violation_suppressed(g, &v, None);
+                    let key: Key = (rule_id, is_folder, ids);
+                    let mut h = rustc_hash::FxHasher::default();
+                    key.hash(&mut h);
+                    let shard = ((h.finish() >> 32) as usize) & SHARD_MASK;
+                    buckets[shard].push((key, sup, v));
+                    buckets
+                },
+            )
+            .collect();
+
+        // Transpose into `SHARDS` independent shards and deduplicate all shards in parallel.
+        let mut by_shard: Vec<Vec<Vec<ShardItem>>> = (0..SHARDS)
+            .map(|_| Vec::with_capacity(shard_batches.len()))
+            .collect();
+        for mut batch in shard_batches {
+            for (s, items) in batch.drain(..).enumerate() {
+                if !items.is_empty() {
+                    by_shard[s].push(items);
+                }
+            }
+        }
+
+        let shard_results: Vec<(Vec<Violation>, usize)> = by_shard
+            .into_par_iter()
+            .map(|batches| {
+                let cap: usize = batches.iter().map(Vec::len).sum();
+                let mut map: rustc_hash::FxHashMap<Key, (bool, Violation)> =
+                    rustc_hash::FxHashMap::with_capacity_and_hasher(cap / 2, Default::default());
+                for batch in batches {
+                    for (key, sup, v) in batch {
+                        match map.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert((sup, v));
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                let (existing_sup, existing_v) = slot.get_mut();
+                                if sup {
+                                    *existing_sup = true;
+                                } else if !*existing_sup
+                                    && (v.from, v.edge) < (existing_v.from, existing_v.edge)
+                                {
+                                    *existing_v = v;
+                                }
                             }
                         }
                     }
                 }
+                let mut kept = Vec::with_capacity(map.len());
+                let mut suppressed = 0usize;
+                for (_, (sup, v)) in map {
+                    if sup {
+                        suppressed += 1;
+                    } else {
+                        kept.push(v);
+                    }
+                }
+                (kept, suppressed)
+            })
+            .collect();
+
+        let total_kept: usize = shard_results.iter().map(|(k, _)| k.len()).sum();
+        let mut kept = Vec::with_capacity(total_kept);
+        let mut suppressed = 0usize;
+        for (mut k, s) in shard_results {
+            kept.append(&mut k);
+            suppressed += s;
+        }
+        return (kept, suppressed);
+    }
+
+    // Sequential path (small counts or when tracking `UsedDirectives`): zero `Vec<Violation>` per
+    // group, inline `CycleIds`, interned `rule_id`.
+    let mut rule_names: Vec<String> = Vec::new();
+    let mut groups: rustc_hash::FxHashMap<(u32, bool, CycleIds), (bool, Violation)> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(violations.len(), Default::default());
+    for v in violations {
+        let rule_id = match rule_names.iter().position(|r| r == &v.rule) {
+            Some(i) => i as u32,
+            None => {
+                let i = rule_names.len() as u32;
+                rule_names.push(v.rule.clone());
+                i
+            }
+        };
+        let ids = CycleIds::from_path(&v.path);
+        let sup = is_cycle_violation_suppressed(g, &v, used.as_deref_mut());
+        let key = (rule_id, v.to.is_none(), ids);
+        match groups.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((sup, v));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let (existing_sup, existing_v) = slot.get_mut();
+                if sup {
+                    *existing_sup = true;
+                } else if !*existing_sup && (v.from, v.edge) < (existing_v.from, existing_v.edge) {
+                    *existing_v = v;
+                }
             }
         }
-        if any_suppressed {
+    }
+    let mut kept = Vec::with_capacity(groups.len());
+    let mut suppressed = 0usize;
+    for (_, (sup, v)) in groups {
+        if sup {
             suppressed += 1;
-        } else if let Some(v) = group.into_iter().min_by_key(|v| (v.from, v.edge)) {
+        } else {
             kept.push(v);
         }
     }

@@ -31,21 +31,26 @@ impl BitSet {
         self.words.iter().any(|&w| w != 0)
     }
 
+    #[inline]
     pub fn contains(&self, i: usize) -> bool {
         i < self.len && self.words[i / 64] & (1 << (i % 64)) != 0
     }
 
     /// Returns `true` if the bit was newly set.
+    #[inline]
     pub fn insert(&mut self, i: usize) -> bool {
         assert!(i < self.len, "bit {i} out of range {}", self.len);
         let w = &mut self.words[i / 64];
         let mask = 1 << (i % 64);
-        let new = *w & mask == 0;
+        if (*w & mask) != 0 {
+            return false;
+        }
         *w |= mask;
-        new
+        true
     }
 
     /// Returns `true` if the bit was set.
+    #[inline]
     pub fn remove(&mut self, i: usize) -> bool {
         if i >= self.len {
             return false;

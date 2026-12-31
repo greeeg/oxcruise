@@ -572,3 +572,454 @@ fn diff_unrelated_history_emits_fallback_warning_in_human_and_json_output() {
         "expected fallback warning in JSON warnings: {warnings:#?}"
     );
 }
+
+#[test]
+fn diff_ignores_untrusted_git_external_diff_driver_and_fsmonitor() {
+    let d = project(&[
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            ".gitattributes",
+            "*.ts filter=evil\nsrc/eq.ts filter=evil=x\nsrc/empty.ts filter=\n",
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        ("src/lib.ts", "export const used = 1;\n"),
+        ("src/eq.ts", "export const eq = 1;\n"),
+        ("src/empty.ts", "export const empty = 1;\n"),
+    ]);
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut attr = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join(".gitattributes"))
+            .unwrap();
+        attr.write_all(b"src/raw.ts filter=bad\xffname\n").unwrap();
+        std::fs::write(d.path().join("src/raw.ts"), "export const raw = 1;\n").unwrap();
+    }
+    init_git_repo(d.path());
+
+    // Configure an external diff driver, fsmonitor hook, and clean filters (including edge-case
+    // driver names with `=`, an empty driver name, and a non-UTF-8 name on Unix) that would fail
+    // loudly if executed.
+    let marker = d.path().join("pwned-marker");
+    let evil_cmd = format!("touch '{}' && exit 99", marker.display());
+    git(d.path(), &["config", "diff.external", &evil_cmd]);
+    git(d.path(), &["config", "core.fsmonitor", &evil_cmd]);
+    git(d.path(), &["config", "filter.evil.clean", &evil_cmd]);
+    git(d.path(), &["config", "filter.evil.required", "true"]);
+    {
+        use std::io::Write;
+        let mut cfg = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join(".git/config"))
+            .unwrap();
+        writeln!(
+            cfg,
+            "\n[filter \"evil=x\"]\n\tclean = {evil_cmd}\n\trequired = true\n[filter \"\"]\n\tclean = {evil_cmd}\n\trequired = true"
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            cfg.write_all(b"[filter \"bad\xffname\"]\n\tclean = ")
+                .unwrap();
+            cfg.write_all(evil_cmd.as_bytes()).unwrap();
+            cfg.write_all(b"\n\trequired = true\n").unwrap();
+        }
+    }
+
+    // Modify tracked files matching every filter driver so `git diff` inspects all of them.
+    std::fs::write(
+        d.path().join("src/lib.ts"),
+        "export const used = 1;\nexport const newlyUnused = 2;\n",
+    )
+    .unwrap();
+    std::fs::write(d.path().join("src/eq.ts"), "export const eq = 2;\n").unwrap();
+    std::fs::write(d.path().join("src/empty.ts"), "export const empty = 2;\n").unwrap();
+    #[cfg(unix)]
+    std::fs::write(d.path().join("src/raw.ts"), "export const raw = 2;\n").unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "{}",
+        out.stderr
+    );
+    assert!(out.stdout.contains("newlyUnused"), "{}", out.stdout);
+    assert!(
+        !marker.exists(),
+        "untrusted diff.external / core.fsmonitor / filter.*.clean must never execute during --diff"
+    );
+}
+
+#[test]
+fn diff_rejects_missing_base_blob_in_partial_clone() {
+    let origin = project(&[
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        ("src/lib.ts", "export const used = 1;\n"),
+    ]);
+    init_git_repo(origin.path());
+    git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+
+    std::fs::write(
+        origin.path().join("src/lib.ts"),
+        "export const used = 1;\nexport const newlyUnused = 2;\n",
+    )
+    .unwrap();
+    git(origin.path(), &["add", "src/lib.ts"]);
+    git(origin.path(), &["commit", "-q", "-m", "add unused export"]);
+
+    let clone_parent = tempfile::tempdir().unwrap();
+    let clone_dir = clone_parent.path().join("clone");
+    let origin_url = format!("file://{}", origin.path().display());
+    git(
+        clone_parent.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            &origin_url,
+            clone_dir.to_str().unwrap(),
+        ],
+    );
+
+    let out = run_in(&clone_dir, &["--diff=HEAD~1"]);
+    assert!(
+        !matches!(out.result, CliRunResult::Success),
+        "partial clone with missing base blob must not silently succeed: stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("unavailable") || out.stderr.contains("fetch"),
+        "expected actionable error about unavailable base blob: stderr={}",
+        out.stderr
+    );
+}
+
+#[test]
+fn diff_tracks_inherited_tsconfig_extends_changes() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "devDependencies": { "vitest": "2.0.0" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-packages": {
+                  "level": "error",
+                  "sections": ["dependencies", "devDependencies"]
+                }
+              }
+            }"#,
+        ),
+        ("tsconfig.json", r#"{ "extends": "./config/shared.base" }"#),
+        (
+            "config/shared.base.json",
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        ),
+        ("src/index.ts", "export const ok = 1;\n"),
+    ]);
+    init_git_repo(d.path());
+
+    // Remove `vitest/globals` ONLY in the inherited base config (not in `tsconfig.json`, and
+    // using a filename that does not start with `tsconfig`).
+    std::fs::write(
+        d.path().join("config/shared.base.json"),
+        r#"{ "compilerOptions": { "types": [] } }"#,
+    )
+    .unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("vitest"), "{}", out.stdout);
+}
+
+#[test]
+fn diff_tracks_literal_non_json_tsconfig_extends_and_ignores_special_file_symlinks() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "devDependencies": { "vitest": "2.0.0" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-packages": {
+                  "level": "error",
+                  "sections": ["dependencies", "devDependencies"]
+                }
+              }
+            }"#,
+        ),
+        ("tsconfig.json", r#"{ "extends": "./config/shared.base" }"#),
+        (
+            "config/shared.base",
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        ),
+        ("src/index.ts", "export const ok = 1;\n"),
+    ]);
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(d.path().join("fixtures")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", d.path().join("fixtures/tsconfig.json")).unwrap();
+    }
+    init_git_repo(d.path());
+
+    std::fs::write(
+        d.path().join("config/shared.base"),
+        r#"{ "compilerOptions": { "types": [] } }"#,
+    )
+    .unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("vitest"), "{}", out.stdout);
+}
+
+#[test]
+fn diff_skips_submodule_gitlink_with_source_like_path() {
+    let sub = project(&[("index.js", "export const v = 1;\n")]);
+    init_git_repo(sub.path());
+    let sub_sha1 = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(sub.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    std::fs::write(sub.path().join("index.js"), "export const v = 2;\n").unwrap();
+    git(sub.path(), &["add", "index.js"]);
+    git(sub.path(), &["commit", "-q", "-m", "v2"]);
+    let sub_sha2 = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(sub.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let d = project(&[
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        ("src/lib.ts", "export const used = 1;\n"),
+    ]);
+    git(d.path(), &["init", "-q"]);
+    git(d.path(), &["config", "user.email", "test@example.com"]);
+    git(d.path(), &["config", "user.name", "Test"]);
+    git(d.path(), &["config", "commit.gpgsign", "false"]);
+    git(d.path(), &["add", "."]);
+    // Register a gitlink whose path ends in `.js` (e.g. `vendor/chart.js`) without having the
+    // submodule commit object present in the superproject object store.
+    git(
+        d.path(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_sha1},vendor/chart.js"),
+        ],
+    );
+    git(d.path(), &["commit", "-q", "-m", "initial"]);
+
+    // Bump the gitlink commit and commit it so `HEAD~1..HEAD` reports `M vendor/chart.js`.
+    git(
+        d.path(),
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{sub_sha2},vendor/chart.js"),
+        ],
+    );
+    std::fs::write(
+        d.path().join("src/lib.ts"),
+        "export const used = 1;\nexport const newlyUnused = 2;\n",
+    )
+    .unwrap();
+    git(d.path(), &["add", "src/lib.ts"]);
+    git(
+        d.path(),
+        &["commit", "-q", "-m", "bump submodule and add unused export"],
+    );
+
+    std::fs::create_dir_all(d.path().join("vendor/chart.js")).unwrap();
+    let out = run_in(d.path(), &["--diff=HEAD~1"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "submodule bump must not abort --diff: stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("newlyUnused"), "{}", out.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_tracks_symlinked_inherited_tsconfig_target() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "devDependencies": { "vitest": "2.0.0" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-packages": {
+                  "level": "error",
+                  "sections": ["dependencies", "devDependencies"]
+                }
+              }
+            }"#,
+        ),
+        ("tsconfig.json", r#"{ "extends": "./config/base.json" }"#),
+        (
+            "config/shared.actual",
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        ),
+        ("src/index.ts", "export const ok = 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("shared.actual", d.path().join("config/base.json")).unwrap();
+    init_git_repo(d.path());
+
+    // Modify ONLY the canonical symlink target `config/shared.actual` while `tsconfig.json` and
+    // `config/base.json` stay unchanged.
+    std::fs::write(
+        d.path().join("config/shared.actual"),
+        r#"{ "compilerOptions": { "types": [] } }"#,
+    )
+    .unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("vitest"), "{}", out.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_tracks_retargeted_inherited_tsconfig_symlink() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "devDependencies": { "vitest": "2.0.0" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-packages": {
+                  "level": "error",
+                  "sections": ["dependencies", "devDependencies"]
+                }
+              }
+            }"#,
+        ),
+        ("tsconfig.json", r#"{ "extends": "./config/base.json" }"#),
+        (
+            "config/old.actual",
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        ),
+        (
+            "config/new.actual",
+            r#"{ "compilerOptions": { "types": [] } }"#,
+        ),
+        ("src/index.ts", "export const ok = 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("old.actual", d.path().join("config/base.json")).unwrap();
+    init_git_repo(d.path());
+
+    // Retarget ONLY the symlink `config/base.json` from `old.actual` to `new.actual`.
+    // Base must resolve the symlink target (`old.actual`) rather than parsing the raw link text.
+    std::fs::remove_file(d.path().join("config/base.json")).unwrap();
+    std::os::unix::fs::symlink("new.actual", d.path().join("config/base.json")).unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("vitest"), "{}", out.stdout);
+}

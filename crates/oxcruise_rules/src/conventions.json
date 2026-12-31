@@ -942,5 +942,26 @@
     "entries": [],
     "devEntries": ["oxcruise.config.*"],
     "uses": []
+  },
+  {
+    "name": "starlight",
+    "when": ["@astrojs/starlight"],
+    "entries": ["src/routeData.*"],
+    "devEntries": ["ec.config.*"],
+    "uses": ["@astrojs/starlight", "@astrojs/starlight-*", "starlight-*"]
+  },
+  {
+    "name": "vue-cli",
+    "when": ["@vue/cli-service"],
+    "entries": [],
+    "devEntries": ["vue.config.*"],
+    "uses": ["@vue/cli-plugin-*", "vue-cli-plugin-*"]
+  },
+  {
+    "name": "yarn",
+    "when": [],
+    "entries": [],
+    "devEntries": ["yarn.config.cjs"],
+    "uses": []
   }
 ]

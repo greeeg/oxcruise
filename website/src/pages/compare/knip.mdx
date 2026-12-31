@@ -31,14 +31,14 @@ Values show the best wall time of 3 runs and peak RSS memory.
 
 | Target | Oxcruise (time / peak RSS) | Knip 6.59.0 | Speedup |
 | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.39 s / 276 MB | 2.66 s / 706 MB | 6.7x |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.40 s / 289 MB | 2.45 s / 637 MB | 6.2x |
-| 1,000 modules (synthetic TS) | 0.02 s / 26 MB | 0.30 s / 124 MB | 19x |
-| 1,000 modules (synthetic TS, `--production`) | 0.02 s / 27 MB | 0.29 s / 119 MB | 14x |
-| 5,000 modules (synthetic TS) | 0.04 s / 63 MB | 0.68 s / 222 MB | 15x |
-| 5,000 modules (synthetic TS, `--production`) | 0.05 s / 64 MB | 0.61 s / 222 MB | 13x |
-| 20,000 modules (synthetic TS) | 0.24 s / 151 MB | 1.64 s / 526 MB | 7x |
-| 20,000 modules (synthetic TS, `--production`) | 0.17 s / 156 MB | 1.61 s / 510 MB | 9x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.27 s / 253 MB | 2.73 s / 849 MB | 10.2x |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS, `--production`) | 0.28 s / 239 MB | 2.52 s / 594 MB | 8.9x |
+| 1,000 modules (synthetic TS) | 0.02 s / 26 MB | 0.27 s / 116 MB | 17x |
+| 1,000 modules (synthetic TS, `--production`) | 0.02 s / 27 MB | 0.27 s / 117 MB | 17x |
+| 5,000 modules (synthetic TS) | 0.05 s / 63 MB | 0.55 s / 221 MB | 12x |
+| 5,000 modules (synthetic TS, `--production`) | 0.05 s / 62 MB | 0.53 s / 221 MB | 12x |
+| 20,000 modules (synthetic TS) | 0.17 s / 146 MB | 1.74 s / 521 MB | 10x |
+| 20,000 modules (synthetic TS, `--production`) | 0.17 s / 148 MB | 1.61 s / 518 MB | 10x |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 

@@ -2,12 +2,15 @@ use oxcruise_core::{CycleStep, EDGE_FLAG_TYPE_ONLY, Edge, EdgeId, Graph, ModuleI
 
 use super::BitSet;
 
+const NO_PRED: u32 = u32::MAX;
+
 /// Everything reachable from a set of start modules, with the edge that
 /// first reached each module (so a path can be reported).
 #[derive(Debug, Clone)]
 pub struct Reach {
     pub reached: BitSet,
-    pred: Vec<Option<EdgeId>>,
+    /// `NO_PRED` means start/none; otherwise the incoming `EdgeId.0` (4 bytes/node).
+    pred: Vec<u32>,
     /// Modules reached by the last search, in visiting order.
     visited: Vec<ModuleId>,
 }
@@ -24,7 +27,8 @@ impl Reach {
         }
         let mut edges = vec![];
         let mut cur = target;
-        while let Some(id) = self.pred[cur.idx()] {
+        while self.pred[cur.idx()] != NO_PRED {
+            let id = EdgeId(self.pred[cur.idx()]);
             edges.push(id);
             cur = g.edge(id).from;
         }
@@ -59,8 +63,8 @@ impl Reach {
     pub fn new(n: usize) -> Self {
         Self {
             reached: BitSet::new(n),
-            pred: vec![None; n],
-            visited: vec![],
+            pred: vec![NO_PRED; n],
+            visited: Vec::with_capacity(n),
         }
     }
 
@@ -70,17 +74,19 @@ impl Reach {
         self.reset_state(g.module_count());
         for &s in starts {
             if self.reached.insert(s.idx()) {
+                self.pred[s.idx()] = NO_PRED;
                 self.visited.push(s);
             }
         }
         // `visited` doubles as the queue: it only grows, and `head` walks it
         let mut head = 0;
-        while let Some(&m) = self.visited.get(head) {
+        while head < self.visited.len() {
+            let m = self.visited[head];
             head += 1;
             for id in g.out_edge_ids(m) {
                 let e = g.edge(id);
                 if keep(e) && self.reached.insert(e.to.idx()) {
-                    self.pred[e.to.idx()] = Some(id);
+                    self.pred[e.to.idx()] = id.0;
                     self.visited.push(e.to);
                 }
             }
@@ -92,17 +98,19 @@ impl Reach {
         self.reset_state(g.module_count());
         for &s in starts {
             if self.reached.insert(s.idx()) {
+                self.pred[s.idx()] = NO_PRED;
                 self.visited.push(s);
             }
         }
         let mut head = 0;
-        while let Some(&m) = self.visited.get(head) {
+        while head < self.visited.len() {
+            let m = self.visited[head];
             head += 1;
-            let range = g.out_edge_range(m);
+            let range_start = g.out_edge_range(m).start;
             let targets = g.out_targets(m);
             for (offset, &to) in targets.iter().enumerate() {
                 if self.reached.insert(to.idx()) {
-                    self.pred[to.idx()] = Some(EdgeId((range.start + offset) as u32));
+                    self.pred[to.idx()] = (range_start + offset) as u32;
                     self.visited.push(to);
                 }
             }
@@ -114,17 +122,19 @@ impl Reach {
         self.reset_state(g.module_count());
         for &s in starts {
             if self.reached.insert(s.idx()) {
+                self.pred[s.idx()] = NO_PRED;
                 self.visited.push(s);
             }
         }
         let mut head = 0;
-        while let Some(&m) = self.visited.get(head) {
+        while head < self.visited.len() {
+            let m = self.visited[head];
             head += 1;
-            let range = g.out_edge_range(m);
+            let range_start = g.out_edge_range(m).start;
             let targets = g.out_targets(m);
             for (offset, &to) in targets.iter().enumerate() {
                 if !excluded.contains(to.idx()) && self.reached.insert(to.idx()) {
-                    self.pred[to.idx()] = Some(EdgeId((range.start + offset) as u32));
+                    self.pred[to.idx()] = (range_start + offset) as u32;
                     self.visited.push(to);
                 }
             }
@@ -136,20 +146,22 @@ impl Reach {
         self.reset_state(g.module_count());
         for &s in starts {
             if self.reached.insert(s.idx()) {
+                self.pred[s.idx()] = NO_PRED;
                 self.visited.push(s);
             }
         }
         let mut head = 0;
-        while let Some(&m) = self.visited.get(head) {
+        while head < self.visited.len() {
+            let m = self.visited[head];
             head += 1;
             if excluded.contains(m.idx()) {
                 continue;
             }
-            let range = g.out_edge_range(m);
+            let range_start = g.out_edge_range(m).start;
             let targets = g.out_targets(m);
             for (offset, &to) in targets.iter().enumerate() {
                 if self.reached.insert(to.idx()) {
-                    self.pred[to.idx()] = Some(EdgeId((range.start + offset) as u32));
+                    self.pred[to.idx()] = (range_start + offset) as u32;
                     self.visited.push(to);
                 }
             }
@@ -161,18 +173,20 @@ impl Reach {
         self.reset_state(g.module_count());
         for &s in starts {
             if self.reached.insert(s.idx()) {
+                self.pred[s.idx()] = NO_PRED;
                 self.visited.push(s);
             }
         }
         let mut head = 0;
-        while let Some(&m) = self.visited.get(head) {
+        while head < self.visited.len() {
+            let m = self.visited[head];
             head += 1;
-            let range = g.out_edge_range(m);
+            let range_start = g.out_edge_range(m).start;
             let targets = g.out_targets(m);
             let flags = g.out_flags(m);
             for (offset, (&to, &flag)) in targets.iter().zip(flags).enumerate() {
                 if flag & EDGE_FLAG_TYPE_ONLY == 0 && self.reached.insert(to.idx()) {
-                    self.pred[to.idx()] = Some(EdgeId((range.start + offset) as u32));
+                    self.pred[to.idx()] = (range_start + offset) as u32;
                     self.visited.push(to);
                 }
             }
@@ -183,13 +197,10 @@ impl Reach {
         assert_eq!(self.pred.len(), n, "graph size changed");
         if self.visited.len() < n / 64 {
             for m in self.visited.drain(..) {
-                self.pred[m.idx()] = None;
                 self.reached.remove(m.idx());
             }
         } else {
-            for m in self.visited.drain(..) {
-                self.pred[m.idx()] = None;
-            }
+            self.visited.clear();
             self.reached.clear();
         }
     }

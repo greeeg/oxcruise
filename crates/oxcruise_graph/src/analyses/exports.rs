@@ -205,7 +205,7 @@ fn find_export_range(exports: &[Export], name: &str) -> Option<(usize, usize)> {
     if exports.is_empty() {
         return None;
     }
-    let mut start = if exports.len() <= 12 {
+    let mut start = if exports.len() <= 4 {
         exports.iter().position(|e| e.name.as_str() >= name)?
     } else {
         exports.partition_point(|e| e.name.as_str() < name)
@@ -500,7 +500,7 @@ impl Walk<'_> {
                     match x.kind {
                         ExportKind::Reexport => {
                             let imported = x.imported.as_deref().unwrap_or(&x.name);
-                            self.mark_name(t, imported);
+                            self.mark_simple(t, imported);
                         }
                         ExportKind::Namespace | ExportKind::Star => self.all(t),
                         ExportKind::Local => {}
@@ -513,7 +513,7 @@ impl Walk<'_> {
                 match x.kind {
                     ExportKind::Reexport => {
                         let imported = x.imported.as_deref().unwrap_or(&x.name);
-                        self.mark_name(t, imported);
+                        self.mark_simple(t, imported);
                     }
                     ExportKind::Namespace => self.all(t),
                     ExportKind::Local | ExportKind::Star => {}
@@ -557,8 +557,14 @@ impl Walk<'_> {
                     match x.kind {
                         ExportKind::Reexport => {
                             let imported = x.imported.as_deref().unwrap_or(head);
-                            if rest.is_empty() {
-                                self.mark_name(t, imported);
+                            // ES2022 string-literal export names containing `.` (e.g. `"x.y"`)
+                            // cannot be joined with `.rest` without mis-splitting or growing
+                            // unboundedly across cyclic re-exports; mark the whole export used.
+                            if rest.is_empty()
+                                || imported.contains('.')
+                                || rest.bytes().filter(|&b| b == b'.').count() >= 8
+                            {
+                                self.mark_simple(t, imported);
                             } else {
                                 let mut buf = std::mem::take(&mut self.reexport_buf);
                                 buf.clear();
@@ -599,14 +605,16 @@ fn export_usage_with_threshold(
 ) -> ExportUsage {
     let n = g.module_count();
     let mut export_offsets = Vec::with_capacity(n + 1);
-    let mut mod_flags = vec![0u8; n];
     let mut total_exports: u32 = 0;
     export_offsets.push(0);
-    for (i, m) in g.modules().iter().enumerate() {
+    for m in g.modules() {
         total_exports += m.exports.len() as u32;
         export_offsets.push(total_exports);
+    }
+
+    let compute_mod_flag = |m: &oxcruise_core::Module| -> u8 {
         if m.kind != ModuleKind::Local {
-            continue;
+            return 0;
         }
         let mut f = 0u8;
         for x in &m.exports {
@@ -614,14 +622,16 @@ fn export_usage_with_threshold(
                 f |= FLAG_REEXPORT;
                 if x.kind == ExportKind::Star {
                     f |= FLAG_STAR;
+                    break;
                 }
             }
         }
-        mod_flags[i] = f;
-    }
+        f
+    };
 
     // Small graphs run sequentially with zero rayon overhead.
     if n < parallel_threshold {
+        let mod_flags: Vec<u8> = g.modules().iter().map(compute_mod_flag).collect();
         let mut w = Walk {
             g,
             out: ExportUsage {
@@ -660,14 +670,21 @@ fn export_usage_with_threshold(
         return w.out;
     }
 
+    // Compute per-module re-export/star flags in parallel so we don't scan all `Export` buffers
+    // single-threaded on large graphs.
+    let mod_flags: Vec<u8> = g.modules().par_iter().map(compute_mod_flag).collect();
+
     struct Phase1Chunk<'g> {
         all: Vec<u32>,
+        /// Deduplicated `(global_export_idx, member_name)` pairs for local (non-reexport) dotted
+        /// reads, avoiding re-splitting and re-searching `module.exports` single-threaded in Pass 2.
+        local_members: Vec<(u32, &'g str)>,
         marks: Vec<PendingMark<'g>>,
     }
 
     // Pass 1 (parallel per target `ModuleId`): scan `g.in_edge_ids(m)` and set bits directly in
-    // the L1-sized `AtomicU64` bitset, resolving 1st-hop simple re-exports in parallel without
-    // interning or allocating per-module maps.
+    // the L1-sized `AtomicU64` bitset, resolving 1st-hop simple re-exports and deduplicating local
+    // dotted member reads in parallel.
     let word_count = (total_exports as usize).div_ceil(64);
     let used_whole_atomic: Vec<AtomicU64> = (0..word_count).map(|_| AtomicU64::new(0)).collect();
 
@@ -679,7 +696,10 @@ fn export_usage_with_threshold(
             let start_m = chunk_idx * CHUNK;
             let end_m = (start_m + CHUNK).min(n);
             let mut local_all: Vec<u32> = vec![];
+            let mut local_members: Vec<(u32, &str)> = vec![];
             let mut local_marks: Vec<PendingMark<'_>> = vec![];
+            let mut mod_members: Vec<(u32, &str)> = vec![];
+            let mut mod_members_set: FxHashSet<(u32, &str)> = FxHashSet::default();
             for idx in start_m..end_m {
                 let m = ModuleId(idx as u32);
                 let module = g.module(m);
@@ -697,6 +717,10 @@ fn export_usage_with_threshold(
                 }
                 let base = export_offsets[idx] as usize;
                 let mut is_all = false;
+                mod_members.clear();
+                if !mod_members_set.is_empty() {
+                    mod_members_set.clear();
+                }
                 for &eid in g.in_edge_ids(m) {
                     let e = g.edge(eid);
                     if ignore_importer(e.from) {
@@ -804,16 +828,46 @@ fn export_usage_with_threshold(
                                             local_marks.push(PendingMark::StarSimple(m, name));
                                         }
                                     }
-                                    Some((head, _rest)) => {
-                                        if let Some((start, _end)) =
+                                    Some((head, rest)) => {
+                                        if let Some((start, end)) =
                                             find_export_range(&module.exports, head)
                                         {
-                                            let e_idx = base + start;
-                                            if (used_whole_atomic[e_idx / 64]
-                                                .load(Ordering::Relaxed)
-                                                & (1u64 << (e_idx % 64)))
-                                                == 0
+                                            let member =
+                                                rest.split_once('.').map_or(rest, |(mem, _)| mem);
+                                            let mut needs_reexport_forward = false;
+                                            for (offset, x) in
+                                                module.exports[start..end].iter().enumerate()
                                             {
+                                                if x.kind == ExportKind::Star {
+                                                    continue;
+                                                }
+                                                let e_idx = base + start + offset;
+                                                if (used_whole_atomic[e_idx / 64]
+                                                    .load(Ordering::Relaxed)
+                                                    & (1u64 << (e_idx % 64)))
+                                                    != 0
+                                                {
+                                                    continue;
+                                                }
+                                                if is_reexport && x.from.is_some() {
+                                                    needs_reexport_forward = true;
+                                                } else {
+                                                    let key = (e_idx as u32, member);
+                                                    let is_new = if !mod_members_set.is_empty() {
+                                                        mod_members_set.insert(key)
+                                                    } else if mod_members.len() >= 16 {
+                                                        mod_members_set
+                                                            .extend(mod_members.iter().copied());
+                                                        mod_members_set.insert(key)
+                                                    } else {
+                                                        !mod_members.contains(&key)
+                                                    };
+                                                    if is_new {
+                                                        mod_members.push(key);
+                                                    }
+                                                }
+                                            }
+                                            if needs_reexport_forward {
                                                 local_marks.push(PendingMark::Dotted(m, name));
                                             }
                                         } else if head != "default" && (flags & FLAG_STAR) != 0 {
@@ -830,10 +884,13 @@ fn export_usage_with_threshold(
                     if is_reexport {
                         local_marks.push(PendingMark::ExpandAll(m));
                     }
+                } else if !mod_members.is_empty() {
+                    local_members.extend_from_slice(&mod_members);
                 }
             }
             Phase1Chunk {
                 all: local_all,
+                local_members,
                 marks: local_marks,
             }
         })
@@ -845,7 +902,9 @@ fn export_usage_with_threshold(
         .collect();
     let used_whole = BitSet::from_words(total_exports as usize, used_whole_words);
     let mut all = BitSet::new(n);
+    let mut total_local_members = 0usize;
     for chunk in &phase1_results {
+        total_local_members += chunk.local_members.len();
         for &m in &chunk.all {
             all.insert(m as usize);
         }
@@ -858,7 +917,7 @@ fn export_usage_with_threshold(
             all,
             export_offsets,
             used_whole,
-            members: FxHashMap::default(),
+            members: FxHashMap::with_capacity_and_hasher(total_local_members, Default::default()),
             member_names: NameTable::default(),
         },
         mod_flags,
@@ -868,7 +927,29 @@ fn export_usage_with_threshold(
         scratch: String::new(),
         reexport_buf: String::new(),
     };
+    let mut last_member: Option<(&str, u32)> = None;
     for chunk in phase1_results {
+        for (e_idx, member) in chunk.local_members {
+            if w.out.used_whole.contains(e_idx as usize) {
+                continue;
+            }
+            let mid = match last_member {
+                Some((prev, id)) if prev == member => id,
+                _ => {
+                    let id = w.out.member_names.intern(member);
+                    last_member = Some((member, id));
+                    id
+                }
+            };
+            match w.out.members.entry(e_idx) {
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().add_member(mid, false);
+                }
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(SlotMembers::Single(mid));
+                }
+            }
+        }
         for pending in chunk.marks {
             match pending {
                 PendingMark::All(t) => w.all(t),
@@ -1464,6 +1545,31 @@ mod tests {
                 .expect("local * export");
             assert!(usage.is_export_used(ModuleId(2), local_star_idx));
             assert!(!usage.is_used(&g, ModuleId(3), "otherUnused"));
+        }
+    }
+
+    #[test]
+    fn cyclic_dotted_es2022_reexport_terminates_without_infinite_loop() {
+        // 0: entry imports `x` and accesses `x.z`
+        // 1: cyclic re-export `export { "x.y" as "x" } from "./1.js"` plus `export { foo as "a.b" } from "./2.js"`
+        let f = Fixture::new(&["0.js", "1.js", "2.js"])
+            .import(0, 1, &["x.z"])
+            .import(1, 1, &[])
+            .exports(
+                1,
+                vec![
+                    export("x", ExportKind::Reexport, Some(1), Some("x.y")),
+                    export("x.y", ExportKind::Local, None, None),
+                ],
+            );
+        let g = Graph::build(f.modules, f.edges);
+        let entries = BitSet::new(g.module_count());
+        let ignore = |_: ModuleId| false;
+        let seq = export_usage_with_threshold(&g, &entries, &ignore, usize::MAX);
+        let par = export_usage_with_threshold(&g, &entries, &ignore, 0);
+        for usage in [&seq, &par] {
+            assert!(usage.is_used(&g, ModuleId(1), "x"));
+            assert!(usage.is_used(&g, ModuleId(1), "x.y"));
         }
     }
 }

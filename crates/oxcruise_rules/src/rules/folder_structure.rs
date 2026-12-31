@@ -39,6 +39,36 @@ impl Case {
     /// Does `word` have this case? A word has letters and digits, and for the kebab and snake
     /// case a separator between them. Letters can be of any script.
     fn accepts(self, word: &str) -> bool {
+        if word.is_ascii() {
+            let bytes = word.as_bytes();
+            return match self {
+                Case::Kebab | Case::Snake => {
+                    let sep = if self == Case::Kebab { b'-' } else { b'_' };
+                    let mut after_sep = true;
+                    for &b in bytes {
+                        if b == sep {
+                            if after_sep {
+                                return false;
+                            }
+                            after_sep = true;
+                        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+                            after_sep = false;
+                        } else {
+                            return false;
+                        }
+                    }
+                    !after_sep
+                }
+                Case::Camel => {
+                    bytes.first().is_some_and(u8::is_ascii_lowercase)
+                        && bytes.iter().all(u8::is_ascii_alphanumeric)
+                }
+                Case::Pascal => {
+                    bytes.first().is_some_and(u8::is_ascii_uppercase)
+                        && bytes.iter().all(u8::is_ascii_alphanumeric)
+                }
+            };
+        }
         let lower = |c: char| c.is_alphabetic() && !c.is_uppercase();
         let separated = |sep: char| {
             // a separator needs a letter or digit before it, and the word cannot end with one
@@ -393,33 +423,93 @@ impl Rule for FolderStructure {
         let mut targets: Vec<(usize, FolderId, Captures)> = vec![];
         for (i, entry) in self.entries.iter().enumerate() {
             let prefix = entry.path.prefix();
+            let exact_slashes = entry.path.exact_slashes();
+            let has_captures = entry.path.has_captures();
+            let mut matched_folders = if !has_captures {
+                Some(oxcruise_graph::analyses::BitSet::new(tree.folder_count()))
+            } else {
+                None
+            };
             // the root folder is `.`
             if let Some(caps) = entry.path.capture(".") {
+                if let Some(ref mut set) = matched_folders {
+                    set.insert(FolderId::ROOT.idx());
+                }
                 targets.push((i, FolderId::ROOT, caps));
             }
             let (first, folders) = tree.folders_with_prefix(prefix);
-            targets.extend(
-                folders
-                    .par_iter()
-                    .enumerate()
-                    .filter(|(k, _)| first.idx() + k > 0)
-                    .filter_map(|(k, f)| {
-                        let caps = entry.path.capture(f)?;
-                        Some((i, FolderId((first.idx() + k) as u32), caps))
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            // a file that `path` matches stands for its folder
-            targets.extend(
-                tree.files_with_prefix(prefix)
-                    .par_iter()
-                    .filter_map(|f| {
-                        let caps = entry.path.capture(f)?;
-                        let folder = tree.folder_id(parent_path(f))?;
-                        Some((i, folder, caps))
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            let folder_hits: Vec<(usize, FolderId, Captures)> = folders
+                .par_iter()
+                .enumerate()
+                .filter(|(k, f)| {
+                    first.idx() + k > 0
+                        && exact_slashes
+                            .is_none_or(|want| f.bytes().filter(|&b| b == b'/').count() == want)
+                })
+                .filter_map(|(k, f)| {
+                    let caps = entry.path.capture(f)?;
+                    Some((i, FolderId((first.idx() + k) as u32), caps))
+                })
+                .collect();
+            if let Some(ref mut set) = matched_folders {
+                for &(_, folder, _) in &folder_hits {
+                    set.insert(folder.idx());
+                }
+            }
+            targets.extend(folder_hits);
+
+            // a file that `path` matches stands for its folder; scan per folder so we can skip
+            // folders that already matched (when no captures) or whose depth cannot match.
+            let files = tree.files_with_prefix(prefix);
+            if !files.is_empty() {
+                if !has_captures {
+                    let already = matched_folders.as_ref().expect("set when !has_captures");
+                    let mut last_dir: Option<&str> = None;
+                    let mut skip_dir = false;
+                    let mut dir_folder: Option<FolderId> = None;
+                    for f in files {
+                        let dir = parent_path(f);
+                        if last_dir != Some(dir) {
+                            last_dir = Some(dir);
+                            dir_folder = tree.folder_id(dir);
+                            skip_dir = dir_folder.is_none_or(|fid| {
+                                !tree.is_listed(fid)
+                                    || already.contains(fid.idx())
+                                    || exact_slashes.is_some_and(|want| {
+                                        let file_slashes = if dir.is_empty() {
+                                            0
+                                        } else {
+                                            dir.bytes().filter(|&b| b == b'/').count() + 1
+                                        };
+                                        file_slashes != want
+                                    })
+                            });
+                        }
+                        if skip_dir {
+                            continue;
+                        }
+                        if let Some(caps) = entry.path.capture(f) {
+                            let fid = dir_folder.expect("checked above");
+                            targets.push((i, fid, caps));
+                            skip_dir = true;
+                        }
+                    }
+                } else {
+                    let file_hits: Vec<(usize, FolderId, Captures)> = files
+                        .par_iter()
+                        .filter(|f| {
+                            exact_slashes
+                                .is_none_or(|want| f.bytes().filter(|&b| b == b'/').count() == want)
+                        })
+                        .filter_map(|f| {
+                            let caps = entry.path.capture(f)?;
+                            let folder = tree.folder_id(parent_path(f))?;
+                            Some((i, folder, caps))
+                        })
+                        .collect();
+                    targets.extend(file_hits);
+                }
+            }
         }
 
         // A folder is its own target once per file that `path` matches in it, and the same check

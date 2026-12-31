@@ -14,6 +14,46 @@ pub struct FolderPath {
     patterns: PathPatterns,
     /// The names that the positive globs capture.
     names: Vec<String>,
+    /// When every positive glob matches only paths with a fixed number of `/` separators
+    /// (no `**` and no brace alternations), holds that exact count.
+    exact_slashes: Option<usize>,
+}
+
+/// Returns the fixed `/` count of a positive glob if it contains no `**`, escapes, character
+/// classes, or brace alternations (only `{ident}` single-segment captures are allowed).
+fn fixed_slash_count(glob: &str) -> Option<usize> {
+    let s = glob.strip_prefix("./").unwrap_or(glob);
+    if s.contains("**") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut slashes = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' | b'[' => return None,
+            b'/' => {
+                slashes += 1;
+                i += 1;
+            }
+            b'{' => {
+                // Allow only `{ident}` single-segment capture placeholders; reject `{a,b}`.
+                let rel_close = s[i + 1..].find('}')?;
+                let inner = &s[i + 1..i + 1 + rel_close];
+                let mut chars = inner.chars();
+                let is_ident = chars
+                    .next()
+                    .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !is_ident {
+                    return None;
+                }
+                i += rel_close + 2;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(slashes)
 }
 
 impl FolderPath {
@@ -31,7 +71,26 @@ impl FolderPath {
             .flat_map(|g| placeholder_names(g.strip_prefix("./").unwrap_or(g)))
             .map(str::to_string)
             .collect();
-        Ok(FolderPath { patterns, names })
+        let mut exact_slashes: Option<usize> = None;
+        let mut has_positive = false;
+        let mut uniform = true;
+        for g in globs.iter().filter(|g| !g.starts_with('!')) {
+            has_positive = true;
+            match (exact_slashes, fixed_slash_count(g)) {
+                (None, Some(k)) => exact_slashes = Some(k),
+                (Some(prev), Some(k)) if prev == k => {}
+                _ => {
+                    uniform = false;
+                    break;
+                }
+            }
+        }
+        let exact_slashes = (has_positive && uniform).then_some(exact_slashes).flatten();
+        Ok(FolderPath {
+            patterns,
+            names,
+            exact_slashes,
+        })
     }
 
     /// Does every `{name}` in `globs` (the value of option `key`) name a capture of `path`? A
@@ -54,6 +113,18 @@ impl FolderPath {
     /// The text that every matching path starts with. A filter for the paths to try.
     pub fn prefix(&self) -> &str {
         self.patterns.literal_prefix()
+    }
+
+    /// Whether any positive glob defines a `{name}` capture.
+    #[inline]
+    pub fn has_captures(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    /// Exact number of `/` separators in every matching path, when fixed across all positive globs.
+    #[inline]
+    pub fn exact_slashes(&self) -> Option<usize> {
+        self.exact_slashes
     }
 
     /// The captures if `path` matches. The root folder is `.`.
@@ -149,5 +220,20 @@ mod tests {
         assert_eq!(join("src", "a.ts"), "src/a.ts");
         assert_eq!(label(""), ".");
         assert_eq!(label("src"), "src");
+    }
+
+    #[test]
+    fn fixed_slash_count_disables_depth_filter_for_escapes_and_char_classes() {
+        assert_eq!(fixed_slash_count("src/pages/{page}"), Some(2));
+        assert_eq!(fixed_slash_count(r"src\/ui"), None);
+        assert_eq!(fixed_slash_count("src/[a/]"), None);
+
+        let escaped = path(&[r"src\/ui"]);
+        assert_eq!(escaped.exact_slashes(), None);
+        assert!(escaped.capture("src/ui").is_some());
+
+        let class_pat = path(&["src/[a/]"]);
+        assert_eq!(class_pat.exact_slashes(), None);
+        assert!(class_pat.capture("src/a").is_some());
     }
 }

@@ -403,7 +403,11 @@ impl<'s> FactsBuilder<'s> {
         let mut pending = std::mem::take(&mut self.deps);
         let mut deps: Vec<RawDependency> = Vec::with_capacity(pending.len());
         if !pending.is_empty() {
-            if pending.len() > 1 {
+            if pending.len() > 1
+                && !pending
+                    .windows(2)
+                    .all(|w| w[0].span.start <= w[1].span.start)
+            {
                 pending.sort_by_key(|d| d.span.start);
             }
             if !has_suppressions {
@@ -431,72 +435,99 @@ impl<'s> FactsBuilder<'s> {
                         }
                     }
                 } else {
-                    let mut index: FxHashMap<
-                        (String, ModuleSystem, bool, StylesheetContext),
-                        usize,
-                    > = FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
-                    for d in pending {
-                        let key = (
-                            d.specifier.clone(),
-                            d.module_system,
-                            d.kinds.contains(DepKinds::TYPE_ONLY),
-                            d.stylesheet_ctx,
-                        );
-                        match index.get(&key) {
-                            Some(&i) => {
-                                deps[i].kinds |= d.kinds;
-                            }
-                            None => {
-                                index.insert(key, deps.len());
-                                deps.push(RawDependency {
-                                    loc: cursor.loc(d.span.start),
-                                    specifier: d.specifier,
-                                    kinds: d.kinds,
-                                    module_system: d.module_system,
-                                    span: d.span,
-                                    suppressed: vec![],
-                                    stylesheet_ctx: d.stylesheet_ctx,
-                                });
+                    // Dedupe borrowing `&str` directly from `pending` (zero `String::clone()`).
+                    let mut kept: Vec<usize> = Vec::with_capacity(pending.len());
+                    let mut merged_kinds: Vec<DepKinds> = Vec::with_capacity(pending.len());
+                    {
+                        let mut index: FxHashMap<
+                            (&str, ModuleSystem, bool, StylesheetContext),
+                            usize,
+                        > = FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
+                        for (i, d) in pending.iter().enumerate() {
+                            let key = (
+                                d.specifier.as_str(),
+                                d.module_system,
+                                d.kinds.contains(DepKinds::TYPE_ONLY),
+                                d.stylesheet_ctx,
+                            );
+                            match index.get(&key) {
+                                Some(&out_i) => {
+                                    merged_kinds[out_i] |= d.kinds;
+                                }
+                                None => {
+                                    let out_i = kept.len();
+                                    index.insert(key, out_i);
+                                    kept.push(i);
+                                    merged_kinds.push(d.kinds);
+                                }
                             }
                         }
                     }
-                }
-            } else {
-                let li = self.line_index();
-                let mut index: FxHashMap<(String, ModuleSystem, bool, StylesheetContext), usize> =
-                    FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
-                let mut occurrences: Vec<Vec<Vec<String>>> = Vec::with_capacity(pending.len());
-                for d in pending {
-                    let suppressed =
-                        self.suppressions_at_cached(d.span.start, d.stmt_start, &supp_end_lines);
-                    let key = (
-                        d.specifier.clone(),
-                        d.module_system,
-                        d.kinds.contains(DepKinds::TYPE_ONLY),
-                        d.stylesheet_ctx,
-                    );
-                    match index.get(&key) {
-                        Some(&i) => {
-                            deps[i].kinds |= d.kinds;
-                            occurrences[i].push(suppressed);
-                        }
-                        None => {
-                            index.insert(key, deps.len());
-                            occurrences.push(vec![suppressed]);
+                    let mut next = 0usize;
+                    for (i, d) in pending.into_iter().enumerate() {
+                        if next < kept.len() && kept[next] == i {
                             deps.push(RawDependency {
-                                loc: li.loc(d.span.start),
+                                loc: cursor.loc(d.span.start),
                                 specifier: d.specifier,
-                                kinds: d.kinds,
+                                kinds: merged_kinds[next],
                                 module_system: d.module_system,
                                 span: d.span,
                                 suppressed: vec![],
                                 stylesheet_ctx: d.stylesheet_ctx,
                             });
+                            next += 1;
                         }
                     }
                 }
-                for (dep, occ) in deps.iter_mut().zip(occurrences) {
-                    dep.suppressed = intersect_suppressions(&occ);
+            } else {
+                let li = self.line_index();
+                let mut kept: Vec<usize> = Vec::with_capacity(pending.len());
+                let mut merged_kinds: Vec<DepKinds> = Vec::with_capacity(pending.len());
+                let mut occurrences: Vec<Vec<Vec<String>>> = Vec::with_capacity(pending.len());
+                {
+                    let mut index: FxHashMap<(&str, ModuleSystem, bool, StylesheetContext), usize> =
+                        FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
+                    for (i, d) in pending.iter().enumerate() {
+                        let suppressed = self.suppressions_at_cached(
+                            d.span.start,
+                            d.stmt_start,
+                            &supp_end_lines,
+                        );
+                        let key = (
+                            d.specifier.as_str(),
+                            d.module_system,
+                            d.kinds.contains(DepKinds::TYPE_ONLY),
+                            d.stylesheet_ctx,
+                        );
+                        match index.get(&key) {
+                            Some(&out_i) => {
+                                merged_kinds[out_i] |= d.kinds;
+                                occurrences[out_i].push(suppressed);
+                            }
+                            None => {
+                                let out_i = kept.len();
+                                index.insert(key, out_i);
+                                kept.push(i);
+                                merged_kinds.push(d.kinds);
+                                occurrences.push(vec![suppressed]);
+                            }
+                        }
+                    }
+                }
+                let mut next = 0usize;
+                for (i, d) in pending.into_iter().enumerate() {
+                    if next < kept.len() && kept[next] == i {
+                        deps.push(RawDependency {
+                            loc: li.loc(d.span.start),
+                            specifier: d.specifier,
+                            kinds: merged_kinds[next],
+                            module_system: d.module_system,
+                            span: d.span,
+                            suppressed: intersect_suppressions(&occurrences[next]),
+                            stylesheet_ctx: d.stylesheet_ctx,
+                        });
+                        next += 1;
+                    }
                 }
             }
         }

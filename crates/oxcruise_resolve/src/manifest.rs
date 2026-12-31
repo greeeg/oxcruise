@@ -43,7 +43,7 @@ fn read_regular_bytes_capped(path: &Path) -> Option<Vec<u8>> {
     read_regular_bytes_capped_io(path).ok()
 }
 
-pub(crate) fn read_regular_to_string_capped_io(path: &Path) -> std::io::Result<String> {
+pub fn read_regular_to_string_capped_io(path: &Path) -> std::io::Result<String> {
     let bytes = read_regular_bytes_capped_io(path)?;
     String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
@@ -256,9 +256,9 @@ impl Manifest {
             let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
             let (entry_files, browser_entries, extra_pkgs) = extras.into_entries_and_packages();
             let script_uses = {
-                let scripts = serde_json::from_str::<PkgScripts>(json_text)
-                    .map(|s| s.scripts.0)
-                    .unwrap_or_default();
+                let pkg_scripts = serde_json::from_str::<PkgScripts>(json_text).unwrap_or_default();
+                let mut scripts = pkg_scripts.scripts.0;
+                append_wireit_commands(&mut scripts, pkg_scripts.wireit.as_ref());
                 if scripts.is_empty() {
                     Default::default()
                 } else {
@@ -281,6 +281,25 @@ impl Manifest {
             if !extra_pkgs.is_empty() {
                 script_uses.packages.extend(extra_pkgs);
             }
+            // Credit `bundledDependencies` / `bundleDependencies` so `unused-packages` and `--fix`
+            // never remove bundled runtime packages.
+            match &self.bundled_dependencies {
+                Some(serde_json::Value::Array(arr)) => {
+                    for v in arr {
+                        if let Some(s) = v.as_str()
+                            && let Some(pkg) = oxcruise_core::bare_package_name(s)
+                        {
+                            script_uses.packages.push(pkg);
+                        }
+                    }
+                }
+                Some(serde_json::Value::Bool(true)) => {
+                    script_uses
+                        .packages
+                        .extend(self.dependencies.iter().map(str::to_string));
+                }
+                _ => {}
+            }
             // Root manifest also credits packages named in `pnpm-workspace.yaml`
             // `overrides:` and `patchedDependencies:`.
             if let Some(ws) = workspace
@@ -300,7 +319,14 @@ impl Manifest {
         let (out_dir, root_dir) = if entry_files.is_empty() && browser_entries.is_empty() {
             (None, None)
         } else {
-            tsconfig_dirs(&self.dir, cache)
+            let boundary = if self.dir.starts_with(root) {
+                root
+            } else if root.starts_with(&self.dir) {
+                &self.dir
+            } else {
+                root
+            };
+            tsconfig_dirs(&self.dir, boundary, cache)
         };
 
         let manifest = DeclaredManifest {
@@ -387,6 +413,9 @@ impl PreloadedInstalled {
                 }
                 continue;
             }
+            if !is_safe_package_name(name) {
+                continue;
+            }
             let under_root = dir.starts_with(plain_root.as_ref());
             for ancestor in dir.ancestors() {
                 let has_nm = *existing_nm
@@ -410,9 +439,16 @@ impl PreloadedInstalled {
     }
 
     /// Read and parse a single candidate `package.json` (lock-free, suitable for rayon).
-    pub fn read_candidate(pkg_json: PathBuf, name: &str) -> (PathBuf, Option<InstalledMeta>) {
-        let meta =
-            read_regular_to_string_capped(&pkg_json).map(|text| parse_installed_meta(&text, name));
+    pub fn read_candidate(
+        pkg_json: PathBuf,
+        name: &str,
+        overlay: Option<&crate::OverlayFs>,
+    ) -> (PathBuf, Option<InstalledMeta>) {
+        let text = match overlay {
+            Some(ov) => ov.read_to_string(&pkg_json).ok(),
+            None => read_regular_to_string_capped(&pkg_json),
+        };
+        let meta = text.map(|t| parse_installed_meta(&t, name));
         (pkg_json, meta)
     }
 
@@ -436,6 +472,9 @@ impl PreloadedInstalled {
             if let Some(Some(meta)) = self.by_pkg_json.get(&pkg_json) {
                 return meta.clone();
             }
+        }
+        if !is_safe_package_name(name) {
+            return InstalledMeta::default();
         }
         let plain_root = crate::plain(root);
         let under_root = dir.starts_with(plain_root.as_ref());
@@ -1153,6 +1192,8 @@ impl<'de> Deserialize<'de> for StringOrIgnore {
 struct PkgScripts {
     #[serde(default)]
     scripts: ScriptsMap,
+    #[serde(default)]
+    wireit: Option<serde_json::Value>,
 }
 
 /// The files a package.json publishes (`main`, `module`, scalar `browser`, `types`, `bin`,
@@ -1200,17 +1241,88 @@ fn scripts_from_doc(doc: &serde_json::Value) -> Vec<(String, String)> {
     let Some(obj) = doc.get("scripts").and_then(|v| v.as_object()) else {
         return vec![];
     };
-    obj.iter()
+    let mut scripts: Vec<(String, String)> = obj
+        .iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-        .collect()
+        .collect();
+    append_wireit_commands(&mut scripts, doc.get("wireit"));
+    scripts
+}
+
+/// For every `scripts.<name>` that invokes `wireit`, append the shell command declared in
+/// `wireit.<name>.command` so binaries and preloaded packages run by Wireit are credited.
+fn append_wireit_commands(scripts: &mut Vec<(String, String)>, wireit: Option<&serde_json::Value>) {
+    let Some(wireit_map) = wireit.and_then(|v| v.as_object()) else {
+        return;
+    };
+    let mut extra: Vec<(String, String)> = Vec::new();
+    for (name, body) in scripts.iter() {
+        if !script_invokes_wireit(body, scripts) {
+            continue;
+        }
+        if let Some(cmd) = wireit_map
+            .get(name)
+            .and_then(|entry| entry.get("command"))
+            .and_then(|c| c.as_str())
+            && !cmd.trim().is_empty()
+        {
+            extra.push((format!("wireit:{name}"), cmd.to_string()));
+        }
+    }
+    scripts.extend(extra);
+}
+
+fn script_invokes_wireit(body: &str, scripts: &[(String, String)]) -> bool {
+    if !body.contains("wireit") {
+        return false;
+    }
+    let single = [(String::new(), body.to_string())];
+    let own = scripts.iter().map(|(k, _)| k.as_str());
+    let uses = crate::scripts::extract_script_uses_with_own_scripts(&single, own);
+    uses.bins.iter().any(|b| b == "wireit") || uses.packages.iter().any(|p| p == "wireit")
+}
+
+/// Validate that a dependency key from `package.json` is a safe unscoped (`pkg`) or scoped
+/// (`@scope/pkg`) package name that cannot escape `node_modules` via absolute paths or `..`.
+fn is_safe_package_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['\\', '\0']) {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        !scope.is_empty()
+            && !pkg.is_empty()
+            && !pkg.contains('/')
+            && !matches!(scope, "." | "..")
+            && !matches!(pkg, "." | "..")
+    } else {
+        !name.contains('/') && !matches!(name, "." | "..")
+    }
 }
 
 /// `compilerOptions.outDir` and `rootDir` of the tsconfig.json in `dir`, as plain paths relative
-/// to `dir`. A relative `extends` (a path or a list of them) is followed; `extends` that name a
-/// package are not. Each path is taken relative to the file that declares it, as TypeScript does,
-/// so one that leads out of `dir` is of no use here and is dropped.
-fn tsconfig_dirs(dir: &Path, cache: Option<&ManifestCache>) -> (Option<String>, Option<String>) {
-    let (out, root) = tsconfig_options(&dir.join("tsconfig.json"), 0, cache);
+/// to `dir`. A relative `extends` (a path or a list of them) is followed within `boundary_root`;
+/// `extends` that name a package or escape `boundary_root` are not.
+fn tsconfig_dirs(
+    dir: &Path,
+    boundary_root: &Path,
+    cache: Option<&ManifestCache>,
+) -> (Option<String>, Option<String>) {
+    let plain_boundary = normalize(boundary_root);
+    let canon_boundary = std::fs::canonicalize(boundary_root).ok();
+    let mut active = FxHashSet::default();
+    let mut memo = FxHashMap::default();
+    let ((out, root), _) = tsconfig_options(
+        &dir.join("tsconfig.json"),
+        0,
+        &plain_boundary,
+        canon_boundary.as_deref(),
+        cache,
+        &mut active,
+        &mut memo,
+    );
     let relative = |p: Option<PathBuf>| {
         let p = p?.strip_prefix(normalize(dir)).ok()?.to_path_buf();
         let parts: Vec<_> = p
@@ -1222,25 +1334,54 @@ fn tsconfig_dirs(dir: &Path, cache: Option<&ManifestCache>) -> (Option<String>, 
     (relative(out), relative(root))
 }
 
-/// How many `extends` links are followed, which also ends a cycle.
+/// How many `extends` links are followed.
 const MAX_EXTENDS_DEPTH: u8 = 8;
 
-/// `(outDir, rootDir)` declared by `file` or the configs it extends, as normalized paths.
+/// `(outDir, rootDir)` declared by `file` or the configs it extends, as normalized paths,
+/// constrained to stay inside `plain_boundary` / `canon_boundary`.
+#[allow(clippy::too_many_arguments)]
 fn tsconfig_options(
     file: &Path,
     depth: u8,
+    plain_boundary: &Path,
+    canon_boundary: Option<&Path>,
     cache: Option<&ManifestCache>,
-) -> (Option<PathBuf>, Option<PathBuf>) {
+    active: &mut FxHashSet<PathBuf>,
+    memo: &mut FxHashMap<PathBuf, (Option<PathBuf>, Option<PathBuf>)>,
+) -> ((Option<PathBuf>, Option<PathBuf>), bool) {
     let key = normalize(file);
+    if !key.starts_with(plain_boundary) {
+        return ((None, None), false);
+    }
+    if active.contains(&key) {
+        return ((None, None), true);
+    }
+    if let Some(hit) = memo.get(&key) {
+        return (hit.clone(), false);
+    }
     if let Some(cache) = cache
         && let Some(hit) = cache.tsconfigs.read().expect("poisoned").get(&key)
     {
-        return hit.clone();
+        return (hit.clone(), false);
     }
     let overlay = cache.and_then(|c| c.overlay());
-    let text_res = match overlay {
-        Some(ov) => ov.read_to_string(&key).ok(),
-        None => read_regular_to_string_capped(&key),
+    let text_res = if let Some(ov) = overlay
+        && let Some(res) = ov.read_str(&key)
+    {
+        res.ok().map(str::to_string)
+    } else {
+        match std::fs::canonicalize(&key) {
+            Ok(canon) if canon_boundary.is_some_and(|b| canon.starts_with(b)) => {
+                if let Some(ov) = overlay
+                    && let Some(res) = ov.read_str(&canon)
+                {
+                    res.ok().map(str::to_string)
+                } else {
+                    read_regular_to_string_capped(&canon)
+                }
+            }
+            _ => None,
+        }
     };
     let Some(text) = text_res else {
         if let Some(cache) = cache {
@@ -1248,9 +1389,10 @@ fn tsconfig_options(
                 .tsconfigs
                 .write()
                 .expect("poisoned")
-                .insert(key, (None, None));
+                .insert(key.clone(), (None, None));
         }
-        return (None, None);
+        memo.insert(key, (None, None));
+        return ((None, None), false);
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&strip_jsonc(&text)) else {
         if let Some(cache) = cache {
@@ -1258,12 +1400,15 @@ fn tsconfig_options(
                 .tsconfigs
                 .write()
                 .expect("poisoned")
-                .insert(key, (None, None));
+                .insert(key.clone(), (None, None));
         }
-        return (None, None);
+        memo.insert(key, (None, None));
+        return ((None, None), false);
     };
+    active.insert(key.clone());
     let base = key.parent().unwrap_or(Path::new(""));
     let (mut out_dir, mut root_dir) = (None, None);
+    let mut hit_cycle = false;
     // the child wins over what it extends, and a later entry over an earlier one
     if depth < MAX_EXTENDS_DEPTH {
         let extends: Vec<&str> = match doc.get("extends") {
@@ -1272,43 +1417,68 @@ fn tsconfig_options(
             _ => vec![],
         };
         for spec in extends {
-            let Some(path) = extended_config(base, spec, overlay) else {
+            let Some(path) = extended_config(base, spec, plain_boundary, overlay) else {
                 continue;
             };
-            let (o, r) = tsconfig_options(&path, depth + 1, cache);
+            let ((o, r), cyc) = tsconfig_options(
+                &path,
+                depth + 1,
+                plain_boundary,
+                canon_boundary,
+                cache,
+                active,
+                memo,
+            );
+            hit_cycle |= cyc;
             out_dir = o.or(out_dir);
             root_dir = r.or(root_dir);
         }
     }
+    active.remove(&key);
     let own = |key: &str| {
         let v = doc.get("compilerOptions")?.get(key)?.as_str()?;
         Some(normalize(&base.join(v)))
     };
     let result = (own("outDir").or(out_dir), own("rootDir").or(root_dir));
-    if let Some(cache) = cache {
-        cache
-            .tsconfigs
-            .write()
-            .expect("poisoned")
-            .insert(key, result.clone());
+    if !hit_cycle {
+        if let Some(cache) = cache {
+            cache
+                .tsconfigs
+                .write()
+                .expect("poisoned")
+                .insert(key.clone(), result.clone());
+        }
+        memo.insert(key, result.clone());
     }
-    result
+    (result, hit_cycle)
 }
 
-/// The file a relative `extends` of a config in `base` names; `None` for a package name.
-fn extended_config(base: &Path, spec: &str, overlay: Option<&crate::OverlayFs>) -> Option<PathBuf> {
-    if !(spec.starts_with('.') || Path::new(spec).is_absolute()) {
+/// The file a relative `extends` of a config in `base` names within `plain_boundary`; `None` for
+/// package names, absolute paths, or paths escaping `plain_boundary`.
+fn extended_config(
+    base: &Path,
+    spec: &str,
+    plain_boundary: &Path,
+    overlay: Option<&crate::OverlayFs>,
+) -> Option<PathBuf> {
+    if !spec.starts_with('.') || Path::new(spec).is_absolute() {
         return None;
     }
-    let path = base.join(spec);
+    let path = normalize(&base.join(spec));
+    if !path.starts_with(plain_boundary) {
+        return None;
+    }
     let mut candidates = vec![path.clone()];
     if !spec.ends_with(".json") {
         candidates.push(PathBuf::from(format!("{}.json", path.display())));
         candidates.push(path.join("tsconfig.json"));
     }
-    candidates.into_iter().find(|c| match overlay {
-        Some(ov) => ov.is_file(c),
-        None => c.is_file(),
+    candidates.into_iter().find(|c| {
+        c.starts_with(plain_boundary)
+            && match overlay {
+                Some(ov) => ov.is_file(c),
+                None => c.is_file(),
+            }
     })
 }
 
@@ -1347,6 +1517,9 @@ fn installed_package_info(
             return (*meta).clone();
         }
     }
+    if !is_safe_package_name(name) {
+        return InstalledMeta::default();
+    }
     let plain_root = crate::plain(root);
     let under_root = dir.starts_with(plain_root.as_ref());
     for ancestor in dir.ancestors() {
@@ -1374,8 +1547,11 @@ fn read_installed_meta(
     {
         return hit.clone();
     }
-    let meta = read_regular_to_string_capped(pkg_json)
-        .map(|text| Arc::new(parse_installed_meta(&text, name)));
+    let text = match cache.and_then(|c| c.overlay()) {
+        Some(ov) => ov.read_to_string(pkg_json).ok(),
+        None => read_regular_to_string_capped(pkg_json),
+    };
+    let meta = text.map(|t| Arc::new(parse_installed_meta(&t, name)));
     if let Some(cache) = cache {
         cache
             .installed
@@ -1641,7 +1817,7 @@ mod tests {
     }
 
     fn dirs(d: &tempfile::TempDir, package: &str) -> (Option<String>, Option<String>) {
-        tsconfig_dirs(&d.path().join(package), None)
+        tsconfig_dirs(&d.path().join(package), d.path(), None)
     }
 
     fn some(s: &str) -> Option<String> {
@@ -1906,12 +2082,23 @@ mod tests {
         ]);
         let cache = ManifestCache::default();
         assert_eq!(
-            tsconfig_dirs(&d.path().join("app"), Some(&cache)),
+            tsconfig_dirs(&d.path().join("app"), d.path(), Some(&cache)),
             (some("dist"), None)
         );
         // Overwriting the shared base still resolves via the cache for another package.
         std::fs::write(d.path().join("tsconfig.base.json"), "{}").unwrap();
-        let (out, _) = tsconfig_options(&d.path().join("other/tsconfig.json"), 0, Some(&cache));
+        let canon = std::fs::canonicalize(d.path()).ok();
+        let mut active = FxHashSet::default();
+        let mut memo = FxHashMap::default();
+        let ((out, _), _) = tsconfig_options(
+            &d.path().join("other/tsconfig.json"),
+            0,
+            &normalize(d.path()),
+            canon.as_deref(),
+            Some(&cache),
+            &mut active,
+            &mut memo,
+        );
         assert_eq!(out, Some(normalize(&d.path().join("app/dist"))));
     }
 
@@ -2119,5 +2306,167 @@ mod tests {
             extract_override_key_package(&many_slashes).as_deref(),
             Some("foo")
         );
+    }
+
+    #[test]
+    fn credits_bundled_dependencies_and_wireit_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_text = r#"{
+            "name": "app",
+            "dependencies": { "bundled-a": "1.0.0", "unbundled": "1.0.0" },
+            "devDependencies": { "wireit": "0.14.0", "esbuild": "0.24.0", "dotenv": "16.0.0", "unused-tool": "1.0.0" },
+            "bundledDependencies": ["bundled-a"],
+            "scripts": {
+                "build": "wireit",
+                "yarn-tb": "yarn run -TB wireit",
+                "yarn-split": "yarn run -T -B wireit",
+                "fake": "echo wireit",
+                "yarn-fake": "yarn run echo wireit",
+                "dev": "vite"
+            },
+            "wireit": {
+                "build": { "command": "node -r dotenv/config scripts/build.js && esbuild src/index.ts" },
+                "yarn-tb": { "command": "tsc --noEmit" },
+                "yarn-split": { "command": "oxlint ." },
+                "fake": { "command": "fake-tool run" },
+                "yarn-fake": { "command": "fake-yarn-tool run" },
+                "orphan": { "command": "unused-tool run" }
+            }
+        }"#;
+        std::fs::write(root.join("package.json"), pkg_text).unwrap();
+        let manifest = Manifest::read(root).unwrap();
+        for need_doc in [false, true] {
+            let (declared, _) =
+                manifest.declared_from_text(pkg_text, root, true, need_doc, None, None, None);
+            assert!(
+                declared.script_packages.contains(&"bundled-a".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_packages
+            );
+            assert!(
+                !declared.script_packages.contains(&"unbundled".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_packages
+            );
+            assert!(
+                declared.script_packages.contains(&"dotenv".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_packages
+            );
+            assert!(
+                declared.script_bins.contains(&"esbuild".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                declared.script_bins.contains(&"tsc".to_string()),
+                "yarn run -TB wireit must credit wireit command: need_doc={need_doc}: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                declared.script_bins.contains(&"oxlint".to_string()),
+                "yarn run -T -B wireit must credit wireit command: need_doc={need_doc}: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                declared.script_bins.contains(&"wireit".to_string()),
+                "need_doc={need_doc}: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                !declared.script_bins.contains(&"fake-tool".to_string()),
+                "non-executable mention like `echo wireit` must not credit wireit command: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                !declared.script_bins.contains(&"fake-yarn-tool".to_string()),
+                "non-executable mention like `yarn run echo wireit` must not credit wireit command: {:?}",
+                declared.script_bins
+            );
+            assert!(
+                !declared.script_bins.contains(&"unused-tool".to_string()),
+                "orphan wireit entry without a script calling wireit must not be credited: {:?}",
+                declared.script_bins
+            );
+        }
+
+        // `bundleDependencies: true` credits all entries in `dependencies`.
+        let pkg_bool = r#"{
+            "name": "all-bundled",
+            "dependencies": { "alpha": "1.0.0", "beta": "1.0.0" },
+            "bundleDependencies": true
+        }"#;
+        std::fs::write(root.join("package.json"), pkg_bool).unwrap();
+        let manifest_bool = Manifest::read(root).unwrap();
+        let (declared_bool, _) =
+            manifest_bool.declared_from_text(pkg_bool, root, true, false, None, None, None);
+        assert!(declared_bool.script_packages.contains(&"alpha".to_string()));
+        assert!(declared_bool.script_packages.contains(&"beta".to_string()));
+    }
+
+    #[test]
+    fn rejects_workspace_escape_in_dep_names_and_tsconfig_extends_and_bounds_cycles() {
+        let outer = tempfile::tempdir().unwrap();
+        let outside = outer.path().join("outside");
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+        std::fs::write(
+            outside.join("package.json"),
+            r#"{ "name": "secret", "peerDependencies": { "leaked-peer": "1.0.0" }, "bin": { "leaked-bin": "cli.js" } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "outDir": "../repo/dist" } }"#,
+        )
+        .unwrap();
+
+        // Malicious absolute and traversal dep keys must not read external package.json.
+        let abs_dep = outside.to_string_lossy().to_string();
+        let reqs = [
+            (repo.as_path(), abs_dep.as_str()),
+            (repo.as_path(), "../../outside"),
+            (repo.as_path(), "@scope/../outside"),
+        ];
+        let ws = crate::Workspace::default();
+        assert!(PreloadedInstalled::candidate_paths(&reqs, &repo, &ws).is_empty());
+        assert!(!installed_package_info(&repo, &abs_dep, &repo, None, None).found);
+        assert!(!installed_package_info(&repo, "../../outside", &repo, None, None).found);
+
+        // Absolute or escaping `tsconfig.json` `extends` must not escape `repo`.
+        std::fs::write(
+            repo.join("tsconfig.json"),
+            format!(
+                r#"{{ "extends": ["{}", "../outside/tsconfig.json"] }}"#,
+                outside
+                    .join("tsconfig.json")
+                    .to_string_lossy()
+                    .replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        assert_eq!(tsconfig_dirs(&repo, &repo, None), (None, None));
+
+        // Self-extending array must terminate quickly without exponential blowup.
+        std::fs::write(
+            repo.join("tsconfig.json"),
+            r#"{ "extends": ["./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json"] }"#,
+        )
+        .unwrap();
+        assert_eq!(tsconfig_dirs(&repo, &repo, None), (None, None));
+
+        // Overlay-backed workspace `package.json` must be read by `PreloadedInstalled::read_candidate`.
+        let ws_pkg = repo.join("packages/tool/package.json");
+        let mut ov = crate::OverlayFs::default();
+        ov.files.insert(
+            crate::simplify_path(&ws_pkg),
+            std::sync::Arc::from(
+                br#"{ "name": "tool", "bin": { "base-bin": "cli.js" } }"#.as_slice(),
+            ),
+        );
+        let (_, meta) = PreloadedInstalled::read_candidate(ws_pkg, "tool", Some(&ov));
+        assert_eq!(meta.unwrap().bins, vec!["base-bin"]);
     }
 }
