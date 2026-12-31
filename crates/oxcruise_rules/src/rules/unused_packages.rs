@@ -200,6 +200,18 @@ fn types_target(name: &str) -> Option<String> {
     })
 }
 
+fn types_package_name(pkg: &str) -> Option<String> {
+    if pkg.starts_with("@types/") {
+        return None;
+    }
+    if let Some(rest) = pkg.strip_prefix('@') {
+        let (scope, name) = rest.split_once('/')?;
+        Some(format!("@types/{scope}__{name}"))
+    } else {
+        Some(format!("@types/{pkg}"))
+    }
+}
+
 /// Precompute ancestor manifest indices (self first, then nearest ancestor upward) for every
 /// manifest in O(M * directory depth) using a directory-prefix map instead of O(M^2).
 pub(crate) fn all_ancestor_manifests(
@@ -502,9 +514,43 @@ impl Rule for UnusedPackages {
             }
         }
 
-        // When collecting fixes, protect ancestor-declared packages that a descendant workspace
-        // package imports without re-declaring locally (hoisted usage), so neither `--fix` nor
-        // `--production --fix` removes a root dependency that workspace code or tests still use.
+        fn build_dep_index(
+            manifest: &oxcruise_core::DeclaredManifest,
+        ) -> FxHashMap<&str, Vec<usize>> {
+            let mut dep_index: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+            for (idx, d) in manifest.deps.iter().enumerate() {
+                if !d.peers.is_empty() {
+                    dep_index.entry(d.name.as_str()).or_default().push(idx);
+                }
+            }
+            dep_index
+        }
+
+        fn expand_peers<'a>(
+            live: &mut FxHashSet<&'a str>,
+            manifest: &'a oxcruise_core::DeclaredManifest,
+            dep_index: &FxHashMap<&str, Vec<usize>>,
+        ) {
+            let mut queue: Vec<&'a str> = live.iter().copied().collect();
+            while let Some(name) = queue.pop() {
+                if let Some(indices) = dep_index.get(name) {
+                    for &idx in indices {
+                        for peer in &manifest.deps[idx].peers {
+                            if live.insert(peer.as_str()) {
+                                queue.push(peer.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let dep_indices: Vec<FxHashMap<&str, Vec<usize>>> =
+            manifests.iter().map(build_dep_index).collect();
+
+        // When collecting fixes, protect ancestor-declared packages (including hoisted `@types/*`
+        // and hoisted peer dependencies) that a descendant workspace relies on, so neither `--fix`
+        // nor `--production --fix` removes a root dependency that workspace code or tests still use.
         let mut fix_protected: Vec<FxHashSet<&str>> = if collect_fixes {
             vec![FxHashSet::default(); manifests.len()]
         } else {
@@ -512,8 +558,15 @@ impl Rule for UnusedPackages {
         };
         if collect_fixes {
             for (i, ancestors) in ancestors_by_manifest.iter().enumerate() {
-                for &pkg in &used[i] {
-                    if !declared_sets[i].contains(pkg) {
+                let mut ws_live: FxHashSet<&str> = used[i].clone();
+                if track_non_prod_for_fix {
+                    ws_live.extend(non_prod_used[i].iter().copied());
+                }
+                expand_peers(&mut ws_live, &manifests[i], &dep_indices[i]);
+                for &pkg in &ws_live {
+                    if !declared_sets[i].contains(pkg)
+                        || (track_non_prod_for_fix && non_prod_used[i].contains(pkg))
+                    {
                         mark_package_in_ancestors(
                             &declared_sets,
                             ancestors,
@@ -521,15 +574,15 @@ impl Rule for UnusedPackages {
                             &mut fix_protected,
                         );
                     }
-                }
-                if track_non_prod_for_fix {
-                    for &pkg in &non_prod_used[i] {
-                        mark_package_in_ancestors(
-                            &declared_sets,
-                            ancestors,
-                            pkg,
-                            &mut fix_protected,
-                        );
+                    if ancestors.len() > 1
+                        && let Some(types_pkg) = types_package_name(pkg)
+                    {
+                        for &anc in &ancestors[1..] {
+                            if declared_sets[anc].contains(types_pkg.as_str()) {
+                                fix_protected[anc].insert(pkg);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -540,39 +593,16 @@ impl Rule for UnusedPackages {
                 continue;
             };
             // `@types/x` follows `x`, and a used package brings the peers it needs
-            let mut dep_index: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-            for (idx, d) in manifest.deps.iter().enumerate() {
-                if !d.peers.is_empty() {
-                    dep_index.entry(d.name.as_str()).or_default().push(idx);
-                }
-            }
-            fn expand_peers<'a>(
-                live: &mut FxHashSet<&'a str>,
-                manifest: &'a oxcruise_core::DeclaredManifest,
-                dep_index: &FxHashMap<&str, Vec<usize>>,
-            ) {
-                let mut queue: Vec<&'a str> = live.iter().copied().collect();
-                while let Some(name) = queue.pop() {
-                    if let Some(indices) = dep_index.get(name) {
-                        for &idx in indices {
-                            for peer in &manifest.deps[idx].peers {
-                                if live.insert(peer.as_str()) {
-                                    queue.push(peer.as_str());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let dep_index = &dep_indices[i];
             let mut live = used[i].clone();
-            expand_peers(&mut live, manifest, &dep_index);
+            expand_peers(&mut live, manifest, dep_index);
             let full_live = collect_fixes.then(|| {
                 let mut merged = live.clone();
                 if track_non_prod_for_fix {
                     merged.extend(non_prod_used[i].iter().copied());
                 }
                 merged.extend(fix_protected[i].iter().copied());
-                expand_peers(&mut merged, manifest, &dep_index);
+                expand_peers(&mut merged, manifest, dep_index);
                 merged
             });
             let filters = [self.conventions.clone()];

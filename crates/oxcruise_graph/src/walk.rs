@@ -785,8 +785,13 @@ fn read_git_dir(
         };
         let path = entry.path();
         if let Some(name) = path.file_name() {
-            if !has_local_gitignore && ft.is_file() && name == ".gitignore" {
-                has_local_gitignore = true;
+            if !has_local_gitignore && name == ".gitignore" {
+                if ft.is_file() {
+                    has_local_gitignore = true;
+                } else if ft.is_symlink() {
+                    // Symlinked `.gitignore`: fall back to `WalkBuilder`, which resolves symlinks.
+                    return false;
+                }
             } else if cur_dir != walk_root && name == ".git" {
                 if ft.is_dir() {
                     has_nested_git_dir = true;
@@ -1123,12 +1128,14 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
         && (name == "node_modules" || name == ".git")
     {
         return Some(WalkDirResult {
+            complete_walk: true,
             pruned_dirs: vec![dir.to_path_buf()],
             ..WalkDirResult::default()
         });
     }
     if !opts.ignore.is_empty() && !is_path_allowed(dir, true, &opts.root, &opts.ignore) {
         return Some(WalkDirResult {
+            complete_walk: true,
             pruned_dirs: vec![dir.to_path_buf()],
             ..WalkDirResult::default()
         });
@@ -1747,6 +1754,34 @@ mod tests {
         }
 
         let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_gitignore_is_respected() {
+        let root = mk_temp_dir("symlink_gitignore");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("config/shared.gitignore"), "secret.ts\n").unwrap();
+        std::os::unix::fs::symlink(
+            root.join("config/shared.gitignore"),
+            root.join(".gitignore"),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/keep.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.join("src/secret.ts"), "export const s = 2;\n").unwrap();
+
+        let opts = CruiseOptions::new(root.clone(), vec![".".to_string()]);
+        let expanded = expand_entries(&opts).unwrap();
+        assert!(expanded.sources.contains(&root.join("src/keep.ts")));
+        assert!(
+            !expanded.sources.contains(&root.join("src/secret.ts")),
+            "symlinked .gitignore must exclude secret.ts: {:?}",
+            expanded.sources
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

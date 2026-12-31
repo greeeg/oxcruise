@@ -250,13 +250,18 @@ impl Graph {
     /// index they have in the input; this function sorts both and remaps.
     pub fn build(mut modules: Vec<Module>, mut edges: Vec<Edge>) -> Graph {
         let n = modules.len();
-        let modules_sorted = modules.windows(2).all(|w| w[0].path <= w[1].path);
+        fn mod_key(m: &Module) -> (&str, u8) {
+            (m.path.as_str(), m.kind as u8)
+        }
+        let modules_sorted = modules.windows(2).all(|w| mod_key(&w[0]) <= mod_key(&w[1]));
         let remap = if modules_sorted {
             None
         } else {
             let mut order: Vec<u32> = (0..n as u32).collect();
             // Adaptive driftsort is O(N) on nearly-sorted module lists.
-            order.sort_by(|&a, &b| modules[a as usize].path.cmp(&modules[b as usize].path));
+            order.sort_by(|&a, &b| {
+                mod_key(&modules[a as usize]).cmp(&mod_key(&modules[b as usize]))
+            });
             let mut remap = vec![0u32; n];
             for (new, &old) in order.iter().enumerate() {
                 remap[old as usize] = new as u32;

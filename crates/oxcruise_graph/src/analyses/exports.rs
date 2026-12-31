@@ -500,7 +500,7 @@ impl Walk<'_> {
                     match x.kind {
                         ExportKind::Reexport => {
                             let imported = x.imported.as_deref().unwrap_or(&x.name);
-                            self.mark_name(t, imported);
+                            self.mark_simple(t, imported);
                         }
                         ExportKind::Namespace | ExportKind::Star => self.all(t),
                         ExportKind::Local => {}
@@ -513,7 +513,7 @@ impl Walk<'_> {
                 match x.kind {
                     ExportKind::Reexport => {
                         let imported = x.imported.as_deref().unwrap_or(&x.name);
-                        self.mark_name(t, imported);
+                        self.mark_simple(t, imported);
                     }
                     ExportKind::Namespace => self.all(t),
                     ExportKind::Local | ExportKind::Star => {}
@@ -557,8 +557,14 @@ impl Walk<'_> {
                     match x.kind {
                         ExportKind::Reexport => {
                             let imported = x.imported.as_deref().unwrap_or(head);
-                            if rest.is_empty() {
-                                self.mark_name(t, imported);
+                            // ES2022 string-literal export names containing `.` (e.g. `"x.y"`)
+                            // cannot be joined with `.rest` without mis-splitting or growing
+                            // unboundedly across cyclic re-exports; mark the whole export used.
+                            if rest.is_empty()
+                                || imported.contains('.')
+                                || rest.bytes().filter(|&b| b == b'.').count() >= 8
+                            {
+                                self.mark_simple(t, imported);
                             } else {
                                 let mut buf = std::mem::take(&mut self.reexport_buf);
                                 buf.clear();
@@ -1539,6 +1545,31 @@ mod tests {
                 .expect("local * export");
             assert!(usage.is_export_used(ModuleId(2), local_star_idx));
             assert!(!usage.is_used(&g, ModuleId(3), "otherUnused"));
+        }
+    }
+
+    #[test]
+    fn cyclic_dotted_es2022_reexport_terminates_without_infinite_loop() {
+        // 0: entry imports `x` and accesses `x.z`
+        // 1: cyclic re-export `export { "x.y" as "x" } from "./1.js"` plus `export { foo as "a.b" } from "./2.js"`
+        let f = Fixture::new(&["0.js", "1.js", "2.js"])
+            .import(0, 1, &["x.z"])
+            .import(1, 1, &[])
+            .exports(
+                1,
+                vec![
+                    export("x", ExportKind::Reexport, Some(1), Some("x.y")),
+                    export("x.y", ExportKind::Local, None, None),
+                ],
+            );
+        let g = Graph::build(f.modules, f.edges);
+        let entries = BitSet::new(g.module_count());
+        let ignore = |_: ModuleId| false;
+        let seq = export_usage_with_threshold(&g, &entries, &ignore, usize::MAX);
+        let par = export_usage_with_threshold(&g, &entries, &ignore, 0);
+        for usage in [&seq, &par] {
+            assert!(usage.is_used(&g, ModuleId(1), "x"));
+            assert!(usage.is_used(&g, ModuleId(1), "x.y"));
         }
     }
 }

@@ -43,7 +43,7 @@ fn read_regular_bytes_capped(path: &Path) -> Option<Vec<u8>> {
     read_regular_bytes_capped_io(path).ok()
 }
 
-pub(crate) fn read_regular_to_string_capped_io(path: &Path) -> std::io::Result<String> {
+pub fn read_regular_to_string_capped_io(path: &Path) -> std::io::Result<String> {
     let bytes = read_regular_bytes_capped_io(path)?;
     String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
@@ -319,7 +319,14 @@ impl Manifest {
         let (out_dir, root_dir) = if entry_files.is_empty() && browser_entries.is_empty() {
             (None, None)
         } else {
-            tsconfig_dirs(&self.dir, cache)
+            let boundary = if self.dir.starts_with(root) {
+                root
+            } else if root.starts_with(&self.dir) {
+                &self.dir
+            } else {
+                root
+            };
+            tsconfig_dirs(&self.dir, boundary, cache)
         };
 
         let manifest = DeclaredManifest {
@@ -406,6 +413,9 @@ impl PreloadedInstalled {
                 }
                 continue;
             }
+            if !is_safe_package_name(name) {
+                continue;
+            }
             let under_root = dir.starts_with(plain_root.as_ref());
             for ancestor in dir.ancestors() {
                 let has_nm = *existing_nm
@@ -429,9 +439,16 @@ impl PreloadedInstalled {
     }
 
     /// Read and parse a single candidate `package.json` (lock-free, suitable for rayon).
-    pub fn read_candidate(pkg_json: PathBuf, name: &str) -> (PathBuf, Option<InstalledMeta>) {
-        let meta =
-            read_regular_to_string_capped(&pkg_json).map(|text| parse_installed_meta(&text, name));
+    pub fn read_candidate(
+        pkg_json: PathBuf,
+        name: &str,
+        overlay: Option<&crate::OverlayFs>,
+    ) -> (PathBuf, Option<InstalledMeta>) {
+        let text = match overlay {
+            Some(ov) => ov.read_to_string(&pkg_json).ok(),
+            None => read_regular_to_string_capped(&pkg_json),
+        };
+        let meta = text.map(|t| parse_installed_meta(&t, name));
         (pkg_json, meta)
     }
 
@@ -455,6 +472,9 @@ impl PreloadedInstalled {
             if let Some(Some(meta)) = self.by_pkg_json.get(&pkg_json) {
                 return meta.clone();
             }
+        }
+        if !is_safe_package_name(name) {
+            return InstalledMeta::default();
         }
         let plain_root = crate::plain(root);
         let under_root = dir.starts_with(plain_root.as_ref());
@@ -1262,12 +1282,47 @@ fn script_invokes_wireit(body: &str, scripts: &[(String, String)]) -> bool {
     uses.bins.iter().any(|b| b == "wireit") || uses.packages.iter().any(|p| p == "wireit")
 }
 
+/// Validate that a dependency key from `package.json` is a safe unscoped (`pkg`) or scoped
+/// (`@scope/pkg`) package name that cannot escape `node_modules` via absolute paths or `..`.
+fn is_safe_package_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['\\', '\0']) {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        !scope.is_empty()
+            && !pkg.is_empty()
+            && !pkg.contains('/')
+            && !matches!(scope, "." | "..")
+            && !matches!(pkg, "." | "..")
+    } else {
+        !name.contains('/') && !matches!(name, "." | "..")
+    }
+}
+
 /// `compilerOptions.outDir` and `rootDir` of the tsconfig.json in `dir`, as plain paths relative
-/// to `dir`. A relative `extends` (a path or a list of them) is followed; `extends` that name a
-/// package are not. Each path is taken relative to the file that declares it, as TypeScript does,
-/// so one that leads out of `dir` is of no use here and is dropped.
-fn tsconfig_dirs(dir: &Path, cache: Option<&ManifestCache>) -> (Option<String>, Option<String>) {
-    let (out, root) = tsconfig_options(&dir.join("tsconfig.json"), 0, cache);
+/// to `dir`. A relative `extends` (a path or a list of them) is followed within `boundary_root`;
+/// `extends` that name a package or escape `boundary_root` are not.
+fn tsconfig_dirs(
+    dir: &Path,
+    boundary_root: &Path,
+    cache: Option<&ManifestCache>,
+) -> (Option<String>, Option<String>) {
+    let plain_boundary = normalize(boundary_root);
+    let canon_boundary = std::fs::canonicalize(boundary_root).ok();
+    let mut active = FxHashSet::default();
+    let mut memo = FxHashMap::default();
+    let ((out, root), _) = tsconfig_options(
+        &dir.join("tsconfig.json"),
+        0,
+        &plain_boundary,
+        canon_boundary.as_deref(),
+        cache,
+        &mut active,
+        &mut memo,
+    );
     let relative = |p: Option<PathBuf>| {
         let p = p?.strip_prefix(normalize(dir)).ok()?.to_path_buf();
         let parts: Vec<_> = p
@@ -1279,25 +1334,54 @@ fn tsconfig_dirs(dir: &Path, cache: Option<&ManifestCache>) -> (Option<String>, 
     (relative(out), relative(root))
 }
 
-/// How many `extends` links are followed, which also ends a cycle.
+/// How many `extends` links are followed.
 const MAX_EXTENDS_DEPTH: u8 = 8;
 
-/// `(outDir, rootDir)` declared by `file` or the configs it extends, as normalized paths.
+/// `(outDir, rootDir)` declared by `file` or the configs it extends, as normalized paths,
+/// constrained to stay inside `plain_boundary` / `canon_boundary`.
+#[allow(clippy::too_many_arguments)]
 fn tsconfig_options(
     file: &Path,
     depth: u8,
+    plain_boundary: &Path,
+    canon_boundary: Option<&Path>,
     cache: Option<&ManifestCache>,
-) -> (Option<PathBuf>, Option<PathBuf>) {
+    active: &mut FxHashSet<PathBuf>,
+    memo: &mut FxHashMap<PathBuf, (Option<PathBuf>, Option<PathBuf>)>,
+) -> ((Option<PathBuf>, Option<PathBuf>), bool) {
     let key = normalize(file);
+    if !key.starts_with(plain_boundary) {
+        return ((None, None), false);
+    }
+    if active.contains(&key) {
+        return ((None, None), true);
+    }
+    if let Some(hit) = memo.get(&key) {
+        return (hit.clone(), false);
+    }
     if let Some(cache) = cache
         && let Some(hit) = cache.tsconfigs.read().expect("poisoned").get(&key)
     {
-        return hit.clone();
+        return (hit.clone(), false);
     }
     let overlay = cache.and_then(|c| c.overlay());
-    let text_res = match overlay {
-        Some(ov) => ov.read_to_string(&key).ok(),
-        None => read_regular_to_string_capped(&key),
+    let text_res = if let Some(ov) = overlay
+        && let Some(res) = ov.read_str(&key)
+    {
+        res.ok().map(str::to_string)
+    } else {
+        match std::fs::canonicalize(&key) {
+            Ok(canon) if canon_boundary.is_some_and(|b| canon.starts_with(b)) => {
+                if let Some(ov) = overlay
+                    && let Some(res) = ov.read_str(&canon)
+                {
+                    res.ok().map(str::to_string)
+                } else {
+                    read_regular_to_string_capped(&canon)
+                }
+            }
+            _ => None,
+        }
     };
     let Some(text) = text_res else {
         if let Some(cache) = cache {
@@ -1305,9 +1389,10 @@ fn tsconfig_options(
                 .tsconfigs
                 .write()
                 .expect("poisoned")
-                .insert(key, (None, None));
+                .insert(key.clone(), (None, None));
         }
-        return (None, None);
+        memo.insert(key, (None, None));
+        return ((None, None), false);
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&strip_jsonc(&text)) else {
         if let Some(cache) = cache {
@@ -1315,12 +1400,15 @@ fn tsconfig_options(
                 .tsconfigs
                 .write()
                 .expect("poisoned")
-                .insert(key, (None, None));
+                .insert(key.clone(), (None, None));
         }
-        return (None, None);
+        memo.insert(key, (None, None));
+        return ((None, None), false);
     };
+    active.insert(key.clone());
     let base = key.parent().unwrap_or(Path::new(""));
     let (mut out_dir, mut root_dir) = (None, None);
+    let mut hit_cycle = false;
     // the child wins over what it extends, and a later entry over an earlier one
     if depth < MAX_EXTENDS_DEPTH {
         let extends: Vec<&str> = match doc.get("extends") {
@@ -1329,43 +1417,68 @@ fn tsconfig_options(
             _ => vec![],
         };
         for spec in extends {
-            let Some(path) = extended_config(base, spec, overlay) else {
+            let Some(path) = extended_config(base, spec, plain_boundary, overlay) else {
                 continue;
             };
-            let (o, r) = tsconfig_options(&path, depth + 1, cache);
+            let ((o, r), cyc) = tsconfig_options(
+                &path,
+                depth + 1,
+                plain_boundary,
+                canon_boundary,
+                cache,
+                active,
+                memo,
+            );
+            hit_cycle |= cyc;
             out_dir = o.or(out_dir);
             root_dir = r.or(root_dir);
         }
     }
+    active.remove(&key);
     let own = |key: &str| {
         let v = doc.get("compilerOptions")?.get(key)?.as_str()?;
         Some(normalize(&base.join(v)))
     };
     let result = (own("outDir").or(out_dir), own("rootDir").or(root_dir));
-    if let Some(cache) = cache {
-        cache
-            .tsconfigs
-            .write()
-            .expect("poisoned")
-            .insert(key, result.clone());
+    if !hit_cycle {
+        if let Some(cache) = cache {
+            cache
+                .tsconfigs
+                .write()
+                .expect("poisoned")
+                .insert(key.clone(), result.clone());
+        }
+        memo.insert(key, result.clone());
     }
-    result
+    (result, hit_cycle)
 }
 
-/// The file a relative `extends` of a config in `base` names; `None` for a package name.
-fn extended_config(base: &Path, spec: &str, overlay: Option<&crate::OverlayFs>) -> Option<PathBuf> {
-    if !(spec.starts_with('.') || Path::new(spec).is_absolute()) {
+/// The file a relative `extends` of a config in `base` names within `plain_boundary`; `None` for
+/// package names, absolute paths, or paths escaping `plain_boundary`.
+fn extended_config(
+    base: &Path,
+    spec: &str,
+    plain_boundary: &Path,
+    overlay: Option<&crate::OverlayFs>,
+) -> Option<PathBuf> {
+    if !spec.starts_with('.') || Path::new(spec).is_absolute() {
         return None;
     }
-    let path = base.join(spec);
+    let path = normalize(&base.join(spec));
+    if !path.starts_with(plain_boundary) {
+        return None;
+    }
     let mut candidates = vec![path.clone()];
     if !spec.ends_with(".json") {
         candidates.push(PathBuf::from(format!("{}.json", path.display())));
         candidates.push(path.join("tsconfig.json"));
     }
-    candidates.into_iter().find(|c| match overlay {
-        Some(ov) => ov.is_file(c),
-        None => c.is_file(),
+    candidates.into_iter().find(|c| {
+        c.starts_with(plain_boundary)
+            && match overlay {
+                Some(ov) => ov.is_file(c),
+                None => c.is_file(),
+            }
     })
 }
 
@@ -1404,6 +1517,9 @@ fn installed_package_info(
             return (*meta).clone();
         }
     }
+    if !is_safe_package_name(name) {
+        return InstalledMeta::default();
+    }
     let plain_root = crate::plain(root);
     let under_root = dir.starts_with(plain_root.as_ref());
     for ancestor in dir.ancestors() {
@@ -1431,8 +1547,11 @@ fn read_installed_meta(
     {
         return hit.clone();
     }
-    let meta = read_regular_to_string_capped(pkg_json)
-        .map(|text| Arc::new(parse_installed_meta(&text, name)));
+    let text = match cache.and_then(|c| c.overlay()) {
+        Some(ov) => ov.read_to_string(pkg_json).ok(),
+        None => read_regular_to_string_capped(pkg_json),
+    };
+    let meta = text.map(|t| Arc::new(parse_installed_meta(&t, name)));
     if let Some(cache) = cache {
         cache
             .installed
@@ -1698,7 +1817,7 @@ mod tests {
     }
 
     fn dirs(d: &tempfile::TempDir, package: &str) -> (Option<String>, Option<String>) {
-        tsconfig_dirs(&d.path().join(package), None)
+        tsconfig_dirs(&d.path().join(package), d.path(), None)
     }
 
     fn some(s: &str) -> Option<String> {
@@ -1963,12 +2082,23 @@ mod tests {
         ]);
         let cache = ManifestCache::default();
         assert_eq!(
-            tsconfig_dirs(&d.path().join("app"), Some(&cache)),
+            tsconfig_dirs(&d.path().join("app"), d.path(), Some(&cache)),
             (some("dist"), None)
         );
         // Overwriting the shared base still resolves via the cache for another package.
         std::fs::write(d.path().join("tsconfig.base.json"), "{}").unwrap();
-        let (out, _) = tsconfig_options(&d.path().join("other/tsconfig.json"), 0, Some(&cache));
+        let canon = std::fs::canonicalize(d.path()).ok();
+        let mut active = FxHashSet::default();
+        let mut memo = FxHashMap::default();
+        let ((out, _), _) = tsconfig_options(
+            &d.path().join("other/tsconfig.json"),
+            0,
+            &normalize(d.path()),
+            canon.as_deref(),
+            Some(&cache),
+            &mut active,
+            &mut memo,
+        );
         assert_eq!(out, Some(normalize(&d.path().join("app/dist"))));
     }
 
@@ -2273,5 +2403,70 @@ mod tests {
             manifest_bool.declared_from_text(pkg_bool, root, true, false, None, None, None);
         assert!(declared_bool.script_packages.contains(&"alpha".to_string()));
         assert!(declared_bool.script_packages.contains(&"beta".to_string()));
+    }
+
+    #[test]
+    fn rejects_workspace_escape_in_dep_names_and_tsconfig_extends_and_bounds_cycles() {
+        let outer = tempfile::tempdir().unwrap();
+        let outside = outer.path().join("outside");
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+        std::fs::write(
+            outside.join("package.json"),
+            r#"{ "name": "secret", "peerDependencies": { "leaked-peer": "1.0.0" }, "bin": { "leaked-bin": "cli.js" } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "outDir": "../repo/dist" } }"#,
+        )
+        .unwrap();
+
+        // Malicious absolute and traversal dep keys must not read external package.json.
+        let abs_dep = outside.to_string_lossy().to_string();
+        let reqs = [
+            (repo.as_path(), abs_dep.as_str()),
+            (repo.as_path(), "../../outside"),
+            (repo.as_path(), "@scope/../outside"),
+        ];
+        let ws = crate::Workspace::default();
+        assert!(PreloadedInstalled::candidate_paths(&reqs, &repo, &ws).is_empty());
+        assert!(!installed_package_info(&repo, &abs_dep, &repo, None, None).found);
+        assert!(!installed_package_info(&repo, "../../outside", &repo, None, None).found);
+
+        // Absolute or escaping `tsconfig.json` `extends` must not escape `repo`.
+        std::fs::write(
+            repo.join("tsconfig.json"),
+            format!(
+                r#"{{ "extends": ["{}", "../outside/tsconfig.json"] }}"#,
+                outside
+                    .join("tsconfig.json")
+                    .to_string_lossy()
+                    .replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        assert_eq!(tsconfig_dirs(&repo, &repo, None), (None, None));
+
+        // Self-extending array must terminate quickly without exponential blowup.
+        std::fs::write(
+            repo.join("tsconfig.json"),
+            r#"{ "extends": ["./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json", "./tsconfig.json"] }"#,
+        )
+        .unwrap();
+        assert_eq!(tsconfig_dirs(&repo, &repo, None), (None, None));
+
+        // Overlay-backed workspace `package.json` must be read by `PreloadedInstalled::read_candidate`.
+        let ws_pkg = repo.join("packages/tool/package.json");
+        let mut ov = crate::OverlayFs::default();
+        ov.files.insert(
+            crate::simplify_path(&ws_pkg),
+            std::sync::Arc::from(
+                br#"{ "name": "tool", "bin": { "base-bin": "cli.js" } }"#.as_slice(),
+            ),
+        );
+        let (_, meta) = PreloadedInstalled::read_candidate(ws_pkg, "tool", Some(&ov));
+        assert_eq!(meta.unwrap().bins, vec!["base-bin"]);
     }
 }

@@ -23,8 +23,8 @@ static FIND_REQUIRE: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"require"));
 static FIND_CREATE_REQUIRE: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"createRequire"));
-static FIND_IMPORT_PAREN: LazyLock<memchr::memmem::Finder<'static>> =
-    LazyLock::new(|| memchr::memmem::Finder::new(b"import("));
+static FIND_IMPORT: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"import"));
 static FIND_WORKER: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"Worker"));
 static FIND_UNICODE_ESCAPE: LazyLock<memchr::memmem::Finder<'static>> =
@@ -200,7 +200,7 @@ pub(crate) fn collect_parsed(
         && FIND_WORKER.find(text.as_bytes()).is_none()
         && FIND_UNICODE_ESCAPE.find(text.as_bytes()).is_none()
         && (!ret.program.source_type.is_typescript()
-            || FIND_IMPORT_PAREN.find(text.as_bytes()).is_none());
+            || !has_ts_import_type_candidate(text.as_bytes()));
     let skipped_ast = if base_can_skip {
         if record.dynamic_imports.is_empty() {
             true
@@ -253,6 +253,54 @@ fn simple_string_literal(text: &str, span: oxc_span::Span) -> Option<&str> {
         return None;
     }
     Some(inner)
+}
+
+/// True when `bytes` contains the keyword `import` followed (after optional whitespace or
+/// comments) by `(`, catching TypeScript `import ('./types')`, `import\n('./types')`, and
+/// `import/*c*/('./types')` type imports in the AST-skip fast path.
+fn has_ts_import_type_candidate(bytes: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = FIND_IMPORT.find(&bytes[offset..]) {
+        let start = offset + rel;
+        let mut i = start + b"import".len();
+        offset = i;
+        if start > 0 && is_ident_continue(bytes[start - 1]) {
+            continue;
+        }
+        loop {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                if i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if bytes.get(i) == Some(&b'(') {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
 pub(crate) fn collect_parsed_prefix(
@@ -451,5 +499,28 @@ mod tests {
             1,
             "expected single ./lazy.js dep: {lazy_deps:?}"
         );
+    }
+
+    #[test]
+    fn spaced_ts_import_type_is_not_skipped_when_symbols_disabled() {
+        let alloc = Allocator::default();
+        let no_symbols = ExtractOptions {
+            symbols: false,
+            skip_bindings: true,
+            ..Default::default()
+        };
+        for src in [
+            "export type T = import ('./types').T;\n",
+            "export type T = import\n('./types').T;\n",
+            "export type T = import/*comment*/('./types').T;\n",
+            "export type T = typeof import ('./types');\n",
+        ] {
+            let facts = extract(Path::new("mod.ts"), src, &no_symbols, &alloc);
+            assert!(
+                facts.deps.iter().any(|d| d.specifier == "./types"),
+                "missed ./types in {src:?}: {:?}",
+                facts.deps
+            );
+        }
     }
 }

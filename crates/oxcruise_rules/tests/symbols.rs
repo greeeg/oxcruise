@@ -2025,3 +2025,146 @@ fn unused_packages_fix_withholds_root_dep_imported_by_workspace_tests() {
         assert!(parsed["dependencies"].get("dead-pkg").is_none());
     }
 }
+
+#[test]
+fn unused_packages_fix_protects_hoisted_types_and_hoisted_peers_in_root_manifest() {
+    use oxcruise_config::OxcruiseConfig;
+    use oxcruise_core::{DeclaredDep, DeclaredManifest, Loc};
+    use oxcruise_rules::Engine;
+
+    let root_pkg = r#"{
+  "name": "monorepo",
+  "dependencies": {
+    "@types/lodash": "^4.14.0",
+    "react": "^18.0.0",
+    "truly-dead": "^1.0.0"
+  }
+}
+"#;
+    let pkg_a_json = r#"{
+  "name": "pkg-a",
+  "dependencies": {
+    "lodash": "^4.17.21",
+    "react-dom": "^18.0.0"
+  }
+}
+"#;
+
+    let root_deps = oxcruise_resolve::scan_dependency_members(root_pkg)
+        .into_iter()
+        .map(|(section, name, start, end)| DeclaredDep {
+            name,
+            section,
+            loc: Loc { line: 1, col: 1 },
+            range: (start as u32, end as u32),
+            peers: vec![],
+            bins: vec![],
+            installed: true,
+        })
+        .collect();
+    let root_manifest = DeclaredManifest {
+        rel_path: "package.json".into(),
+        rel_dir: String::new(),
+        name: Some("monorepo".into()),
+        deps: root_deps,
+        declared: vec!["@types/lodash".into(), "react".into(), "truly-dead".into()],
+        entry_files: vec![],
+        browser_entries: vec![],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![],
+    };
+
+    let pkg_a_deps = oxcruise_resolve::scan_dependency_members(pkg_a_json)
+        .into_iter()
+        .map(|(section, name, start, end)| DeclaredDep {
+            peers: if name == "react-dom" {
+                vec!["react".into()]
+            } else {
+                vec![]
+            },
+            name,
+            section,
+            loc: Loc { line: 1, col: 1 },
+            range: (start as u32, end as u32),
+            bins: vec![],
+            installed: true,
+        })
+        .collect();
+    let pkg_a_manifest = DeclaredManifest {
+        rel_path: "packages/a/package.json".into(),
+        rel_dir: "packages/a".into(),
+        name: Some("pkg-a".into()),
+        deps: pkg_a_deps,
+        declared: vec!["lodash".into(), "react-dom".into()],
+        entry_files: vec![],
+        browser_entries: vec![],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![],
+    };
+
+    let mut graph = Tester::config(json!({})).graph(&[
+        "scripts/x.ts",
+        "packages/a/src/index.ts -> lodash [npm-no-pkg]",
+        "packages/a/src/index.ts -> react-dom [npm-no-pkg]",
+    ]);
+    let mut modules = graph.modules().to_vec();
+    for m in &mut modules {
+        if m.path == "scripts/x.ts" {
+            m.manifest = Some(0);
+        } else if m.path == "packages/a/src/index.ts" {
+            m.manifest = Some(1);
+        }
+    }
+    graph = oxcruise_core::Graph::build(modules, graph.edges().to_vec());
+
+    let cfg: OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-packages": "error" }
+    }))
+    .unwrap();
+    let engine = Engine::new(&cfg, None).unwrap();
+    let res = engine.run(
+        &graph,
+        std::path::Path::new("/"),
+        &[],
+        &[root_manifest, pkg_a_manifest],
+        None,
+        true,
+    );
+
+    let types_v = res
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`@types/lodash`"))
+        .expect("@types/lodash reported");
+    assert!(
+        types_v.fix.is_none(),
+        "hoisted @types/lodash must not be auto-removed"
+    );
+
+    let react_v = res
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`react`"))
+        .expect("react reported");
+    assert!(
+        react_v.fix.is_none(),
+        "hoisted peer dependency react must not be auto-removed"
+    );
+
+    let dead_v = res
+        .violations
+        .iter()
+        .find(|v| v.message.contains("`truly-dead`"))
+        .expect("truly-dead reported");
+    assert!(
+        dead_v.fix.is_some(),
+        "truly-dead must still receive a safe fix"
+    );
+}

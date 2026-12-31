@@ -230,7 +230,11 @@ impl PathPatterns {
                 Some(neg) => neg_parts.push(Item::prepare(neg, false, exact)?),
                 None => {
                     pos_parts.push(Item::prepare(g, capturing, exact)?);
-                    let literal = literal_prefix(g.strip_prefix("./").unwrap_or(g));
+                    let mut stripped = g.strip_prefix("./").unwrap_or(g);
+                    if !exact && stripped.len() > 1 {
+                        stripped = stripped.trim_end_matches('/');
+                    }
+                    let literal = literal_prefix(stripped);
                     prefix = Some(match prefix {
                         Some(p) => common_prefix(p, literal),
                         None => literal,
@@ -275,10 +279,12 @@ impl PathPatterns {
 
     /// Does some glob refer to a capture? If not, a match depends on the path alone.
     pub fn refers_to_captures(&self) -> bool {
-        self.positive
-            .iter()
-            .chain(&self.negative)
-            .any(|i| matches!(i, Item::Template(_) | Item::Literal { .. }))
+        self.positive.iter().chain(&self.negative).any(|i| {
+            matches!(
+                i,
+                Item::Template(_) | Item::Literal { .. } | Item::GlobstarLiteral { .. }
+            )
+        })
     }
 
     /// Fast check whether `path` can possibly match `self.prefix`.
@@ -969,5 +975,19 @@ mod tests {
         assert_eq!(cap.capture("src/auth/index.ts"), Some(Captures::default()));
         let cap2 = exact(&["src/{f}/index.ts", "src/**"], Role::Capturing);
         assert_eq!(cap2.capture("src/auth/index.ts").unwrap()["f"], "auth");
+
+        // `GlobstarLiteral` must report `refers_to_captures() == true`.
+        let cap_globstar = pats(&["src/features/{f}/**"], Role::Referencing);
+        assert!(cap_globstar.refers_to_captures());
+        let neg_globstar = pats(
+            &["src/features/**", "!src/features/{f}/**"],
+            Role::Referencing,
+        );
+        assert!(neg_globstar.refers_to_captures());
+
+        // Multiple trailing slashes in non-exact globs must match like `glob_regex` and `glob.ts`.
+        let multi_slash = pats(&["src//"], Role::Referencing);
+        assert!(multi_slash.is_match("src", &none()));
+        assert!(multi_slash.is_match("src/a.ts", &none()));
     }
 }

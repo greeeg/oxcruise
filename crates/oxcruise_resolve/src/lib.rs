@@ -14,7 +14,10 @@ pub use classify::{
     Resolved, Target, bare_package_name, core as classify_core, is_custom_scheme_specifier,
     is_skipped_specifier, tsconfig_paths_match,
 };
-pub use manifest::{InstalledMeta, Manifest, PreloadedInstalled, scan_dependency_members};
+pub use manifest::{
+    InstalledMeta, Manifest, PreloadedInstalled, read_regular_to_string_capped_io,
+    scan_dependency_members,
+};
 pub use options::{ResolveConfig, ResolveMode, TsconfigMode};
 pub use overlay::OverlayFs;
 pub use oxc_resolver::TsConfig;

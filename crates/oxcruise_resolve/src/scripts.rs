@@ -1200,6 +1200,12 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
                         }
                     }
                     if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                        if bytes.get(i + 2) == Some(&b'(') {
+                            let end = scan_arith_subst(input, i + 3);
+                            token.push_str(&input[i..end]);
+                            i = end;
+                            continue;
+                        }
                         let (inner, end) = scan_cmd_subst(input, i + 2);
                         ctx.parse_script(inner, depth + 1);
                         token.push_str(&input[i..end]);
@@ -1264,10 +1270,16 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
             }
             b'$' if bytes.get(i + 1) == Some(&b'(') => {
                 has_token = true;
-                let (inner, end) = scan_cmd_subst(input, i + 2);
-                ctx.parse_script(inner, depth + 1);
-                token.push_str(&input[i..end]);
-                i = end;
+                if bytes.get(i + 2) == Some(&b'(') {
+                    let end = scan_arith_subst(input, i + 3);
+                    token.push_str(&input[i..end]);
+                    i = end;
+                } else {
+                    let (inner, end) = scan_cmd_subst(input, i + 2);
+                    ctx.parse_script(inner, depth + 1);
+                    token.push_str(&input[i..end]);
+                    i = end;
+                }
             }
             b'`' => {
                 has_token = true;
@@ -1292,6 +1304,32 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
     );
     flush_cmd(&mut current, &mut skip_next_token, &mut commands);
     commands
+}
+
+/// Scan POSIX arithmetic expansion `$((...))` starting right after `$((`; returns index after
+/// closing `))`. Never parses arithmetic tokens as shell commands.
+fn scan_arith_subst(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut nested = 0u32;
+    while i < len {
+        match bytes[i] {
+            b'(' => {
+                nested += 1;
+                i += 1;
+            }
+            b')' => {
+                if nested == 0 && bytes.get(i + 1) == Some(&b')') {
+                    return i + 2;
+                }
+                nested = nested.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    len
 }
 
 /// Scan `$(...)` starting right after `$(`; returns `(inner, index_after_closing_paren)`.
@@ -2190,5 +2228,15 @@ mod tests {
             ("b", "éabc --flag && é.cmd && 日本語.exe"),
         ]);
         assert_eq!(posix_and_unicode.bins, ["eslint", "é", "éabc", "日本語"]);
+
+        // POSIX arithmetic expansion `$((...))` must not be parsed as command substitution.
+        let arith = uses(&[
+            (
+                "a",
+                "N=$((COUNT + 1)) && echo $((1 + (2 * 3))) && echo \"$((FOO + BAR))\"",
+            ),
+            ("b", "vite --port $((3000 + OFFSET))"),
+        ]);
+        assert_eq!(arith.bins, ["vite"]);
     }
 }

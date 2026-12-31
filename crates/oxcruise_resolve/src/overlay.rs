@@ -246,7 +246,9 @@ impl OverlayFs {
         }
         if let Some(extra) = extra {
             for name in extra {
-                names.insert(name.clone());
+                if !check_absent || !self.absent.contains(&plain_dir.join(name)) {
+                    names.insert(name.clone());
+                }
             }
         }
         let mut out: Vec<String> = names.into_iter().collect();

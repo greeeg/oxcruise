@@ -1267,6 +1267,34 @@ fn has_glob_meta(p: &Path) -> bool {
         .any(|&b| matches!(b, b'*' | b'?' | b'['))
 }
 
+fn tsconfig_allows_relative_fast_path(ts: &TsConfig) -> bool {
+    if ts
+        .compiler_options
+        .module_suffixes
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    if ts
+        .compiler_options
+        .root_dirs
+        .as_deref()
+        .is_some_and(|d| !d.is_empty())
+    {
+        return false;
+    }
+    if ts
+        .compiler_options
+        .paths
+        .as_ref()
+        .is_some_and(|p| p.keys().any(|k| k.starts_with('.')))
+    {
+        return false;
+    }
+    true
+}
+
 /// Whether a `tsconfig.json` `include` entry uniformly covers every non-hidden file with extension
 /// `ext` in `from_dir`: either a plain directory prefix (`src`), `<prefix>/**`, or
 /// `<prefix>/**/*.<ext>` (e.g. `src/**/*.ts`, `src/**/*.tsx`).
@@ -1617,10 +1645,7 @@ impl DirResolveCache {
         }
         let ts = resolver.find_tsconfig(path);
         match &ts {
-            None => {
-                self.uniform_tsconfig = Some(None);
-                self.uniform_ext = None;
-            }
+            None => {}
             Some(arc)
                 if !file_hidden
                     && !is_dts
@@ -1657,22 +1682,23 @@ impl DirResolveCache {
             return false;
         }
         if let Some(ref excludes) = ts.exclude
-            && excludes
-                .iter()
-                .any(|exc| has_glob_meta(exc) || path_starts_with_fast(from_dir, exc))
+            && excludes.iter().any(|exc| {
+                has_glob_meta(exc)
+                    || path_starts_with_fast(from_dir, exc)
+                    || path_starts_with_fast(exc, from_dir)
+            })
         {
             return false;
         }
-        if ts
+        if ts.compiler_options.out_dir.as_deref().is_some_and(|o| {
+            path_starts_with_fast(from_dir, o) || path_starts_with_fast(o, from_dir)
+        }) || ts
             .compiler_options
-            .out_dir
+            .declaration_dir
             .as_deref()
-            .is_some_and(|o| path_starts_with_fast(from_dir, o))
-            || ts
-                .compiler_options
-                .declaration_dir
-                .as_deref()
-                .is_some_and(|d| path_starts_with_fast(from_dir, d))
+            .is_some_and(|d| {
+                path_starts_with_fast(from_dir, d) || path_starts_with_fast(d, from_dir)
+            })
         {
             return false;
         }
@@ -1932,6 +1958,7 @@ fn process_source(
     let from_dir = path.parent().unwrap_or(path);
     dir_cache.prepare_dir(run_id, from_dir);
     let mut file_ts: Option<Option<Arc<TsConfig>>> = None;
+    let mut allow_rel_fast_path: Option<bool> = None;
     let deps = RESOLVE_PATH_BUF.with(|path_buf_cell| {
         let mut path_buf = path_buf_cell.borrow_mut();
         facts
@@ -1942,15 +1969,28 @@ fn process_source(
                 let sfc_style = sfc_stylesheet_resolve(d.stylesheet_ctx);
                 if !is_stylesheet
                     && sfc_style.is_none()
+                    && (d.specifier.starts_with("./") || d.specifier.starts_with("../"))
                     && let Some(idx_lookup) = local_index
-                    && let Some(node_idx) =
-                        idx_lookup.resolve_relative(from_dir, &d.specifier, &mut path_buf)
                 {
-                    return (
-                        d,
-                        DepResolution::KnownLocal(node_idx as u32, DepKinds::LOCAL),
-                        used,
-                    );
+                    let can_fast_rel = *allow_rel_fast_path.get_or_insert_with(|| {
+                        if !resolver.uses_tsconfig() {
+                            return true;
+                        }
+                        let ts = file_ts.get_or_insert_with(|| {
+                            dir_cache.tsconfig_for_file(resolver, local_index, path, from_dir)
+                        });
+                        ts.as_deref().is_none_or(tsconfig_allows_relative_fast_path)
+                    });
+                    if can_fast_rel
+                        && let Some(node_idx) =
+                            idx_lookup.resolve_relative(from_dir, &d.specifier, &mut path_buf)
+                    {
+                        return (
+                            d,
+                            DepResolution::KnownLocal(node_idx as u32, DepKinds::LOCAL),
+                            used,
+                        );
+                    }
                 }
                 if is_skipped_specifier(&d.specifier) {
                     return (
@@ -3146,15 +3186,21 @@ fn freeze(
     let ws = resolver.workspace();
     let n = d.nodes.len();
 
-    // Put `d.nodes` into final path-sorted order up front so workers materialize directly into
-    // final `ModuleId`s and sorted CSR adjacency without a post-build sort/permute pass.
-    let already_sorted = d.nodes.windows(2).all(|w| w[0].rel <= w[1].rel);
+    // Put `d.nodes` into final `(path, kind)`-sorted order up front so workers materialize
+    // directly into deterministic `ModuleId`s across any thread count.
+    fn node_key(node: &Node) -> (&str, u8) {
+        (node.rel.as_str(), node.kind as u8)
+    }
+    let already_sorted = d
+        .nodes
+        .windows(2)
+        .all(|w| node_key(&w[0]) <= node_key(&w[1]));
     let remap: Option<Vec<u32>> = if already_sorted {
         None
     } else {
         let mut order: Vec<u32> = (0..n as u32).collect();
         // Adaptive driftsort is O(N + K log K) when local entries are sorted and K non-locals follow.
-        order.sort_by(|&a, &b| d.nodes[a as usize].rel.cmp(&d.nodes[b as usize].rel));
+        order.sort_by(|&a, &b| node_key(&d.nodes[a as usize]).cmp(&node_key(&d.nodes[b as usize])));
         let mut remap = vec![0u32; n];
         for (new, &old) in order.iter().enumerate() {
             remap[old as usize] = new as u32;
@@ -3498,7 +3544,9 @@ fn attach_manifests(
         let entries = pool.install(|| {
             candidates
                 .into_par_iter()
-                .map(|(pkg_json, name)| PreloadedInstalled::read_candidate(pkg_json, &name))
+                .map(|(pkg_json, name)| {
+                    PreloadedInstalled::read_candidate(pkg_json, &name, overlay)
+                })
                 .collect()
         });
         PreloadedInstalled::from_entries(entries)
@@ -4873,5 +4921,80 @@ mod local_index_tests {
         );
         merge_used_names(&mut a, UsedNames::All);
         assert_eq!(a, UsedNames::All);
+    }
+
+    #[test]
+    fn tsconfig_exclude_inside_dir_and_module_suffixes_match_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("pkg/src")).unwrap();
+        std::fs::create_dir_all(root.join("pkg/local")).unwrap();
+        std::fs::create_dir_all(root.join("parent")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "paths": { "@app/*": ["./parent/*"] } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("pkg/tsconfig.json"),
+            r#"{
+                "include": ["src/**/*.ts"],
+                "exclude": ["src/special.ts"],
+                "compilerOptions": {
+                    "moduleSuffixes": [".ios", ""],
+                    "paths": { "@app/*": ["./local/*"] }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("parent/x.ts"), "export const x = 'parent';\n").unwrap();
+        std::fs::write(root.join("pkg/local/x.ts"), "export const x = 'local';\n").unwrap();
+        std::fs::write(root.join("pkg/src/btn.ts"), "export const b = 'base';\n").unwrap();
+        std::fs::write(root.join("pkg/src/btn.ios.ts"), "export const b = 'ios';\n").unwrap();
+        std::fs::write(
+            root.join("pkg/src/normal.ts"),
+            "import '@app/x';\nimport './btn';\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("pkg/src/special.ts"), "import '@app/x';\n").unwrap();
+
+        let opts = CruiseOptions::new(&root, vec!["pkg/src".to_string()]);
+        let baseline = cruise_without_fast_path(&opts);
+        let base_snap = snapshot(&baseline);
+        for threads in [1usize, 2, 4] {
+            let mut o = opts.clone();
+            o.threads = Some(threads);
+            let fast = cruise(&o).unwrap().graph;
+            assert_eq!(
+                snapshot(&fast),
+                base_snap,
+                "mismatch with threads={threads}"
+            );
+        }
+        // Confirm `normal.ts` used `.ios` suffix and `local/x.ts`, while `special.ts` used `parent/x.ts`.
+        let normal = baseline.find("pkg/src/normal.ts").unwrap();
+        let normal_targets: Vec<&str> = baseline
+            .out_edges(normal)
+            .iter()
+            .map(|e| baseline.module(e.to).path.as_str())
+            .collect();
+        assert!(
+            normal_targets.contains(&"pkg/src/btn.ios.ts"),
+            "{normal_targets:?}"
+        );
+        assert!(
+            normal_targets.contains(&"pkg/local/x.ts"),
+            "{normal_targets:?}"
+        );
+        let special = baseline.find("pkg/src/special.ts").unwrap();
+        let special_targets: Vec<&str> = baseline
+            .out_edges(special)
+            .iter()
+            .map(|e| baseline.module(e.to).path.as_str())
+            .collect();
+        assert!(
+            special_targets.contains(&"parent/x.ts"),
+            "{special_targets:?}"
+        );
     }
 }

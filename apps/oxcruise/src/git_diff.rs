@@ -80,32 +80,37 @@ pub fn resolve_git_diff(
     let target_ref = if let Some((left, right)) = git_ref.split_once("...") {
         let left = if left.is_empty() { "HEAD" } else { left };
         let right = if right.is_empty() { "HEAD" } else { right };
+        validate_git_ref_part(left, git_ref)?;
+        validate_git_ref_part(right, git_ref)?;
         let out = run_git(cwd, &["merge-base", left, right])?;
         let sha = out.trim().to_string();
-        if sha.is_empty() {
+        if !is_valid_git_oid(&sha) {
             return Err(format!("could not resolve merge-base for `{git_ref}`"));
         }
         sha
     } else {
+        validate_git_ref_part(git_ref, git_ref)?;
         git_ref.to_string()
     };
 
-    // Single git rev-parse call for repo root, base commit SHA, HEAD SHA, and current branch label,
-    // overlapped with collecting repo-local clean/process filter overrides for `git diff`.
+    // Resolve repo root, base commit SHA, HEAD SHA, and current branch label safely via
+    // `--verify`, overlapped with collecting repo-local clean/process filter overrides.
     let commit_spec = format!("{target_ref}^{{commit}}");
     let (rev_out, filter_disable_env) = std::thread::scope(|s| {
-        let rev_h = s.spawn(|| {
-            run_git(
-                cwd,
-                &[
-                    "rev-parse",
-                    "--show-toplevel",
-                    &commit_spec,
-                    "HEAD",
-                    "--abbrev-ref",
-                    "HEAD",
-                ],
-            )
+        let rev_h = s.spawn(|| -> Result<(String, String, String, String), String> {
+            let root = run_git(cwd, &["rev-parse", "--show-toplevel"])?;
+            let base = run_git(cwd, &["rev-parse", "--verify", "--quiet", &commit_spec])
+                .map_err(|_| format!("invalid git ref `{git_ref}`"))?;
+            let head =
+                run_git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).unwrap_or_default();
+            let branch = run_git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap_or_else(|_| "HEAD".to_string());
+            Ok((
+                root.trim_end_matches(['\r', '\n']).to_string(),
+                base.trim().to_string(),
+                head.trim().to_string(),
+                branch.trim().to_string(),
+            ))
         });
         let filter_h = s.spawn(|| local_filter_disable_overrides(cwd));
         (
@@ -113,30 +118,30 @@ pub fn resolve_git_diff(
             filter_h.join().expect("git filter config thread panicked"),
         )
     });
-    let rev_out = rev_out?;
+    let (repo_root_raw, mut base_sha_full, head_sha_full, head_branch) = rev_out?;
     let filter_disable_env = filter_disable_env?;
-    let mut lines = rev_out.lines();
-    let repo_root_raw = lines
-        .next()
-        .ok_or_else(|| "git rev-parse returned no repository root".to_string())?;
-    let mut base_sha_full = lines
-        .next()
-        .ok_or_else(|| format!("invalid git ref `{git_ref}`"))?
-        .trim()
-        .to_string();
-    let head_sha_full = lines.next().unwrap_or("").trim().to_string();
-    let head_branch = lines.next().unwrap_or("HEAD").trim();
+    if repo_root_raw.is_empty() {
+        return Err("git rev-parse returned no repository root".to_string());
+    }
+    if !is_valid_git_oid(&base_sha_full) {
+        return Err(format!("invalid git ref `{git_ref}`"));
+    }
+    let head_sha_full = if is_valid_git_oid(&head_sha_full) {
+        head_sha_full
+    } else {
+        String::new()
+    };
 
     if !explicit_range && !head_sha_full.is_empty() && base_sha_full != head_sha_full {
         match run_git(cwd, &["merge-base", &base_sha_full, &head_sha_full]) {
             Ok(out) => {
                 let mb = out.trim();
-                if !mb.is_empty() {
+                if is_valid_git_oid(mb) {
                     base_sha_full = mb.to_string();
                 }
             }
             Err(_) => {
-                let short = &base_sha_full[..7.min(base_sha_full.len())];
+                let short = short_sha(&base_sha_full);
                 warnings.push(format!(
                     "--diff={git_ref}: could not find a merge-base with HEAD (shallow clone or unrelated history); comparing directly against `{git_ref}` ({short})"
                 ));
@@ -144,9 +149,9 @@ pub fn resolve_git_diff(
         }
     }
 
-    let repo_root = std::fs::canonicalize(repo_root_raw)
+    let repo_root = std::fs::canonicalize(&repo_root_raw)
         .map(|p| oxcruise_resolve::simplify_path(&p))
-        .unwrap_or_else(|_| PathBuf::from(repo_root_raw));
+        .unwrap_or_else(|_| PathBuf::from(&repo_root_raw));
     let plain_cwd = oxcruise_resolve::simplify_path(cwd);
     let comparing_head = base_sha_full == head_sha_full;
 
@@ -166,6 +171,7 @@ pub fn resolve_git_diff(
                 "-z",
                 "--no-renames",
                 &base_sha_full,
+                "--",
             ]);
             run_git_cmd_bytes(cmd, "diff")
         });
@@ -256,8 +262,9 @@ pub fn resolve_git_diff(
             is_res_cfg || is_tool_cfg,
             wants_file_tree,
         ) {
-            overlay.absent.insert(abs);
-        } else if !is_res_cfg {
+            overlay.absent.insert(abs.clone());
+        }
+        if !is_res_cfg {
             deferred_untracked.insert(abs);
         }
     }
@@ -320,8 +327,9 @@ pub fn resolve_git_diff(
         match code {
             b'A' => {
                 if should_mark_absent(&abs, &plain_cwd, in_cwd, is_cfg, wants_file_tree) {
-                    overlay.absent.insert(abs);
-                } else if !is_res_cfg {
+                    overlay.absent.insert(abs.clone());
+                }
+                if !is_res_cfg {
                     deferred_diff_entries.insert(abs, (code, git_rel.to_string(), false));
                 }
             }
@@ -331,7 +339,7 @@ pub fn resolve_git_diff(
                 }
                 if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) {
                     overlay.deleted.insert(abs.clone());
-                    if old_is_symlink && is_tsconfig_or_jsconfig_path(&abs) {
+                    if old_is_symlink {
                         symlink_blobs_to_read.push((git_rel.to_string(), abs, true));
                     } else {
                         blobs_to_read.push((git_rel.to_string(), abs, true));
@@ -342,7 +350,22 @@ pub fn resolve_git_diff(
             }
             b'M' | b'T' | b'U' | b'C' if should_load_blob(&abs, &plain_cwd, ignore, is_cfg) => {
                 git_modified_rel.insert(oxcruise_resolve::relative_to(&plain_cwd, &abs));
-                if old_is_symlink && is_tsconfig_or_jsconfig_path(&abs) {
+                let base_is_symlink = if code == b'U' {
+                    match base_tree_entry_info(&repo_root, &base_sha_full, git_rel)? {
+                        Some((mode, obj_type, _)) if obj_type == "blob" => mode == "120000",
+                        Some(_) => {
+                            overlay.absent.insert(abs);
+                            continue;
+                        }
+                        None => {
+                            overlay.absent.insert(abs);
+                            continue;
+                        }
+                    }
+                } else {
+                    old_is_symlink
+                };
+                if base_is_symlink {
                     symlink_blobs_to_read.push((git_rel.to_string(), abs, code != b'U'));
                 } else {
                     blobs_to_read.push((git_rel.to_string(), abs, code != b'U'));
@@ -384,6 +407,7 @@ pub fn resolve_git_diff(
             dir = d.parent();
         }
         let mut extra_blobs: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut extra_symlinks: Vec<(String, PathBuf, bool)> = Vec::new();
         for ws_root in &ws_roots {
             let pnpm_path = ws_root.join("pnpm-workspace.yaml");
             let Some(yaml) =
@@ -396,7 +420,7 @@ pub fn resolve_git_diff(
                     if deferred_untracked.remove(&inc) {
                         overlay.resolve_config_changed = true;
                         overlay.absent.insert(inc);
-                    } else if let Some((code, git_rel, _old_is_symlink)) =
+                    } else if let Some((code, git_rel, old_is_symlink)) =
                         deferred_diff_entries.remove(&inc)
                     {
                         overlay.resolve_config_changed = true;
@@ -406,12 +430,20 @@ pub fn resolve_git_diff(
                             }
                             b'D' => {
                                 overlay.deleted.insert(inc.clone());
-                                extra_blobs.push((git_rel, inc, true));
+                                if old_is_symlink {
+                                    extra_symlinks.push((git_rel, inc, true));
+                                } else {
+                                    extra_blobs.push((git_rel, inc, true));
+                                }
                             }
                             _ => {
                                 git_modified_rel
                                     .insert(oxcruise_resolve::relative_to(&plain_cwd, &inc));
-                                extra_blobs.push((git_rel, inc, code != b'U'));
+                                if old_is_symlink {
+                                    extra_symlinks.push((git_rel, inc, code != b'U'));
+                                } else {
+                                    extra_blobs.push((git_rel, inc, code != b'U'));
+                                }
                             }
                         }
                     }
@@ -420,6 +452,9 @@ pub fn resolve_git_diff(
         }
         if !extra_blobs.is_empty() {
             load_blobs_batch(&repo_root, &base_sha_full, &extra_blobs, &mut overlay)?;
+        }
+        if !extra_symlinks.is_empty() {
+            load_base_symlink_blobs(&repo_root, &base_sha_full, &extra_symlinks, &mut overlay)?;
         }
 
         // Also track local relative tsconfig `extends` targets (including literal targets with
@@ -444,7 +479,7 @@ pub fn resolve_git_diff(
     } else {
         has_untracked || tracked_dirty_vs_head.unwrap_or(false)
     };
-    let base_sha = base_sha_full[..7.min(base_sha_full.len())].to_string();
+    let base_sha = short_sha(&base_sha_full).to_string();
     let head_label = if dirty_working_tree {
         if head_branch == "HEAD" || head_branch.is_empty() {
             "working tree".to_string()
@@ -465,6 +500,25 @@ pub fn resolve_git_diff(
         git_modified_rel,
         warnings,
     })
+}
+
+fn validate_git_ref_part(part: &str, full_ref: &str) -> Result<(), String> {
+    if part.is_empty()
+        || part.starts_with('-')
+        || part.contains("..")
+        || part.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("invalid git ref `{full_ref}`"));
+    }
+    Ok(())
+}
+
+fn is_valid_git_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
 }
 
 fn parse_raw_diff_meta(meta: &str) -> Option<(&str, &str, &str)> {
@@ -625,6 +679,8 @@ pub(crate) fn is_tool_config_path(path: &Path) -> bool {
 
 /// Maximum tsconfig/jsconfig size read when tracing `extends` targets during `--diff` (2 MiB).
 const MAX_TSCONFIG_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum Base blob size loaded into `OverlayFs` during `--diff` (16 MiB).
+const MAX_OVERLAY_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Canonicalize `path` and simplify it only when its target stays inside `canon_repo_root`.
 fn canonical_contained_path(path: &Path, canon_repo_root: Option<&Path>) -> Option<PathBuf> {
@@ -634,6 +690,49 @@ fn canonical_contained_path(path: &Path, canon_repo_root: Option<&Path>) -> Opti
         return None;
     }
     Some(oxcruise_resolve::simplify_path(&canon))
+}
+
+/// Resolve a dangling on-disk symlink chain lexically inside `repo_root` so a Base-deleted
+/// symlink target can still be matched against `deferred_diff_entries` and `overlay.files`.
+fn resolve_contained_head_target(
+    path: &Path,
+    repo_root: &Path,
+    canon_repo_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(canon) = canonical_contained_path(path, canon_repo_root) {
+        return Some(canon);
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut cur = path.to_path_buf();
+    let mut visited: FxHashSet<PathBuf> = FxHashSet::default();
+    for _ in 0..MAX_BASE_SYMLINK_HOPS {
+        if !visited.insert(cur.clone()) {
+            return None;
+        }
+        let target = std::fs::read_link(&cur).ok()?;
+        let next = if target.is_absolute() {
+            let simplified = oxcruise_resolve::simplify_path(&target);
+            if !simplified.starts_with(repo_root) || simplified == repo_root {
+                return None;
+            }
+            simplified
+        } else {
+            let parent = cur.parent()?;
+            resolve_contained_symlink_target(parent, target.to_str()?, repo_root)?
+        };
+        if let Some(canon) = canonical_contained_path(&next, canon_repo_root) {
+            return Some(canon);
+        }
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => cur = next,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(next),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Read an already-validated canonical file only if it is a regular file (never a FIFO, device, or
@@ -674,20 +773,21 @@ fn read_overlay_tsconfig(overlay: &OverlayFs, path: &Path) -> Option<Option<Stri
 }
 
 /// Read a Base tsconfig/jsconfig source, checking the overlay for both the lexical path and its
-/// contained canonical symlink target before falling back to disk.
+/// contained canonical (or dangling symlink) target before falling back to disk.
 fn read_base_tsconfig(
     path: &Path,
+    repo_root: &Path,
     canon_repo_root: Option<&Path>,
     overlay: &OverlayFs,
 ) -> Option<String> {
     if let Some(res) = read_overlay_tsconfig(overlay, path) {
         return res;
     }
-    let canon = canonical_contained_path(path, canon_repo_root)?;
-    if let Some(res) = read_overlay_tsconfig(overlay, &canon) {
+    let target = resolve_contained_head_target(path, repo_root, canon_repo_root)?;
+    if let Some(res) = read_overlay_tsconfig(overlay, &target) {
         return res;
     }
-    read_contained_file(&canon)
+    read_contained_file(&target)
 }
 
 /// Maximum symlink hops followed when resolving a Base tsconfig symlink in Git trees.
@@ -722,6 +822,23 @@ fn resolve_contained_symlink_target(
     Some(out)
 }
 
+/// Resolve the `git cat-file --batch` object specifier for `(base_sha, git_rel)`.
+/// When `git_rel` contains `\n` or `\r` (which would split the newline-delimited batch protocol),
+/// resolves the entry's exact blob OID via `git ls-tree -z` instead.
+fn cat_file_object_spec(
+    repo_root: &Path,
+    base_sha: &str,
+    git_rel: &str,
+) -> Result<Option<String>, String> {
+    if !git_rel.contains(['\n', '\r']) {
+        return Ok(Some(format!("{base_sha}:{git_rel}")));
+    }
+    match base_tree_entry_info(repo_root, base_sha, git_rel)? {
+        Some((_, obj_type, oid)) if obj_type == "blob" => Ok(Some(oid)),
+        _ => Ok(None),
+    }
+}
+
 /// Read a single Base blob from Git up to `max_bytes`. Returns `Ok(None)` if the object is not a
 /// blob or exceeds `max_bytes` (without allocating oversized buffers), and returns `Err` when a
 /// required blob is missing in a partial/shallow clone.
@@ -732,11 +849,21 @@ fn read_base_blob_limited(
     max_bytes: u64,
     required: bool,
 ) -> Result<Option<Vec<u8>>, String> {
+    let Some(spec) = cat_file_object_spec(repo_root, base_sha, git_rel)? else {
+        if required {
+            let short = short_sha(base_sha);
+            return Err(format!(
+                "base blob `{git_rel}` is unavailable in commit `{short}` (partial or shallow clone); fetch the missing objects (e.g. `git fetch --refetch`) before running `--diff`"
+            ));
+        }
+        return Ok(None);
+    };
+
     let mut child = git_command(repo_root)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to run `git cat-file --batch`: {e}"))?;
 
@@ -745,7 +872,7 @@ fn read_base_blob_limited(
     let mut needs_kill = false;
 
     let res = (|| -> Result<Option<Vec<u8>>, String> {
-        writeln!(stdin, "{base_sha}:{git_rel}")
+        writeln!(stdin, "{spec}")
             .map_err(|e| format!("failed writing to git cat-file stdin: {e}"))?;
         drop(stdin);
 
@@ -760,7 +887,7 @@ fn read_base_blob_limited(
         let trimmed = header.trim_end_matches(['\r', '\n']);
         if trimmed.ends_with(" missing") {
             if required {
-                let short = &base_sha[..7.min(base_sha.len())];
+                let short = short_sha(base_sha);
                 return Err(format!(
                     "base blob `{git_rel}` is unavailable in commit `{short}` (partial or shallow clone); fetch the missing objects (e.g. `git fetch --refetch`) before running `--diff`"
                 ));
@@ -782,6 +909,10 @@ fn read_base_blob_limited(
         reader
             .read_exact(&mut buf)
             .map_err(|e| format!("failed reading git cat-file blob: {e}"))?;
+        // Consume the trailing newline written by `git cat-file --batch` so closing stdout does
+        // not race and kill the child with SIGPIPE on larger blobs.
+        let mut nl = [0u8; 1];
+        let _ = reader.read_exact(&mut nl);
         Ok(Some(buf))
     })();
 
@@ -798,12 +929,13 @@ fn read_base_blob_limited(
     Ok(out)
 }
 
-/// Inspect the Base tree entry for `git_rel`, returning its `(mode, obj_type)` when present.
-fn base_tree_entry_mode(
+/// Inspect the Base tree entry for `git_rel`, returning `(mode, obj_type, oid)` when present.
+/// Propagates `git ls-tree` failures (e.g. treeless partial clones) instead of swallowing them.
+fn base_tree_entry_info(
     repo_root: &Path,
     base_sha: &str,
     git_rel: &str,
-) -> Option<(String, String)> {
+) -> Result<Option<(String, String, String)>, String> {
     let out = run_git_bytes(
         repo_root,
         &[
@@ -814,25 +946,41 @@ fn base_tree_entry_mode(
             "--",
             git_rel,
         ],
-    )
-    .ok()?;
-    let entry = out.split(|&b| b == 0).find(|s| !s.is_empty())?;
-    let entry_str = std::str::from_utf8(entry).ok()?;
-    let (meta, path) = entry_str.split_once('\t')?;
+    )?;
+    let Some(entry) = out.split(|&b| b == 0).find(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Ok(entry_str) = std::str::from_utf8(entry) else {
+        return Ok(None);
+    };
+    let Some((meta, path)) = entry_str.split_once('\t') else {
+        return Ok(None);
+    };
     if path != git_rel {
-        return None;
+        return Ok(None);
     }
     let mut toks = meta.split_ascii_whitespace();
-    let mode = toks.next()?;
-    let obj_type = toks.next()?;
-    Some((mode.to_string(), obj_type.to_string()))
+    let Some(mode) = toks.next() else {
+        return Ok(None);
+    };
+    let Some(obj_type) = toks.next() else {
+        return Ok(None);
+    };
+    let Some(oid) = toks.next() else {
+        return Ok(None);
+    };
+    Ok(Some((
+        mode.to_string(),
+        obj_type.to_string(),
+        oid.to_string(),
+    )))
 }
 
 /// Resolve Base symlink entries (`mode 120000`) relative to each link's directory inside the Base
 /// tree, loading the final regular-file target's content under `link_abs` in `overlay.files`.
-/// Retains containment, size (`MAX_TSCONFIG_BYTES`), and hop (`MAX_BASE_SYMLINK_HOPS`) limits;
-/// broken, escaping, cyclic, non-regular, or oversized targets are marked absent in Base rather
-/// than storing raw symlink text or falling back to Head disk files.
+/// Retains containment, size, and hop (`MAX_BASE_SYMLINK_HOPS`) limits; broken, escaping, cyclic,
+/// non-regular, or oversized targets are marked absent in Base rather than storing raw symlink
+/// text or falling back to Head disk files.
 fn load_base_symlink_blobs(
     repo_root: &Path,
     base_sha: &str,
@@ -840,6 +988,11 @@ fn load_base_symlink_blobs(
     overlay: &mut OverlayFs,
 ) -> Result<(), String> {
     for (git_rel, link_abs, required) in symlinks {
+        let max_bytes = if is_tsconfig_or_jsconfig_path(link_abs) {
+            MAX_TSCONFIG_BYTES
+        } else {
+            MAX_OVERLAY_BLOB_BYTES
+        };
         let mut cur_rel = git_rel.clone();
         let mut cur_abs = link_abs.clone();
         let mut visited: FxHashSet<String> = FxHashSet::default();
@@ -870,7 +1023,8 @@ fn load_base_symlink_blobs(
                 break;
             };
             let next_rel = oxcruise_resolve::relative_to(repo_root, &next_abs);
-            let Some((mode, obj_type)) = base_tree_entry_mode(repo_root, base_sha, &next_rel)
+            let Some((mode, obj_type, _oid)) =
+                base_tree_entry_info(repo_root, base_sha, &next_rel)?
             else {
                 break;
             };
@@ -883,13 +1037,8 @@ fn load_base_symlink_blobs(
                 continue;
             }
             if mode == "100644" || mode == "100755" {
-                resolved = read_base_blob_limited(
-                    repo_root,
-                    base_sha,
-                    &next_rel,
-                    MAX_TSCONFIG_BYTES,
-                    *required,
-                )?;
+                resolved =
+                    read_base_blob_limited(repo_root, base_sha, &next_rel, max_bytes, *required)?;
             }
             break;
         }
@@ -897,6 +1046,7 @@ fn load_base_symlink_blobs(
         if let Some(buf) = resolved {
             overlay.files.insert(link_abs.clone(), Arc::from(buf));
         } else {
+            overlay.deleted.remove(link_abs);
             overlay.absent.insert(link_abs.clone());
         }
     }
@@ -982,16 +1132,17 @@ fn track_extended_tsconfig_blobs(
         }
     }
 
-    // If a seed tsconfig itself is a symlink to a changed deferred target, load its Base blob
-    // before reading Base contents.
+    // If a seed tsconfig itself is a symlink (including dangling in Head) to a changed deferred
+    // target, load its Base blob before reading Base contents.
     let mut seed_blobs: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut seed_symlinks: Vec<(String, PathBuf, bool)> = Vec::new();
     for cfg in &seed_configs {
-        if let Some(canon) = canonical_contained_path(cfg, canon_repo_root.as_deref())
-            && canon != *cfg
+        if let Some(target) =
+            resolve_contained_head_target(cfg, repo_root, canon_repo_root.as_deref())
+            && target != *cfg
         {
             claim_deferred_tsconfig(
-                &canon,
+                &target,
                 plain_cwd,
                 overlay,
                 git_modified_rel,
@@ -1033,7 +1184,7 @@ fn track_extended_tsconfig_blobs(
                 None
             };
             let base_src = if visited_base.insert(cfg_path.clone()) {
-                read_base_tsconfig(&cfg_path, canon_repo_root.as_deref(), overlay)
+                read_base_tsconfig(&cfg_path, repo_root, canon_repo_root.as_deref(), overlay)
             } else {
                 None
             };
@@ -1053,17 +1204,17 @@ fn track_extended_tsconfig_blobs(
                         &mut extra_blobs,
                         &mut extra_symlinks,
                     );
-                    let canon = if claimed {
+                    let target = if claimed {
                         None
                     } else {
-                        canonical_contained_path(&cand, canon_repo_root.as_deref())
+                        resolve_contained_head_target(&cand, repo_root, canon_repo_root.as_deref())
                     };
                     if !claimed
-                        && let Some(ref target) = canon
-                        && target != &cand
+                        && let Some(ref resolved_target) = target
+                        && resolved_target != &cand
                     {
                         claimed = claim_deferred_tsconfig(
-                            target,
+                            resolved_target,
                             plain_cwd,
                             overlay,
                             git_modified_rel,
@@ -1078,7 +1229,7 @@ fn track_extended_tsconfig_blobs(
                     } else if !visited.contains(&cand) {
                         let exists = if is_base {
                             overlay.files.contains_key(&cand)
-                                || canon
+                                || target
                                     .as_ref()
                                     .is_some_and(|c| overlay.files.contains_key(c))
                                 || (!overlay.absent.contains(&cand) && cand.is_file())
@@ -1117,69 +1268,117 @@ fn load_blobs_batch(
     blobs: &[(String, PathBuf, bool)],
     overlay: &mut OverlayFs,
 ) -> Result<(), String> {
+    // Resolve safe `cat-file --batch` object specs up front so filenames containing `\n`/`\r`
+    // use their OID instead of desynchronizing the newline-delimited batch protocol.
+    let mut queued: Vec<(String, &str, &PathBuf, bool, u64)> = Vec::with_capacity(blobs.len());
+    for (git_rel, abs, required) in blobs {
+        let Some(spec) = cat_file_object_spec(repo_root, base_sha, git_rel)? else {
+            if *required {
+                let short = short_sha(base_sha);
+                return Err(format!(
+                    "base blob `{git_rel}` is unavailable in commit `{short}` (partial or shallow clone); fetch the missing objects (e.g. `git fetch --refetch`) before running `--diff`"
+                ));
+            }
+            overlay.absent.insert(abs.clone());
+            continue;
+        };
+        let max_bytes = if is_tsconfig_or_jsconfig_path(abs) || is_tool_config_path(abs) {
+            MAX_TSCONFIG_BYTES
+        } else {
+            MAX_OVERLAY_BLOB_BYTES
+        };
+        queued.push((spec, git_rel.as_str(), abs, *required, max_bytes));
+    }
+    if queued.is_empty() {
+        return Ok(());
+    }
+
     let mut child = git_command(repo_root)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to run `git cat-file --batch`: {e}"))?;
 
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
 
-    overlay.files.reserve(blobs.len());
+    overlay.files.reserve(queued.len());
 
     let read_res = std::thread::scope(|scope| {
+        let specs: Vec<&str> = queued.iter().map(|(s, ..)| s.as_str()).collect();
         let writer = scope.spawn(move || -> Result<(), String> {
             let mut w = std::io::BufWriter::with_capacity(64 * 1024, &mut stdin);
-            for (git_rel, _, _) in blobs {
-                writeln!(w, "{base_sha}:{git_rel}")
+            for spec in specs {
+                writeln!(w, "{spec}")
                     .map_err(|e| format!("failed writing to git cat-file stdin: {e}"))?;
             }
             w.flush()
                 .map_err(|e| format!("failed flushing git cat-file stdin: {e}"))
         });
 
-        let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-        let mut header = String::new();
-        let mut missing_required: Option<String> = None;
-        for (git_rel, abs, required) in blobs {
-            header.clear();
-            let n = reader
-                .read_line(&mut header)
-                .map_err(|e| format!("failed reading git cat-file header: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = header.trim_end_matches(['\r', '\n']);
-            if trimmed.ends_with(" missing") {
-                if *required && missing_required.is_none() {
-                    missing_required = Some(git_rel.clone());
+        let loop_res = (|| -> Result<Option<String>, String> {
+            let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+            let mut header = String::new();
+            let mut missing_required: Option<String> = None;
+            for (_, git_rel, abs, required, max_bytes) in &queued {
+                header.clear();
+                let n = reader
+                    .read_line(&mut header)
+                    .map_err(|e| format!("failed reading git cat-file header: {e}"))?;
+                if n == 0 {
+                    break;
                 }
-                continue;
+                let trimmed = header.trim_end_matches(['\r', '\n']);
+                if trimmed.ends_with(" missing") {
+                    if *required && missing_required.is_none() {
+                        missing_required = Some((*git_rel).to_string());
+                    } else if !*required {
+                        overlay.absent.insert((*abs).clone());
+                    }
+                    continue;
+                }
+                let mut toks = trimmed.split_whitespace();
+                let _oid = toks.next();
+                let obj_type = toks.next().unwrap_or("");
+                let size: u64 = toks
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("unexpected git cat-file header: `{trimmed}`"))?;
+                if size > *max_bytes {
+                    // Drain oversized object + trailing newline without allocating a huge buffer.
+                    std::io::copy(&mut reader.by_ref().take(size + 1), &mut std::io::sink())
+                        .map_err(|e| format!("failed draining oversized git cat-file blob: {e}"))?;
+                    overlay.deleted.remove(*abs);
+                    overlay.absent.insert((*abs).clone());
+                    continue;
+                }
+                let mut buf = vec![0u8; size as usize];
+                reader
+                    .read_exact(&mut buf)
+                    .map_err(|e| format!("failed reading git cat-file blob: {e}"))?;
+                let mut nl = [0u8; 1];
+                let _ = reader.read_exact(&mut nl);
+                if obj_type == "blob" {
+                    overlay.files.insert((*abs).clone(), Arc::from(buf));
+                }
             }
-            let mut toks = trimmed.split_whitespace();
-            let _oid = toks.next();
-            let obj_type = toks.next().unwrap_or("");
-            let size: usize = toks
-                .next()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| format!("unexpected git cat-file header: `{trimmed}`"))?;
-            let mut buf = vec![0u8; size];
-            reader
-                .read_exact(&mut buf)
-                .map_err(|e| format!("failed reading git cat-file blob: {e}"))?;
-            let mut nl = [0u8; 1];
-            let _ = reader.read_exact(&mut nl);
-            if obj_type == "blob" {
-                overlay.files.insert(abs.clone(), Arc::from(buf));
-            }
-        }
+            Ok(missing_required)
+        })();
 
+        // On reader failure, kill child before joining `writer` so a full stdin pipe cannot deadlock.
+        let missing_required = match loop_res {
+            Ok(missing) => missing,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = writer.join();
+                return Err(err);
+            }
+        };
         writer.join().expect("git cat-file writer panicked")?;
         if let Some(git_rel) = missing_required {
-            let short = &base_sha[..7.min(base_sha.len())];
+            let short = short_sha(base_sha);
             return Err(format!(
                 "base blob `{git_rel}` is unavailable in commit `{short}` (partial or shallow clone); fetch the missing objects (e.g. `git fetch --refetch`) before running `--diff`"
             ));
@@ -1377,7 +1576,7 @@ fn local_filter_disable_overrides_fallback(
                 // been created yet; only allow that when the resolved worktree config path is
                 // confirmed absent, otherwise fail closed.
                 let wt_path_raw = run_git(cwd, &["rev-parse", "--git-path", "config.worktree"])?;
-                let wt_path = Path::new(wt_path_raw.trim());
+                let wt_path = Path::new(wt_path_raw.trim_end_matches(['\r', '\n']));
                 let wt_abs = if wt_path.is_absolute() {
                     wt_path.to_path_buf()
                 } else {
@@ -1573,9 +1772,10 @@ pub fn collect_package_changes(
             .read_to_string(pkg_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
-        let head_doc: Option<PkgVersionDoc> = std::fs::read_to_string(pkg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
+        let head_doc: Option<PkgVersionDoc> =
+            oxcruise_resolve::read_regular_to_string_capped_io(pkg_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
 
         let ws_label = head_doc
             .as_ref()
@@ -1935,7 +2135,7 @@ pub fn compute_graph_diff(
         .collect();
 
     // 3. O(V + E) reverse BFS blast radius over `head_graph.in_sources`.
-    let mut depth = vec![-1i16; n_head];
+    let mut depth = vec![-1i32; n_head];
     let mut queue = VecDeque::new();
     for &id in added_head_graph_ids
         .iter()
@@ -1947,7 +2147,7 @@ pub fn compute_graph_diff(
         }
     }
     while let Some(cur) = queue.pop_front() {
-        let next_d = depth[cur.idx()] + 1;
+        let next_d = depth[cur.idx()].saturating_add(1);
         for &importer in head_graph.in_sources(cur) {
             if head_mods[importer.idx()].kind == ModuleKind::Unresolved {
                 continue;
@@ -1961,7 +2161,7 @@ pub fn compute_graph_diff(
     let impacted_head_graph_ids: Vec<(u32, u16)> = depth
         .iter()
         .enumerate()
-        .filter_map(|(i, &d)| (d > 0).then_some((i as u32, d as u16)))
+        .filter_map(|(i, &d)| (d > 0).then_some((i as u32, d.min(i32::from(u16::MAX)) as u16)))
         .collect();
 
     // 4. Violation diff using borrowed keys directly from `(Graph, Violation)` — avoids
@@ -2370,6 +2570,159 @@ mod tests {
             local_filter_disable_overrides_fallback(dir.path())
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolve_git_diff_rejects_option_injection_two_dot_ranges_and_non_ascii_flags() {
+        use super::resolve_git_diff;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed: {st}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        let sentinel = root.join("must-not-be-created");
+        let ignore = oxcruise_graph::PathMatcher::default();
+        let injected_output = format!("--output={}\n", sentinel.display());
+        for bad_ref in [
+            injected_output.as_str(),
+            "--output=/tmp/should-not-create",
+            "--exclude=x",
+            "--independent...HEAD",
+            "HEAD...--all",
+            "HEAD~0..HEAD",
+            "-aaaaaé",
+        ] {
+            let err = resolve_git_diff(root, bad_ref, &ignore, false, false)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for `{bad_ref:?}`"));
+            assert!(err.contains("invalid git ref"), "{bad_ref:?}: {err}");
+        }
+        assert!(
+            !sentinel.exists(),
+            "injected --output must not create or touch target file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_git_diff_handles_newline_filenames_retargeted_symlinks_and_dangling_extended_tsconfig()
+     {
+        use super::resolve_git_diff;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed: {st}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        // Filename containing a literal newline plus a sibling file to catch batch desync.
+        std::fs::write(root.join("src/a\nb.ts"), "export const nl = 'base';\n").unwrap();
+        std::fs::write(root.join("src/c.ts"), "export const c = 'base';\n").unwrap();
+        // Symlinked non-tsconfig source file whose target changes in Head.
+        std::fs::write(root.join("src/old.ts"), "export const v = 'old';\n").unwrap();
+        std::fs::write(root.join("src/new.ts"), "export const v = 'new';\n").unwrap();
+        symlink("old.ts", root.join("src/link.ts")).unwrap();
+        // Unchanged tsconfig -> symlink -> target deleted in Head (dangling in Head).
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "./config/base.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/real.json"),
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        )
+        .unwrap();
+        symlink("real.json", root.join("config/base.json")).unwrap();
+        // Extended tsconfig with non-.json name added untracked under `wants_file_tree = true`.
+        std::fs::write(
+            root.join("tsconfig.app.json"),
+            r#"{ "extends": "./config/shared.base" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/shared.base.json"),
+            r#"{ "compilerOptions": { "types": ["node"] } }"#,
+        )
+        .unwrap();
+
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "base"]);
+
+        // Modify newline file + sibling, retarget symlink, delete dangling target, add untracked override.
+        std::fs::write(root.join("src/a\nb.ts"), "export const nl = 'head';\n").unwrap();
+        std::fs::write(root.join("src/c.ts"), "export const c = 'head';\n").unwrap();
+        std::fs::remove_file(root.join("src/link.ts")).unwrap();
+        symlink("new.ts", root.join("src/link.ts")).unwrap();
+        std::fs::remove_file(root.join("config/real.json")).unwrap();
+        std::fs::write(
+            root.join("config/shared.base"),
+            r#"{ "compilerOptions": {} }"#,
+        )
+        .unwrap();
+
+        let ignore = oxcruise_graph::PathMatcher::default();
+        let diff = resolve_git_diff(&root, "HEAD", &ignore, true, true).unwrap();
+        assert_eq!(
+            diff.overlay
+                .read_str(&root.join("src/a\nb.ts"))
+                .unwrap()
+                .unwrap(),
+            "export const nl = 'base';\n"
+        );
+        assert_eq!(
+            diff.overlay
+                .read_str(&root.join("src/c.ts"))
+                .unwrap()
+                .unwrap(),
+            "export const c = 'base';\n"
+        );
+        assert_eq!(
+            diff.overlay
+                .read_str(&root.join("src/link.ts"))
+                .unwrap()
+                .unwrap(),
+            "export const v = 'old';\n"
+        );
+        assert!(
+            diff.overlay
+                .read_str(&root.join("config/real.json"))
+                .unwrap()
+                .unwrap()
+                .contains("vitest/globals"),
+            "dangling Head symlink target must load Base blob"
+        );
+        assert!(diff.overlay.resolve_config_changed);
+        assert!(diff.overlay.tool_config_changed);
+        assert!(
+            diff.overlay
+                .absent
+                .contains(&root.join("config/shared.base"))
         );
     }
 }

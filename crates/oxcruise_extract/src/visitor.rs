@@ -915,7 +915,7 @@ fn visit_new_deps(
                 b,
                 offset,
                 stmt_start,
-                s,
+                &s,
                 DepKinds::WORKER,
                 ModuleSystem::Esm,
                 first.span(),
@@ -950,7 +950,7 @@ fn visit_import_expr_deps(
             b,
             offset,
             stmt_start,
-            s,
+            &s,
             DepKinds::DYNAMIC_IMPORT,
             ModuleSystem::Esm,
             it.source.span(),
@@ -1195,22 +1195,31 @@ fn collect_add_operands<'a>(
     out: &mut [Option<&'a str>; 9],
     len: &mut usize,
 ) -> bool {
-    match e.without_parentheses() {
-        Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
-            collect_add_operands(&b.left, out, len) && collect_add_operands(&b.right, out, len)
-        }
-        other => {
-            if *len >= out.len() {
-                return false;
+    let mut stack: Vec<&'a Expression<'a>> = Vec::with_capacity(out.len());
+    stack.push(e);
+    while let Some(cur) = stack.pop() {
+        match cur.without_parentheses() {
+            Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+                // Each binary `+` increases total leaf count by 1; bail early on deep/long chains.
+                if *len + stack.len() + 2 > out.len() {
+                    return false;
+                }
+                stack.push(&b.right);
+                stack.push(&b.left);
             }
-            out[*len] = static_string(other);
-            *len += 1;
-            true
+            other => {
+                if *len >= out.len() {
+                    return false;
+                }
+                out[*len] = static_string(other);
+                *len += 1;
+            }
         }
     }
+    true
 }
 
-fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
+fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<std::borrow::Cow<'a, str>> {
     match e.without_parentheses() {
         Expression::TemplateLiteral(t) if !t.expressions.is_empty() => {
             let head = t.quasis.first()?.value.cooked.as_ref()?.as_str()?;
@@ -1226,7 +1235,7 @@ fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
                     }
                 }
             }
-            Some(path)
+            Some(std::borrow::Cow::Borrowed(path))
         }
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
             let mut operands: [Option<&'a str>; 9] = [None; 9];
@@ -1236,21 +1245,21 @@ fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
             }
             let head = operands[0]?;
             let tail = &operands[1..len];
-            for seg in tail.iter().flatten() {
+
+            // Merge static operands immediately adjacent to `head` so split query prefixes and
+            // query keys (e.g. `'./x.js' + '?v=' + v`, `'./x.js?raw' + 'ness=' + v`,
+            // `'./x.js?' + 'raw' + v`) are classified as complete tokens without dropping dynamic
+            // operand boundaries.
+            let head_extra = tail.iter().take_while(|o| o.is_some()).count();
+            for seg in tail[head_extra..].iter().flatten() {
                 if seg.contains('/') {
                     return None;
                 }
             }
-
-            // Merge static operands immediately adjacent to `head` so query keys split across
-            // adjacent static strings (e.g. `'./x.js?raw' + 'ness=' + v` or `'./x.js?' + 'raw' + v`)
-            // are classified as complete keys without dropping dynamic operand boundaries.
-            let head_extra = tail.iter().take_while(|o| o.is_some()).count();
-            let (path, mut in_query) = if head_extra == 0 {
+            let (path, mut in_query): (std::borrow::Cow<'a, str>, bool) = if head_extra == 0 {
                 let path = extract_static_path_before_query(head)?;
-                (path, head_ends_in_query(head))
-            } else {
-                let sep = head.find(['?', '#'])?;
+                (std::borrow::Cow::Borrowed(path), head_ends_in_query(head))
+            } else if let Some(sep) = head.find(['?', '#']) {
                 let path = validate_static_relative_path(&head[..sep])?;
                 let mut combined_after = String::from(&head[sep + 1..]);
                 for seg in tail[..head_extra].iter().flatten() {
@@ -1263,7 +1272,29 @@ fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
                 if is_query && has_asset_query_param(&combined_after) {
                     return None;
                 }
-                (path, is_query && !combined_after.contains('#'))
+                (
+                    std::borrow::Cow::Borrowed(path),
+                    is_query && !combined_after.contains('#'),
+                )
+            } else {
+                let mut combined = String::from(head);
+                for seg in tail[..head_extra].iter().flatten() {
+                    combined.push_str(seg);
+                }
+                let sep = combined.find(['?', '#'])?;
+                let path_str = validate_static_relative_path(&combined[..sep])?.to_string();
+                let after = &combined[sep + 1..];
+                if after.contains('/') {
+                    return None;
+                }
+                let is_query = combined.as_bytes()[sep] == b'?';
+                if is_query && has_asset_query_param(after) {
+                    return None;
+                }
+                (
+                    std::borrow::Cow::Owned(path_str),
+                    is_query && !after.contains('#'),
+                )
             };
 
             let mut idx = head_extra;
@@ -1303,9 +1334,12 @@ fn runtime_query_static_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
     }
 }
 
-fn static_or_query_busted_relative_path<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
+fn static_or_query_busted_relative_path<'a>(
+    e: &'a Expression<'a>,
+) -> Option<std::borrow::Cow<'a, str>> {
     if let Some(s) = static_string(e) {
-        return (s.starts_with("./") || s.starts_with("../")).then_some(s);
+        return (s.starts_with("./") || s.starts_with("../"))
+            .then_some(std::borrow::Cow::Borrowed(s));
     }
     runtime_query_static_path(e)
 }

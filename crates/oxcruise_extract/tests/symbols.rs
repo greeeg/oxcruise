@@ -759,4 +759,25 @@ export const r2 = import.meta.resolve('./local-resolved.js');
         "fast path must extract string-arg Worker: {:?}",
         worker_only.deps
     );
+
+    // Split static query prefix (`'./split.js' + '?v=' + Date.now()`) is extracted, and deeply
+    // nested `+` chains terminate cleanly without overflowing the stack.
+    let split_q = extract(
+        Path::new("q.js"),
+        "export const f = () => import('./split.js' + '?v=' + Date.now());\n",
+        &ExtractOptions {
+            symbols: false,
+            skip_bindings: true,
+            ..Default::default()
+        },
+        &Allocator::default(),
+    );
+    assert!(
+        split_q
+            .deps
+            .iter()
+            .any(|d| d.specifier == "./split.js" && d.kinds.contains(DepKinds::DYNAMIC_IMPORT)),
+        "split query prefix must be extracted: {:?}",
+        split_q.deps
+    );
 }
