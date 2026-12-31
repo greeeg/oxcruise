@@ -1088,12 +1088,24 @@ fn bind_param_pattern(
                 return false;
             };
             let mut all_bound = obj.rest.is_none();
-            for prop in &obj.properties {
+            for (idx, prop) in obj.properties.iter().enumerate() {
                 let Some(key) = prop.key.static_name() else {
                     all_bound = false;
                     continue;
                 };
-                let prop_val = key.as_str().and_then(|k| map.remove(k));
+                let prop_val = key.as_str().and_then(|k| {
+                    let read_again = obj.properties[idx + 1..].iter().any(|later| {
+                        later
+                            .key
+                            .static_name()
+                            .is_some_and(|later_key| later_key.as_str() == Some(k))
+                    });
+                    if read_again {
+                        map.get(k).map(|v| ctx.clone_value(v))
+                    } else {
+                        map.remove(k)
+                    }
+                });
                 if !bind_param_pattern(&prop.value, prop_val, local_env, top_env, ctx, depth) {
                     all_bound = false;
                 }
@@ -3492,6 +3504,18 @@ main = "src/not-a-prod-entry.ts"
         let default_fact =
             extract_webpack_config("webpack", &default_eval.value, &default_eval.imports);
         assert_eq!(default_fact.entries, ["src/right.js"]);
+
+        // Destructuring the same property more than once in an object pattern must preserve the
+        // value for subsequent bindings rather than consuming it on the first read.
+        let dup_destructure_src = r#"
+            function wrap({ config: first, config: selected }) {
+                return selected;
+            }
+            module.exports = wrap({ config: { entry: './src/main.js' } });
+        "#;
+        let dup_eval = eval("webpack.config.js", dup_destructure_src);
+        let dup_fact = extract_webpack_config("webpack", &dup_eval.value, &dup_eval.imports);
+        assert_eq!(dup_fact.entries, ["src/main.js"]);
 
         // Exponential value doubling across top-level declarations must hit the node budget
         // cleanly without exhausting memory.

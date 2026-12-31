@@ -162,7 +162,7 @@ pub fn resolve_git_diff(
                 "--no-textconv",
                 "--submodule=short",
                 "--ignore-submodules=dirty",
-                "--name-status",
+                "--raw",
                 "-z",
                 "--no-renames",
                 &base_sha_full,
@@ -262,20 +262,45 @@ pub fn resolve_git_diff(
 
     let mut has_base_diff = false;
     let mut parts = diff_bytes.split(|&b| b == 0);
-    while let Some(status_bytes) = parts.next() {
-        if status_bytes.is_empty() {
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
             continue;
         }
         has_base_diff = true;
         let Some(path_bytes) = parts.next() else {
             break;
         };
-        let Ok(status) = std::str::from_utf8(status_bytes) else {
+        let Ok(meta) = std::str::from_utf8(meta_bytes) else {
+            continue;
+        };
+        let Some((old_mode, new_mode, status)) = parse_raw_diff_meta(meta) else {
             continue;
         };
         let Ok(git_rel) = std::str::from_utf8(path_bytes) else {
             continue;
         };
+        let old_is_gitlink = old_mode == "160000";
+        let new_is_gitlink = new_mode == "160000";
+        let mut code = status.as_bytes().first().copied().unwrap_or(0);
+        // Submodule gitlinks (mode 160000) have no blob in the superproject object store.
+        if old_is_gitlink && new_is_gitlink {
+            continue;
+        }
+        match code {
+            b'A' if new_is_gitlink => continue,
+            b'D' if old_is_gitlink => continue,
+            b'T' if old_is_gitlink => {
+                // Base had a submodule, Head has a regular file/symlink: absent in Base.
+                code = b'A';
+            }
+            b'T' if new_is_gitlink => {
+                // Base had a regular file/symlink, Head has a submodule: deleted in Head.
+                code = b'D';
+            }
+            _ if old_is_gitlink || new_is_gitlink => continue,
+            _ => {}
+        }
+
         let abs = repo_root.join(git_rel);
         let in_cwd = is_in_cwd_and_not_ignored(&abs, &plain_cwd, ignore);
         let is_res_cfg = (is_in_cwd_or_ancestor(&abs, &plain_cwd) && is_resolve_config_path(&abs))
@@ -289,7 +314,6 @@ pub fn resolve_git_diff(
         }
         let is_cfg = is_res_cfg || is_tool_cfg;
 
-        let code = status.as_bytes().first().copied().unwrap_or(0);
         match code {
             b'A' => {
                 if should_mark_absent(&abs, &plain_cwd, in_cwd, is_cfg, wants_file_tree) {
@@ -420,6 +444,17 @@ pub fn resolve_git_diff(
         git_modified_rel,
         warnings,
     })
+}
+
+fn parse_raw_diff_meta(meta: &str) -> Option<(&str, &str, &str)> {
+    let rest = meta.strip_prefix(':')?;
+    let mut toks = rest.split_ascii_whitespace();
+    let old_mode = toks.next()?;
+    let new_mode = toks.next()?;
+    let _old_oid = toks.next()?;
+    let _new_oid = toks.next()?;
+    let status = toks.next()?;
+    Some((old_mode, new_mode, status))
 }
 
 fn is_ignored(abs: &Path, cwd: &Path, ignore: &PathMatcher) -> bool {
@@ -570,19 +605,24 @@ pub(crate) fn is_tool_config_path(path: &Path) -> bool {
 /// Maximum tsconfig/jsconfig size read when tracing `extends` targets during `--diff` (2 MiB).
 const MAX_TSCONFIG_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Read a tsconfig/jsconfig file only if its canonical target stays inside `canon_repo_root`, is a
-/// regular file (never a FIFO, device, or directory), and fits within [`MAX_TSCONFIG_BYTES`].
-fn read_contained_tsconfig(path: &Path, canon_repo_root: Option<&Path>) -> Option<String> {
+/// Canonicalize `path` and simplify it only when its target stays inside `canon_repo_root`.
+fn canonical_contained_path(path: &Path, canon_repo_root: Option<&Path>) -> Option<PathBuf> {
     let canon_root = canon_repo_root?;
     let canon = std::fs::canonicalize(path).ok()?;
     if !canon.starts_with(canon_root) {
         return None;
     }
-    let meta = std::fs::metadata(&canon).ok()?;
+    Some(oxcruise_resolve::simplify_path(&canon))
+}
+
+/// Read an already-validated canonical file only if it is a regular file (never a FIFO, device, or
+/// directory) and fits within [`MAX_TSCONFIG_BYTES`].
+fn read_contained_file(canon: &Path) -> Option<String> {
+    let meta = std::fs::metadata(canon).ok()?;
     if !meta.is_file() || meta.len() > MAX_TSCONFIG_BYTES {
         return None;
     }
-    let file = std::fs::File::open(&canon).ok()?;
+    let file = std::fs::File::open(canon).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -595,6 +635,74 @@ fn read_contained_tsconfig(path: &Path, canon_repo_root: Option<&Path>) -> Optio
         return None;
     }
     Some(out)
+}
+
+/// Read a tsconfig/jsconfig file only if its canonical target stays inside `canon_repo_root`, is a
+/// regular file (never a FIFO, device, or directory), and fits within [`MAX_TSCONFIG_BYTES`].
+fn read_contained_tsconfig(path: &Path, canon_repo_root: Option<&Path>) -> Option<String> {
+    let canon = canonical_contained_path(path, canon_repo_root)?;
+    read_contained_file(&canon)
+}
+
+fn read_overlay_tsconfig(overlay: &OverlayFs, path: &Path) -> Option<Option<String>> {
+    overlay.read_str(path).map(|res| {
+        res.ok()
+            .filter(|s| s.len() as u64 <= MAX_TSCONFIG_BYTES)
+            .map(str::to_string)
+    })
+}
+
+/// Read a Base tsconfig/jsconfig source, checking the overlay for both the lexical path and its
+/// contained canonical symlink target before falling back to disk.
+fn read_base_tsconfig(
+    path: &Path,
+    canon_repo_root: Option<&Path>,
+    overlay: &OverlayFs,
+) -> Option<String> {
+    if let Some(res) = read_overlay_tsconfig(overlay, path) {
+        return res;
+    }
+    let canon = canonical_contained_path(path, canon_repo_root)?;
+    if let Some(res) = read_overlay_tsconfig(overlay, &canon) {
+        return res;
+    }
+    read_contained_file(&canon)
+}
+
+fn claim_deferred_tsconfig(
+    target: &Path,
+    plain_cwd: &Path,
+    overlay: &mut OverlayFs,
+    git_modified_rel: &mut FxHashSet<String>,
+    deferred_diff_entries: &mut FxHashMap<PathBuf, (u8, String)>,
+    deferred_untracked: &mut FxHashSet<PathBuf>,
+    extra_blobs: &mut Vec<(String, PathBuf, bool)>,
+) -> bool {
+    if deferred_untracked.remove(target) {
+        overlay.resolve_config_changed = true;
+        overlay.tool_config_changed = true;
+        overlay.absent.insert(target.to_path_buf());
+        true
+    } else if let Some((code, git_rel)) = deferred_diff_entries.remove(target) {
+        overlay.resolve_config_changed = true;
+        overlay.tool_config_changed = true;
+        match code {
+            b'A' => {
+                overlay.absent.insert(target.to_path_buf());
+            }
+            b'D' => {
+                overlay.deleted.insert(target.to_path_buf());
+                extra_blobs.push((git_rel, target.to_path_buf(), true));
+            }
+            _ => {
+                git_modified_rel.insert(oxcruise_resolve::relative_to(plain_cwd, target));
+                extra_blobs.push((git_rel, target.to_path_buf(), code != b'U'));
+            }
+        }
+        true
+    } else {
+        false
+    }
 }
 
 fn track_extended_tsconfig_blobs(
@@ -630,6 +738,28 @@ fn track_extended_tsconfig_blobs(
         }
     }
 
+    // If a seed tsconfig itself is a symlink to a changed deferred target, load its Base blob
+    // before reading Base contents.
+    let mut seed_blobs: Vec<(String, PathBuf, bool)> = Vec::new();
+    for cfg in &seed_configs {
+        if let Some(canon) = canonical_contained_path(cfg, canon_repo_root.as_deref())
+            && canon != *cfg
+        {
+            claim_deferred_tsconfig(
+                &canon,
+                plain_cwd,
+                overlay,
+                git_modified_rel,
+                deferred_diff_entries,
+                deferred_untracked,
+                &mut seed_blobs,
+            );
+        }
+    }
+    if !seed_blobs.is_empty() {
+        load_blobs_batch(repo_root, base_sha_full, &seed_blobs, overlay)?;
+    }
+
     let mut visited_head: FxHashSet<PathBuf> = FxHashSet::default();
     let mut visited_base: FxHashSet<PathBuf> = FxHashSet::default();
     let mut frontier: Vec<PathBuf> = seed_configs.into_iter().collect();
@@ -653,11 +783,7 @@ fn track_extended_tsconfig_blobs(
                 None
             };
             let base_src = if visited_base.insert(cfg_path.clone()) {
-                match overlay.read_str(&cfg_path) {
-                    Some(Ok(s)) => Some(s.to_string()),
-                    Some(Err(_)) => None,
-                    None => read_contained_tsconfig(&cfg_path, canon_repo_root.as_deref()),
-                }
+                read_base_tsconfig(&cfg_path, canon_repo_root.as_deref(), overlay)
             } else {
                 None
             };
@@ -667,32 +793,42 @@ fn track_extended_tsconfig_blobs(
                     if !cand.starts_with(repo_root) {
                         continue;
                     }
-                    if deferred_untracked.remove(&cand) {
-                        overlay.resolve_config_changed = true;
-                        overlay.tool_config_changed = true;
-                        overlay.absent.insert(cand.clone());
-                        next_frontier.push(cand);
-                    } else if let Some((code, git_rel)) = deferred_diff_entries.remove(&cand) {
-                        overlay.resolve_config_changed = true;
-                        overlay.tool_config_changed = true;
-                        match code {
-                            b'A' => {
-                                overlay.absent.insert(cand.clone());
-                            }
-                            b'D' => {
-                                overlay.deleted.insert(cand.clone());
-                                extra_blobs.push((git_rel, cand.clone(), true));
-                            }
-                            _ => {
-                                git_modified_rel
-                                    .insert(oxcruise_resolve::relative_to(plain_cwd, &cand));
-                                extra_blobs.push((git_rel, cand.clone(), code != b'U'));
-                            }
-                        }
+                    let mut claimed = claim_deferred_tsconfig(
+                        &cand,
+                        plain_cwd,
+                        overlay,
+                        git_modified_rel,
+                        deferred_diff_entries,
+                        deferred_untracked,
+                        &mut extra_blobs,
+                    );
+                    let canon = if claimed {
+                        None
+                    } else {
+                        canonical_contained_path(&cand, canon_repo_root.as_deref())
+                    };
+                    if !claimed
+                        && let Some(ref target) = canon
+                        && target != &cand
+                    {
+                        claimed = claim_deferred_tsconfig(
+                            target,
+                            plain_cwd,
+                            overlay,
+                            git_modified_rel,
+                            deferred_diff_entries,
+                            deferred_untracked,
+                            &mut extra_blobs,
+                        );
+                    }
+                    if claimed {
                         next_frontier.push(cand);
                     } else if !visited.contains(&cand) {
                         let exists = if is_base {
                             overlay.files.contains_key(&cand)
+                                || canon
+                                    .as_ref()
+                                    .is_some_and(|c| overlay.files.contains_key(c))
                                 || (!overlay.absent.contains(&cand) && cand.is_file())
                         } else {
                             cand.is_file()

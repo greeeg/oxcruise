@@ -35,8 +35,19 @@ fn read_dir_names(dir: &Path, overlay: Option<&OverlayFs>) -> Vec<String> {
     names
 }
 
-/// Maximum tool config file size read from disk (2 MiB).
+/// Maximum tool config file size read from disk or an overlay (2 MiB).
 const MAX_TOOL_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+fn check_tool_config_size(res: std::io::Result<&str>) -> std::io::Result<String> {
+    let s = res?;
+    if s.len() as u64 > MAX_TOOL_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tool config file exceeds maximum supported size",
+        ));
+    }
+    Ok(s.to_string())
+}
 
 fn read_file_to_string(
     path: &Path,
@@ -47,7 +58,7 @@ fn read_file_to_string(
     if let Some(ov) = overlay
         && let Some(res) = ov.read_str(path)
     {
-        return res.map(str::to_string);
+        return check_tool_config_size(res);
     }
     let canon = std::fs::canonicalize(path)?;
     let contained = canon_root.is_some_and(|r| canon.starts_with(r))
@@ -61,7 +72,7 @@ fn read_file_to_string(
     if let Some(ov) = overlay
         && let Some(res) = ov.read_str(&canon)
     {
-        return res.map(str::to_string);
+        return check_tool_config_size(res);
     }
     let meta = std::fs::metadata(&canon)?;
     if !meta.is_file() {
@@ -836,5 +847,44 @@ mod tests {
             !ts.packages.contains(&"solid-js".to_string()),
             "second reference to `./base` must not fall through to lower-priority `base/tsconfig.json`: {ts:?}"
         );
+    }
+
+    #[test]
+    fn enforces_max_tool_config_size_for_disk_and_overlay_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("tsconfig.json");
+        let ok_bytes = " ".repeat(MAX_TOOL_CONFIG_BYTES as usize);
+        let too_big_bytes = " ".repeat(MAX_TOOL_CONFIG_BYTES as usize + 1);
+
+        std::fs::write(&path, &ok_bytes).unwrap();
+        assert!(read_file_to_string(&path, Some(&root), Some(&root), None).is_ok());
+        std::fs::write(&path, &too_big_bytes).unwrap();
+        let disk_err = read_file_to_string(&path, Some(&root), Some(&root), None).unwrap_err();
+        assert_eq!(disk_err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut ok_overlay = OverlayFs::default();
+        ok_overlay
+            .files
+            .insert(path.clone(), std::sync::Arc::from(ok_bytes.as_bytes()));
+        assert!(read_file_to_string(&path, Some(&root), Some(&root), Some(&ok_overlay)).is_ok());
+
+        let mut big_overlay = OverlayFs::default();
+        big_overlay
+            .files
+            .insert(path.clone(), std::sync::Arc::from(too_big_bytes.as_bytes()));
+        let ov_err =
+            read_file_to_string(&path, Some(&root), Some(&root), Some(&big_overlay)).unwrap_err();
+        assert_eq!(ov_err.kind(), std::io::ErrorKind::InvalidData);
+
+        #[cfg(unix)]
+        {
+            let link = root.join("tsconfig.link.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let canon_err =
+                read_file_to_string(&link, Some(&root), Some(&root), Some(&big_overlay))
+                    .unwrap_err();
+            assert_eq!(canon_err.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 }

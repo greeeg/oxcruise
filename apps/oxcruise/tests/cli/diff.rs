@@ -820,3 +820,151 @@ fn diff_tracks_literal_non_json_tsconfig_extends_and_ignores_special_file_symlin
     );
     assert!(out.stdout.contains("vitest"), "{}", out.stdout);
 }
+
+#[test]
+fn diff_skips_submodule_gitlink_with_source_like_path() {
+    let sub = project(&[("index.js", "export const v = 1;\n")]);
+    init_git_repo(sub.path());
+    let sub_sha1 = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(sub.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    std::fs::write(sub.path().join("index.js"), "export const v = 2;\n").unwrap();
+    git(sub.path(), &["add", "index.js"]);
+    git(sub.path(), &["commit", "-q", "-m", "v2"]);
+    let sub_sha2 = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(sub.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let d = project(&[
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nconsole.log(used);\n",
+        ),
+        ("src/lib.ts", "export const used = 1;\n"),
+    ]);
+    git(d.path(), &["init", "-q"]);
+    git(d.path(), &["config", "user.email", "test@example.com"]);
+    git(d.path(), &["config", "user.name", "Test"]);
+    git(d.path(), &["config", "commit.gpgsign", "false"]);
+    git(d.path(), &["add", "."]);
+    // Register a gitlink whose path ends in `.js` (e.g. `vendor/chart.js`) without having the
+    // submodule commit object present in the superproject object store.
+    git(
+        d.path(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_sha1},vendor/chart.js"),
+        ],
+    );
+    git(d.path(), &["commit", "-q", "-m", "initial"]);
+
+    // Bump the gitlink commit and commit it so `HEAD~1..HEAD` reports `M vendor/chart.js`.
+    git(
+        d.path(),
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{sub_sha2},vendor/chart.js"),
+        ],
+    );
+    std::fs::write(
+        d.path().join("src/lib.ts"),
+        "export const used = 1;\nexport const newlyUnused = 2;\n",
+    )
+    .unwrap();
+    git(d.path(), &["add", "src/lib.ts"]);
+    git(
+        d.path(),
+        &["commit", "-q", "-m", "bump submodule and add unused export"],
+    );
+
+    let out = run_in(d.path(), &["--diff=HEAD~1"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "submodule bump must not abort --diff: stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("newlyUnused"), "{}", out.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_tracks_symlinked_inherited_tsconfig_target() {
+    let d = project(&[
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "devDependencies": { "vitest": "2.0.0" }
+            }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "unused-packages": {
+                  "level": "error",
+                  "sections": ["dependencies", "devDependencies"]
+                }
+              }
+            }"#,
+        ),
+        ("tsconfig.json", r#"{ "extends": "./config/base.json" }"#),
+        (
+            "config/shared.actual",
+            r#"{ "compilerOptions": { "types": ["vitest/globals"] } }"#,
+        ),
+        ("src/index.ts", "export const ok = 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("shared.actual", d.path().join("config/base.json")).unwrap();
+    init_git_repo(d.path());
+
+    // Modify ONLY the canonical symlink target `config/shared.actual` while `tsconfig.json` and
+    // `config/base.json` stay unchanged.
+    std::fs::write(
+        d.path().join("config/shared.actual"),
+        r#"{ "compilerOptions": { "types": [] } }"#,
+    )
+    .unwrap();
+
+    let out = run_in(d.path(), &["--diff=HEAD"]);
+    assert_eq!(
+        out.result,
+        CliRunResult::FoundErrors { errors: 1 },
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("vitest"), "{}", out.stdout);
+}

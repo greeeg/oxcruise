@@ -56,7 +56,7 @@ Each dependency has one or more kinds. The `json` format and the plugin API list
 | `triple-slash-directive`, `triple-slash-file-reference`, `triple-slash-type-reference`, `triple-slash-amd-dependency` | `/// <reference path>`, `/// <reference types>` and `<amd-dependency>` before the first statement |
 | `jsdoc`, `jsdoc-import-tag`, `jsdoc-bracket-import` | `@import {X} from "x"` and `import("x")` in JSDoc |
 | `amd-define` | `define([...])` and `require([...])`. Oxcruise looks for these only in files that have no ES module syntax. |
-| `url`, `worker` | `new URL("./x", import.meta.url)`, and `new Worker(...)` or `new SharedWorker(...)` with `new URL(...)` or a relative path. Query- or hash-busted relative paths require an extension and exclude asset queries such as `?raw`. |
+| `url`, `worker` | `new URL("./x", import.meta.url)`, and `new Worker(...)` or `new SharedWorker(...)` with `new URL(...)`, a static relative string (`./` or `../`), or a runtime query- or hash-busted relative path. Static strings such as `"./worker?v=1"` do not require an extension. Runtime query or hash expressions require an extension and exclude asset queries such as `?raw`. Oxcruise skips concatenated path expressions such as `"./workers/" + name + ".js"`. |
 | `call` | `import.meta.resolve("x")`, or a function that you list in the `calls` key, such as `jest.mock` |
 
 The resolver adds more kinds. They say what the target is:
