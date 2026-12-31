@@ -48,7 +48,7 @@ See [Performance](/features/performance) for architecture details and micro-benc
 * **Dual packages.** Oxcruise resolves them by import syntax, as Node.js does. See [Conformance with dependency-cruiser](#conformance-with-dependency-cruiser).
 * **Merged syntax kinds.** A module that both imports and re-exports one module has both kinds on that dependency.
 * **No TypeScript install.** Oxcruise parses TS, TSX, MTS, CTS, JSX, Vue, Svelte, Astro, and MDX directly.
-* **Always extracted.** Oxcruise extracts JSDoc imports, triple-slash directives, `new URL("./x", import.meta.url)`, and `new Worker(new URL(...))` by default.
+* **Always extracted.** Oxcruise extracts JSDoc imports, triple-slash directives, `new URL("./x", import.meta.url)`, `new Worker(...)`, `new SharedWorker(...)`, and `import.meta.resolve("x")` by default.
 * **`calls` replaces `exoticRequireStrings`.** The first string argument of the function becomes a dependency. It resolves as an ES import unless the function name starts with `require`.
 * **AMD.** Ids without a leading `./` resolve like package specifiers. Oxcruise does not read the requirejs `baseUrl` and `paths` config.
 
