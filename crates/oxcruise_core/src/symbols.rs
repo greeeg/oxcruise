@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Loc, ModuleId};
 
 bitflags! {
-    /// JSDoc visibility/ignore tags attached to an exported declaration (1 byte).
+    /// `JSDoc` visibility/ignore tags attached to an exported declaration (1 byte).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct ExportFlags: u8 {
         const PUBLIC     = 1 << 0;
