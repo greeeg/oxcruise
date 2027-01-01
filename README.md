@@ -8,7 +8,7 @@
 
 Zero-config architecture rules, unused code detection, and interactive graph visualization for JS/TS. Built on [oxc](https://oxc.rs).
 
-[Documentation](https://oxcruise.dev) · [Live demo (Cal.com)](https://cal-diy-visualizer.oxcruise.dev/) · [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Built-in rules](#built-in-rules)
+[Documentation](https://oxcruise.dev) · [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Built-in rules](#built-in-rules)
 
 ```sh
 npx oxcruise src
