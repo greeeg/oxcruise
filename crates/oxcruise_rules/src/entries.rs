@@ -71,11 +71,7 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
         if module.kind != ModuleKind::Local {
             continue;
         }
-        if graph
-            .in_edge_ids(m)
-            .iter()
-            .all(|&e| graph.edge(e).from == m)
-        {
+        if graph.in_sources(m).iter().all(|&from| from == m) {
             roots.insert(m.idx());
         }
         // `oxcruise-ignore-file` (unqualified or for `unused-modules`) keeps the module as an entry
@@ -146,73 +142,6 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
             .filter(|c| !c.dev_entries.is_empty())
             .collect();
         let rel_dir = manifest.rel_dir.as_str();
-        if owned.len() > 256 {
-            use rayon::prelude::*;
-            // Combine globs across active conventions into a single deduplicated `PathPatterns`
-            // (one `RegexSet` pass per file instead of N convention passes + N compilations).
-            let merge_globs = |lists: &[&[String]]| -> Option<PathPatterns> {
-                if lists.len() < 2 {
-                    return None;
-                }
-                let mut globs: Vec<String> = Vec::new();
-                for list in lists {
-                    for g in *list {
-                        if !g.starts_with('!') && !globs.contains(g) {
-                            globs.push(g.clone());
-                        }
-                    }
-                }
-                // Only merge when no convention uses negated globs (negation is scoped per convention).
-                if lists.iter().any(|l| l.iter().any(|g| g.starts_with('!'))) {
-                    return None;
-                }
-                PathPatterns::new(&globs, Role::Referencing).ok()
-            };
-            let prod_lists: Vec<&[String]> =
-                prod_convs.iter().map(|c| c.entries.as_slice()).collect();
-            let dev_lists: Vec<&[String]> =
-                dev_convs.iter().map(|c| c.dev_entries.as_slice()).collect();
-            let merged_prod = merge_globs(&prod_lists);
-            let merged_dev = merge_globs(&dev_lists);
-            let flags: Vec<(usize, bool, bool)> = owned
-                .par_iter()
-                .filter_map(|&m| {
-                    let module = graph.module(m);
-                    let rel = strip_rel_dir(&module.path, rel_dir)?;
-                    let is_prod = is_program_entry(rel)
-                        || match &merged_prod {
-                            Some(pat) => pat.is_match(rel, &none),
-                            None => prod_convs.iter().any(|c| c.matches_entry(rel)),
-                        };
-                    let is_dev = match &merged_dev {
-                        Some(pat) => pat.is_match(rel, &none),
-                        None => dev_convs.iter().any(|c| c.matches_dev_entry(rel)),
-                    };
-                    (is_prod || is_dev).then_some((m.idx(), is_prod, is_dev))
-                })
-                .collect();
-            for (idx, is_prod, is_dev) in flags {
-                if is_prod {
-                    declared.insert(idx);
-                }
-                if is_dev {
-                    dev_declared.insert(idx);
-                }
-            }
-        } else {
-            for &m in owned {
-                let module = graph.module(m);
-                let Some(rel) = strip_rel_dir(&module.path, rel_dir) else {
-                    continue;
-                };
-                if is_program_entry(rel) || prod_convs.iter().any(|c| c.matches_entry(rel)) {
-                    declared.insert(m.idx());
-                }
-                if dev_convs.iter().any(|c| c.matches_dev_entry(rel)) {
-                    dev_declared.insert(m.idx());
-                }
-            }
-        }
         // entries discovered statically from tool configuration files
         let mut local_prod_globs: Vec<String> = vec![];
         let mut local_dev_globs: Vec<String> = vec![];
@@ -259,20 +188,92 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
                 }
             }
         }
-        if !local_prod_globs.is_empty()
-            && let Ok(p) = PathPatterns::new(&local_prod_globs, Role::Referencing)
-        {
-            for &m in owned {
-                if p.is_match(&graph.module(m).path, &none) {
-                    declared.insert(m.idx());
+        let local_prod_pat = (!local_prod_globs.is_empty())
+            .then(|| PathPatterns::new(&local_prod_globs, Role::Referencing).ok())
+            .flatten();
+        let local_dev_pat = (!local_dev_globs.is_empty())
+            .then(|| PathPatterns::new(&local_dev_globs, Role::Referencing).ok())
+            .flatten();
+        if owned.len() > 256 {
+            use rayon::prelude::*;
+            // Combine globs across active conventions into a single deduplicated `PathPatterns`
+            // (one `RegexSet` pass per file instead of N convention passes + N compilations).
+            let merge_globs = |lists: &[&[String]]| -> Option<PathPatterns> {
+                if lists.len() < 2 {
+                    return None;
+                }
+                let mut globs: Vec<String> = Vec::new();
+                for list in lists {
+                    for g in *list {
+                        if !g.starts_with('!') && !globs.contains(g) {
+                            globs.push(g.clone());
+                        }
+                    }
+                }
+                // Only merge when no convention uses negated globs (negation is scoped per convention).
+                if lists.iter().any(|l| l.iter().any(|g| g.starts_with('!'))) {
+                    return None;
+                }
+                PathPatterns::new(&globs, Role::Referencing).ok()
+            };
+            let prod_lists: Vec<&[String]> =
+                prod_convs.iter().map(|c| c.entries.as_slice()).collect();
+            let dev_lists: Vec<&[String]> =
+                dev_convs.iter().map(|c| c.dev_entries.as_slice()).collect();
+            let merged_prod = merge_globs(&prod_lists);
+            let merged_dev = merge_globs(&dev_lists);
+            let flags: Vec<(usize, bool, bool)> = owned
+                .par_iter()
+                .filter_map(|&m| {
+                    let module = graph.module(m);
+                    let rel = strip_rel_dir(&module.path, rel_dir);
+                    let is_prod = rel.is_some_and(|r| {
+                        is_program_entry(r)
+                            || match &merged_prod {
+                                Some(pat) => pat.is_match(r, &none),
+                                None => prod_convs.iter().any(|c| c.matches_entry(r)),
+                            }
+                    }) || local_prod_pat
+                        .as_ref()
+                        .is_some_and(|p| p.is_match(&module.path, &none));
+                    let is_dev = rel.is_some_and(|r| match &merged_dev {
+                        Some(pat) => pat.is_match(r, &none),
+                        None => dev_convs.iter().any(|c| c.matches_dev_entry(r)),
+                    }) || local_dev_pat
+                        .as_ref()
+                        .is_some_and(|p| p.is_match(&module.path, &none));
+                    (is_prod || is_dev).then_some((m.idx(), is_prod, is_dev))
+                })
+                .collect();
+            for (idx, is_prod, is_dev) in flags {
+                if is_prod {
+                    declared.insert(idx);
+                }
+                if is_dev {
+                    dev_declared.insert(idx);
                 }
             }
-        }
-        if !local_dev_globs.is_empty()
-            && let Ok(p) = PathPatterns::new(&local_dev_globs, Role::Referencing)
-        {
+        } else {
             for &m in owned {
-                if p.is_match(&graph.module(m).path, &none) {
+                let module = graph.module(m);
+                if let Some(rel) = strip_rel_dir(&module.path, rel_dir) {
+                    if is_program_entry(rel) || prod_convs.iter().any(|c| c.matches_entry(rel)) {
+                        declared.insert(m.idx());
+                    }
+                    if dev_convs.iter().any(|c| c.matches_dev_entry(rel)) {
+                        dev_declared.insert(m.idx());
+                    }
+                }
+                if local_prod_pat
+                    .as_ref()
+                    .is_some_and(|p| p.is_match(&module.path, &none))
+                {
+                    declared.insert(m.idx());
+                }
+                if local_dev_pat
+                    .as_ref()
+                    .is_some_and(|p| p.is_match(&module.path, &none))
+                {
                     dev_declared.insert(m.idx());
                 }
             }
@@ -281,20 +282,48 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
     if !global_prod_tool_globs.is_empty()
         && let Ok(p) = PathPatterns::new(&global_prod_tool_globs, Role::Referencing)
     {
-        for m in graph.module_ids() {
-            let module = graph.module(m);
-            if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
-                declared.insert(m.idx());
+        if graph.module_count() > 256 {
+            use rayon::prelude::*;
+            let hits: Vec<usize> = (0..graph.module_count())
+                .into_par_iter()
+                .filter(|&i| {
+                    let module = graph.module(ModuleId(i as u32));
+                    module.kind == ModuleKind::Local && p.is_match(&module.path, &none)
+                })
+                .collect();
+            for idx in hits {
+                declared.insert(idx);
+            }
+        } else {
+            for m in graph.module_ids() {
+                let module = graph.module(m);
+                if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
+                    declared.insert(m.idx());
+                }
             }
         }
     }
     if !global_dev_tool_globs.is_empty()
         && let Ok(p) = PathPatterns::new(&global_dev_tool_globs, Role::Referencing)
     {
-        for m in graph.module_ids() {
-            let module = graph.module(m);
-            if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
-                dev_declared.insert(m.idx());
+        if graph.module_count() > 256 {
+            use rayon::prelude::*;
+            let hits: Vec<usize> = (0..graph.module_count())
+                .into_par_iter()
+                .filter(|&i| {
+                    let module = graph.module(ModuleId(i as u32));
+                    module.kind == ModuleKind::Local && p.is_match(&module.path, &none)
+                })
+                .collect();
+            for idx in hits {
+                dev_declared.insert(idx);
+            }
+        } else {
+            for m in graph.module_ids() {
+                let module = graph.module(m);
+                if module.kind == ModuleKind::Local && p.is_match(&module.path, &none) {
+                    dev_declared.insert(m.idx());
+                }
             }
         }
     }

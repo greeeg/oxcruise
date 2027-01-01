@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -473,6 +473,7 @@ pub struct RuleCtx<'a> {
     pub rule: &'a str,
     pub level: ViolationLevel,
     pub(crate) has_module_scope: bool,
+    pub(crate) cycles_pre_deduped: Cell<bool>,
     out: RefCell<Vec<Violation>>,
 }
 
@@ -483,8 +484,13 @@ impl<'a> RuleCtx<'a> {
             rule,
             level,
             has_module_scope: false,
+            cycles_pre_deduped: Cell::new(false),
             out: RefCell::new(vec![]),
         }
+    }
+
+    pub(crate) fn mark_cycles_pre_deduped(&self) {
+        self.cycles_pre_deduped.set(true);
     }
 
     pub(crate) fn with_module_scope(mut self, has_module_scope: bool) -> Self {

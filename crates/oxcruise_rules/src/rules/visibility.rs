@@ -179,8 +179,13 @@ impl Visibility {
     fn matches(&self, g: &Graph) -> &Matches {
         self.matches.get_or_init(|| {
             let mut dirs: FxHashSet<&str> = FxHashSet::default();
+            let mut last_dir = "";
             for m in g.modules().iter().filter(|m| m.kind == ModuleKind::Local) {
                 let mut dir = parent_path(&m.path);
+                if dir == last_dir {
+                    continue;
+                }
+                last_dir = dir;
                 while !dir.is_empty() && dirs.insert(dir) {
                     dir = parent_path(dir);
                 }
@@ -191,11 +196,15 @@ impl Visibility {
             dirs.sort_unstable();
             dirs.into_iter()
                 .filter_map(|dir| {
+                    let slashes = dir.bytes().filter(|&b| b == b'/').count();
                     let hits: Vec<(usize, Captures)> = self
                         .entries
                         .iter()
                         .enumerate()
-                        .filter(|(_, e)| dir.starts_with(e.path.prefix()))
+                        .filter(|(_, e)| {
+                            e.path.exact_slashes().is_none_or(|want| slashes == want)
+                                && dir.starts_with(e.path.prefix())
+                        })
                         .filter_map(|(i, e)| Some((i, e.path.capture(dir)?)))
                         .collect();
                     (!hits.is_empty()).then(|| (dir.to_string(), hits))

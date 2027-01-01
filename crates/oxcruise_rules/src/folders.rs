@@ -131,6 +131,12 @@ impl FolderPath {
     pub fn capture(&self, path: &str) -> Option<Captures> {
         self.patterns.capture(path)
     }
+
+    /// Allocation-free match check when captured values are not needed.
+    #[inline]
+    pub fn is_match(&self, path: &str) -> bool {
+        self.patterns.matches_capturing(path)
+    }
 }
 
 /// `folder/name`, where the root folder is `""`.

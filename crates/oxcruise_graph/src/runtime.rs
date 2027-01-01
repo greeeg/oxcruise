@@ -191,7 +191,29 @@ fn cruise_inner(
     cache_symbols: bool,
 ) -> Result<(CruiseOutput, Option<CruiseReuseCache>), String> {
     let t_walk = Instant::now();
-    let expanded = pool.install(|| expand_entries(opts))?;
+    // Preload workspace discovery concurrently with `expand_entries` whenever `prewalked_pkgs`
+    // cannot be used (either `ignore` is non-empty, or no entry walks the cruise root itself).
+    let may_use_prewalked = opts.ignore.is_empty()
+        && opts.entries.iter().any(|e| {
+            !e.starts_with('!')
+                && !e.contains(['*', '?', '[', '{'])
+                && (e == "." || e == "./" || opts.root.join(e) == opts.root)
+        });
+    let (expanded_res, preloaded_ws) = if !may_use_prewalked {
+        std::thread::scope(|s| {
+            let ws_handle = s.spawn(|| {
+                Resolver::preload_workspace(&opts.root, opts.resolve.overlay.clone(), opts.threads)
+            });
+            let exp = pool.install(|| expand_entries(opts));
+            (
+                exp,
+                Some(ws_handle.join().expect("workspace preload panicked")),
+            )
+        })
+    } else {
+        (pool.install(|| expand_entries(opts)), None)
+    };
+    let expanded = expanded_res?;
     let saved_expanded = capture_cache.then(|| expanded.clone());
     let Expanded {
         sources: entries,
@@ -226,12 +248,16 @@ fn cruise_inner(
     if !has_tsconfig && matches!(resolve_cfg.tsconfig, oxcruise_resolve::TsconfigMode::Auto) {
         resolve_cfg.tsconfig = oxcruise_resolve::TsconfigMode::None;
     }
-    let prewalked_pkgs = (opts.ignore.is_empty()
-        && !walk_meta.has_symlinks
-        && !walk_meta.has_gitignore
-        && walk_meta.walked_dirs.iter().any(|d| d == &opts.root))
-    .then_some(walk_meta.pkg_json_dirs.as_slice());
-    let resolver = Resolver::new_with_pkg_json_dirs(resolve_cfg, prewalked_pkgs);
+    let resolver = if let Some(preloaded) = preloaded_ws {
+        Resolver::new_with_preloaded_workspace(resolve_cfg, preloaded)
+    } else {
+        let prewalked_pkgs = (opts.ignore.is_empty()
+            && !walk_meta.has_symlinks
+            && !walk_meta.has_gitignore
+            && walk_meta.walked_dirs.iter().any(|d| d == &opts.root))
+        .then_some(walk_meta.pkg_json_dirs.as_slice());
+        Resolver::new_with_pkg_json_dirs(resolve_cfg, prewalked_pkgs)
+    };
     let walk = t_walk.elapsed();
 
     let t_discover = Instant::now();
@@ -652,10 +678,26 @@ enum ProbeResult {
     Bail,
 }
 
-impl<'a> LocalIndex<'a> {
+/// Prebuilt directory/file sets for [`LocalIndex`], independent of `Discoverer::paths` so it can
+/// be constructed concurrently with initial node registration.
+struct LocalIndexSets {
+    root_trimmed: String,
+    complete_walk: bool,
+    has_aliases: bool,
+    has_relative_alias_target: bool,
+    has_extensionless_other: bool,
+    walked_dir_strs: Vec<String>,
+    pruned_dir_strs: Vec<String>,
+    walked_dirs_exact: FxHashSet<PathKey>,
+    nm_dirs: FxHashSet<PathKey>,
+    ignored_source_files: FxHashSet<PathKey>,
+    other_files: FxHashSet<PathKey>,
+    pkg_json_dirs: FxHashSet<PathKey>,
+}
+
+impl LocalIndexSets {
     fn try_new(
-        opts: &'a CruiseOptions,
-        paths: &'a FxHashMap<PathKey, Option<usize>>,
+        opts: &CruiseOptions,
         walk_meta: WalkMeta,
         overlay: Option<&OverlayFs>,
     ) -> Option<Self> {
@@ -704,7 +746,6 @@ impl<'a> LocalIndex<'a> {
         }
         let complete_walk =
             all_dirs_utf8 && walk_meta.has_complete_walk && !walked_dir_strs.is_empty();
-        let has_extensionless_path = paths.keys().any(|k| path_basename_has_no_dot(&k.0));
         let (
             walked_dirs_exact,
             nm_dirs,
@@ -713,28 +754,41 @@ impl<'a> LocalIndex<'a> {
             pkg_json_dirs,
             has_extensionless_other,
         ) = if complete_walk {
-            let has_extless_other = walk_meta
-                .non_source_files
-                .iter()
-                .any(|p| path_basename_has_no_dot(p));
+            let mut has_extless_other = false;
+            let mut other_files = FxHashSet::with_capacity_and_hasher(
+                walk_meta.non_source_files.len(),
+                Default::default(),
+            );
+            for p in walk_meta.non_source_files {
+                if !has_extless_other && path_basename_has_no_dot(&p) {
+                    has_extless_other = true;
+                }
+                other_files.insert(PathKey(p));
+            }
+            let mut walked_dirs_exact = FxHashSet::with_capacity_and_hasher(
+                walk_meta.walked_dirs_exact.len(),
+                Default::default(),
+            );
+            walked_dirs_exact.extend(walk_meta.walked_dirs_exact.into_iter().map(PathKey));
+            let mut nm_dirs =
+                FxHashSet::with_capacity_and_hasher(walk_meta.nm_dirs.len(), Default::default());
+            nm_dirs.extend(walk_meta.nm_dirs.into_iter().map(PathKey));
+            let mut ignored_source_files = FxHashSet::with_capacity_and_hasher(
+                walk_meta.ignored_source_files.len(),
+                Default::default(),
+            );
+            ignored_source_files.extend(walk_meta.ignored_source_files.into_iter().map(PathKey));
+            let mut pkg_json_dirs = FxHashSet::with_capacity_and_hasher(
+                walk_meta.pkg_json_dirs.len(),
+                Default::default(),
+            );
+            pkg_json_dirs.extend(walk_meta.pkg_json_dirs.into_iter().map(PathKey));
             (
-                walk_meta
-                    .walked_dirs_exact
-                    .into_iter()
-                    .map(PathKey)
-                    .collect(),
-                walk_meta.nm_dirs.into_iter().map(PathKey).collect(),
-                walk_meta
-                    .ignored_source_files
-                    .into_iter()
-                    .map(PathKey)
-                    .collect(),
-                walk_meta
-                    .non_source_files
-                    .into_iter()
-                    .map(PathKey)
-                    .collect(),
-                walk_meta.pkg_json_dirs.into_iter().map(PathKey).collect(),
+                walked_dirs_exact,
+                nm_dirs,
+                ignored_source_files,
+                other_files,
+                pkg_json_dirs,
                 has_extless_other,
             )
         } else {
@@ -754,11 +808,9 @@ impl<'a> LocalIndex<'a> {
             .any(|(_, vs)| vs.iter().any(|v| v.starts_with('.')));
         Some(Self {
             root_trimmed,
-            paths,
             complete_walk,
             has_aliases: !opts.resolve.alias.is_empty(),
             has_relative_alias_target,
-            has_extensionless_path,
             has_extensionless_other,
             walked_dir_strs,
             pruned_dir_strs,
@@ -768,6 +820,43 @@ impl<'a> LocalIndex<'a> {
             other_files,
             pkg_json_dirs,
         })
+    }
+
+    fn into_local_index<'a>(
+        self,
+        paths: &'a FxHashMap<PathKey, Option<usize>>,
+        has_extensionless_path: bool,
+    ) -> LocalIndex<'a> {
+        LocalIndex {
+            root_trimmed: self.root_trimmed,
+            paths,
+            complete_walk: self.complete_walk,
+            has_aliases: self.has_aliases,
+            has_relative_alias_target: self.has_relative_alias_target,
+            has_extensionless_path,
+            has_extensionless_other: self.has_extensionless_other,
+            walked_dir_strs: self.walked_dir_strs,
+            pruned_dir_strs: self.pruned_dir_strs,
+            walked_dirs_exact: self.walked_dirs_exact,
+            nm_dirs: self.nm_dirs,
+            ignored_source_files: self.ignored_source_files,
+            other_files: self.other_files,
+            pkg_json_dirs: self.pkg_json_dirs,
+        }
+    }
+}
+
+impl<'a> LocalIndex<'a> {
+    #[cfg(test)]
+    fn try_new(
+        opts: &'a CruiseOptions,
+        paths: &'a FxHashMap<PathKey, Option<usize>>,
+        walk_meta: WalkMeta,
+        overlay: Option<&OverlayFs>,
+    ) -> Option<Self> {
+        let has_extensionless_path = paths.keys().any(|k| path_basename_has_no_dot(&k.0));
+        LocalIndexSets::try_new(opts, walk_meta, overlay)
+            .map(|sets| sets.into_local_index(paths, has_extensionless_path))
     }
 
     #[inline]
@@ -1430,11 +1519,18 @@ thread_local! {
     static DIR_RESOLVE_CACHE: RefCell<DirResolveCache> = RefCell::new(DirResolveCache::default());
 }
 
-/// Bounded pool of reusable byte buffers for batched I/O, providing both backpressure and
-/// zero per-batch heap allocation/memset churn after warmup.
+/// Bounded pool of reusable byte buffers for batched I/O, providing backpressure and lazy
+/// allocation so I/O threads start reading immediately without upfront zeroing on the main thread.
+struct BufferPoolState {
+    buffers: Vec<Vec<u8>>,
+    allocated: usize,
+}
+
 struct BufferPool {
-    buffers: Mutex<Vec<Vec<u8>>>,
+    state: Mutex<BufferPoolState>,
     available: Condvar,
+    max_count: usize,
+    buf_cap: usize,
 }
 
 struct PooledBuf<'a> {
@@ -1443,23 +1539,39 @@ struct PooledBuf<'a> {
 }
 
 impl BufferPool {
-    fn new(count: usize, buf_cap: usize) -> Self {
-        let buffers = (0..count).map(|_| vec![0u8; buf_cap]).collect();
+    fn new(max_count: usize, buf_cap: usize) -> Self {
         Self {
-            buffers: Mutex::new(buffers),
+            state: Mutex::new(BufferPoolState {
+                buffers: Vec::with_capacity(max_count),
+                allocated: 0,
+            }),
             available: Condvar::new(),
+            max_count,
+            buf_cap,
         }
     }
 
     fn acquire(&self) -> PooledBuf<'_> {
-        let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        while pool.is_empty() {
-            pool = self.available.wait(pool).unwrap_or_else(|e| e.into_inner());
-        }
-        let buf = pool.pop().expect("pool non-empty");
-        PooledBuf {
-            pool: self,
-            buf: Some(buf),
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(buf) = state.buffers.pop() {
+                return PooledBuf {
+                    pool: self,
+                    buf: Some(buf),
+                };
+            }
+            if state.allocated < self.max_count {
+                state.allocated += 1;
+                drop(state);
+                return PooledBuf {
+                    pool: self,
+                    buf: Some(vec![0u8; self.buf_cap]),
+                };
+            }
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1482,10 +1594,10 @@ impl Drop for PooledBuf<'_> {
             return;
         };
         if buf.capacity() > MAX_REUSABLE_BUF_CAP {
-            buf = vec![0u8; BATCH_BUF_CAP];
+            buf = vec![0u8; self.pool.buf_cap];
         }
-        let mut pool = self.pool.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        pool.push(buf);
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.buffers.push(buf);
         self.pool.available.notify_one();
     }
 }
@@ -2494,29 +2606,72 @@ fn discover(
         pending: 0,
     };
 
-    let mut queue: Vec<Work> = Vec::with_capacity(entries.len());
-    let mut initial: Vec<usize> = Vec::with_capacity(entries.len());
-    for e in entries {
-        let idx = if let Some(&Some(existing)) = g.paths.get(path_lookup(e.as_path())) {
-            existing
-        } else {
-            let rel = resolver.relative(&e);
-            let not_followed =
-                !oxcruise_extract::is_source_path(&e) || opts.do_not_follow.is_match(&rel);
-            let idx = g.push_path_node(e.clone(), ModuleKind::Local, rel);
-            g.paths.insert(PathKey(e), Some(idx));
-            // doNotFollow also holds for entries: they are kept, but not explored.
-            g.nodes[idx].not_followed = not_followed;
-            idx
-        };
-        if g.nodes[idx].depth > 0 {
-            g.nodes[idx].depth = 0;
-            if g.wants_exploring(idx, 0) && !g.nodes[idx].spawned {
-                g.nodes[idx].spawned = true;
-                initial.push(idx);
+    let entries_len = entries.len();
+    let mut queue: Vec<Work> = Vec::with_capacity(entries_len);
+    let mut initial: Vec<usize> = Vec::with_capacity(entries_len);
+    let mut has_extensionless_path = false;
+
+    // Build `LocalIndexSets` concurrently on a rayon worker while registering initial entry nodes.
+    let register_entries =
+        |g: &mut Discoverer<'_>, initial: &mut Vec<usize>, has_extless: &mut bool| {
+            let check_dnf = !opts.do_not_follow.is_empty();
+            for e in entries {
+                let idx = match g.paths.entry(PathKey(e)) {
+                    std::collections::hash_map::Entry::Occupied(occ) => {
+                        occ.get().expect("entry paths are always Some")
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        let path = &vac.key().0;
+                        if !*has_extless && path_basename_has_no_dot(path) {
+                            *has_extless = true;
+                        }
+                        let rel = resolver.relative(path);
+                        let not_followed = !oxcruise_extract::is_source_path(path)
+                            || (check_dnf && opts.do_not_follow.is_match(&rel));
+                        let idx = g.nodes.len();
+                        g.nodes.push(Node {
+                            key: NodeKey::Path(path.clone()),
+                            kind: ModuleKind::Local,
+                            rel,
+                            depth: u32::MAX,
+                            not_followed,
+                            spawned: false,
+                            out: OutTargets::Unexpanded,
+                            processed: None,
+                        });
+                        vac.insert(Some(idx));
+                        idx
+                    }
+                };
+                if g.nodes[idx].depth > 0 {
+                    g.nodes[idx].depth = 0;
+                    if g.wants_exploring(idx, 0) && !g.nodes[idx].spawned {
+                        g.nodes[idx].spawned = true;
+                        initial.push(idx);
+                    }
+                }
             }
+        };
+
+    let local_sets: Option<LocalIndexSets> = if let Some(meta) = walk_meta {
+        if pool.current_num_threads() > 1 && entries_len >= 256 {
+            let mut sets_out: Option<LocalIndexSets> = None;
+            let sets_slot = &mut sets_out;
+            pool.in_place_scope(|s| {
+                s.spawn(move |_| {
+                    *sets_slot = LocalIndexSets::try_new(opts, meta, overlay);
+                });
+                register_entries(&mut g, &mut initial, &mut has_extensionless_path);
+            });
+            sets_out
+        } else {
+            register_entries(&mut g, &mut initial, &mut has_extensionless_path);
+            LocalIndexSets::try_new(opts, meta, overlay)
         }
-    }
+    } else {
+        register_entries(&mut g, &mut initial, &mut has_extensionless_path);
+        None
+    };
 
     let run_id = NEXT_DISCOVER_RUN_ID.fetch_add(1, Ordering::Relaxed);
     let mut known_pkgs: Option<KnownPkgJsonDirs> = None;
@@ -2524,7 +2679,7 @@ fn discover(
     // Process the entire initial entry batch with rayon work-stealing (no per-file channel traffic).
     if !initial.is_empty() {
         let local_index =
-            walk_meta.and_then(|meta| LocalIndex::try_new(opts, &g.paths, meta, overlay));
+            local_sets.map(|sets| sets.into_local_index(&g.paths, has_extensionless_path));
         let local_index_ref = local_index.as_ref();
         let nodes_ref = &g.nodes;
         let use_batched_io = cfg!(target_os = "macos")
@@ -3209,24 +3364,25 @@ fn freeze(
         Some(remap)
     };
 
-    let (manifests, manifest_of_node) = if opts.manifests {
+    let (reuse_manifests, pending_manifests, manifest_of_node) = if opts.manifests {
         if let Some(cache) = reusable_manifests
-            && let Some(reused) = try_reuse_manifests(resolver, cache, &d)
+            && let Some((decls, of_node)) = try_reuse_manifests(resolver, cache, &d)
         {
-            reused
+            (Some(decls), None, of_node)
         } else {
-            attach_manifests(opts, resolver, pool, &d, overlay)
+            let (sorted_manifests, of_node) = resolve_manifest_owners(resolver, &d);
+            (None, Some(sorted_manifests), of_node)
         }
     } else {
-        (vec![], vec![])
+        (Some(vec![]), None, vec![])
     };
 
-    let graph = if n >= 512 && pool.current_num_threads() > 1 {
-        let chunk_size = (n / (pool.current_num_threads() * 4)).clamp(128, 2048);
-        let remap_ref = remap.as_deref();
-        let manifest_ref = manifest_of_node.as_slice();
-        let chunks: Vec<FreezeChunk> = pool.install(|| {
-            d.nodes
+    let build_graph = |nodes: &mut [Node]| -> Graph {
+        if n >= 512 && pool.current_num_threads() > 1 {
+            let chunk_size = (n / (pool.current_num_threads() * 4)).clamp(128, 2048);
+            let remap_ref = remap.as_deref();
+            let manifest_ref = manifest_of_node.as_slice();
+            let chunks: Vec<FreezeChunk> = nodes
                 .par_chunks_mut(chunk_size)
                 .enumerate()
                 .map(|(chunk_idx, slice)| {
@@ -3239,50 +3395,65 @@ fn freeze(
                         opts.extract.symbols,
                     )
                 })
-                .collect()
-        });
-        let total_edges: usize = chunks.iter().map(|c| c.edges.len()).sum();
-        let mut modules = Vec::with_capacity(n);
-        let mut edges = Vec::with_capacity(total_edges);
-        let mut out_off = Vec::with_capacity(n + 1);
-        out_off.push(0u32);
-        let mut out_to = Vec::with_capacity(total_edges);
-        let mut out_flags = Vec::with_capacity(total_edges);
-        let mut acc = 0u32;
-        for chunk in chunks {
-            modules.extend(chunk.modules);
-            edges.extend(chunk.edges);
-            out_to.extend(chunk.out_to);
-            out_flags.extend(chunk.out_flags);
+                .collect();
+            let total_edges: usize = chunks.iter().map(|c| c.edges.len()).sum();
+            let mut modules = Vec::with_capacity(n);
+            let mut edges = Vec::with_capacity(total_edges);
+            let mut out_off = Vec::with_capacity(n + 1);
+            out_off.push(0u32);
+            let mut out_to = Vec::with_capacity(total_edges);
+            let mut out_flags = Vec::with_capacity(total_edges);
+            let mut acc = 0u32;
+            for chunk in chunks {
+                modules.extend(chunk.modules);
+                edges.extend(chunk.edges);
+                out_to.extend(chunk.out_to);
+                out_flags.extend(chunk.out_flags);
+                for count in chunk.out_counts {
+                    acc += count;
+                    out_off.push(acc);
+                }
+            }
+            Graph::from_ordered_parts(modules, edges, out_off, out_to, out_flags)
+        } else {
+            let chunk = materialize_chunk(
+                0,
+                nodes,
+                remap.as_deref(),
+                &manifest_of_node,
+                ws,
+                opts.extract.symbols,
+            );
+            let mut out_off = Vec::with_capacity(n + 1);
+            out_off.push(0u32);
+            let mut acc = 0u32;
             for count in chunk.out_counts {
                 acc += count;
                 out_off.push(acc);
             }
+            Graph::from_ordered_parts(
+                chunk.modules,
+                chunk.edges,
+                out_off,
+                chunk.out_to,
+                chunk.out_flags,
+            )
         }
-        Graph::from_ordered_parts(modules, edges, out_off, out_to, out_flags)
+    };
+
+    // Graph materialization only needs `manifest_of_node`, while declared manifest parsing
+    // (`PreloadedInstalled` + `tool_configs::discover`) only needs `sorted_manifests`. Overlap
+    // both on the pool so manifest I/O and graph CSR construction run concurrently.
+    let (graph, manifests) = if let Some(sorted_manifests) = pending_manifests {
+        pool.install(|| {
+            rayon::join(
+                || build_graph(&mut d.nodes),
+                || build_declared_manifests(opts, resolver, &sorted_manifests, overlay),
+            )
+        })
     } else {
-        let chunk = materialize_chunk(
-            0,
-            &mut d.nodes,
-            remap.as_deref(),
-            &manifest_of_node,
-            ws,
-            opts.extract.symbols,
-        );
-        let mut out_off = Vec::with_capacity(n + 1);
-        out_off.push(0u32);
-        let mut acc = 0u32;
-        for count in chunk.out_counts {
-            acc += count;
-            out_off.push(acc);
-        }
-        Graph::from_ordered_parts(
-            chunk.modules,
-            chunk.edges,
-            out_off,
-            chunk.out_to,
-            chunk.out_flags,
-        )
+        let graph = pool.install(|| build_graph(&mut d.nodes));
+        (graph, reuse_manifests.unwrap_or_default())
     };
 
     CruiseOutput {
@@ -3434,15 +3605,12 @@ fn export_of(e: ExportFact, from: Option<ModuleId>) -> Export {
     }
 }
 
-/// Find the `package.json` of every source module, record the index per node and return the
-/// declarations, sorted by path so the result does not depend on discovery order.
-fn attach_manifests(
-    opts: &CruiseOptions,
+/// Find the `package.json` of every source module and return the unique manifests sorted by
+/// directory alongside the per-node manifest index map.
+fn resolve_manifest_owners(
     resolver: &Resolver,
-    pool: &rayon::ThreadPool,
     d: &Discovered,
-    overlay: Option<&OverlayFs>,
-) -> (Vec<DeclaredManifest>, Vec<Option<u32>>) {
+) -> (Vec<Arc<Manifest>>, Vec<Option<u32>>) {
     let mut manifests_found: Vec<Arc<Manifest>> = vec![];
     let mut dir_to_slot: FxHashMap<PathKey, usize> = FxHashMap::default();
     #[cfg(unix)]
@@ -3531,9 +3699,24 @@ fn attach_manifests(
         manifest_of_node[node] = Some(remap[slot]);
     }
 
-    let sorted_manifests: Vec<&Arc<Manifest>> =
-        order.iter().map(|&slot| &manifests_found[slot]).collect();
+    let sorted_manifests: Vec<Arc<Manifest>> = order
+        .into_iter()
+        .map(|slot| Arc::clone(&manifests_found[slot]))
+        .collect();
+    (sorted_manifests, manifest_of_node)
+}
 
+/// Build [`DeclaredManifest`]s for `sorted_manifests` (including installed peer metadata and
+/// tool-config facts when requested). Called inside the active rayon pool so work steals freely.
+fn build_declared_manifests(
+    opts: &CruiseOptions,
+    resolver: &Resolver,
+    sorted_manifests: &[Arc<Manifest>],
+    overlay: Option<&OverlayFs>,
+) -> Vec<DeclaredManifest> {
+    if sorted_manifests.is_empty() {
+        return vec![];
+    }
     let preloaded = opts.manifest_peers.then(|| {
         let requests: Vec<(&Path, &str)> = sorted_manifests
             .iter()
@@ -3541,48 +3724,45 @@ fn attach_manifests(
             .collect();
         let candidates =
             PreloadedInstalled::candidate_paths(&requests, &opts.root, resolver.workspace());
-        let entries = pool.install(|| {
-            candidates
-                .into_par_iter()
-                .map(|(pkg_json, name)| {
-                    PreloadedInstalled::read_candidate(pkg_json, &name, overlay)
-                })
-                .collect()
-        });
+        let entries = candidates
+            .into_par_iter()
+            .map(|(pkg_json, name)| PreloadedInstalled::read_candidate(pkg_json, &name, overlay))
+            .collect();
         PreloadedInstalled::from_entries(entries)
     });
 
+    let canon_root = opts
+        .manifest_tool_configs
+        .then(|| std::fs::canonicalize(&opts.root).ok())
+        .flatten();
     // reading and scanning each file is independent; `collect` keeps the order of `sorted_manifests`
-    let decls = pool.install(|| {
-        sorted_manifests
-            .par_iter()
-            .map(|m| {
-                let (mut decl, pkg_json) = resolver.declared_manifest_with_preloaded(
-                    m,
-                    &opts.root,
-                    opts.manifest_peers,
-                    opts.manifest_tool_configs,
-                    preloaded.as_ref(),
-                );
-                if opts.manifest_tool_configs {
-                    decl.tool_configs = ALLOC.with(|a| {
-                        let mut alloc = a.borrow_mut();
-                        crate::tool_configs::discover(
-                            &opts.root,
-                            &m.dir,
-                            &decl,
-                            pkg_json.as_ref(),
-                            opts.manifest_tool_config_entries,
-                            overlay,
-                            &mut alloc,
-                        )
-                    });
-                }
-                decl
-            })
-            .collect()
-    });
-    (decls, manifest_of_node)
+    sorted_manifests
+        .par_iter()
+        .map(|m| {
+            let (mut decl, pkg_json) = resolver.declared_manifest_with_preloaded(
+                m,
+                &opts.root,
+                opts.manifest_peers,
+                opts.manifest_tool_configs,
+                preloaded.as_ref(),
+            );
+            if opts.manifest_tool_configs {
+                decl.tool_configs = ALLOC.with(|a| {
+                    let mut alloc = a.borrow_mut();
+                    crate::tool_configs::discover_with_canon_root(
+                        canon_root.as_deref(),
+                        &m.dir,
+                        &decl,
+                        pkg_json.as_ref(),
+                        opts.manifest_tool_config_entries,
+                        overlay,
+                        &mut alloc,
+                    )
+                });
+            }
+            decl
+        })
+        .collect()
 }
 
 /// Attempt to reuse Head's `DeclaredManifest`s when `!overlay.resolve_config_changed`, remapping each

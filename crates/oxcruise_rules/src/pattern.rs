@@ -52,6 +52,18 @@ enum Item {
         prefix: String,
         suffix: String,
     },
+    /// Exact glob with a single `{ident}` capture and no other wildcards (e.g. `src/features/{f}`):
+    /// matched by prefix + suffix + non-empty `/`-free capture span, avoiding regex compilation.
+    SingleCaptureExact {
+        prefix: String,
+        suffix: String,
+        name: String,
+    },
+    /// Literal prefix followed by `/**` (e.g. `src/**`): matches any path starting with `prefix/`.
+    GlobstarPrefix {
+        /// Includes trailing `/`, e.g. `"src/"`.
+        prefix_slash: String,
+    },
     Template(Template),
     /// Text and references only, so it names one path once the captures are known: compared as
     /// text, with no regex to compile per capture.
@@ -105,6 +117,22 @@ impl Item {
                 exact,
             })));
         }
+        if capturing && exact && !src.contains(['*', '?', '[', ']', '\\']) {
+            let mut spans = placeholder_spans(src);
+            if let Some((start, end, name)) = spans.next()
+                && spans.next().is_none()
+            {
+                let pre = &src[..start];
+                let suf = &src[end..];
+                if !pre.contains(['{', '}']) && !suf.contains(['{', '}']) {
+                    return Ok(CompiledPart::Ready(Item::SingleCaptureExact {
+                        prefix: pre.to_string(),
+                        suffix: suf.to_string(),
+                        name: name.to_string(),
+                    }));
+                }
+            }
+        }
         if !capturing && !src.is_empty() {
             if !src.contains(['*', '?', '[', ']', '{', '}', '\\']) {
                 let text = if !exact && src.len() > 1 {
@@ -117,6 +145,14 @@ impl Item {
                     exact,
                 }));
             }
+            if let Some(pre) = src.strip_suffix("/**")
+                && !pre.is_empty()
+                && !pre.contains(['*', '?', '[', ']', '{', '}', '\\'])
+            {
+                return Ok(CompiledPart::Ready(Item::GlobstarPrefix {
+                    prefix_slash: format!("{pre}/"),
+                }));
+            }
             if exact
                 && !src.contains(['?', '[', ']', '{', '}', '\\'])
                 && let Some((pre, suf)) = src.split_once('*')
@@ -127,6 +163,17 @@ impl Item {
                     suffix: suf.to_string(),
                 }));
             }
+        }
+        if capturing
+            && !src.is_empty()
+            && placeholder_spans(src).next().is_none()
+            && let Some(pre) = src.strip_suffix("/**")
+            && !pre.is_empty()
+            && !pre.contains(['*', '?', '[', ']', '{', '}', '\\'])
+        {
+            return Ok(CompiledPart::Ready(Item::GlobstarPrefix {
+                prefix_slash: format!("{pre}/"),
+            }));
         }
         let re_src = glob_regex(src, capturing, exact);
         if !capturing || placeholder_spans(src).next().is_none() {
@@ -157,6 +204,13 @@ impl Item {
                     && path.ends_with(suffix.as_str())
                     && !path[prefix.len()..path.len() - suffix.len()].contains('/')
             }
+            Item::SingleCaptureExact { prefix, suffix, .. } => {
+                path.len() > prefix.len() + suffix.len()
+                    && path.starts_with(prefix.as_str())
+                    && path.ends_with(suffix.as_str())
+                    && !path[prefix.len()..path.len() - suffix.len()].contains('/')
+            }
+            Item::GlobstarPrefix { prefix_slash } => path.starts_with(prefix_slash.as_str()),
             Item::Template(t) => t.regex(caps).is_some_and(|re| re.is_match(path)),
             Item::Literal { literal, exact } => literal.names(path, caps, *exact),
             Item::GlobstarLiteral { literal } => literal.names_descendant(path, caps),
@@ -349,7 +403,27 @@ impl PathPatterns {
                     }
                     caps
                 }),
-                Item::PlainLiteral { .. } | Item::SingleStarExact { .. } => i
+                Item::SingleCaptureExact {
+                    prefix,
+                    suffix,
+                    name,
+                } => {
+                    if path.len() > prefix.len() + suffix.len()
+                        && path.starts_with(prefix.as_str())
+                        && path.ends_with(suffix.as_str())
+                    {
+                        let mid = &path[prefix.len()..path.len() - suffix.len()];
+                        if !mid.contains('/') {
+                            let mut caps = Captures::default();
+                            caps.insert(name.clone(), mid.to_string());
+                            return Some(caps);
+                        }
+                    }
+                    None
+                }
+                Item::PlainLiteral { .. }
+                | Item::SingleStarExact { .. }
+                | Item::GlobstarPrefix { .. } => i
                     .is_match(path, &Captures::default())
                     .then(Captures::default),
                 Item::Template(_) | Item::Literal { .. } | Item::GlobstarLiteral { .. } => None,
@@ -372,6 +446,44 @@ impl PathPatterns {
                 .as_ref()
                 .is_some_and(|set| set.is_match(path));
         (!excluded).then_some(caps)
+    }
+
+    /// Allocation-free match check for a capturing pattern when the caller does not need the
+    /// captured values (falls back to `capture` only when a negated pattern references a capture).
+    pub fn matches_capturing(&self, path: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if !self.matches_prefix(path) {
+            return false;
+        }
+        let neg_uses_caps = self.negative.iter().any(|i| {
+            matches!(
+                i,
+                Item::Template(_) | Item::Literal { .. } | Item::GlobstarLiteral { .. }
+            )
+        });
+        if neg_uses_caps {
+            return self.capture(path).is_some();
+        }
+        let none = Captures::default();
+        let included = if self.positive.is_empty() && self.positive_set.is_none() {
+            true
+        } else {
+            self.positive.iter().any(|i| i.is_match(path, &none))
+                || self
+                    .positive_set
+                    .as_ref()
+                    .is_some_and(|set| set.is_match(path))
+        };
+        if !included {
+            return false;
+        }
+        !(self.negative.iter().any(|i| i.is_match(path, &none))
+            || self
+                .negative_set
+                .as_ref()
+                .is_some_and(|set| set.is_match(path)))
     }
 }
 

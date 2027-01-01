@@ -1038,10 +1038,15 @@ impl Engine {
             let cx = RuleCtx::new(&shared, &r.name, r.level);
             r.rule.prepare(&cx);
         });
-        let mut violations: Vec<Violation> = resolved
-            .par_iter()
-            .flat_map_iter(|r| run_rule(r, &shared))
-            .collect();
+        let rule_outputs: Vec<(Vec<Violation>, bool)> =
+            resolved.par_iter().map(|r| run_rule(r, &shared)).collect();
+        let all_cycles_pre_deduped =
+            rule_outputs.len() == 1 && externals.is_empty() && rule_outputs[0].1;
+        let mut violations: Vec<Violation> = if rule_outputs.len() == 1 {
+            rule_outputs.into_iter().next().unwrap().0
+        } else {
+            rule_outputs.into_iter().flat_map(|(v, _)| v).collect()
+        };
         let rules_elapsed = t_rules.elapsed();
 
         let mut notes = shared.warnings.into_inner().expect("poisoned");
@@ -1215,19 +1220,28 @@ impl Engine {
             .report_unused_disable_directives
             .to_violation_level()
             .map(|_| UsedDirectives::default());
-        if violations.iter().any(is_cycle_violation) {
-            let (cycle_violations, mut non_cycles): (Vec<_>, Vec<_>) =
-                violations.into_iter().partition(is_cycle_violation);
-            non_cycles.retain(|v| {
-                let hidden = is_suppressed(graph, v, used_directives.as_mut());
-                suppressed += usize::from(hidden);
-                !hidden
-            });
-            let (cycles, suppressed_cycles) =
-                dedupe_cycles(graph, cycle_violations, used_directives.as_mut());
-            suppressed += suppressed_cycles;
-            non_cycles.extend(cycles);
-            violations = non_cycles;
+        if all_cycles_pre_deduped && used_directives.is_none() {
+            // Single rule already deduplicated and verified zero suppressions on every emitted cycle.
+        } else if violations.iter().any(is_cycle_violation) {
+            if violations.iter().all(is_cycle_violation) {
+                let (cycles, suppressed_cycles) =
+                    dedupe_cycles(graph, violations, used_directives.as_mut());
+                suppressed += suppressed_cycles;
+                violations = cycles;
+            } else {
+                let (cycle_violations, mut non_cycles): (Vec<_>, Vec<_>) =
+                    violations.into_iter().partition(is_cycle_violation);
+                non_cycles.retain(|v| {
+                    let hidden = is_suppressed(graph, v, used_directives.as_mut());
+                    suppressed += usize::from(hidden);
+                    !hidden
+                });
+                let (cycles, suppressed_cycles) =
+                    dedupe_cycles(graph, cycle_violations, used_directives.as_mut());
+                suppressed += suppressed_cycles;
+                non_cycles.extend(cycles);
+                violations = non_cycles;
+            }
         } else {
             violations.retain(|v| {
                 let hidden = is_suppressed(graph, v, used_directives.as_mut());
@@ -1512,7 +1526,7 @@ struct Resolved<'e> {
     paths: Option<PathScope<'e>>,
 }
 
-fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> Vec<Violation> {
+fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> (Vec<Violation>, bool) {
     let g = shared.graph;
     let in_scope = |m: ModuleId| r.modules.as_ref().is_none_or(|s| s.contains(m.idx()));
     let new_cx = || RuleCtx::new(shared, &r.name, r.level);
@@ -1552,21 +1566,25 @@ fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> Vec<Violation> {
         out.extend(edges);
     }
 
+    let mut cycles_pre_deduped = false;
     if hooks.contains(Hooks::GRAPH) {
         // Whole-graph findings belong to the module they are reported on.
         let cx = new_cx().with_module_scope(r.modules.is_some());
         r.rule.check_graph(&cx);
-        out.extend(
-            cx.into_violations()
-                .into_iter()
-                .filter(|v| match &v.subject {
-                    // a path belongs to the setting its own path has
-                    Subject::Path(path) => r.paths.as_ref().is_none_or(|p| p.contains(path)),
-                    _ => in_scope(v.from),
-                }),
-        );
+        let pre_deduped = cx.cycles_pre_deduped.get() && out.is_empty() && r.modules.is_none();
+        let graph_viols = cx.into_violations();
+        if pre_deduped {
+            out = graph_viols;
+            cycles_pre_deduped = true;
+        } else {
+            out.extend(graph_viols.into_iter().filter(|v| match &v.subject {
+                // a path belongs to the setting its own path has
+                Subject::Path(path) => r.paths.as_ref().is_none_or(|p| p.contains(path)),
+                _ => in_scope(v.from),
+            }));
+        }
     }
-    out
+    (out, cycles_pre_deduped)
 }
 
 #[allow(clippy::type_complexity)]

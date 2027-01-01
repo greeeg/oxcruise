@@ -458,57 +458,97 @@ impl Rule for FolderStructure {
             }
             targets.extend(folder_hits);
 
-            // a file that `path` matches stands for its folder; scan per folder so we can skip
-            // folders that already matched (when no captures) or whose depth cannot match.
-            let files = tree.files_with_prefix(prefix);
-            if !files.is_empty() {
-                if !has_captures {
-                    let already = matched_folders.as_ref().expect("set when !has_captures");
-                    let mut last_dir: Option<&str> = None;
-                    let mut skip_dir = false;
-                    let mut dir_folder: Option<FolderId> = None;
-                    for f in files {
-                        let dir = parent_path(f);
-                        if last_dir != Some(dir) {
-                            last_dir = Some(dir);
-                            dir_folder = tree.folder_id(dir);
-                            skip_dir = dir_folder.is_none_or(|fid| {
-                                !tree.is_listed(fid)
-                                    || already.contains(fid.idx())
-                                    || exact_slashes.is_some_and(|want| {
-                                        let file_slashes = if dir.is_empty() {
-                                            0
-                                        } else {
-                                            dir.bytes().filter(|&b| b == b'/').count() + 1
-                                        };
-                                        file_slashes != want
-                                    })
-                            });
-                        }
-                        if skip_dir {
+            // a file that `path` matches stands for its folder; iterate candidate parent folders
+            // (instead of scanning every file) so already-matched folders, unlisted folders, and
+            // folders whose child depth cannot match `exact_slashes` are skipped in O(folders).
+            let folder_file_slashes = |dir: &str| -> usize {
+                if dir.is_empty() {
+                    0
+                } else {
+                    dir.bytes().filter(|&b| b == b'/').count() + 1
+                }
+            };
+            let extra_parent = if prefix.is_empty() {
+                None
+            } else {
+                let p = if let Some(stripped) = prefix.strip_suffix('/') {
+                    stripped
+                } else {
+                    parent_path(prefix)
+                };
+                tree.folder_id(p)
+            };
+            let check_folder_files =
+                |fid: FolderId,
+                 need_prefix_check: bool,
+                 out: &mut Vec<(usize, FolderId, Captures)>| {
+                    if !tree.is_listed(fid) {
+                        return;
+                    }
+                    if let Some(ref already) = matched_folders
+                        && already.contains(fid.idx())
+                    {
+                        return;
+                    }
+                    let dir = tree.folder(fid);
+                    if exact_slashes.is_some_and(|want| folder_file_slashes(dir) != want) {
+                        return;
+                    }
+                    for &file_idx in tree.child_files(fid) {
+                        let f = tree.file(file_idx);
+                        if need_prefix_check && !f.starts_with(prefix) {
                             continue;
                         }
                         if let Some(caps) = entry.path.capture(f) {
-                            let fid = dir_folder.expect("checked above");
-                            targets.push((i, fid, caps));
-                            skip_dir = true;
+                            out.push((i, fid, caps));
+                            if !has_captures {
+                                break;
+                            }
                         }
                     }
-                } else {
-                    let file_hits: Vec<(usize, FolderId, Captures)> = files
-                        .par_iter()
-                        .filter(|f| {
-                            exact_slashes
-                                .is_none_or(|want| f.bytes().filter(|&b| b == b'/').count() == want)
-                        })
-                        .filter_map(|f| {
-                            let caps = entry.path.capture(f)?;
-                            let folder = tree.folder_id(parent_path(f))?;
-                            Some((i, folder, caps))
-                        })
-                        .collect();
-                    targets.extend(file_hits);
+                };
+            if let Some(pfid) = extra_parent {
+                check_folder_files(pfid, !prefix.ends_with('/'), &mut targets);
+            }
+            if !has_captures {
+                for k in 0..folders.len() {
+                    let fid = FolderId((first.idx() + k) as u32);
+                    if extra_parent == Some(fid) {
+                        continue;
+                    }
+                    check_folder_files(fid, false, &mut targets);
                 }
+            } else {
+                let matched_ref = &matched_folders;
+                let file_hits: Vec<(usize, FolderId, Captures)> = (0..folders.len())
+                    .into_par_iter()
+                    .fold(Vec::new, |mut local, k| {
+                        let fid = FolderId((first.idx() + k) as u32);
+                        if extra_parent == Some(fid) || !tree.is_listed(fid) {
+                            return local;
+                        }
+                        if let Some(already) = matched_ref
+                            && already.contains(fid.idx())
+                        {
+                            return local;
+                        }
+                        let dir = tree.folder(fid);
+                        if exact_slashes.is_some_and(|want| folder_file_slashes(dir) != want) {
+                            return local;
+                        }
+                        for &file_idx in tree.child_files(fid) {
+                            let f = tree.file(file_idx);
+                            if let Some(caps) = entry.path.capture(f) {
+                                local.push((i, fid, caps));
+                            }
+                        }
+                        local
+                    })
+                    .reduce(Vec::new, |mut a, mut b| {
+                        a.append(&mut b);
+                        a
+                    });
+                targets.extend(file_hits);
             }
         }
 

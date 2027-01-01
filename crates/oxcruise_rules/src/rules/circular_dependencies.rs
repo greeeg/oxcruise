@@ -280,40 +280,188 @@ impl Rule for CircularDependencies {
             let runtime_only = !self.include_type_only;
             let rule_name = cx.rule;
             let level = cx.level;
-            let found: Vec<Violation> = plan
-                .searched
-                .par_iter()
-                .filter_map(|&e| {
-                    let cycle = shortest_cycle_compact(g, scc, e, runtime_only, removed)?;
-                    let first = g.module(cycle[0].module).path.as_str();
-                    let mut cap = "circular dependency: ".len() + first.len() + cycle.len() * 5;
-                    for step in &cycle {
-                        cap += g.module(step.module).path.len();
+            let make_violation = |e: EdgeId, cycle: Vec<CycleStep>| -> Violation {
+                let first = g.module(cycle[0].module).path.as_str();
+                let mut cap = "circular dependency: ".len() + first.len() + cycle.len() * 5;
+                for step in &cycle {
+                    cap += g.module(step.module).path.len();
+                }
+                let mut msg = String::with_capacity(cap);
+                msg.push_str("circular dependency: ");
+                for step in &cycle {
+                    msg.push_str(g.module(step.module).path.as_str());
+                    msg.push_str(" → ");
+                }
+                msg.push_str(first);
+                let edge = g.edge(e);
+                Violation {
+                    rule: rule_name.to_string(),
+                    level,
+                    from: edge.from,
+                    to: Some(edge.to),
+                    edge: Some(e),
+                    message: msg,
+                    loc: edge.loc,
+                    path: cycle,
+                    subject: oxcruise_core::Subject::Module,
+                    detail: None,
+                    fix: None,
+                }
+            };
+
+            if plan.searched.len() >= 1024 && !cx.has_module_scope {
+                use std::hash::{Hash as _, Hasher as _};
+
+                #[derive(PartialEq, Eq, Hash)]
+                enum CycleKey {
+                    Inline { len: u8, buf: [u32; 8] },
+                    Heap(Vec<u32>),
+                }
+
+                fn canonical_key(path: &[CycleStep]) -> CycleKey {
+                    let len = path.len();
+                    let mut min_pos = 0usize;
+                    let mut min_id = u32::MAX;
+                    for (i, step) in path.iter().enumerate() {
+                        if step.module.0 < min_id {
+                            min_id = step.module.0;
+                            min_pos = i;
+                        }
                     }
-                    let mut msg = String::with_capacity(cap);
-                    msg.push_str("circular dependency: ");
-                    for step in &cycle {
-                        msg.push_str(g.module(step.module).path.as_str());
-                        msg.push_str(" → ");
+                    if len <= 8 {
+                        let mut buf = [0u32; 8];
+                        for (dst_i, dst) in buf[..len].iter_mut().enumerate() {
+                            let src_i = if min_pos + dst_i < len {
+                                min_pos + dst_i
+                            } else {
+                                min_pos + dst_i - len
+                            };
+                            *dst = path[src_i].module.0;
+                        }
+                        CycleKey::Inline {
+                            len: len as u8,
+                            buf,
+                        }
+                    } else {
+                        let mut ids = Vec::with_capacity(len);
+                        for step in &path[min_pos..] {
+                            ids.push(step.module.0);
+                        }
+                        for step in &path[..min_pos] {
+                            ids.push(step.module.0);
+                        }
+                        CycleKey::Heap(ids)
                     }
-                    msg.push_str(first);
-                    let edge = g.edge(e);
-                    Some(Violation {
-                        rule: rule_name.to_string(),
-                        level,
-                        from: edge.from,
-                        to: Some(edge.to),
-                        edge: Some(e),
-                        message: msg,
-                        loc: edge.loc,
-                        path: cycle,
-                        subject: oxcruise_core::Subject::Module,
-                        detail: None,
-                        fix: None,
+                }
+
+                const SHARDS: usize = 32;
+                const SHARD_MASK: usize = SHARDS - 1;
+                type ShardItem = (CycleKey, ModuleId, EdgeId, Vec<CycleStep>);
+                type ShardBatch = (Vec<Vec<ShardItem>>, Vec<(EdgeId, Vec<CycleStep>)>);
+
+                // Deduplicate unsuppressed cycles in parallel before formatting messages or
+                // constructing `Violation` structs; any cycle touching a suppression directive is
+                // passed through directly so `Engine` records exact directive usage and counts.
+                let batches: Vec<ShardBatch> = plan
+                    .searched
+                    .par_iter()
+                    .fold(
+                        || {
+                            (
+                                (0..SHARDS)
+                                    .map(|_| Vec::<ShardItem>::new())
+                                    .collect::<Vec<_>>(),
+                                Vec::<(EdgeId, Vec<CycleStep>)>::new(),
+                            )
+                        },
+                        |(mut shards, mut passthrough), &e| {
+                            if let Some(cycle) =
+                                shortest_cycle_compact(g, scc, e, runtime_only, removed)
+                            {
+                                let edge = g.edge(e);
+                                let has_any_supp = !g.module(edge.from).suppressed.is_empty()
+                                    || !edge.suppressed.is_empty()
+                                    || cycle.iter().any(|s| {
+                                        s.edge.is_some_and(|eid| !g.edge(eid).suppressed.is_empty())
+                                    });
+                                if has_any_supp {
+                                    passthrough.push((e, cycle));
+                                } else {
+                                    let key = canonical_key(&cycle);
+                                    let mut h = rustc_hash::FxHasher::default();
+                                    key.hash(&mut h);
+                                    let shard = ((h.finish() >> 32) as usize) & SHARD_MASK;
+                                    shards[shard].push((key, edge.from, e, cycle));
+                                }
+                            }
+                            (shards, passthrough)
+                        },
+                    )
+                    .collect();
+
+                let mut by_shard: Vec<Vec<Vec<ShardItem>>> = (0..SHARDS)
+                    .map(|_| Vec::with_capacity(batches.len()))
+                    .collect();
+                let mut passthrough_all: Vec<(EdgeId, Vec<CycleStep>)> = Vec::new();
+                for (mut shards, mut pt) in batches {
+                    for (s, items) in shards.drain(..).enumerate() {
+                        if !items.is_empty() {
+                            by_shard[s].push(items);
+                        }
+                    }
+                    passthrough_all.append(&mut pt);
+                }
+
+                let shard_winners: Vec<Vec<Violation>> = by_shard
+                    .into_par_iter()
+                    .map(|shard_batches| {
+                        let cap: usize = shard_batches.iter().map(Vec::len).sum();
+                        let mut map: FxHashMap<CycleKey, (ModuleId, EdgeId, Vec<CycleStep>)> =
+                            FxHashMap::with_capacity_and_hasher(cap / 2, Default::default());
+                        for batch in shard_batches {
+                            for (key, from, e, cycle) in batch {
+                                match map.entry(key) {
+                                    std::collections::hash_map::Entry::Vacant(slot) => {
+                                        slot.insert((from, e, cycle));
+                                    }
+                                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                        let cur = slot.get_mut();
+                                        if (from, e) < (cur.0, cur.1) {
+                                            *cur = (from, e, cycle);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        map.into_values()
+                            .map(|(_, e, cycle)| make_violation(e, cycle))
+                            .collect()
                     })
-                })
-                .collect();
-            cx.extend(found);
+                    .collect();
+
+                for winners in shard_winners {
+                    cx.extend(winners);
+                }
+                if !passthrough_all.is_empty() {
+                    let pt_viols: Vec<Violation> = passthrough_all
+                        .into_par_iter()
+                        .map(|(e, cycle)| make_violation(e, cycle))
+                        .collect();
+                    cx.extend(pt_viols);
+                } else if self.folders.is_empty() && plan.omitted.is_empty() {
+                    cx.mark_cycles_pre_deduped();
+                }
+            } else {
+                let found: Vec<Violation> = plan
+                    .searched
+                    .par_iter()
+                    .filter_map(|&e| {
+                        let cycle = shortest_cycle_compact(g, scc, e, runtime_only, removed)?;
+                        Some(make_violation(e, cycle))
+                    })
+                    .collect();
+                cx.extend(found);
+            }
         }
         if self.folders.is_empty() {
             return;
@@ -343,7 +491,13 @@ impl<'g> FolderMap<'g> {
             return known;
         }
         let found = self.folder_of_dir(parent_path(dir)).or_else(|| {
-            (dir.starts_with(self.path.prefix()) && self.path.capture(dir).is_some()).then(|| {
+            (self
+                .path
+                .exact_slashes()
+                .is_none_or(|want| dir.bytes().filter(|&b| b == b'/').count() == want)
+                && dir.starts_with(self.path.prefix())
+                && self.path.is_match(dir))
+            .then(|| {
                 let next = self.names.len() as u32;
                 let id = *self.ids.entry(dir).or_insert(next);
                 if id == next {

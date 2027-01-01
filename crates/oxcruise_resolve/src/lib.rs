@@ -68,6 +68,13 @@ pub enum StylesheetResolveMode {
     JsFirst,
 }
 
+/// Workspace and manifest cache prepared ahead of [`Resolver`] construction so workspace
+/// discovery can overlap with entry directory walking.
+pub struct PreloadedWorkspace {
+    manifests: manifest::ManifestCache,
+    workspace: Workspace,
+}
+
 pub struct Resolver {
     esm: OxcBackend,
     cjs: OxcBackend,
@@ -84,6 +91,29 @@ pub struct Resolver {
 impl Resolver {
     pub fn new(config: ResolveConfig) -> Self {
         Self::new_with_pkg_json_dirs(config, None)
+    }
+
+    /// Discover workspace packages and seed a [`ManifestCache`] ahead of [`Resolver`]
+    /// construction. Pass the result to [`Resolver::new_with_preloaded_workspace`].
+    pub fn preload_workspace(
+        root: &Path,
+        overlay: Option<std::sync::Arc<OverlayFs>>,
+        threads: Option<usize>,
+    ) -> PreloadedWorkspace {
+        let manifests = manifest::ManifestCache::new(overlay);
+        let workspace = Workspace::discover_seeded(root, &manifests, threads, None);
+        PreloadedWorkspace {
+            manifests,
+            workspace,
+        }
+    }
+
+    /// Build a resolver from a [`PreloadedWorkspace`] discovered concurrently with entry walking.
+    pub fn new_with_preloaded_workspace(
+        config: ResolveConfig,
+        preloaded: PreloadedWorkspace,
+    ) -> Self {
+        Self::with_parts(config, preloaded.manifests, preloaded.workspace)
     }
 
     /// Build a resolver, optionally reusing pre-walked directories containing `package.json`

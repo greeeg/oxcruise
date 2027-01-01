@@ -579,8 +579,41 @@ const DEP_LOCAL_TYPE_EXPORT: DepKinds = DepKinds::LOCAL
     .union(DepKinds::TYPE_ONLY)
     .union(DepKinds::EXPORT);
 const DEP_LOCAL_REQUIRE: DepKinds = DepKinds::LOCAL.union(DepKinds::REQUIRE);
+const DEP_LOCAL_TSPATHS_IMPORT: DepKinds = DepKinds::LOCAL
+    .union(DepKinds::ALIASED)
+    .union(DepKinds::ALIASED_TSCONFIG)
+    .union(DepKinds::ALIASED_TSCONFIG_PATHS)
+    .union(DepKinds::IMPORT);
+const DEP_LOCAL_TSPATHS_TYPE_IMPORT: DepKinds = DEP_LOCAL_TSPATHS_IMPORT.union(DepKinds::TYPE_ONLY);
+const DEP_LOCAL_TSPATHS_EXPORT: DepKinds = DepKinds::LOCAL
+    .union(DepKinds::ALIASED)
+    .union(DepKinds::ALIASED_TSCONFIG)
+    .union(DepKinds::ALIASED_TSCONFIG_PATHS)
+    .union(DepKinds::EXPORT);
+const DEP_LOCAL_WORKSPACE_IMPORT: DepKinds = DepKinds::LOCAL
+    .union(DepKinds::ALIASED)
+    .union(DepKinds::ALIASED_WORKSPACE)
+    .union(DepKinds::IMPORT);
+const DEP_LOCAL_WORKSPACE_TYPE_IMPORT: DepKinds =
+    DEP_LOCAL_WORKSPACE_IMPORT.union(DepKinds::TYPE_ONLY);
 const DEP_CORE_IMPORT: DepKinds = DepKinds::CORE.union(DepKinds::IMPORT);
 const DEP_NPM_IMPORT: DepKinds = DepKinds::NPM.union(DepKinds::IMPORT);
+const DEP_NPM_TYPE_IMPORT: DepKinds = DepKinds::NPM
+    .union(DepKinds::TYPE_ONLY)
+    .union(DepKinds::IMPORT);
+const DEP_NPM_DEV_IMPORT: DepKinds = DepKinds::NPM
+    .union(DepKinds::NPM_DEV)
+    .union(DepKinds::IMPORT);
+const DEP_NPM_DEV_TYPE_IMPORT: DepKinds = DEP_NPM_DEV_IMPORT.union(DepKinds::TYPE_ONLY);
+const DEP_NPM_PEER_IMPORT: DepKinds = DepKinds::NPM
+    .union(DepKinds::NPM_PEER)
+    .union(DepKinds::IMPORT);
+const DEP_NPM_UNKNOWN_IMPORT: DepKinds = DepKinds::NPM
+    .union(DepKinds::NPM_UNKNOWN)
+    .union(DepKinds::IMPORT);
+const DEP_NPM_NO_PKG_IMPORT: DepKinds = DepKinds::NPM
+    .union(DepKinds::NPM_NO_PKG)
+    .union(DepKinds::IMPORT);
 
 #[inline]
 fn write_dep_kinds_10(buf: &mut Vec<u8>, kinds: DepKinds) {
@@ -599,8 +632,41 @@ fn write_dep_kinds_10(buf: &mut Vec<u8>, kinds: DepKinds) {
         DEP_LOCAL_REQUIRE => {
             Some(b"[\n            \"local\",\n            \"require\"\n          ]")
         }
+        DEP_LOCAL_TSPATHS_IMPORT => Some(
+            b"[\n            \"local\",\n            \"aliased\",\n            \"aliased-tsconfig\",\n            \"aliased-tsconfig-paths\",\n            \"import\"\n          ]",
+        ),
+        DEP_LOCAL_TSPATHS_TYPE_IMPORT => Some(
+            b"[\n            \"local\",\n            \"aliased\",\n            \"aliased-tsconfig\",\n            \"aliased-tsconfig-paths\",\n            \"type-only\",\n            \"import\"\n          ]",
+        ),
+        DEP_LOCAL_TSPATHS_EXPORT => Some(
+            b"[\n            \"local\",\n            \"aliased\",\n            \"aliased-tsconfig\",\n            \"aliased-tsconfig-paths\",\n            \"export\"\n          ]",
+        ),
+        DEP_LOCAL_WORKSPACE_IMPORT => Some(
+            b"[\n            \"local\",\n            \"aliased\",\n            \"aliased-workspace\",\n            \"import\"\n          ]",
+        ),
+        DEP_LOCAL_WORKSPACE_TYPE_IMPORT => Some(
+            b"[\n            \"local\",\n            \"aliased\",\n            \"aliased-workspace\",\n            \"type-only\",\n            \"import\"\n          ]",
+        ),
         DEP_CORE_IMPORT => Some(b"[\n            \"core\",\n            \"import\"\n          ]"),
         DEP_NPM_IMPORT => Some(b"[\n            \"npm\",\n            \"import\"\n          ]"),
+        DEP_NPM_TYPE_IMPORT => Some(
+            b"[\n            \"npm\",\n            \"type-only\",\n            \"import\"\n          ]",
+        ),
+        DEP_NPM_DEV_IMPORT => Some(
+            b"[\n            \"npm\",\n            \"npm-dev\",\n            \"import\"\n          ]",
+        ),
+        DEP_NPM_DEV_TYPE_IMPORT => Some(
+            b"[\n            \"npm\",\n            \"npm-dev\",\n            \"type-only\",\n            \"import\"\n          ]",
+        ),
+        DEP_NPM_PEER_IMPORT => Some(
+            b"[\n            \"npm\",\n            \"npm-peer\",\n            \"import\"\n          ]",
+        ),
+        DEP_NPM_UNKNOWN_IMPORT => Some(
+            b"[\n            \"npm\",\n            \"npm-unknown\",\n            \"import\"\n          ]",
+        ),
+        DEP_NPM_NO_PKG_IMPORT => Some(
+            b"[\n            \"npm\",\n            \"npm-no-pkg\",\n            \"import\"\n          ]",
+        ),
         _ => None,
     };
     if let Some(bytes) = static_bytes {

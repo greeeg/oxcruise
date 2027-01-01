@@ -398,6 +398,11 @@ impl Graph {
     pub fn edge(&self, id: EdgeId) -> &Edge {
         &self.edges[id.idx()]
     }
+    /// Target module of `id` from the compact 4-byte CSR table (avoids loading the full `Edge`).
+    #[inline]
+    pub fn edge_target(&self, id: EdgeId) -> ModuleId {
+        self.out_to[id.idx()]
+    }
     pub fn module_ids(&self) -> impl Iterator<Item = ModuleId> + use<> {
         (0..self.modules.len() as u32).map(ModuleId)
     }

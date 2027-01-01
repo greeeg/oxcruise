@@ -123,10 +123,11 @@ impl FileTree {
             folder_parent.push(p);
             folder_counts[p as usize + 1] += 1;
         }
-        let mut file_parent: Vec<u32> = Vec::with_capacity(files.len());
+        // Run-length encode `(parent_id, start_file, count)` since sorted `files` cluster by folder.
+        let mut file_runs: Vec<(u32, u32, u32)> = Vec::with_capacity(n);
         let mut last_parent_str = "";
         let mut last_parent_id = 0u32;
-        for f in &files {
+        for (i, f) in files.iter().enumerate() {
             let p_str = parent_path(f);
             let p = if p_str == last_parent_str {
                 last_parent_id
@@ -136,8 +137,15 @@ impl FileTree {
                 last_parent_id = id;
                 id
             };
-            file_parent.push(p);
             file_counts[p as usize + 1] += 1;
+            if let Some(last) = file_runs.last_mut()
+                && last.0 == p
+                && last.1 + last.2 == i as u32
+            {
+                last.2 += 1;
+            } else {
+                file_runs.push((p, i as u32, 1));
+            }
         }
         for i in 0..n {
             folder_counts[i + 1] += folder_counts[i];
@@ -154,9 +162,13 @@ impl FileTree {
             child_folders[folder_cursor[p] as usize] = FolderId((idx + 1) as u32);
             folder_cursor[p] += 1;
         }
-        for (i, &p) in file_parent.iter().enumerate() {
-            child_files[file_cursor[p as usize] as usize] = i as u32;
-            file_cursor[p as usize] += 1;
+        for (p, start, count) in file_runs {
+            let dst_start = file_cursor[p as usize] as usize;
+            let dst = &mut child_files[dst_start..dst_start + count as usize];
+            for (k, slot) in dst.iter_mut().enumerate() {
+                *slot = start + k as u32;
+            }
+            file_cursor[p as usize] += count;
         }
 
         FileTree {
