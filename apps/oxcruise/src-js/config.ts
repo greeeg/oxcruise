@@ -1,6 +1,6 @@
 // Evaluates a JS/TS config inside this Node process and hands it to Rust as JSON.
 
-import { importModule } from "./import.ts";
+import { importModule, tsImportHint } from "./import.ts";
 
 type ConfigObj = Record<string, unknown>;
 
@@ -123,7 +123,7 @@ export async function loadJsConfig(path: string): Promise<string> {
   try {
     mod = (await importModule(path)) as { default?: unknown };
   } catch (e) {
-    const hint = /\.[cm]?ts$/.test(path) ? " (TypeScript configs need Node >= 22.18)" : "";
+    const hint = tsImportHint(path, "config");
     throw new Error(
       `cannot evaluate ${path}: ${e instanceof Error ? e.message : String(e)}${hint}`,
     );

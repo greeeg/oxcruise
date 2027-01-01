@@ -36,7 +36,20 @@ The `--visualize` mode writes a self-contained HTML report with a map of your mo
 npx oxcruise --visualize
 ```
 
-[Try an example output](https://cal-diy-visualizer.oxcruise.dev/). It shows the architecture of [Cal.com](https://github.com/calcom/cal.com).
+[Open the interactive example](https://cal-diy-visualizer.oxcruise.dev/). It shows the architecture of [Cal.com](https://github.com/calcom/cal.com).
+
+[![Interactive architecture map of Cal.com packages](/visualizer-map.png)](https://cal-diy-visualizer.oxcruise.dev/)
+
+## Performance at a glance
+
+These results come from a real monorepo ([`twentyhq/twenty`](https://github.com/twentyhq/twenty) `v2.9.0`, 20,437 modules across 19 TypeScript workspaces) on an 11-core Apple M3 Pro.
+
+| Workload | Oxcruise (cold) | Fallow 4.2 (cold) | Knip 6.59 | dependency-cruiser 18.9 |
+| --- | --- | --- | --- | --- |
+| Dead code | 0.27 s / 253 MB | 1.33 s / 540 MB (5.0×) | 2.73 s / 849 MB (10.2×) | — |
+| Circular dependencies | 0.25 s / 211 MB | 1.23 s / 532 MB (4.8×) | — | 35.22 s / 1671 MB (138.8×) |
+
+See [Performance](/features/performance) for full tables, warm-cache runs, and reproduction commands.
 
 ## Why use Oxcruise
 

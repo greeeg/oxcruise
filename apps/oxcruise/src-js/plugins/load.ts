@@ -3,7 +3,7 @@
 import { createRequire } from "node:module";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { importModule } from "../import.ts";
+import { importModule, tsImportHint } from "../import.ts";
 import type { PluginDefinition } from "./types.ts";
 
 export interface LoadedPlugin {
@@ -182,7 +182,7 @@ export async function loadPlugin(
   try {
     mod = (await importModule(source)) as { default?: unknown };
   } catch (e) {
-    const hint = /\.[cm]?ts$/.test(source) ? " (TypeScript plugins need Node >= 22.18)" : "";
+    const hint = tsImportHint(source, "plugin");
     throw new Error(
       `failed to import ${source}: ${e instanceof Error ? e.message : String(e)}${hint}`,
     );
