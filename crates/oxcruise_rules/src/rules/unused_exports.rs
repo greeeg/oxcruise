@@ -44,7 +44,7 @@ pub enum MemberFilter {
 
 impl Default for MemberFilter {
     fn default() -> Self {
-        MemberFilter::Switch(true)
+        Self::Switch(true)
     }
 }
 
@@ -53,7 +53,7 @@ impl<'de> Deserialize<'de> for MemberFilter {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         match serde_json::Value::deserialize(d)? {
-            serde_json::Value::Bool(b) => Ok(MemberFilter::Switch(b)),
+            serde_json::Value::Bool(b) => Ok(Self::Switch(b)),
             obj @ serde_json::Value::Object(_) => MemberKinds::deserialize(&obj)
                 .map(MemberFilter::Kinds)
                 .map_err(D::Error::custom),
@@ -67,15 +67,15 @@ impl<'de> Deserialize<'de> for MemberFilter {
 impl MemberFilter {
     pub fn is_any_enabled(&self) -> bool {
         match self {
-            MemberFilter::Switch(on) => *on,
-            MemberFilter::Kinds(k) => k.r#enum || k.namespace,
+            Self::Switch(on) => *on,
+            Self::Kinds(k) => k.r#enum || k.namespace,
         }
     }
 
     pub fn checks(&self, kind: MemberKind) -> bool {
         match self {
-            MemberFilter::Switch(on) => *on,
-            MemberFilter::Kinds(k) => match kind {
+            Self::Switch(on) => *on,
+            Self::Kinds(k) => match kind {
                 MemberKind::Enum => k.r#enum,
                 MemberKind::Namespace => k.namespace,
             },
@@ -101,9 +101,9 @@ pub enum DuplicateExports {
 impl DuplicateExports {
     pub fn reports(self, first: &str, name: &str) -> bool {
         match self {
-            DuplicateExports::All => true,
-            DuplicateExports::Aliases => first != "default" && name != "default",
-            DuplicateExports::Off => false,
+            Self::All => true,
+            Self::Aliases => first != "default" && name != "default",
+            Self::Off => false,
         }
     }
 }
@@ -147,7 +147,7 @@ pub struct UnusedExportsConfig {
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub test: Vec<String>,
-    /// JSDoc tags that mark an export as intentionally retained (built-in `@public`, `@internal`,
+    /// `JSDoc` tags that mark an export as intentionally retained (built-in `@public`, `@internal`,
     /// `@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).
     /// Defaults to `["@public", "@ignore"]`.
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
@@ -248,7 +248,7 @@ declare_rule! {
     UnusedExports, category = suspicious, version = "0.1.0", config = UnusedExportsConfig
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UnusedExports {
     config: UnusedExportsConfig,
     ignore_flags: ExportFlags,
@@ -266,6 +266,12 @@ pub struct UnusedExports {
     non_prod: OnceLock<BitSet>,
     /// Active framework conventions that declare `exports`, indexed by manifest id.
     framework_convs: OnceLock<Vec<Vec<&'static crate::conventions::Convention>>>,
+}
+
+impl Default for UnusedExports {
+    fn default() -> Self {
+        Self::from_configuration(serde_json::Value::Null).expect("default config is valid")
+    }
 }
 
 impl UnusedExports {
@@ -482,7 +488,8 @@ impl Rule for UnusedExports {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let config: UnusedExportsConfig = parse_options(Self::NAME, value)?;
-        crate::conventions::validate_filter(&config.conventions)?;
+        let wrap = |e: String| format!("invalid options for `{}`: {e}", Self::NAME);
+        crate::conventions::validate_filter(&config.conventions).map_err(wrap)?;
         let mut ignore_flags = ExportFlags::empty();
         let mut ignore_custom_tags: Vec<String> = vec![];
         for tag in &config.ignore_tagged {
@@ -515,22 +522,18 @@ impl Rule for UnusedExports {
         Ok(Self {
             ignore_flags,
             ignore_custom_tags: ignore_custom_tags.into(),
-            entries: Some(Arc::new(PathPatterns::new(
-                &config.entries,
-                Role::Referencing,
-            )?)),
-            dev_entries: Some(Arc::new(PathPatterns::new(
-                &config.dev_entries,
-                Role::Referencing,
-            )?)),
-            ignore: Some(Arc::new(PathPatterns::new(
-                &config.ignore,
-                Role::Referencing,
-            )?)),
-            test: Some(Arc::new(PathPatterns::new(
-                &config.test,
-                Role::Referencing,
-            )?)),
+            entries: Some(Arc::new(
+                PathPatterns::new(&config.entries, Role::Referencing).map_err(wrap)?,
+            )),
+            dev_entries: Some(Arc::new(
+                PathPatterns::new(&config.dev_entries, Role::Referencing).map_err(wrap)?,
+            )),
+            ignore: Some(Arc::new(
+                PathPatterns::new(&config.ignore, Role::Referencing).map_err(wrap)?,
+            )),
+            test: Some(Arc::new(
+                PathPatterns::new(&config.test, Role::Referencing).map_err(wrap)?,
+            )),
             config,
             usage: OnceLock::new(),
             full_usage: OnceLock::new(),

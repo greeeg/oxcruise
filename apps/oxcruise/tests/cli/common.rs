@@ -3,30 +3,30 @@ use std::process::Command;
 
 use oxcruise::{CliRunResult, CliRunner};
 
-pub fn fixture() -> PathBuf {
+pub(crate) fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/monorepo")
         .canonicalize()
         .unwrap()
 }
 
-pub fn unused_fixture() -> PathBuf {
+pub(crate) fn unused_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unused")
 }
 
-pub fn folder_structure_fixture() -> PathBuf {
+pub(crate) fn folder_structure_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/folder-structure")
 }
 
-pub struct Out {
+pub(crate) struct Out {
     pub result: CliRunResult,
     pub stdout: String,
     pub stderr: String,
 }
 
-pub fn run_in(cwd: &Path, args: &[&str]) -> Out {
+pub(crate) fn run_in(cwd: &Path, args: &[&str]) -> Out {
     let (mut out, mut err) = (vec![], vec![]);
-    let result = CliRunner::new(args.iter().map(|s| s.to_string()).collect())
+    let result = CliRunner::new(args.iter().map(std::string::ToString::to_string).collect())
         .with_cwd(cwd.to_path_buf())
         .run(&mut out, &mut err);
     // Replace the canonical path first: on macOS the raw temp dir (`/var/...`) is a
@@ -51,17 +51,17 @@ pub fn run_in(cwd: &Path, args: &[&str]) -> Out {
     }
 }
 
-pub fn run(args: &[&str]) -> Out {
+pub(crate) fn run(args: &[&str]) -> Out {
     run_in(&fixture(), args)
 }
 
 /// Snapshot name derived from the arguments, e.g. `packages_-f_github`.
-pub fn name(args: &[&str]) -> String {
+pub(crate) fn name(args: &[&str]) -> String {
     args.join("_").replace(['/', '*', ' '], "-")
 }
 
 /// Asserts an insta snapshot stored in `apps/oxcruise/tests/snapshots/cli__<name>.snap`.
-pub fn assert_cli_snapshot(snap_name: &str, value: impl AsRef<str>) {
+pub(crate) fn assert_cli_snapshot(snap_name: &str, value: impl AsRef<str>) {
     let mut settings = insta::Settings::clone_current();
     settings.set_snapshot_path("../snapshots");
     settings.set_prepend_module_to_snapshot(false);
@@ -71,7 +71,7 @@ pub fn assert_cli_snapshot(snap_name: &str, value: impl AsRef<str>) {
     });
 }
 
-pub fn snap(args: &[&str]) -> Out {
+pub(crate) fn snap(args: &[&str]) -> Out {
     let o = run(args);
     assert_cli_snapshot(
         &name(args),
@@ -85,7 +85,7 @@ pub fn snap(args: &[&str]) -> Out {
     o
 }
 
-pub fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+pub(crate) fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     for (p, c) in files {
         let path = d.path().join(p);
@@ -95,7 +95,7 @@ pub fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
     d
 }
 
-pub fn copy_dir(from: &Path, to: &Path) {
+pub(crate) fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -108,7 +108,7 @@ pub fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-pub fn report(o: &Out) -> String {
+pub(crate) fn report(o: &Out) -> String {
     format!(
         "exit: {}\n--- stdout\n{}\n--- stderr\n{}",
         o.result.code(),
@@ -117,7 +117,7 @@ pub fn report(o: &Out) -> String {
     )
 }
 
-pub fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -131,7 +131,7 @@ pub fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-pub fn init_git_repo(dir: &Path) {
+pub(crate) fn init_git_repo(dir: &Path) {
     git(dir, &["init", "-q"]);
     git(dir, &["config", "user.email", "test@example.com"]);
     git(dir, &["config", "user.name", "Test"]);
@@ -141,7 +141,7 @@ pub fn init_git_repo(dir: &Path) {
     git(dir, &["branch", "-M", "main"]);
 }
 
-pub fn extract_viz_data(html: &str) -> serde_json::Value {
+pub(crate) fn extract_viz_data(html: &str) -> serde_json::Value {
     let prefix = "globalThis.OXCRUISE_DATA = JSON.parse('";
     let start = html.find(prefix).expect("inline OXCRUISE_DATA") + prefix.len();
     let end = html[start..]

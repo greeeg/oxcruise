@@ -77,7 +77,7 @@ pub trait ExternalRules: Send + Sync {
     /// Is there a plugin rule with this fully qualified name (`acme/max-fan-out`)?
     fn rule_exists(&self, name: &str) -> bool;
 
-    /// Custom JSDoc tag names (without leading `@`) requested by loaded plugins (`jsdocTags`).
+    /// Custom `JSDoc` tag names (without leading `@`) requested by loaded plugins (`jsdocTags`).
     fn custom_jsdoc_tags(&self) -> Vec<String> {
         vec![]
     }
@@ -85,6 +85,16 @@ pub trait ExternalRules: Send + Sync {
     /// Whether a loaded plugin rule declares automatic fixes (`meta.fixable` / `meta.fixKind`).
     fn rule_fix_kind(&self, _name: &str) -> Option<oxcruise_core::FixKind> {
         None
+    }
+
+    /// Documentation string for a loaded plugin rule (`meta.docs`).
+    fn rule_docs(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Drain non-fatal warnings emitted via `ctx.warn()` during the last `run()` call.
+    fn take_warnings(&self) -> Vec<String> {
+        vec![]
     }
 
     /// Set whether the host retains its last encoded graph buffer, returning the previous value.

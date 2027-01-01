@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use regex::{Regex, RegexSet};
 use rustc_hash::FxHashMap;
 
-pub type Captures = FxHashMap<String, String>;
+pub(crate) type Captures = FxHashMap<String, String>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
+pub(crate) enum Role {
     /// Defines captures (`from` side).
     Capturing,
     /// Refers to captures (`to` side) and ordinary standalone patterns.
@@ -25,7 +25,7 @@ pub enum Role {
 }
 
 #[derive(Debug)]
-pub struct PathPatterns {
+pub(crate) struct PathPatterns {
     positive: Vec<Item>,
     negative: Vec<Item>,
     /// Combined automaton when `positive` has 2+ non-capturing static regexes.
@@ -103,15 +103,15 @@ impl Item {
         let src = glob.strip_prefix("./").unwrap_or(glob);
         if !capturing && placeholder_spans(src).next().is_some() {
             if let Some(literal) = Literal::parse(src) {
-                return Ok(CompiledPart::Ready(Item::Literal { literal, exact }));
+                return Ok(CompiledPart::Ready(Self::Literal { literal, exact }));
             }
             if let Some(prefix) = src.strip_suffix("/**")
                 && !prefix.is_empty()
                 && let Some(literal) = Literal::parse(prefix)
             {
-                return Ok(CompiledPart::Ready(Item::GlobstarLiteral { literal }));
+                return Ok(CompiledPart::Ready(Self::GlobstarLiteral { literal }));
             }
-            return Ok(CompiledPart::Ready(Item::Template(Template {
+            return Ok(CompiledPart::Ready(Self::Template(Template {
                 id: NEXT_TEMPLATE_ID.fetch_add(1, Ordering::Relaxed),
                 source: src.to_string(),
                 exact,
@@ -125,7 +125,7 @@ impl Item {
                 let pre = &src[..start];
                 let suf = &src[end..];
                 if !pre.contains(['{', '}']) && !suf.contains(['{', '}']) {
-                    return Ok(CompiledPart::Ready(Item::SingleCaptureExact {
+                    return Ok(CompiledPart::Ready(Self::SingleCaptureExact {
                         prefix: pre.to_string(),
                         suffix: suf.to_string(),
                         name: name.to_string(),
@@ -140,7 +140,7 @@ impl Item {
                 } else {
                     src
                 };
-                return Ok(CompiledPart::Ready(Item::PlainLiteral {
+                return Ok(CompiledPart::Ready(Self::PlainLiteral {
                     text: text.to_string(),
                     exact,
                 }));
@@ -149,7 +149,7 @@ impl Item {
                 && !pre.is_empty()
                 && !pre.contains(['*', '?', '[', ']', '{', '}', '\\'])
             {
-                return Ok(CompiledPart::Ready(Item::GlobstarPrefix {
+                return Ok(CompiledPart::Ready(Self::GlobstarPrefix {
                     prefix_slash: format!("{pre}/"),
                 }));
             }
@@ -158,7 +158,7 @@ impl Item {
                 && let Some((pre, suf)) = src.split_once('*')
                 && !suf.contains('*')
             {
-                return Ok(CompiledPart::Ready(Item::SingleStarExact {
+                return Ok(CompiledPart::Ready(Self::SingleStarExact {
                     prefix: pre.to_string(),
                     suffix: suf.to_string(),
                 }));
@@ -171,7 +171,7 @@ impl Item {
             && !pre.is_empty()
             && !pre.contains(['*', '?', '[', ']', '{', '}', '\\'])
         {
-            return Ok(CompiledPart::Ready(Item::GlobstarPrefix {
+            return Ok(CompiledPart::Ready(Self::GlobstarPrefix {
                 prefix_slash: format!("{pre}/"),
             }));
         }
@@ -180,15 +180,15 @@ impl Item {
             return Ok(CompiledPart::StaticRegex(glob, re_src));
         }
         Regex::new(&re_src)
-            .map(|re| CompiledPart::Ready(Item::Static(re)))
+            .map(|re| CompiledPart::Ready(Self::Static(re)))
             .map_err(|e| format!("invalid pattern `{glob}`: {e}"))
     }
 
     #[inline]
     fn is_match(&self, path: &str, caps: &Captures) -> bool {
         match self {
-            Item::Static(re) => re.is_match(path),
-            Item::PlainLiteral { text, exact } => {
+            Self::Static(re) => re.is_match(path),
+            Self::PlainLiteral { text, exact } => {
                 if *exact {
                     path == text.as_str()
                 } else {
@@ -198,22 +198,22 @@ impl Item {
                             .is_some_and(|r| r.starts_with('/'))
                 }
             }
-            Item::SingleStarExact { prefix, suffix } => {
+            Self::SingleStarExact { prefix, suffix } => {
                 path.len() >= prefix.len() + suffix.len()
                     && path.starts_with(prefix.as_str())
                     && path.ends_with(suffix.as_str())
                     && !path[prefix.len()..path.len() - suffix.len()].contains('/')
             }
-            Item::SingleCaptureExact { prefix, suffix, .. } => {
+            Self::SingleCaptureExact { prefix, suffix, .. } => {
                 path.len() > prefix.len() + suffix.len()
                     && path.starts_with(prefix.as_str())
                     && path.ends_with(suffix.as_str())
                     && !path[prefix.len()..path.len() - suffix.len()].contains('/')
             }
-            Item::GlobstarPrefix { prefix_slash } => path.starts_with(prefix_slash.as_str()),
-            Item::Template(t) => t.regex(caps).is_some_and(|re| re.is_match(path)),
-            Item::Literal { literal, exact } => literal.names(path, caps, *exact),
-            Item::GlobstarLiteral { literal } => literal.names_descendant(path, caps),
+            Self::GlobstarPrefix { prefix_slash } => path.starts_with(prefix_slash.as_str()),
+            Self::Template(t) => t.regex(caps).is_some_and(|re| re.is_match(path)),
+            Self::Literal { literal, exact } => literal.names(path, caps, *exact),
+            Self::GlobstarLiteral { literal } => literal.names_descendant(path, caps),
         }
     }
 }
@@ -263,14 +263,14 @@ fn finalize_parts(parts: Vec<CompiledPart<'_>>) -> Result<(Vec<Item>, Option<Reg
 }
 
 impl PathPatterns {
-    pub fn new(globs: &[String], role: Role) -> Result<Self, String> {
+    pub(crate) fn new(globs: &[String], role: Role) -> Result<Self, String> {
         Self::build(globs, role, false)
     }
 
     /// Like [`PathPatterns::new`], but a glob matches only the paths it names. `src/pages` then
     /// does not match `src/pages/a`, as it does elsewhere. For rules that match one folder or file
     /// at a time.
-    pub fn exact(globs: &[String], role: Role) -> Result<Self, String> {
+    pub(crate) fn exact(globs: &[String], role: Role) -> Result<Self, String> {
         Self::build(globs, role, true)
     }
 
@@ -307,7 +307,7 @@ impl PathPatterns {
         })
     }
 
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             positive: vec![],
             negative: vec![],
@@ -320,11 +320,11 @@ impl PathPatterns {
     /// The text that every path this list matches starts with: the part of its globs before the
     /// first wildcard or capture. Empty if there is none, or if the list only negates. A cheap
     /// filter for the paths to try.
-    pub fn literal_prefix(&self) -> &str {
+    pub(crate) fn literal_prefix(&self) -> &str {
         &self.prefix
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.positive.is_empty()
             && self.positive_set.is_none()
             && self.negative.is_empty()
@@ -332,7 +332,7 @@ impl PathPatterns {
     }
 
     /// Does some glob refer to a capture? If not, a match depends on the path alone.
-    pub fn refers_to_captures(&self) -> bool {
+    pub(crate) fn refers_to_captures(&self) -> bool {
         self.positive.iter().chain(&self.negative).any(|i| {
             matches!(
                 i,
@@ -351,7 +351,7 @@ impl PathPatterns {
 
     /// Does the list match `path`? Patterns that refer to captures that `caps` lacks never
     /// match, so a negated one then excludes nothing. An empty list matches nothing.
-    pub fn is_match(&self, path: &str, caps: &Captures) -> bool {
+    pub(crate) fn is_match(&self, path: &str, caps: &Captures) -> bool {
         if self.is_empty() || !self.matches_prefix(path) {
             return false;
         }
@@ -380,7 +380,7 @@ impl PathPatterns {
 
     /// Captures of the first matching positive glob, or `None` if the list does not match.
     /// An empty list matches everything with no captures.
-    pub fn capture(&self, path: &str) -> Option<Captures> {
+    pub(crate) fn capture(&self, path: &str) -> Option<Captures> {
         if self.is_empty() {
             return Some(Captures::default());
         }
@@ -450,7 +450,7 @@ impl PathPatterns {
 
     /// Allocation-free match check for a capturing pattern when the caller does not need the
     /// captured values (falls back to `capture` only when a negated pattern references a capture).
-    pub fn matches_capturing(&self, path: &str) -> bool {
+    pub(crate) fn matches_capturing(&self, path: &str) -> bool {
         if self.is_empty() {
             return true;
         }
@@ -558,7 +558,7 @@ fn placeholder_spans(src: &str) -> impl Iterator<Item = (usize, usize, &str)> {
 }
 
 /// The names of the `{name}` references in `glob`.
-pub fn placeholder_names(glob: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn placeholder_names(glob: &str) -> impl Iterator<Item = &str> {
     placeholder_spans(glob).map(|(_, _, name)| name)
 }
 
@@ -629,7 +629,7 @@ fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
 /// A glob that is text and `{name}` references only, such as `{c}.test.tsx`. Once the captures
 /// are known it names one path, so it needs no regex.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Literal {
+pub(crate) struct Literal {
     parts: Vec<LiteralPart>,
 }
 
@@ -641,7 +641,7 @@ enum LiteralPart {
 
 impl Literal {
     /// `None` if `glob` has a wildcard, an alternation or an escape.
-    pub fn parse(glob: &str) -> Option<Literal> {
+    pub(crate) fn parse(glob: &str) -> Option<Self> {
         let src = glob.strip_prefix("./").unwrap_or(glob);
         let mut parts = vec![];
         let mut last = 0;
@@ -655,7 +655,7 @@ impl Literal {
             LiteralPart::Text(t) => !t.contains(['*', '?', '[', ']', '{', '}', '\\']),
             LiteralPart::Capture(_) => true,
         });
-        plain.then_some(Literal { parts })
+        plain.then_some(Self { parts })
     }
 
     /// Does `path` equal this glob under `caps`? Unless `exact`, a path below it matches too, as
@@ -698,7 +698,7 @@ impl Literal {
     }
 
     /// The path, with each reference replaced by its capture. `None` if `caps` lacks one.
-    pub fn resolve(&self, caps: &Captures) -> Option<String> {
+    pub(crate) fn resolve(&self, caps: &Captures) -> Option<String> {
         let mut out = String::new();
         for p in &self.parts {
             match p {
@@ -711,7 +711,7 @@ impl Literal {
 }
 
 /// `src`, with each `{name}` that `caps` has replaced by its value. For messages.
-pub fn fill_captures(src: &str, caps: &Captures) -> String {
+pub(crate) fn fill_captures(src: &str, caps: &Captures) -> String {
     let mut out = String::new();
     let mut last = 0;
     for (start, end, name) in placeholder_spans(src) {
@@ -726,14 +726,9 @@ pub fn fill_captures(src: &str, caps: &Captures) -> String {
     out
 }
 
-/// Translate a glob to an anchored regex. A glob also matches everything beneath a
-/// directory it matches. With `capturing`, `{ident}` becomes a named group.
-pub fn glob_to_regex(glob: &str, capturing: bool) -> String {
-    glob_regex(glob, capturing, false)
-}
-
-/// [`glob_to_regex`], where `exact` makes a glob match only the paths it names.
+/// Translate a glob to an anchored regex; `exact` makes a glob match only the paths it names.
 fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
+    use std::fmt::Write as _;
     let glob = if !exact && glob.len() > 1 {
         glob.trim_end_matches('/')
     } else {
@@ -788,7 +783,7 @@ fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
                 if let Some(close) = chars[i..].iter().position(|&c| c == '}') {
                     let inner: String = chars[i + 1..i + close].iter().collect();
                     if capturing && is_ident(&inner) {
-                        out.push_str(&format!("(?P<{inner}>[^/]+)"));
+                        let _ = write!(out, "(?P<{inner}>[^/]+)");
                     } else {
                         let alts: Vec<String> = inner
                             .split(',')
@@ -801,7 +796,7 @@ fn glob_regex(glob: &str, capturing: bool, exact: bool) -> String {
                                     .to_string()
                             })
                             .collect();
-                        out.push_str(&format!("(?:{})", alts.join("|")));
+                        let _ = write!(out, "(?:{})", alts.join("|"));
                     }
                     i += close + 1;
                     continue;
@@ -829,7 +824,7 @@ mod tests {
     use super::*;
 
     fn pats(globs: &[&str], role: Role) -> PathPatterns {
-        let globs: Vec<String> = globs.iter().map(|g| g.to_string()).collect();
+        let globs: Vec<String> = globs.iter().map(std::string::ToString::to_string).collect();
         PathPatterns::new(&globs, role).unwrap()
     }
     fn none() -> Captures {
@@ -972,7 +967,7 @@ mod tests {
     }
 
     fn exact(globs: &[&str], role: Role) -> PathPatterns {
-        let globs: Vec<String> = globs.iter().map(|g| g.to_string()).collect();
+        let globs: Vec<String> = globs.iter().map(std::string::ToString::to_string).collect();
         PathPatterns::exact(&globs, role).unwrap()
     }
 

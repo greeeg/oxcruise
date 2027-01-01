@@ -315,7 +315,9 @@ fn skip_svelte_expr(source: &str, start: usize) -> usize {
                     if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' {
                         i += 1;
                     } else if nb >= 0x80 {
-                        let nch = source[i..].chars().next().unwrap();
+                        let Some(nch) = source[i..].chars().next() else {
+                            break;
+                        };
                         if is_js_whitespace(nch) {
                             break;
                         }
@@ -343,7 +345,9 @@ fn skip_svelte_expr(source: &str, start: usize) -> usize {
                     if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' {
                         i += 1;
                     } else if nb >= 0x80 {
-                        let nch = source[i..].chars().next().unwrap();
+                        let Some(nch) = source[i..].chars().next() else {
+                            break;
+                        };
                         if is_js_whitespace(nch) {
                             break;
                         }
@@ -373,7 +377,9 @@ fn skip_svelte_expr(source: &str, start: usize) -> usize {
                 after_dot = false;
             }
             b if b >= 0x80 => {
-                let ch = source[i..].chars().next().unwrap();
+                let Some(ch) = source[i..].chars().next() else {
+                    break;
+                };
                 i += ch.len_utf8();
                 if !is_js_whitespace(ch) {
                     while i < len {
@@ -381,7 +387,9 @@ fn skip_svelte_expr(source: &str, start: usize) -> usize {
                         if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' {
                             i += 1;
                         } else if nb >= 0x80 {
-                            let nch = source[i..].chars().next().unwrap();
+                            let Some(nch) = source[i..].chars().next() else {
+                                break;
+                            };
                             if is_js_whitespace(nch) {
                                 break;
                             }
@@ -431,7 +439,6 @@ fn style_lang_from_attrs(attrs: &str) -> SfcStyleLang {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn scan_tags<'a>(
     ext: &str,
     source: &'a str,

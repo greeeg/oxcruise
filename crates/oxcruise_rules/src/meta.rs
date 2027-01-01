@@ -573,6 +573,18 @@ impl<'a> RuleCtx<'a> {
             .push(Violation::module(self.rule, self.level, m, message.into()));
     }
 
+    /// Violation on a whole module with a `detail` discriminator for baseline keys.
+    pub fn report_module_detail(
+        &self,
+        m: ModuleId,
+        message: impl Into<String>,
+        detail: impl Into<Cow<'static, str>>,
+    ) {
+        let mut v = Violation::module(self.rule, self.level, m, message.into());
+        v.detail = Some(detail.into());
+        self.out.borrow_mut().push(v);
+    }
+
     pub fn report_module_fix(&self, m: ModuleId, message: impl Into<String>, fix: Fix) {
         let mut v = Violation::module(self.rule, self.level, m, message.into());
         v.fix = Some(fix);
@@ -582,6 +594,29 @@ impl<'a> RuleCtx<'a> {
     /// Violation on a dependency; carries its line and column.
     pub fn report_edge(&self, e: EdgeId, message: impl Into<String>) {
         self.report_edge_with_path(e, message, vec![]);
+    }
+
+    /// Violation on a dependency with a `detail` discriminator for baseline keys.
+    pub fn report_edge_detail(
+        &self,
+        e: EdgeId,
+        message: impl Into<String>,
+        detail: impl Into<Cow<'static, str>>,
+    ) {
+        let edge = self.edge(e);
+        self.out.borrow_mut().push(Violation {
+            rule: self.rule.to_string(),
+            level: self.level,
+            from: edge.from,
+            to: Some(edge.to),
+            edge: Some(e),
+            message: message.into(),
+            loc: edge.loc,
+            path: vec![],
+            subject: Subject::Module,
+            detail: Some(detail.into()),
+            fix: None,
+        });
     }
 
     pub fn report_edge_with_path(
@@ -757,12 +792,12 @@ pub trait Rule: RuleMeta + Sized + Default + std::fmt::Debug + Send + Sync {
 }
 
 /// Deserialize rule options with a clear error that names the rule.
-pub fn parse_options<T: serde::de::DeserializeOwned + Default>(
+pub(crate) fn parse_options<T: serde::de::DeserializeOwned + Default>(
     rule: &str,
     value: serde_json::Value,
 ) -> Result<T, String> {
     if value.is_null() {
         return Ok(T::default());
     }
-    T::deserialize(&value).map_err(|e| format!("invalid options for `{rule}`: {e}"))
+    T::deserialize(value).map_err(|e| format!("invalid options for `{rule}`: {e}"))
 }

@@ -65,7 +65,7 @@ pub fn config_json_schema() -> Value {
     root["$defs"] = Value::Object(defs);
     root["properties"]["rules"] = json!({ "$ref": "#/$defs/Rules" });
     root["$defs"]["Override"]["properties"]["rules"] = json!({
-        "description": "The built-in and forbid rules to change, by name. Plugin rules cannot be changed in overrides.",
+        "description": "The built-in, forbid and plugin rules to change, by name.",
         "$ref": "#/$defs/Rules"
     });
     sort_keys(&mut root);
@@ -84,10 +84,16 @@ fn summary(docs: &str) -> String {
         paragraph.push(line.trim());
     }
     let text = paragraph.join(" ");
-    match text.find(". ") {
-        Some(i) => text[..=i].to_string(),
-        None => text,
+    let mut in_code = false;
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'`' {
+            in_code = !in_code;
+        } else if !in_code && b == b'.' && bytes.get(i + 1).is_none_or(|&n| n == b' ') {
+            return text[..=i].to_string();
+        }
     }
+    text
 }
 
 /// Object keys in alphabetical order, so the schema does not depend on the features that other

@@ -63,15 +63,22 @@ struct SarifDriver<'a> {
     rules: SarifRules<'a>,
 }
 
-struct SarifRules<'a>(&'a BTreeSet<&'a str>);
+struct SarifRules<'a> {
+    ids: &'a BTreeSet<&'a str>,
+    known_builtins: &'a [(String, String)],
+}
 
 impl Serialize for SarifRules<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for &id in self.0 {
-            let help_uri =
-                (!id.contains('/')).then(|| format!("https://oxcruise.dev/reference/rules/{id}"));
+        let mut seq = serializer.serialize_seq(Some(self.ids.len()))?;
+        for &id in self.ids {
+            let is_builtin = if self.known_builtins.is_empty() {
+                !id.contains('/') && id != "unused-disable-directive"
+            } else {
+                self.known_builtins.iter().any(|(name, _)| name == id)
+            };
+            let help_uri = is_builtin.then(|| format!("https://oxcruise.dev/reference/rules/{id}"));
             seq.serialize_element(&SarifRule { id, help_uri })?;
         }
         seq.end()
@@ -119,6 +126,8 @@ impl<'a> SarifResult<'a> {
         let region = v.line.map(|start_line| SarifRegion {
             start_line,
             start_column: v.col,
+            end_line: v.end_line,
+            end_column: v.end_col,
         });
         Self {
             rule_id: &v.rule,
@@ -169,6 +178,10 @@ struct SarifRegion {
     start_line: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     start_column: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_column: Option<u32>,
 }
 
 struct SarifRelatedLocations<'a>(&'a [CycleHop]);
@@ -203,12 +216,17 @@ struct SarifRelatedLocation<'a> {
     message: SarifMessage<'a>,
 }
 
-pub(crate) fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
-    render_violations(&result.violations, out)
+pub(crate) fn render(
+    result: &CruiseResult,
+    known_builtins: &[(String, String)],
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    render_violations(&result.violations, known_builtins, out)
 }
 
 pub(crate) fn render_violations(
     violations: &[ViolationOut],
+    known_builtins: &[(String, String)],
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let mut rule_ids: BTreeSet<&str> = BTreeSet::new();
@@ -225,7 +243,10 @@ pub(crate) fn render_violations(
                     name: "oxcruise",
                     version: env!("CARGO_PKG_VERSION"),
                     information_uri: "https://oxcruise.dev",
-                    rules: SarifRules(&rule_ids),
+                    rules: SarifRules {
+                        ids: &rule_ids,
+                        known_builtins,
+                    },
                 },
             },
             results: SarifResults(violations),
@@ -271,7 +292,7 @@ mod tests {
             ],
         };
         let mut buf = Vec::new();
-        render_violations(&[v], &mut buf).unwrap();
+        render_violations(&[v], &[], &mut buf).unwrap();
         let parsed: Value = serde_json::from_slice(&buf).unwrap();
         assert_eq!(parsed["version"], "2.1.0");
         assert_eq!(parsed["runs"][0]["tool"]["driver"]["name"], "oxcruise");
@@ -320,7 +341,7 @@ mod tests {
             }],
         };
         let mut buf = Vec::new();
-        render_violations(&[v], &mut buf).unwrap();
+        render_violations(&[v], &[], &mut buf).unwrap();
         let parsed: Value = serde_json::from_slice(&buf).unwrap();
         assert_eq!(
             parsed["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]

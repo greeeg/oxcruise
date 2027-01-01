@@ -844,7 +844,7 @@ fn visit_call_deps(
         if let Some(spec) = first.and_then(static_string)
             && let Some(name) = opts.calls.iter().find(|c| callee_is(&it.callee, c))
         {
-            let span = first.map_or(it.span, |e| e.span());
+            let span = first.map_or(it.span, oxc_span::GetSpan::span);
             let ms = if name.starts_with("require") {
                 ModuleSystem::Cjs
             } else {

@@ -5,7 +5,7 @@ use oxcruise_core::{DepKinds, Graph, ModuleKind};
 use crate::CruiseResult;
 
 /// One `from -> to` line per dependency, with the kinds that are not obvious.
-pub fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
+pub(super) fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
     for m in result
         .modules
         .iter()
@@ -18,7 +18,7 @@ pub fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
     Ok(())
 }
 
-pub fn render_graph(graph: &Graph, out: &mut dyn Write) -> io::Result<()> {
+pub(super) fn render_graph(graph: &Graph, out: &mut dyn Write) -> io::Result<()> {
     for m in graph.module_ids() {
         let module = graph.module(m);
         if module.kind != ModuleKind::Local {

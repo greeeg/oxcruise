@@ -164,7 +164,7 @@ export function instabilityMeta(value: number): {
 }
 
 /** Accessible categorical palette for architecture layers. */
-export const LAYER_COLORS = [
+const LAYER_COLORS = [
   "#2563eb",
   "#7c3aed",
   "#0d9488",

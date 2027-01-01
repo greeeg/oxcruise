@@ -81,7 +81,9 @@ function walk(dir) {
   );
 }
 
-// Split a file into text blocks: [{ line, text, list }]. Skips what the checker ignores.
+// Split a file into text blocks: [{ line, text, list, tableCell }]. Skips what the checker ignores.
+// Also extracts Description cells from Markdown tables so generated CLI/config tables are checked
+// for banned words, phrasal verbs, abbreviations, and glossary terms.
 function blocks(source) {
   const lines = source.split("\n");
   const out = [];
@@ -91,24 +93,45 @@ function blocks(source) {
   }
   let current = null;
   let fenced = false;
+  let tableDescCol = -1;
   const flush = () => {
     if (current) out.push(current);
     current = null;
   };
+  const splitRow = (line) =>
+    line
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split(/(?<!\\)\|/)
+      .map((c) => c.trim().replaceAll("\\|", "|"));
   for (; i < lines.length; i++) {
     const line = lines[i];
     if (/^\s*(```|~~~)/.test(line)) {
       fenced = !fenced;
+      tableDescCol = -1;
       flush();
       continue;
     }
     if (fenced) continue;
+    if (/^\s*\|/.test(line)) {
+      flush();
+      const cells = splitRow(line);
+      if (cells.every((c) => /^:?-+:?$/.test(c))) continue;
+      if (tableDescCol === -1) {
+        tableDescCol = cells.findIndex((c) => c === "Description");
+        continue;
+      }
+      const desc = cells[tableDescCol];
+      if (desc) out.push({ line: i + 1, text: desc, list: true, numbered: false, tableCell: true });
+      continue;
+    }
+    tableDescCol = -1;
     if (
       !line.trim() ||
-      /^\s*\|/.test(line) ||
       /^\s*</.test(line) ||
       /^\s*\{\/\*/.test(line) ||
-      /^:::/.test(line) ||
+      line.startsWith(":::") ||
       /^\s*---+\s*$/.test(line)
     ) {
       flush();
@@ -161,19 +184,21 @@ function check(file) {
     const raw = block.text;
     const text = plain(raw);
     const list = sentences(text);
-    if (!block.list && list.length > MAX_SENTENCES)
-      add("error", block.line, `paragraph has ${list.length} sentences (max ${MAX_SENTENCES})`);
-    for (const sentence of list) {
-      const w = words(sentence);
-      const first = w[0]?.toLowerCase().replace(/[^a-z]/g, "");
-      const procedural = IMPERATIVE.has(first);
-      const max = procedural ? MAX_INSTRUCTION : MAX_DESCRIPTION;
-      if (w.length > max)
-        add(
-          "error",
-          block.line,
-          `${procedural ? "instruction" : "sentence"} has ${w.length} words (max ${max}): "${w.slice(0, 8).join(" ")} …"`,
-        );
+    if (!block.tableCell) {
+      if (!block.list && list.length > MAX_SENTENCES)
+        add("error", block.line, `paragraph has ${list.length} sentences (max ${MAX_SENTENCES})`);
+      for (const sentence of list) {
+        const w = words(sentence);
+        const first = w[0]?.toLowerCase().replace(/[^a-z]/g, "");
+        const procedural = IMPERATIVE.has(first);
+        const max = procedural ? MAX_INSTRUCTION : MAX_DESCRIPTION;
+        if (w.length > max)
+          add(
+            "error",
+            block.line,
+            `${procedural ? "instruction" : "sentence"} has ${w.length} words (max ${max}): "${w.slice(0, 8).join(" ")} …"`,
+          );
+      }
     }
     const lower = ` ${text.toLowerCase()} `;
     for (const word of BANNED)
@@ -184,12 +209,16 @@ function check(file) {
         add("warning", block.line, `phrasal verb "${phrase}"`);
     if (/\bshould\b/.test(lower)) add("warning", block.line, 'use "must" for a mandatory thing');
     if (/\b(etc|e\.g|i\.e)\b/.test(raw)) add("warning", block.line, "avoid an abbreviation");
-    for (const m of text.matchAll(
-      /\b(is|are|was|were|been|be)\s+(?:not\s+|also\s+|then\s+|only\s+)?(\w+ed|written|given|shown|made|done|built|found|seen|taken|kept|known|chosen|drawn|sent|held|broken)\b/gi,
-    )) {
-      const participle = m[2].toLowerCase();
-      if (NOT_PARTICIPLE.has(participle) || ADJECTIVE.has(participle)) continue;
-      add("error", block.line, `passive voice: "${m[0]}"`);
+    if (/\bedges?\b/.test(lower))
+      add("warning", block.line, 'glossary: use "dependency"/"dependencies" instead of "edge(s)"');
+    if (!block.tableCell) {
+      for (const m of text.matchAll(
+        /\b(is|are|was|were|been|be)\s+(?:not\s+|also\s+|then\s+|only\s+)?(\w+ed|written|given|shown|made|done|built|found|seen|taken|kept|known|chosen|drawn|sent|held|broken)\b/gi,
+      )) {
+        const participle = m[2].toLowerCase();
+        if (NOT_PARTICIPLE.has(participle) || ADJECTIVE.has(participle)) continue;
+        add("error", block.line, `passive voice: "${m[0]}"`);
+      }
     }
   }
   return findings;

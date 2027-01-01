@@ -74,6 +74,7 @@ describe("loading", () => {
       symbols: false,
       jsdocTags: [],
       ruleFixKinds: {},
+      ruleDocs: {},
     });
     expect(registry.rule("acme/r").rule.create).toBeTypeOf("function");
     expect(registry.reporter("acme/rep")({} as never)).toBe("x");
@@ -187,6 +188,8 @@ describe("validation of bad plugin shapes", () => {
     expect(bad({ meta: { name: "a" }, reporters: { r: "no" } })).toThrow(
       /reporter `r` must be a function/,
     );
+    expect(bad({ meta: { name: "a" }, rules: [] })).toThrow(/`rules` must be an object/);
+    expect(bad({ meta: { name: "a" }, reporters: "bad" })).toThrow(/`reporters` must be an object/);
   });
   test("a valid plugin passes through", () => {
     const p = {

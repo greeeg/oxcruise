@@ -1,0 +1,5 @@
+allow-unwrap-in-tests = true
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use rustc_hash::FxHashMap (or BTreeMap when deterministic order is needed)." },
+    { path = "std::collections::HashSet", reason = "Use rustc_hash::FxHashSet (or BTreeSet when deterministic order is needed)." },
+]

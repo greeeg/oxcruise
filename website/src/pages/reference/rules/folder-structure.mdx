@@ -41,12 +41,6 @@ When several entries match one folder, all of them apply.
 To make an exception for one folder, narrow `path` with a glob that starts with `!`.
 To switch the rule off for an area, use `overrides`.
 
-## Ignoring a violation
-
-A violation about a missing file, or about a file that is not a module, has no place for a comment.
-Change the config file for these.
-A `// oxcruise-ignore-file folder-structure` comment in a module silences the violations about that module.
-
 ## Example
 
 Every page has an owner file, a module has no `utils` folder, and components have a test next to them:
@@ -59,6 +53,12 @@ Every page has an owner file, a module has no `utils` folder, and components hav
   { "path": ["src/components/**/{c}.tsx", "!**/*.{test,stories}.tsx"], "require": "{c}.test.tsx" }
 ] }
 ```
+
+## Ignoring a violation
+
+A violation about a missing file, or about a file that is not a module, has no place for a comment.
+Change the config file for these.
+A `// oxcruise-ignore-file folder-structure` comment in a module silences the violations about that module.
 
 ## Configure the rule
 

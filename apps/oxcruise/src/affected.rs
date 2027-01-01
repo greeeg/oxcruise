@@ -10,7 +10,7 @@ use oxcruise_graph::analyses::BitSet;
 
 /// Query changed and untracked files relative to `cwd` from git (`git diff --name-only <git_ref>`
 /// + `git status --porcelain`).
-pub fn changed_files_from_git(cwd: &Path, git_ref: &str) -> Result<Vec<String>, String> {
+pub(crate) fn changed_files_from_git(cwd: &Path, git_ref: &str) -> Result<Vec<String>, String> {
     // Prefix of `cwd` inside the git repo (e.g. `packages/app/` or empty at repo root).
     let prefix_out = Command::new("git")
         .args(["rev-parse", "--show-prefix"])
@@ -83,7 +83,10 @@ pub fn changed_files_from_git(cwd: &Path, git_ref: &str) -> Result<Vec<String>, 
 
 /// Compute both the directly changed modules and the full affected module set (changed plus all
 /// transitive dependents via reverse BFS).
-pub fn changed_and_affected_modules(graph: &Graph, changed_paths: &[String]) -> (BitSet, BitSet) {
+pub(crate) fn changed_and_affected_modules(
+    graph: &Graph,
+    changed_paths: &[String],
+) -> (BitSet, BitSet) {
     let n = graph.module_count();
     let mut changed = BitSet::new(n);
     let mut affected = BitSet::new(n);
@@ -112,12 +115,12 @@ pub fn changed_and_affected_modules(graph: &Graph, changed_paths: &[String]) -> 
 
 /// Compute the affected module set: changed files plus all transitive dependents (reverse BFS).
 #[cfg(test)]
-pub fn affected_modules(graph: &Graph, changed_paths: &[String]) -> BitSet {
+pub(crate) fn affected_modules(graph: &Graph, changed_paths: &[String]) -> BitSet {
     changed_and_affected_modules(graph, changed_paths).1
 }
 
 /// Filter `violations` down to those belonging to modules in `affected`.
-pub fn filter_violations(
+pub(crate) fn filter_violations(
     graph: &Graph,
     affected: &BitSet,
     violations: Vec<Violation>,

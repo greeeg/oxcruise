@@ -1,6 +1,6 @@
 ---
-source: apps/oxcruise/tests/cli.rs
-expression: "format!(\"exit: {}\\n--- stdout\\n{}\\n--- stderr\\n{}\", o.result.code(), o.stdout,\no.stderr)"
+source: apps/oxcruise/tests/cli/common.rs
+expression: value.as_ref()
 ---
 exit: 1
 --- stdout
@@ -20,7 +20,7 @@ error[dev-dependencies-in-production]: production code imports dev dependency `v
    |                      ^^^^^^^^
    = imports node_modules/vitest/index.js
 
-error[undeclared-packages]: `left-pad` is not declared in package.json
+error[undeclared-packages]: `left-pad` is not declared in `package.json`
   --> packages/app/src/index.ts:8:21
    |
  8 | import leftPad from "left-pad";
@@ -81,6 +81,6 @@ warn[unused-modules]: this module cannot be reached from any entry point
 warn[unused-modules]: this module cannot be reached from any entry point
   --> packages/app/src/uses-test.ts
 
-✖ 13 problems (7 errors, 6 warnings) in 21 modules, 24 dependencies
+✖ 13 violations (7 errors, 6 warnings) in 21 modules, 24 dependencies
   1 suppressed by comments
 --- stderr

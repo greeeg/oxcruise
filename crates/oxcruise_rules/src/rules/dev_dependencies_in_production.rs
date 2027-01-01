@@ -38,10 +38,16 @@ declare_rule! {
     DevDependenciesInProduction, category = correctness, version = "0.1.0", config = DevDependenciesInProductionConfig
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DevDependenciesInProduction {
     prod: Option<PathPatterns>,
     test: Option<PathPatterns>,
+}
+
+impl Default for DevDependenciesInProduction {
+    fn default() -> Self {
+        Self::from_configuration(serde_json::Value::Null).expect("default config is valid")
+    }
 }
 
 const PROD_SECTIONS: DepKinds = DepKinds::NPM
@@ -66,9 +72,10 @@ impl Rule for DevDependenciesInProduction {
             .map(String::from)
             .into();
         }
+        let wrap = |e: String| format!("invalid options for `{}`: {e}", Self::NAME);
         Ok(Self {
-            prod: Some(PathPatterns::new(&c.prod, Role::Referencing)?),
-            test: Some(PathPatterns::new(&c.test, Role::Referencing)?),
+            prod: Some(PathPatterns::new(&c.prod, Role::Referencing).map_err(wrap)?),
+            test: Some(PathPatterns::new(&c.test, Role::Referencing).map_err(wrap)?),
         })
     }
 

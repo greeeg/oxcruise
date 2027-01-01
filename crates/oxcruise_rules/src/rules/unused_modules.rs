@@ -96,7 +96,7 @@ declare_rule! {
     UnusedModules, category = suspicious, version = "0.1.0", config = UnusedModulesConfig
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UnusedModules {
     entries: Option<Arc<PathPatterns>>,
     dev_entries: Option<Arc<PathPatterns>>,
@@ -109,6 +109,12 @@ pub struct UnusedModules {
     reached: OnceLock<Option<BitSet>>,
     /// Modules excluded in production mode (tests, convention/plugin dev entries, `devEntries`).
     non_prod: OnceLock<BitSet>,
+}
+
+impl Default for UnusedModules {
+    fn default() -> Self {
+        Self::from_configuration(serde_json::Value::Null).expect("default config is valid")
+    }
 }
 
 impl UnusedModules {
@@ -265,23 +271,27 @@ impl Rule for UnusedModules {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: UnusedModulesConfig = parse_options(Self::NAME, value)?;
-        crate::conventions::validate_filter(&c.conventions)?;
+        let wrap = |e: String| format!("invalid options for `{}`: {e}", Self::NAME);
+        crate::conventions::validate_filter(&c.conventions).map_err(wrap)?;
         let ignore: Vec<String> = DEFAULT_IGNORE
             .iter()
-            .map(|g| g.to_string())
+            .map(std::string::ToString::to_string)
             .chain(c.ignore)
             .collect();
         Ok(Self {
-            entries: Some(Arc::new(PathPatterns::new(&c.entries, Role::Referencing)?)),
-            dev_entries: Some(Arc::new(PathPatterns::new(
-                &c.dev_entries,
-                Role::Referencing,
-            )?)),
-            ignore: Some(Arc::new(PathPatterns::new(&ignore, Role::Referencing)?)),
+            entries: Some(Arc::new(
+                PathPatterns::new(&c.entries, Role::Referencing).map_err(wrap)?,
+            )),
+            dev_entries: Some(Arc::new(
+                PathPatterns::new(&c.dev_entries, Role::Referencing).map_err(wrap)?,
+            )),
+            ignore: Some(Arc::new(
+                PathPatterns::new(&ignore, Role::Referencing).map_err(wrap)?,
+            )),
             conventions: c.conventions,
             production: c.production,
             test: {
-                let compiled = PathPatterns::new(&c.test, Role::Referencing)?;
+                let compiled = PathPatterns::new(&c.test, Role::Referencing).map_err(wrap)?;
                 c.production.then(|| Arc::new(compiled))
             },
             reached: OnceLock::new(),

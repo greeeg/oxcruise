@@ -148,11 +148,11 @@ fn write_atomic_with_meta(
 }
 
 /// Maximum number of analyze + fix passes before stopping.
-pub const MAX_FIX_PASSES: usize = 5;
+pub(crate) const MAX_FIX_PASSES: usize = 5;
 
 /// Controls how fixes are selected and applied.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FixOptions {
+pub(crate) struct FixOptions {
     /// Compute fixes in memory without modifying or deleting any files on disk.
     pub dry_run: bool,
     /// Allow `FixKind::Dangerous` fixes (such as deleting files reported by `unused-modules`).
@@ -160,7 +160,7 @@ pub struct FixOptions {
 }
 
 /// A violation list split into what was repaired and what is left.
-pub struct Applied {
+pub(crate) struct Applied {
     pub remaining: Vec<Violation>,
     pub fixed: Vec<Violation>,
     /// Normalized relative paths of files modified (or planned for editing in dry-run mode).
@@ -616,7 +616,11 @@ fn format_batch_error(primary: String, rollback_errs: &[String]) -> String {
 /// one of its edits overlaps an edit already accepted, its violation stays and the next pass
 /// repairs it. Each file is written (or deleted) at most once.
 #[cfg(test)]
-pub fn apply(root: &Path, violations: Vec<Violation>, opts: FixOptions) -> Result<Applied, String> {
+pub(crate) fn apply(
+    root: &Path,
+    violations: Vec<Violation>,
+    opts: FixOptions,
+) -> Result<Applied, String> {
     apply_where(root, violations, opts, |_| true)
 }
 
@@ -627,7 +631,7 @@ struct AcceptedTarget {
 }
 
 /// Like [`apply`], but only applies fixes whose target file satisfies `allow_file`.
-pub fn apply_where(
+pub(crate) fn apply_where(
     root: &Path,
     violations: Vec<Violation>,
     opts: FixOptions,
@@ -1269,12 +1273,13 @@ mod tests {
 
         // Many consecutive removed export statements stay O(n) and preserve exact output both
         // when the predecessor ends with `;` and when it does not.
+        use std::fmt::Write as _;
         for (prefix, expect_semi) in [("const a = foo;\n", false), ("const a = foo\n", true)] {
             let mut src = String::from(prefix);
             let mut edits = Vec::new();
             for i in 0..200 {
                 let s = src.len() as u32;
-                src.push_str(&format!("export {{ a as a{i} }};\n"));
+                let _ = writeln!(src, "export {{ a as a{i} }};");
                 let e = (src.len() - 1) as u32;
                 edits.push(export_edit(s, e));
             }

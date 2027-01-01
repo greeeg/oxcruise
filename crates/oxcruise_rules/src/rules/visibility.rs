@@ -33,7 +33,7 @@ pub struct VisibilityFolder {
 pub struct VisibilityConfig {
     /// The folders to check. The rule does nothing without them unless `respectInternal` is enabled.
     pub folders: Vec<VisibilityFolder>,
-    /// Flag cross-folder or cross-package imports of exports tagged with JSDoc `@internal` (default: `false`).
+    /// Flag cross-folder or cross-package imports of exports tagged with `JSDoc` `@internal` (default: `false`).
     pub respect_internal: bool,
 }
 
@@ -43,18 +43,20 @@ declare_rule! {
     /// Restricts what a folder shows to the code outside it.
     /// A module inside a folder can import every module in that folder.
     /// A module outside it can import only the modules that the folder makes visible.
+    /// When `respectInternal` is `true`, the rule also reports cross-folder or cross-package imports of exports tagged with JSDoc `@internal`.
     /// The rule checks dependencies on local modules.
     ///
     /// ### Options
     ///
     /// * `folders`: a list of entries. Each entry has a `path` and at least one of `public` and `private`.
-    ///   The rule does nothing when the list is empty.
+    ///   The rule does nothing when the list is empty, unless `respectInternal` is `true`.
     ///   * `path`: globs of the folders. `{name}` captures a path segment. `**` matches every folder.
     ///   * `public`: globs of the modules that code outside the folder can import. The globs are relative to the folder.
     ///     Without `public`, every module is public.
     ///   * `private`: globs of the modules that code outside the folder cannot import. The globs are relative to the folder.
     ///     `private` wins over `public`.
     ///   * `message`: Oxcruise shows this text instead of the generic message.
+    /// * `respectInternal`: report cross-folder or cross-package imports of exports tagged with JSDoc `@internal` (default: `false`).
     ///
     /// `public` and `private` can use the captures of `path`, and `path` must capture each one that they use.
     /// A folder is relevant to a dependency only when it contains the target and not the importing module.
@@ -90,7 +92,7 @@ struct Entry {
 
 impl Entry {
     /// Every error of the entry, not the first.
-    fn from_config(c: VisibilityFolder, where_: &str) -> Result<Entry, Vec<String>> {
+    fn from_config(c: VisibilityFolder, where_: &str) -> Result<Self, Vec<String>> {
         let mut errors = vec![];
         if c.public.is_none() && c.private.is_none() {
             errors.push(format!(
@@ -124,7 +126,7 @@ impl Entry {
         let public = compile("public", c.public);
         let private = compile("private", c.private);
         match (path, errors.is_empty()) {
-            (Some(path), true) => Ok(Entry {
+            (Some(path), true) => Ok(Self {
                 path,
                 public,
                 private,
@@ -217,6 +219,20 @@ impl Visibility {
 impl Rule for Visibility {
     const HOOKS: Hooks = Hooks::EDGE;
 
+    fn active_hooks(&self) -> Hooks {
+        if self.entries.is_empty() && !self.respect_internal {
+            Hooks::empty()
+        } else {
+            Hooks::EDGE
+        }
+    }
+
+    fn prepare(&self, cx: &RuleCtx<'_>) {
+        if !self.entries.is_empty() {
+            let _ = self.matches(cx.graph());
+        }
+    }
+
     fn requirements(&self) -> Analyses {
         if self.respect_internal {
             Analyses::SYMBOLS
@@ -284,9 +300,10 @@ impl Rule for Visibility {
                         }),
                     };
                     if imports_it {
-                        cx.report_edge(
+                        cx.report_edge_detail(
                             e,
                             format!("`{}` is marked `@internal` in `{}`", exp.name, to_mod.path),
+                            format!("internal:{}", exp.name),
                         );
                     }
                 }
@@ -316,7 +333,7 @@ impl Rule for Visibility {
             let rel = &to[end + 1..];
             for (i, caps) in hits {
                 if let Some(message) = self.entries[*i].hides(to, rel, caps, dir) {
-                    cx.report_edge(e, message);
+                    cx.report_edge_detail(e, message, "folder");
                     return;
                 }
             }

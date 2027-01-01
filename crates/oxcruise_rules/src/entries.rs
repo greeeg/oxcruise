@@ -685,7 +685,10 @@ mod tests {
             name: None,
             deps: vec![],
             declared: vec![],
-            entry_files: entries.iter().map(|s| s.to_string()).collect(),
+            entry_files: entries
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             browser_entries: vec![],
             out_dir: dirs.0.map(Into::into),
             root_dir: dirs.1.map(Into::into),

@@ -6,7 +6,7 @@ use oxcruise_core::{Graph, Violation};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-pub const BASELINE_VERSION: u32 = 1;
+pub(crate) const BASELINE_VERSION: u32 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,13 +17,13 @@ struct BaselineFile {
 
 /// Loaded baseline keys, sorted and indexed for zero-clone reuse across passes.
 #[derive(Debug, Clone, Default)]
-pub struct Baseline {
+pub(crate) struct Baseline {
     sorted_keys: Vec<String>,
     index: FxHashMap<String, usize>,
 }
 
 /// Result of filtering a run's violations against a [`Baseline`].
-pub struct Applied {
+pub(crate) struct Applied {
     /// Violations not present in the baseline (in their original sorted order).
     pub remaining: Vec<Violation>,
     /// How many violations matched a baseline entry and were hidden.
@@ -33,7 +33,7 @@ pub struct Applied {
 }
 
 /// Resolve a baseline file path against `cwd`.
-pub fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -43,7 +43,7 @@ pub fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
 
 impl Baseline {
     /// Read and validate a baseline file.
-    pub fn load(path: &Path) -> Result<Self, String> {
+    pub(crate) fn load(path: &Path) -> Result<Self, String> {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
@@ -82,7 +82,11 @@ impl Baseline {
 
     /// Write a sorted, deduplicated baseline file from `violations`. Returns the number of
     /// unique entries written.
-    pub fn write(path: &Path, graph: &Graph, violations: &[Violation]) -> Result<usize, String> {
+    pub(crate) fn write(
+        path: &Path,
+        graph: &Graph,
+        violations: &[Violation],
+    ) -> Result<usize, String> {
         let mut keys: Vec<String> = Vec::with_capacity(violations.len());
         keys.extend(violations.iter().map(|v| v.baseline_key(graph)));
         keys.sort_unstable();
@@ -111,7 +115,7 @@ impl Baseline {
     }
 
     /// Filter `violations` against this baseline without cloning the loaded key map.
-    pub fn apply(&self, graph: &Graph, violations: Vec<Violation>) -> Applied {
+    pub(crate) fn apply(&self, graph: &Graph, violations: Vec<Violation>) -> Applied {
         let mut remaining = Vec::with_capacity(violations.len());
         let mut baselined = 0;
         let mut matched = vec![false; self.sorted_keys.len()];
@@ -141,7 +145,7 @@ impl Baseline {
 
     /// Remove stale entries from an existing baseline file without adding any new violations.
     /// Returns `(kept, removed)`.
-    pub fn prune(
+    pub(crate) fn prune(
         path: &Path,
         graph: &Graph,
         violations: &[Violation],

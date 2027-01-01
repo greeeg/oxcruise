@@ -22,8 +22,17 @@ function concatUniq(base: unknown[], child: unknown[]): unknown[] {
   return out;
 }
 
+function omitUndefined(obj: ConfigObj | undefined): ConfigObj {
+  if (!obj) return {};
+  const out: ConfigObj = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
 function layerConfig(base: ConfigObj, child: ConfigObj): ConfigObj {
-  const out: ConfigObj = { ...base, ...child };
+  const out: ConfigObj = { ...omitUndefined(base), ...omitUndefined(child) };
   if (base.entries !== undefined || child.entries !== undefined) {
     out.entries = pickArr(toArr(base.entries), toArr(child.entries));
   }
@@ -35,26 +44,26 @@ function layerConfig(base: ConfigObj, child: ConfigObj): ConfigObj {
   }
   if (base.categories !== undefined || child.categories !== undefined) {
     out.categories = {
-      ...(base.categories as ConfigObj | undefined),
-      ...(child.categories as ConfigObj | undefined),
+      ...omitUndefined(base.categories as ConfigObj | undefined),
+      ...omitUndefined(child.categories as ConfigObj | undefined),
     };
   }
   if (base.settings !== undefined || child.settings !== undefined) {
     out.settings = {
-      ...(base.settings as ConfigObj | undefined),
-      ...(child.settings as ConfigObj | undefined),
+      ...omitUndefined(base.settings as ConfigObj | undefined),
+      ...omitUndefined(child.settings as ConfigObj | undefined),
     };
   }
   if (base.rules !== undefined || child.rules !== undefined) {
     out.rules = {
-      ...(base.rules as ConfigObj | undefined),
-      ...(child.rules as ConfigObj | undefined),
+      ...omitUndefined(base.rules as ConfigObj | undefined),
+      ...omitUndefined(child.rules as ConfigObj | undefined),
     };
   }
   if (base.forbid !== undefined || child.forbid !== undefined) {
     const forbid = [...((base.forbid as Array<{ name?: string }> | undefined) ?? [])];
     for (const c of (child.forbid as Array<{ name?: string }> | undefined) ?? []) {
-      const i = forbid.findIndex((r) => r.name === c.name);
+      const i = c.name !== undefined ? forbid.findIndex((r) => r.name === c.name) : -1;
       if (i >= 0) forbid[i] = c;
       else forbid.push(c);
     }
@@ -64,15 +73,15 @@ function layerConfig(base: ConfigObj, child: ConfigObj): ConfigObj {
     out.overrides = concatUniq(toArr(base.overrides), toArr(child.overrides));
   }
   if (base.resolve !== undefined || child.resolve !== undefined) {
-    const br = (base.resolve as ConfigObj | undefined) ?? {};
-    const cr = (child.resolve as ConfigObj | undefined) ?? {};
+    const br = omitUndefined(base.resolve as ConfigObj | undefined);
+    const cr = omitUndefined(child.resolve as ConfigObj | undefined);
     out.resolve = {
       ...br,
       ...cr,
       conditions: pickArr(toArr(br.conditions), toArr(cr.conditions)),
       alias: {
-        ...(br.alias as ConfigObj | undefined),
-        ...(cr.alias as ConfigObj | undefined),
+        ...omitUndefined(br.alias as ConfigObj | undefined),
+        ...omitUndefined(cr.alias as ConfigObj | undefined),
       },
     };
   }
@@ -126,6 +135,7 @@ export async function loadJsConfig(path: string): Promise<string> {
     const hint = tsImportHint(path, "config");
     throw new Error(
       `cannot evaluate ${path}: ${e instanceof Error ? e.message : String(e)}${hint}`,
+      { cause: e },
     );
   }
   let config: unknown = mod.default ?? mod;

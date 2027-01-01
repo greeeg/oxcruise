@@ -10,7 +10,7 @@
     "build": "pnpm build:binding && pnpm build:js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "config-ts": "node --experimental-strip-types scripts/config-types.ts"
+    "config-ts": "node scripts/config-types.ts"
   },
   "devDependencies": {
     "@napi-rs/cli": "3.12.0",

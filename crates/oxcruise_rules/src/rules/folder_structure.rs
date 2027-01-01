@@ -29,10 +29,10 @@ pub enum Case {
 impl Case {
     fn as_str(self) -> &'static str {
         match self {
-            Case::Kebab => "kebab-case",
-            Case::Camel => "camel-case",
-            Case::Pascal => "pascal-case",
-            Case::Snake => "snake-case",
+            Self::Kebab => "kebab-case",
+            Self::Camel => "camel-case",
+            Self::Pascal => "pascal-case",
+            Self::Snake => "snake-case",
         }
     }
 
@@ -42,8 +42,8 @@ impl Case {
         if word.is_ascii() {
             let bytes = word.as_bytes();
             return match self {
-                Case::Kebab | Case::Snake => {
-                    let sep = if self == Case::Kebab { b'-' } else { b'_' };
+                Self::Kebab | Self::Snake => {
+                    let sep = if self == Self::Kebab { b'-' } else { b'_' };
                     let mut after_sep = true;
                     for &b in bytes {
                         if b == sep {
@@ -59,11 +59,11 @@ impl Case {
                     }
                     !after_sep
                 }
-                Case::Camel => {
+                Self::Camel => {
                     bytes.first().is_some_and(u8::is_ascii_lowercase)
                         && bytes.iter().all(u8::is_ascii_alphanumeric)
                 }
-                Case::Pascal => {
+                Self::Pascal => {
                     bytes.first().is_some_and(u8::is_ascii_uppercase)
                         && bytes.iter().all(u8::is_ascii_alphanumeric)
                 }
@@ -91,10 +91,10 @@ impl Case {
             word.chars().next().is_some_and(first) && word.chars().all(char::is_alphanumeric)
         };
         match self {
-            Case::Kebab => separated('-'),
-            Case::Snake => separated('_'),
-            Case::Camel => alphanumeric(lower),
-            Case::Pascal => alphanumeric(char::is_uppercase),
+            Self::Kebab => separated('-'),
+            Self::Snake => separated('_'),
+            Self::Camel => alphanumeric(lower),
+            Self::Pascal => alphanumeric(char::is_uppercase),
         }
     }
 }
@@ -160,12 +160,6 @@ declare_rule! {
     /// To make an exception for one folder, narrow `path` with a glob that starts with `!`.
     /// To switch the rule off for an area, use `overrides`.
     ///
-    /// ### Ignoring a violation
-    ///
-    /// A violation about a missing file, or about a file that is not a module, has no place for a comment.
-    /// Change the config file for these.
-    /// A `// oxcruise-ignore-file folder-structure` comment in a module silences the violations about that module.
-    ///
     /// ### Example
     ///
     /// Every page has an owner file, a module has no `utils` folder, and components have a test next to them:
@@ -178,6 +172,12 @@ declare_rule! {
     ///   { "path": ["src/components/**/{c}.tsx", "!**/*.{test,stories}.tsx"], "require": "{c}.test.tsx" }
     /// ] }
     /// ```
+    ///
+    /// ### Ignoring a violation
+    ///
+    /// A violation about a missing file, or about a file that is not a module, has no place for a comment.
+    /// Change the config file for these.
+    /// A `// oxcruise-ignore-file folder-structure` comment in a module silences the violations about that module.
     FolderStructure, category = style, version = "0.1.0", config = FolderStructureConfig
 }
 
@@ -211,7 +211,7 @@ pub struct FolderStructure {
 
 impl Entry {
     /// Every error of the entry, not the first.
-    fn from_config(c: FolderStructureFolder, where_: &str) -> Result<Entry, Vec<String>> {
+    fn from_config(c: FolderStructureFolder, where_: &str) -> Result<Self, Vec<String>> {
         let mut errors = vec![];
         if c.require.is_none() && c.allow.is_none() && c.case.is_none() {
             errors.push(format!(
@@ -272,7 +272,7 @@ impl Entry {
             None => None,
         };
         match (path, errors.is_empty()) {
-            (Some(path), true) => Ok(Entry {
+            (Some(path), true) => Ok(Self {
                 path,
                 require,
                 allow,
@@ -413,8 +413,20 @@ impl Rule for FolderStructure {
         }
     }
 
+    fn active_hooks(&self) -> Hooks {
+        if self.entries.is_empty() {
+            Hooks::empty()
+        } else {
+            Hooks::GRAPH
+        }
+    }
+
     fn requirements(&self) -> Analyses {
-        Analyses::FILE_TREE
+        if self.entries.is_empty() {
+            Analyses::empty()
+        } else {
+            Analyses::FILE_TREE
+        }
     }
 
     fn check_graph(&self, cx: &RuleCtx<'_>) {

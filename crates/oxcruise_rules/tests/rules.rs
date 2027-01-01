@@ -287,6 +287,7 @@ fn layers_reject_unknown_names() {
     assert!(err[0].contains("unknown layer `nope`"), "{err:?}");
 }
 
+#[expect(clippy::needless_pass_by_value)]
 fn visibility_folders(entries: Value) -> Tester {
     Tester::rule("visibility", json!({ "folders": entries }))
 }
@@ -531,6 +532,7 @@ fn every_builtin_documents_itself() {
     );
 }
 
+#[expect(clippy::needless_pass_by_value)]
 fn folders(entries: Value) -> Tester {
     Tester::rule("folder-structure", json!({ "folders": entries }))
 }
@@ -915,6 +917,7 @@ fn circular_dependencies_between_folders_report_what_the_limit_left_out() {
     );
 }
 
+#[expect(clippy::needless_pass_by_value)]
 fn folder_cycles(extra: Value) -> Tester {
     let mut options = json!({ "folders": [{ "path": "src/features/{f}" }] });
     for (k, v) in extra.as_object().into_iter().flatten() {
@@ -1266,4 +1269,63 @@ fn layers_strict_rejects_empty_layer_map() {
             .any(|e| e.contains("at least one declared layer")),
         "{errs:?}"
     );
+}
+
+#[test]
+fn coupling_rejects_unknown_stable_dependencies_field_and_disambiguates_baseline_keys() {
+    let bad: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "rules": {
+            "coupling": { "level": "error", "stableDependencies": { "minDelt": 0.2 } }
+        }
+    }))
+    .unwrap();
+    let errs = oxcruise_rules::Engine::new(&bad, None)
+        .err()
+        .expect("unknown field in stableDependencies must fail");
+    assert!(errs.iter().any(|e| e.contains("minDelt")), "{errs:?}");
+
+    let t = Tester::rule("coupling", json!({ "maxFanOut": 0, "maxFanIn": 0 }));
+    let g = t.graph(&["src/a.ts -> src/mid.ts", "src/mid.ts -> src/b.ts"]);
+    let res = t.run_graph(&g);
+    let mid_keys: Vec<String> = res
+        .violations
+        .iter()
+        .filter(|v| g.module(v.from).path == "src/mid.ts")
+        .map(|v| v.baseline_key(&g))
+        .collect();
+    assert_eq!(mid_keys.len(), 2, "{mid_keys:?}");
+    assert_ne!(mid_keys[0], mid_keys[1]);
+}
+
+#[test]
+fn forbid_validates_reachable_edge_only_fields_and_all_capture_targets() {
+    let bad_reach: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "forbid": [{
+            "name": "bad-reach",
+            "from": "src/**",
+            "to": { "path": "src/db/**", "reachable": true, "specifier": "db/*" }
+        }]
+    }))
+    .unwrap();
+    let errs = oxcruise_rules::Engine::new(&bad_reach, None)
+        .err()
+        .expect("specifier with reachable: true must fail");
+    assert!(
+        errs.iter().any(|e| e.contains("reachable: true")),
+        "{errs:?}"
+    );
+
+    let bad_msg_cap: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "forbid": [{
+            "name": "bad-msg",
+            "from": "src/a/**",
+            "to": "src/b/**",
+            "message": "bad import from {missing}"
+        }]
+    }))
+    .unwrap();
+    let errs = oxcruise_rules::Engine::new(&bad_msg_cap, None)
+        .err()
+        .expect("uncaptured placeholder in message must fail");
+    assert!(errs.iter().any(|e| e.contains("{missing}")), "{errs:?}");
 }

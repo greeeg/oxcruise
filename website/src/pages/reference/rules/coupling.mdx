@@ -26,17 +26,32 @@ across the codebase.
 * `maxFanIn`: maximum distinct incoming dependents (`ca`) for a local module.
 * `stableDependencies`: `true` or `{ "minDelta": 0.2 }` to flag local dependencies where
   `from.instability + minDelta < to.instability`.
-* `ignoreTypeOnly`: ignore `import type` / `export type` edges when checking `stableDependencies`.
+* `ignoreTypeOnly`: ignore `import type` and `export type` dependencies when checking `stableDependencies`.
 * `ignore`: globs of modules exempt from this rule.
+
+## Example
+
+```json
+{
+  "maxFanOut": 15,
+  "stableDependencies": { "minDelta": 0.2 }
+}
+```
 
 ## Configure the rule
 
 ```json
 {
   "rules": {
-    "coupling": "error"
+    "coupling": {
+      "level": "error",
+      "maxFanOut": 15,
+      "stableDependencies": {
+        "minDelta": 0.2
+      }
+    }
   }
 }
 ```
 
-To set options, use an object: the `level`, then the options of the rule.
+The object has the `level` first, then the options of the rule.

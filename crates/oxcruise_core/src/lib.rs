@@ -15,6 +15,6 @@ pub use kinds::{DepKinds, KIND_NAMES, ModuleSystem, kinds_typescript};
 pub use loc::{LineIndex, Loc, Span};
 pub use symbols::{
     DeclaredDep, DeclaredManifest, DepSection, Export, ExportFlags, ExportKind, ExportMember,
-    MemberKind, ToolConfigFact, UsedNames, bare_package_name,
+    MemberKind, ToolConfigFact, UsedNames, bare_package_name, bare_package_name_str,
 };
 pub use violation::{CycleStep, Fix, FixKind, Subject, Violation, ViolationLevel};

@@ -7,7 +7,7 @@ use crate::config_io;
 use crate::result::CliRunResult;
 
 /// Write a starter config with every category at its default level, so it is easy to turn one on.
-pub fn run(
+pub(crate) fn run(
     target: Option<&Path>,
     cwd: &Path,
     out: &mut dyn Write,

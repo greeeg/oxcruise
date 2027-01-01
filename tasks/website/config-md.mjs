@@ -35,6 +35,8 @@ function typeOf(s) {
     if (inner) return `${typeOf(inner)} or a list`;
     return `[${code(name)}](#${slug(name)})`;
   }
+  const inlineOneOrMany = oneOrMany(s);
+  if (inlineOneOrMany) return `${typeOf(inlineOneOrMany)} or a list`;
   if (s.anyOf) return withoutNull(s.anyOf).map(typeOf).join(" or ");
   if (s.oneOf) return s.oneOf.map(typeOf).join(" or ");
   if (s.const !== undefined) return code(JSON.stringify(s.const));
@@ -84,17 +86,17 @@ function valueTable(variants) {
   return `| Value | Description |\n|---|---|\n${rows.join("\n")}\n`;
 }
 
-function collectRefs(s, out = new Set()) {
-  if (!s || typeof s !== "object") return out;
+function collectRefs(s, found = new Set()) {
+  if (!s || typeof s !== "object") return found;
   if (typeof s.$ref === "string") {
     const name = refName(s);
-    if (name !== "Level" && !oneOrMany(defs[name])) out.add(name);
+    if (name !== "Level" && !oneOrMany(defs[name])) found.add(name);
   }
   for (const v of Object.values(s)) {
-    if (Array.isArray(v)) v.forEach((item) => collectRefs(item, out));
-    else if (v && typeof v === "object") collectRefs(v, out);
+    if (Array.isArray(v)) v.forEach((item) => collectRefs(item, found));
+    else if (v && typeof v === "object") collectRefs(v, found);
   }
-  return out;
+  return found;
 }
 
 function rulesTable(def) {
@@ -115,6 +117,7 @@ function definition(name, def) {
   if (def.description) text += `${describe(def)}\n\n`;
   if (name === "Rules" && def.properties) text += rulesTable(def);
   else if (def.properties) text += propertyTable(def);
+  else if (def.type === "object" && def.additionalProperties) text += `Type: ${typeOf(def)}.\n`;
   else if (def.oneOf) text += valueTable(def.oneOf);
   else if (def.enum) text += `Allowed values: ${typeOf(def)}.\n`;
   else if (def.anyOf) {

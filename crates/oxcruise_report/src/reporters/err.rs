@@ -35,7 +35,7 @@ impl Paint {
     }
 }
 
-pub fn render(
+pub(super) fn render(
     result: &CruiseResult,
     opts: &ReporterOptions,
     long: bool,
@@ -57,8 +57,8 @@ pub fn render(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_from_graph(
+#[expect(clippy::too_many_arguments)]
+pub(super) fn render_from_graph(
     root: &Path,
     graph: &Graph,
     warnings: &[String],
@@ -85,7 +85,7 @@ pub fn render_from_graph(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn render_parts<'a>(
     root: &Path,
     parse_errors: impl Iterator<Item = (&'a str, &'a str)>,
@@ -154,7 +154,7 @@ fn render_parts<'a>(
     if total == 0 {
         writeln!(
             out,
-            "{} no problems found in {} modules, {} dependencies",
+            "{} no violations found in {} modules, {} dependencies",
             p.wrap("1;32", "✔"),
             s.total_modules,
             s.total_dependencies
@@ -162,7 +162,7 @@ fn render_parts<'a>(
     } else {
         writeln!(
             out,
-            "{} {total} problem{} ({} error{}, {} warning{}) in {} modules, {} dependencies",
+            "{} {total} violation{} ({} error{}, {} warning{}) in {} modules, {} dependencies",
             p.wrap("1;31", "✖"),
             if total == 1 { "" } else { "s" },
             s.error,

@@ -422,8 +422,8 @@ fn set_option_overrides_the_config() {
     }))
     .unwrap();
     let mut engine = oxcruise_rules::Engine::new(&cfg, None).unwrap();
-    engine.set_option("unused-exports", "production", json!(true));
-    engine.set_option("unused-packages", "production", json!(true));
+    engine.set_option("unused-exports", "production", &json!(true));
+    engine.set_option("unused-packages", "production", &json!(true));
     assert!(engine.wants_symbols());
 }
 

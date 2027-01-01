@@ -58,7 +58,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn discover(root: &Path) -> Workspace {
+    pub fn discover(root: &Path) -> Self {
         Self::discover_inner(root, None, None, None)
     }
 
@@ -67,7 +67,7 @@ impl Workspace {
         cache: &crate::manifest::ManifestCache,
         threads: Option<usize>,
         pkg_json_dirs: Option<&[PathBuf]>,
-    ) -> Workspace {
+    ) -> Self {
         Self::discover_inner(root, Some(cache), threads, pkg_json_dirs)
     }
 
@@ -76,15 +76,15 @@ impl Workspace {
         cache: Option<&crate::manifest::ManifestCache>,
         threads: Option<usize>,
         pkg_json_dirs: Option<&[PathBuf]>,
-    ) -> Workspace {
+    ) -> Self {
         let overlay = cache.and_then(|c| c.overlay());
         let (patterns, catalogs, install_packages) =
             workspace_patterns_and_catalogs(root, cache, overlay);
         if patterns.is_empty() {
-            return Workspace {
+            return Self {
                 catalogs,
                 install_packages,
-                ..Workspace::default()
+                ..Self::default()
             };
         }
         let (include, exclude) = build_sets(&patterns);
@@ -164,7 +164,7 @@ impl Workspace {
             }
             by_dir.insert(p.dir.clone(), i);
         }
-        Workspace {
+        Self {
             packages,
             by_name,
             by_dir,
@@ -1325,8 +1325,8 @@ fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
                     }
                 }
                 if let Some((k, v)) = parse_yaml_kv(trimmed) {
-                    let dst = if in_override_rules {
-                        grouped_overrides.as_mut().unwrap()
+                    let dst = if in_override_rules && let Some(g) = grouped_overrides.as_mut() {
+                        g
                     } else {
                         &mut flat_overrides
                     };

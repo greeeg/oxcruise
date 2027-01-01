@@ -248,7 +248,6 @@ pub(crate) fn discover(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_with_canon_root(
     canon_root: Option<&Path>,
     dir: &Path,

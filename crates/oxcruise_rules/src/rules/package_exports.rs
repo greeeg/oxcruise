@@ -13,7 +13,7 @@ use crate::pattern::{Captures, PathPatterns, Role};
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct PackageExportsConfig {
-    /// Ignore `import type` and `export type` edges (default: `false`).
+    /// Ignore `import type` and `export type` dependencies (default: `false`).
     pub ignore_type_only: bool,
     /// Globs of importing modules exempt from this rule.
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
@@ -35,7 +35,7 @@ declare_rule! {
     ///
     /// ### Options
     ///
-    /// * `ignoreTypeOnly`: ignore `import type` and `export type` edges (default: `false`).
+    /// * `ignoreTypeOnly`: ignore `import type` and `export type` dependencies (default: `false`).
     /// * `ignore`: globs of importing modules exempt from this rule.
     PackageExports, category = restriction, version = "0.1.0", config = PackageExportsConfig
 }
@@ -174,7 +174,11 @@ impl Rule for PackageExports {
         Ok(Self {
             ignore_type_only: c.ignore_type_only,
             ignore: (!c.ignore.is_empty())
-                .then(|| PathPatterns::new(&c.ignore, Role::Referencing).map(Arc::new))
+                .then(|| {
+                    PathPatterns::new(&c.ignore, Role::Referencing)
+                        .map(Arc::new)
+                        .map_err(|e| format!("invalid options for `{}`: {e}", Self::NAME))
+                })
                 .transpose()?,
             cache: OnceLock::new(),
         })

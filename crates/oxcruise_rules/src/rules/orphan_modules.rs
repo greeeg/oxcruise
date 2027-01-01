@@ -51,7 +51,7 @@ impl OrphanModules {
     fn build(extra: &[String]) -> Result<Self, String> {
         let globs: Vec<String> = DEFAULT_IGNORE
             .iter()
-            .map(|g| g.to_string())
+            .map(std::string::ToString::to_string)
             .chain(extra.iter().cloned())
             .collect();
         Ok(Self {
@@ -65,7 +65,7 @@ impl Rule for OrphanModules {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: OrphanModulesConfig = parse_options(Self::NAME, value)?;
-        Self::build(&c.ignore)
+        Self::build(&c.ignore).map_err(|e| format!("invalid options for `{}`: {e}", Self::NAME))
     }
 
     fn check_module(&self, m: ModuleId, cx: &RuleCtx<'_>) {

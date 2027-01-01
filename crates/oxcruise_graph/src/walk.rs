@@ -55,7 +55,7 @@ pub struct Expanded {
 /// per entry folder. If no entry is a folder, or an entry is a glob, the tree comes from one walk
 /// of the root. Otherwise the folders above the entry folders are listed one level deep: their
 /// own files are in the tree, and their other folders are `unlisted`.
-pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
+pub(crate) fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     let mut out = Expanded {
         has_complete_walk: true,
         ..Expanded::default()
@@ -171,7 +171,7 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
 
 /// Patch Head's [`Expanded`] walk result for a base-commit [`oxcruise_resolve::OverlayFs`],
 /// avoiding a second filesystem traversal.
-pub fn patch_expanded_for_overlay(
+pub(crate) fn patch_expanded_for_overlay(
     head: &Expanded,
     opts: &CruiseOptions,
     overlay: &oxcruise_resolve::OverlayFs,
@@ -667,7 +667,7 @@ fn build_initial_gitignore_chain(dir: &Path, in_git: bool) -> Option<Arc<Gitigno
     Some(Arc::new(GitignoreChain { files, exclude }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn read_fast_dir(
     cur_dir: &Path,
     opts: &CruiseOptions,
@@ -760,7 +760,7 @@ fn read_fast_dir(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn read_git_dir(
     cur_dir: &Path,
     walk_root: &Path,

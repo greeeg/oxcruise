@@ -1,5 +1,6 @@
-use std::fmt;
 use std::str::FromStr;
+
+use thiserror::Error;
 
 /// What `-f/--format` selects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,20 +25,11 @@ pub enum OutputFormat {
     External(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
+#[error(
+    "unknown output format `{0}`; expected default, long, json, github, gitlab, markdown, sarif, text or plugin/reporter"
+)]
 pub struct ParseFormatError(pub String);
-
-impl fmt::Display for ParseFormatError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "unknown output format `{}`; expected default, long, json, github, gitlab, markdown, sarif, text or plugin/reporter",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for ParseFormatError {}
 
 impl FromStr for OutputFormat {
     type Err = ParseFormatError;

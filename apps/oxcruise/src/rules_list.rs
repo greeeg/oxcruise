@@ -35,7 +35,7 @@ fn effective_builtin_levels(config: Option<&OxcruiseConfig>) -> BTreeMap<&'stati
     out
 }
 
-pub fn json(
+pub(crate) fn json(
     out: &mut dyn Write,
     config: Option<&OxcruiseConfig>,
     external_rules: Option<&dyn ExternalRules>,
@@ -86,6 +86,7 @@ pub fn json(
                 "defaultLevel": level_str(f.level),
                 "effectiveLevel": level_str(level),
                 "fixable": false,
+                "hasProductionOption": false,
                 "docs": f.message.as_deref().unwrap_or(""),
             }));
         }
@@ -93,6 +94,9 @@ pub fn json(
             if name.contains('/') {
                 let level = entry.parts().0.unwrap_or(Level::Error);
                 let fix_kind = external_rules.and_then(|e| e.rule_fix_kind(name));
+                let docs = external_rules
+                    .and_then(|e| e.rule_docs(name))
+                    .unwrap_or_default();
                 let mut obj = serde_json::json!({
                     "name": name,
                     "category": "plugin",
@@ -100,7 +104,8 @@ pub fn json(
                     "defaultLevel": "off",
                     "effectiveLevel": level_str(level),
                     "fixable": fix_kind.is_some(),
-                    "docs": "",
+                    "hasProductionOption": false,
+                    "docs": docs,
                 });
                 if let Some(kind) = fix_kind
                     && let Some(map) = obj.as_object_mut()
@@ -119,7 +124,7 @@ pub fn json(
     );
 }
 
-pub fn table(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
+pub(crate) fn table(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
     let rules = builtin_rules();
     let eff = effective_builtin_levels(config);
     let mut width = rules.iter().map(|r| r.name.len()).max().unwrap_or(0);

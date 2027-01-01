@@ -270,7 +270,7 @@ impl Resolver {
     /// Resolve a stylesheet reference from a non-stylesheet host file (such as an embedded
     /// `<style>` block in `.vue`, `.svelte`, or `.astro`) using an explicit stylesheet extension
     /// (`"css"`, `"scss"`, `"less"`).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn resolve_stylesheet_as(
         &self,
         from_file: &Path,
@@ -413,7 +413,7 @@ impl Resolver {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn resolve_stylesheet(
         &self,
         from_file: &Path,
@@ -445,7 +445,6 @@ impl Resolver {
 
         let prefer_css = style_mode == StylesheetResolveMode::PreferCss;
         let is_sass = matches!(ext, "scss" | "sass");
-        let is_less = ext == "less";
         let kind = if prefer_css || ext == "css" {
             options::StylesheetKind::Css
         } else if is_sass {
@@ -569,7 +568,6 @@ impl Resolver {
 
         // Fallback to JS/TS resolver for `@plugin` / `@config` (e.g. `@tailwindcss/typography`,
         // `./tailwind.config.ts`).
-        let _ = is_less;
         match self.oxc(mode).resolve_file(from_file, specifier) {
             Ok(res) => classify::resolved(
                 self,
@@ -734,9 +732,6 @@ impl Resolver {
     }
     pub(crate) fn config(&self) -> &ResolveConfig {
         &self.config
-    }
-    pub(crate) fn manifest_for(&self, dir: &Path) -> Option<std::sync::Arc<Manifest>> {
-        self.manifests.nearest(dir)
     }
 
     /// The `package.json` that governs files in `dir`: the nearest one in `dir` or above.

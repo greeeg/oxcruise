@@ -3,7 +3,7 @@ use oxcruise_core::{DepKinds, ExportFlags, ExportMember, LineIndex, Loc, ModuleS
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
-/// What to look for beyond the syntax every file has. JSDoc imports, triple-slash directives
+/// What to look for beyond the syntax every file has. `JSDoc` imports, triple-slash directives
 /// and `new URL("./x", import.meta.url)` are always extracted.
 #[derive(Debug, Clone, Default)]
 pub struct ExtractOptions {
@@ -15,7 +15,7 @@ pub struct ExtractOptions {
     /// Skip building `FileFacts::imports` and `FileFacts::exports` when `symbols` is false.
     /// Used by graph discovery, which discards those lists unless `symbols` is enabled.
     pub skip_bindings: bool,
-    /// Custom JSDoc tag names (without leading `@`) to collect on exports in addition to the
+    /// Custom `JSDoc` tag names (without leading `@`) to collect on exports in addition to the
     /// built-in `ExportFlags` tags. Empty by default so zero allocations happen on the hot path.
     pub custom_jsdoc_tags: Vec<String>,
 }
@@ -108,9 +108,9 @@ pub struct ExportFact {
     pub duplicate_of: Option<String>,
     /// Byte range to delete to remove this export from the file; set when that is safe.
     pub fix: Option<(u32, u32)>,
-    /// Built-in JSDoc tags (`@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`).
+    /// Built-in `JSDoc` tags (`@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`).
     pub flags: ExportFlags,
-    /// Custom JSDoc tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
+    /// Custom `JSDoc` tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
     /// Boxed behind `Option` so projects without custom tags pay only 8 bytes per export.
     pub tags: Option<Box<Vec<String>>>,
 }
@@ -221,7 +221,7 @@ pub enum UsedRefs {
 
 impl UsedRefs {
     pub(crate) fn is_opaque(&self) -> bool {
-        matches!(self, UsedRefs::Opaque)
+        matches!(self, Self::Opaque)
     }
 }
 
@@ -304,9 +304,9 @@ pub(crate) struct FactsBuilder<'s> {
     pub opts: &'s ExtractOptions,
     pub deps: Vec<PendingDep>,
     pub suppressions: Vec<PendingSuppression>,
-    /// Built-in JSDoc export tags: `(comment_end_offset, flags)` (8 bytes/entry).
+    /// Built-in `JSDoc` export tags: `(comment_end_offset, flags)` (8 bytes/entry).
     pub jsdoc_tags: Vec<(u32, ExportFlags)>,
-    /// Custom JSDoc export tags: `(comment_end_offset, tags)`; empty when no custom tags are requested.
+    /// Custom `JSDoc` export tags: `(comment_end_offset, tags)`; empty when no custom tags are requested.
     pub jsdoc_custom_tags: Vec<(u32, Vec<String>)>,
     pub exports: Vec<ExportFact>,
     /// `(name start, specifier start, statement start)` of each export, in step with `exports`.
@@ -317,7 +317,7 @@ pub(crate) struct FactsBuilder<'s> {
 }
 
 impl<'s> FactsBuilder<'s> {
-    pub fn new(source: &'s str, opts: &'s ExtractOptions) -> Self {
+    pub(crate) fn new(source: &'s str, opts: &'s ExtractOptions) -> Self {
         Self {
             source,
             line_index: std::cell::OnceCell::new(),
@@ -334,11 +334,11 @@ impl<'s> FactsBuilder<'s> {
         }
     }
 
-    pub fn line_index(&self) -> &LineIndex {
+    pub(crate) fn line_index(&self) -> &LineIndex {
         self.line_index.get_or_init(|| LineIndex::new(self.source))
     }
 
-    pub fn push_dep(
+    pub(crate) fn push_dep(
         &mut self,
         specifier: &str,
         kinds: DepKinds,
@@ -356,7 +356,7 @@ impl<'s> FactsBuilder<'s> {
         );
     }
 
-    pub fn push_dep_with_context(
+    pub(crate) fn push_dep_with_context(
         &mut self,
         specifier: &str,
         kinds: DepKinds,
@@ -378,7 +378,7 @@ impl<'s> FactsBuilder<'s> {
         });
     }
 
-    pub fn finish(mut self) -> FileFacts {
+    pub(crate) fn finish(mut self) -> FileFacts {
         let has_suppressions = !self.suppressions.is_empty();
         let mut file_suppressions = vec![];
         let mut supp_end_lines: Vec<u32> = vec![];
@@ -840,7 +840,7 @@ impl<'a> LineCursor<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn jsdoc_attaches_to_export(
     source: &str,
     end: u32,
@@ -969,7 +969,7 @@ mod tests {
     use super::intersect_suppressions;
 
     fn v(s: &[&str]) -> Vec<String> {
-        s.iter().map(|s| s.to_string()).collect()
+        s.iter().map(std::string::ToString::to_string).collect()
     }
 
     #[test]

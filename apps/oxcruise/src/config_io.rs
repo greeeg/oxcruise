@@ -7,7 +7,7 @@ use oxcruise_config::{
     discover,
 };
 
-pub struct Loaded {
+pub(crate) struct Loaded {
     pub config: OxcruiseConfig,
     pub warnings: Vec<String>,
 }
@@ -22,7 +22,7 @@ fn scope_glob(rel_dir: &str, pattern: &str) -> String {
 }
 
 /// "No file found" gives the defaults.
-pub fn load(
+pub(crate) fn load(
     cwd: &Path,
     explicit: Option<&Path>,
     disable_nested_config: bool,
@@ -176,7 +176,11 @@ fn apply_nested_configs(
 
 /// Write `json` as a new config file, never over an existing one. A `.json` target gets a
 /// `$schema`; anything else gets `defineConfig(...)` preceded by one `//` line per header line.
-pub fn write_new(target: &Path, json: serde_json::Value, header: &[String]) -> Result<(), String> {
+pub(crate) fn write_new(
+    target: &Path,
+    json: serde_json::Value,
+    header: &[String],
+) -> Result<(), String> {
     if target.exists() {
         return Err(format!("{} already exists", target.display()));
     }
@@ -201,17 +205,19 @@ pub fn write_new(target: &Path, json: serde_json::Value, header: &[String]) -> R
             with_schema.extend(std::mem::take(o));
             json = with_schema.into();
         }
+        use std::fmt::Write as _;
         let mut s = String::new();
         for line in header {
-            s.push_str(&format!("// {line}\n"));
+            let _ = writeln!(s, "// {line}");
         }
         s.push_str(&serde_json::to_string_pretty(&json).expect("json"));
         s.push('\n');
         s
     } else {
+        use std::fmt::Write as _;
         let mut s = String::new();
         for line in header {
-            s.push_str(&format!("// {line}\n"));
+            let _ = writeln!(s, "// {line}");
         }
         s.push_str("import { defineConfig } from \"oxcruise\";\n\nexport default defineConfig(");
         s.push_str(&serde_json::to_string_pretty(&json).expect("json"));
@@ -222,7 +228,7 @@ pub fn write_new(target: &Path, json: serde_json::Value, header: &[String]) -> R
 }
 
 /// `-c FILE` (relative to `cwd`), or `oxcruise.config.ts`: where `--init` writes.
-pub fn write_target(cwd: &Path, config: Option<&Path>) -> std::path::PathBuf {
+pub(crate) fn write_target(cwd: &Path, config: Option<&Path>) -> std::path::PathBuf {
     match config {
         Some(p) if p.is_absolute() => p.to_path_buf(),
         Some(p) => cwd.join(p),

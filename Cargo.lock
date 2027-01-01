@@ -1267,7 +1267,6 @@ dependencies = [
 name = "oxcruise_config"
 version = "0.11.0"
 dependencies = [
- "insta",
  "oxc_resolver",
  "oxcruise_core",
  "schemars",
@@ -1321,7 +1320,6 @@ dependencies = [
  "oxcruise_resolve",
  "proptest",
  "rayon",
- "regex",
  "rustc-hash",
  "serde_json",
  "tempfile",
@@ -1331,7 +1329,6 @@ dependencies = [
 name = "oxcruise_macros"
 version = "0.11.0"
 dependencies = [
- "proc-macro2",
  "quote",
  "syn 2.0.119",
 ]
@@ -1350,6 +1347,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1373,7 +1371,6 @@ version = "0.11.0"
 dependencies = [
  "bitflags",
  "criterion",
- "globset",
  "insta",
  "oxcruise_config",
  "oxcruise_core",

@@ -1,6 +1,6 @@
 ---
-source: apps/oxcruise/tests/cli.rs
-expression: report(&o)
+source: apps/oxcruise/tests/cli/common.rs
+expression: value.as_ref()
 ---
 exit: 1
 --- stdout
@@ -27,5 +27,5 @@ error[circular-dependencies]: circular dependency between folders: src/features/
      ╭─▶ src/features/cart/model.ts
      ╰── src/features/pay/index.ts
 
-✖ 3 problems (3 errors, 0 warnings) in 5 modules, 5 dependencies
+✖ 3 violations (3 errors, 0 warnings) in 5 modules, 5 dependencies
 --- stderr

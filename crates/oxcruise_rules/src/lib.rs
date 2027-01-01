@@ -1,15 +1,15 @@
 //! The oxcruise rule engine.
 
-pub mod conventions;
-pub mod declarative;
-pub mod engine;
+mod conventions;
+mod declarative;
+mod engine;
 pub mod entries;
-pub mod external;
-pub mod folders;
-pub mod meta;
-pub mod pattern;
+mod external;
+mod folders;
+mod meta;
+mod pattern;
 pub mod registry;
-pub mod rules;
+mod rules;
 #[cfg(feature = "ruledocs")]
 pub mod schema;
 #[cfg(any(test, feature = "testing"))]

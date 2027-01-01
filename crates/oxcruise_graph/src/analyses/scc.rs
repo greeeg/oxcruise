@@ -454,7 +454,7 @@ pub fn shortest_cycle_compact(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn shortest_cycle_bidir(
     g: &Graph,
     scc: &Scc,

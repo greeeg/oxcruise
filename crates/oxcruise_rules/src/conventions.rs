@@ -28,7 +28,7 @@ struct RawConvention {
 }
 
 #[derive(Debug)]
-pub struct Convention {
+pub(crate) struct Convention {
     pub name: String,
     /// Package names or prefix globs (e.g. `"@storybook/*"`). Active when the manifest declares
     /// any matching package. Empty: always active.
@@ -73,25 +73,25 @@ impl Convention {
         })
     }
 
-    pub fn matches_entry(&self, rel_path: &str) -> bool {
+    pub(crate) fn matches_entry(&self, rel_path: &str) -> bool {
         !self.entries.is_empty()
             && self
                 .entry_patterns()
                 .is_match(rel_path, &Captures::default())
     }
 
-    pub fn matches_dev_entry(&self, rel_path: &str) -> bool {
+    pub(crate) fn matches_dev_entry(&self, rel_path: &str) -> bool {
         !self.dev_entries.is_empty()
             && self
                 .dev_entry_patterns()
                 .is_match(rel_path, &Captures::default())
     }
 
-    pub fn matches_use(&self, pkg: &str) -> bool {
+    pub(crate) fn matches_use(&self, pkg: &str) -> bool {
         !self.uses.is_empty() && self.uses_patterns().is_match(pkg, &Captures::default())
     }
 
-    pub fn has_export(&self, name: &str) -> bool {
+    pub(crate) fn has_export(&self, name: &str) -> bool {
         self.export_set.contains(name)
     }
 }
@@ -119,14 +119,14 @@ static TABLE: LazyLock<Vec<Convention>> = LazyLock::new(|| {
 });
 
 /// Every convention.
-pub fn all() -> &'static [Convention] {
+pub(crate) fn all() -> &'static [Convention] {
     &TABLE
 }
 
 pub use oxcruise_config::ConventionFilter;
 
 /// Unknown names are mistakes worth reporting (all of them at once).
-pub fn validate_filter(filter: &ConventionFilter) -> Result<(), String> {
+pub(crate) fn validate_filter(filter: &ConventionFilter) -> Result<(), String> {
     if let ConventionFilter::Only(names) = filter {
         let bad: Vec<&str> = names
             .iter()
@@ -174,7 +174,7 @@ fn matches_when(manifest: &DeclaredManifest, pattern: &str) -> bool {
 }
 
 /// The conventions that apply to `manifest` and that some filter allows.
-pub fn active<'a>(
+pub(crate) fn active<'a>(
     manifest: &'a DeclaredManifest,
     filters: &'a [ConventionFilter],
 ) -> impl Iterator<Item = &'static Convention> + 'a {
@@ -185,7 +185,8 @@ pub fn active<'a>(
 }
 
 /// The production entry globs of `conventions` below `manifest`'s directory.
-pub fn entry_patterns(
+#[cfg(test)]
+pub(crate) fn entry_patterns(
     manifest: &DeclaredManifest,
     conventions: &[&Convention],
 ) -> Result<PathPatterns, String> {
@@ -193,13 +194,15 @@ pub fn entry_patterns(
 }
 
 /// The dev/support entry globs of `conventions` below `manifest`'s directory.
-pub fn dev_entry_patterns(
+#[cfg(test)]
+pub(crate) fn dev_entry_patterns(
     manifest: &DeclaredManifest,
     conventions: &[&Convention],
 ) -> Result<PathPatterns, String> {
     patterns(manifest, conventions, |c| &c.dev_entries)
 }
 
+#[cfg(test)]
 fn patterns(
     manifest: &DeclaredManifest,
     conventions: &[&Convention],
@@ -217,24 +220,19 @@ fn patterns(
     PathPatterns::new(&globs, Role::Referencing)
 }
 
-/// `(name, entries, uses)` for the docs table.
-pub fn table() -> impl Iterator<Item = &'static Convention> {
-    all().iter()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use rustc_hash::FxHashSet;
 
     use super::*;
     use crate::pattern::Captures;
 
     #[test]
     fn the_table_is_well_formed() {
-        let mut names = HashSet::new();
+        let mut names = FxHashSet::default();
         for c in all() {
             assert!(names.insert(&c.name), "duplicate convention {}", c.name);
-            let mut seen = HashSet::new();
+            let mut seen = FxHashSet::default();
             assert!(
                 c.when.iter().all(|w| seen.insert(w)),
                 "{}: duplicate when",
@@ -249,7 +247,10 @@ mod tests {
     }
 
     fn manifest(dir: &str, declared: &[&str]) -> DeclaredManifest {
-        let mut declared: Vec<String> = declared.iter().map(|s| s.to_string()).collect();
+        let mut declared: Vec<String> = declared
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         declared.sort();
         declared.dedup();
         DeclaredManifest {

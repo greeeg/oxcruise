@@ -56,6 +56,7 @@ impl JsonSchema for OrderedLayers {
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         let paths = generator.subschema_for::<Paths>();
         schemars::json_schema!({
+            "description": "An ordered map of layer names to path globs. When layers overlap, the first declared layer wins.",
             "type": "object",
             "additionalProperties": paths
         })
@@ -71,7 +72,7 @@ pub enum LayerDefault {
     Allow,
     /// Unlisted layers cannot import other layers, and layers cannot import unmatched local modules.
     Disallow,
-    /// Same edge restrictions as `"disallow"`, and also reports every local module that does not
+    /// Same dependency restrictions as `"disallow"`, and also reports every local module that does not
     /// belong to any declared layer.
     Strict,
 }
@@ -94,14 +95,14 @@ pub struct LayersConfig {
     #[serde(default, deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "Paths")]
     pub ignore: Vec<String>,
-    /// Optional per-layer package/builtin allowlists (e.g. `{ "domain": ["!react", "!node:*"] }`).
+    /// Optional per-layer package/builtin allowlists (for example `{ "domain": ["!react", "!node:*"] }`).
     pub allow_external: BTreeMap<String, Paths>,
-    /// Ignore `import type` and `export type` edges (default: `false`).
+    /// Ignore `import type` and `export type` dependencies (default: `false`).
     pub ignore_type_only: bool,
     /// Layer names whose `{capture}` slices are isolated from each other (imports within the
     /// layer must share the same captured values).
     #[serde(default, deserialize_with = "oxcruise_config::deserialize_paths")]
-    #[schemars(with = "OneOrMany<String>")]
+    #[schemars(with = "Paths")]
     pub isolate: Vec<String>,
 }
 
@@ -123,7 +124,7 @@ declare_rule! {
     ///   `"strict"` enforces `"disallow"` and also reports local modules that do not match any layer.
     /// * `ignore`: globs of unlayered local modules skipped by `default: "disallow"` and `"strict"` checks.
     /// * `allowExternal`: maps a layer name to package/builtin globs it may import (supports `!` negations).
-    /// * `ignoreTypeOnly`: ignore `import type` and `export type` edges (default: `false`).
+    /// * `ignoreTypeOnly`: ignore `import type` and `export type` dependencies (default: `false`).
     /// * `isolate`: layer names whose `{capture}` slices cannot import across different captured values.
     ///
     /// ### Example
@@ -260,7 +261,9 @@ impl Rule for Layers {
     const HOOKS: Hooks = Hooks::EDGE.union(Hooks::MODULE);
 
     fn active_hooks(&self) -> Hooks {
-        if self.default == LayerDefault::Strict {
+        if self.layers.is_empty() {
+            Hooks::empty()
+        } else if self.default == LayerDefault::Strict {
             Hooks::EDGE.union(Hooks::MODULE)
         } else {
             Hooks::EDGE

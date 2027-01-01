@@ -1219,7 +1219,9 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
                         i = end;
                         continue;
                     }
-                    let ch = input[i..].chars().next().unwrap();
+                    let Some(ch) = input[i..].chars().next() else {
+                        break;
+                    };
                     token.push(ch);
                     i += ch.len_utf8();
                 }
@@ -1260,7 +1262,9 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
                     } else {
                         // Unquoted POSIX escape (e.g. `\eslint` to bypass a shell alias).
                         has_token = true;
-                        let ch = input[i + 1..].chars().next().unwrap();
+                        let Some(ch) = input[i + 1..].chars().next() else {
+                            break;
+                        };
                         token.push(ch);
                         i += 1 + ch.len_utf8();
                     }
@@ -1290,7 +1294,9 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
             }
             _ => {
                 has_token = true;
-                let ch = input[i..].chars().next().unwrap();
+                let Some(ch) = input[i..].chars().next() else {
+                    break;
+                };
                 token.push(ch);
                 i += ch.len_utf8();
             }

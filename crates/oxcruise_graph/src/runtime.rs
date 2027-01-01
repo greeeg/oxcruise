@@ -271,7 +271,7 @@ fn cruise_inner(
                         .map(|p| oxcruise_resolve::relative_to(&opts.root, p))
                         .collect()
                 };
-                FileTree::with_unlisted(rel(&expanded_files), rel(&expanded_unlisted))
+                FileTree::with_unlisted(rel(&expanded_files), &rel(&expanded_unlisted))
             })
         });
         let discovered = discover(
@@ -307,15 +307,18 @@ fn cruise_inner(
         freeze: freeze_elapsed,
     };
 
-    let cache = capture_cache.then(|| {
-        build_reuse_cache(
-            opts,
-            saved_expanded.unwrap(),
-            resolver.workspace().clone(),
-            &output.manifests,
-            cached_files.unwrap(),
-        )
-    });
+    let cache =
+        if capture_cache && let (Some(expanded), Some(files)) = (saved_expanded, cached_files) {
+            Some(build_reuse_cache(
+                opts,
+                expanded,
+                resolver.workspace().clone(),
+                &output.manifests,
+                files,
+            ))
+        } else {
+            None
+        };
     Ok((output, cache))
 }
 
@@ -441,7 +444,7 @@ fn build_reuse_cache(
 /// Incrementally re-discover the on-disk graph after modifying or deleting a small set of files
 /// (such as between `--fix` convergence passes), reusing cached AST/resolution facts and manifests
 /// for all unaffected files.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn cruise_incremental_in_pool(
     opts: &CruiseOptions,
     pool: &rayon::ThreadPool,
@@ -499,7 +502,7 @@ pub fn cruise_incremental_in_pool(
                         .map(|p| oxcruise_resolve::relative_to(&opts.root, p))
                         .collect()
                 };
-                FileTree::with_unlisted(rel(files_ref), rel(unlisted_ref))
+                FileTree::with_unlisted(rel(files_ref), &rel(unlisted_ref))
             })
         });
         let discovered = discover(
@@ -559,14 +562,14 @@ struct ReuseInvalidation<'a> {
 pub fn cruise_base_in_pool(
     opts: &CruiseOptions,
     pool: &rayon::ThreadPool,
-    overlay: Arc<OverlayFs>,
+    overlay: &Arc<OverlayFs>,
     cache: &CruiseReuseCache,
 ) -> Result<CruiseOutput, String> {
     let t_walk = Instant::now();
-    let expanded = patch_expanded_for_overlay(&cache.expanded, opts, &overlay);
+    let expanded = patch_expanded_for_overlay(&cache.expanded, opts, overlay);
     let mut resolve_cfg = opts.resolve.clone();
     resolve_cfg.threads = opts.threads;
-    resolve_cfg.overlay = Some(Arc::clone(&overlay));
+    resolve_cfg.overlay = Some(Arc::clone(overlay));
     if !expanded.has_tsconfig
         && matches!(resolve_cfg.tsconfig, oxcruise_resolve::TsconfigMode::Auto)
     {
@@ -590,7 +593,7 @@ pub fn cruise_base_in_pool(
                         .map(|p| oxcruise_resolve::relative_to(&opts.root, p))
                         .collect()
                 };
-                FileTree::with_unlisted(rel(&expanded.files), rel(&expanded.unlisted))
+                FileTree::with_unlisted(rel(&expanded.files), &rel(&expanded.unlisted))
             })
         });
         let discovered = discover(
@@ -1394,7 +1397,6 @@ fn include_matches_uniform(inc: &Path, from_dir: &Path, ext: Option<&str>, is_dt
     let Some(s) = inc.to_str() else {
         return false;
     };
-    let sep = std::path::MAIN_SEPARATOR;
     let Some((prefix, rest)) = s.split_once("**") else {
         return false;
     };
@@ -1421,7 +1423,6 @@ fn include_matches_uniform(inc: &Path, from_dir: &Path, ext: Option<&str>, is_dt
     {
         return ext == Some(wanted_ext);
     }
-    let _ = sep;
     false
 }
 
@@ -1552,7 +1553,10 @@ impl BufferPool {
     }
 
     fn acquire(&self) -> PooledBuf<'_> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some(buf) = state.buffers.pop() {
                 return PooledBuf {
@@ -1571,7 +1575,7 @@ impl BufferPool {
             state = self
                 .available
                 .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -1596,7 +1600,11 @@ impl Drop for PooledBuf<'_> {
         if buf.capacity() > MAX_REUSABLE_BUF_CAP {
             buf = vec![0u8; self.pool.buf_cap];
         }
-        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.buffers.push(buf);
         self.pool.available.notify_one();
     }
@@ -1829,7 +1837,7 @@ impl DirResolveCache {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn resolve_bare(
         &mut self,
         resolver: &Resolver,
@@ -2192,7 +2200,7 @@ fn process_source(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn process(
     resolver: &Resolver,
     extract_opts: &oxcruise_extract::ExtractOptions,
@@ -2484,8 +2492,9 @@ fn used_names_for_deps(deps: &[RawDependency], imports: Vec<ImportFact>) -> Vec<
             let slot = if let Some((_, s)) = acc.iter_mut().find(|(k, _)| *k == i.specifier) {
                 s
             } else {
+                let idx = acc.len();
                 acc.push((i.specifier, Some(Vec::new())));
-                &mut acc.last_mut().unwrap().1
+                &mut acc[idx].1
             };
             accumulate(slot, i.imported, i.refs);
         }
@@ -2579,7 +2588,7 @@ fn is_static_es(dep: &RawDependency) -> bool {
 
 /// The graph is built on the calling thread, which sleeps while the pool parses; only the
 /// parse-and-resolve jobs run on the pool.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn discover(
     opts: &CruiseOptions,
     resolver: &Resolver,
@@ -3904,7 +3913,7 @@ mod overlay_cache_tests {
             .unwrap();
 
         let (_head, cache) = cruise_in_pool_with_cache(&opts, &pool, false).unwrap();
-        let cached_base = cruise_base_in_pool(&opts, &pool, Arc::clone(&overlay), &cache).unwrap();
+        let cached_base = cruise_base_in_pool(&opts, &pool, &overlay, &cache).unwrap();
 
         // Full uncached base cruise using the same overlay and an empty file cache.
         let empty_cache = CruiseReuseCache {
@@ -3916,8 +3925,7 @@ mod overlay_cache_tests {
             manifest_tool_configs: false,
             files: FxHashMap::default(),
         };
-        let uncached_base =
-            cruise_base_in_pool(&opts, &pool, Arc::clone(&overlay), &empty_cache).unwrap();
+        let uncached_base = cruise_base_in_pool(&opts, &pool, &overlay, &empty_cache).unwrap();
 
         assert_eq!(
             snapshot_graph(&cached_base.graph),
@@ -3962,7 +3970,7 @@ mod overlay_cache_tests {
             .unwrap();
 
         let (_head, cache) = cruise_in_pool_with_cache(&opts, &pool, false).unwrap();
-        let base = cruise_base_in_pool(&opts, &pool, overlay, &cache).unwrap();
+        let base = cruise_base_in_pool(&opts, &pool, &overlay, &cache).unwrap();
         let tree = base
             .file_tree
             .expect("cruise_base_in_pool must build file_tree when opts.file_tree is true");

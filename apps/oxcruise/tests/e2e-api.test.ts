@@ -1,7 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { cruise } from "../src-js/cruise.ts";
+import { cruise, OxcruiseError } from "../src-js/cruise.ts";
+import { defineRule } from "../src-js/package/define.ts";
 import { layeredPreset } from "../src-js/presets.ts";
 import { fixtures, initGitRepo, project, runCli } from "./helpers.ts";
 
@@ -479,5 +480,41 @@ describe("cruise() with symbols", () => {
     expect(db.exports!.find((x) => x.name === "dead")!.used).toBe(false);
     const api = result.modules.find((m) => m.path === "src/api.ts")!;
     expect(api.dependencies[0]!.names).toEqual(["Color.Red", "helper"]);
+  });
+
+  test("parity fixes: cycles(includeDynamic: false), empty glob lists, OxcruiseError, defineRule fixKind", async () => {
+    const dir = project({
+      "src/a.ts": "import './b';\nexport const a = 1;\n",
+      "src/b.ts": "export async function load() { return import('./a'); }\n",
+      "src/c.ts": "import './d';\n",
+      "src/d.ts": "import './c';\n",
+    });
+    const g = await cruise({ cwd: dir, entries: ["src"], config: false });
+
+    // cycles({ includeDynamic: false }) excludes the a <-> b dynamic cycle, keeps c <-> d.
+    expect(g.cycles()).toHaveLength(2);
+    const noDyn = g.cycles({ includeDynamic: false });
+    expect(noDyn).toHaveLength(1);
+    expect(noDyn[0]!.map((m) => m.path).sort()).toEqual(["src/c.ts", "src/d.ts"]);
+
+    // Empty glob list matches nothing (parity with Rust PathPatterns).
+    expect(g.modulesMatching([])).toEqual([]);
+    expect(g.affectedBy([])).toEqual([]);
+    expect(g.module("src/a.ts")!.dependsOn([])).toBe(false);
+    expect(g.module("src/a.ts")!.dependsOnTransitively([])).toBe(false);
+
+    // Invalid rule override throws OxcruiseError.
+    await expect(
+      cruise({ cwd: dir, entries: ["src"], rules: { "orphan-modules": {} as never } }),
+    ).rejects.toThrow(OxcruiseError);
+
+    // defineRule accepts meta.fixKind.
+    const rule = defineRule({
+      meta: { docs: "test", fixKind: "dangerous" },
+      create() {
+        return {};
+      },
+    });
+    expect(rule.meta?.fixKind).toBe("dangerous");
   });
 });

@@ -408,7 +408,7 @@ fn baseline_with_fix_only_fixes_new_violations_and_protects_package_json() {
     ]);
     let wb = run_in(d2.path(), &["--write-baseline", "base.json", "--fix"]);
     assert_eq!(wb.result, CliRunResult::Success, "{}", wb.stderr);
-    assert!(wb.stderr.contains("fixed 1 problem(s)"), "{}", wb.stderr);
+    assert!(wb.stderr.contains("fixed 1 violation(s)"), "{}", wb.stderr);
     let written: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(d2.path().join("base.json")).unwrap())
             .unwrap();

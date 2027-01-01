@@ -36,23 +36,23 @@ impl SlotMembers {
     #[inline]
     fn as_slice(&self) -> &[u32] {
         match self {
-            SlotMembers::Single(id) => std::slice::from_ref(id),
-            SlotMembers::Many(ids) => ids.as_slice(),
+            Self::Single(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids.as_slice(),
         }
     }
 
     #[inline]
     fn add_member(&mut self, member_id: u32, has_nested: bool) -> bool {
         match self {
-            SlotMembers::Single(existing) => {
+            Self::Single(existing) => {
                 if *existing == member_id {
                     has_nested
                 } else {
-                    *self = SlotMembers::Many(vec![*existing, member_id]);
+                    *self = Self::Many(vec![*existing, member_id]);
                     true
                 }
             }
-            SlotMembers::Many(set) => {
+            Self::Many(set) => {
                 if !set.contains(&member_id) {
                     set.push(member_id);
                     true
@@ -280,7 +280,7 @@ pub struct ExportUsage {
 impl ExportUsage {
     /// Nothing is used (for graphs without symbols that still need an answer).
     pub fn empty(modules: usize) -> Self {
-        ExportUsage {
+        Self {
             all: BitSet::new(modules),
             export_offsets: vec![0; modules + 1],
             used_whole: BitSet::new(0),
@@ -366,6 +366,7 @@ impl ExportUsage {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Mark {
     All(ModuleId),
     /// Expand a single declared export `export_idx` of `m` (whose `from.is_some()`).
@@ -1039,7 +1040,7 @@ mod tests {
 
     impl Fixture {
         fn new(paths: &[&str]) -> Self {
-            Fixture {
+            Self {
                 modules: paths
                     .iter()
                     .map(|p| Module::new(*p, ModuleKind::Local))

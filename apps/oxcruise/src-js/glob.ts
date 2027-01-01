@@ -57,7 +57,7 @@ function body(glob: string, exact = false, topLevel = true): string {
           .join("|")})`;
         i = close;
       }
-    } else out += c.replace(/[.+^$()|[\]\\]/g, "\\$&");
+    } else out += c.replace(/[.+^$()|[\]\\}]/g, "\\$&");
   }
   return endsWithGlobstarDir || endsWithWildcard || exact ? out : `${out}(?:/.*)?`;
 }
@@ -83,6 +83,26 @@ function cachedRegExp(glob: string): RegExp {
 /** Compile `glob` into a cached `RegExp` (matching Rust `pattern.rs` semantics). */
 export function compileGlob(glob: string): RegExp {
   return cachedRegExp(glob);
+}
+
+/**
+ * Compile one or more globs (with optional leading `!` negation) into a path predicate.
+ * Matches Rust `PathPatterns::is_match`: an empty list matches nothing; a negation-only list
+ * matches everything except the negated globs.
+ */
+export function compilePathFilter(paths: string | readonly string[]): (path: string) => boolean {
+  const list = Array.isArray(paths) ? paths : [paths as string];
+  if (list.length === 0) return () => false;
+  const positives: RegExp[] = [];
+  const negatives: RegExp[] = [];
+  for (const raw of list) {
+    if (raw.startsWith("!")) negatives.push(compileGlob(raw.slice(1)));
+    else positives.push(compileGlob(raw));
+  }
+  return (p: string) => {
+    const posOk = positives.length === 0 || positives.some((r) => r.test(p));
+    return posOk && !negatives.some((r) => r.test(p));
+  };
 }
 
 export function matchesGlob(glob: string, path: string): boolean {

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 /** Fails with an actionable message instead of an obscure loader error. */
-export async function loadNative() {
+async function loadNative() {
   try {
     return await import("../src-js/bindings.js");
   } catch (e) {
@@ -29,7 +29,7 @@ export async function loadNative() {
   }
 }
 
-export interface CliOutput {
+interface CliOutput {
   code: number;
   stdout: string;
   stderr: string;
@@ -83,14 +83,3 @@ export function initGitRepo(dir: string): void {
   execFileSync("git", ["add", "."], { cwd: dir, env });
   execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir, env });
 }
-
-export const nativeBuilt = existsSync(
-  join(
-    root,
-    "src-js",
-    `oxcruise.${process.platform === "linux" ? "linux" : process.platform}-${process.arch}-${process.platform === "linux" ? "gnu" : ""}.node`.replace(
-      /-$/,
-      "",
-    ),
-  ),
-);

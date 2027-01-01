@@ -8,12 +8,20 @@ use crate::conventions::{self, ConventionFilter};
 use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
 
+fn deserialize_sections<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<DepSection>, D::Error> {
+    Ok(oxcruise_config::OneOrMany::<DepSection>::deserialize(d)?.to_vec())
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct UnusedPackagesConfig {
     /// The `package.json` sections to check (default `dependencies`, `peerDependencies` and
     /// `optionalDependencies`; `devDependencies` are mostly tools that are never imported).
-    pub sections: Vec<DepSectionName>,
+    #[serde(deserialize_with = "deserialize_sections")]
+    #[schemars(with = "oxcruise_config::OneOrMany<DepSection>")]
+    pub sections: Vec<DepSection>,
     /// Globs of package names that are never reported.
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
@@ -35,33 +43,13 @@ pub struct UnusedPackagesConfig {
     pub dev_entries: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum DepSectionName {
-    Dependencies,
-    DevDependencies,
-    PeerDependencies,
-    OptionalDependencies,
-}
-
-impl From<DepSectionName> for DepSection {
-    fn from(s: DepSectionName) -> Self {
-        match s {
-            DepSectionName::Dependencies => DepSection::Dependencies,
-            DepSectionName::DevDependencies => DepSection::DevDependencies,
-            DepSectionName::PeerDependencies => DepSection::PeerDependencies,
-            DepSectionName::OptionalDependencies => DepSection::OptionalDependencies,
-        }
-    }
-}
-
 impl Default for UnusedPackagesConfig {
     fn default() -> Self {
         Self {
             sections: vec![
-                DepSectionName::Dependencies,
-                DepSectionName::PeerDependencies,
-                DepSectionName::OptionalDependencies,
+                DepSection::Dependencies,
+                DepSection::PeerDependencies,
+                DepSection::OptionalDependencies,
             ],
             ignore: vec![],
             conventions: ConventionFilter::default(),
@@ -138,7 +126,7 @@ declare_rule! {
     UnusedPackages, category = suspicious, version = "0.1.0", config = UnusedPackagesConfig
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UnusedPackages {
     sections: Vec<DepSection>,
     ignore: Option<PathPatterns>,
@@ -148,6 +136,12 @@ pub struct UnusedPackages {
     test: Option<PathPatterns>,
     /// Dev entry points, ignored in production mode.
     dev_entries: Option<PathPatterns>,
+}
+
+impl Default for UnusedPackages {
+    fn default() -> Self {
+        Self::from_configuration(serde_json::Value::Null).expect("default config is valid")
+    }
 }
 
 /// The byte range to delete for each unused dependency so that its section stays valid JSON, and
@@ -270,22 +264,22 @@ impl Rule for UnusedPackages {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: UnusedPackagesConfig = parse_options(Self::NAME, value)?;
-        crate::conventions::validate_filter(&c.conventions)?;
+        let wrap = |e: String| format!("invalid options for `{}`: {e}", Self::NAME);
+        crate::conventions::validate_filter(&c.conventions).map_err(wrap)?;
         Ok(Self {
             conventions: c.conventions,
             production: c.production,
             sections: c
                 .sections
                 .into_iter()
-                .map(DepSection::from)
                 .filter(|s| !(c.production && *s == DepSection::DevDependencies))
                 .collect(),
             test: {
-                let compiled = PathPatterns::new(&c.test, Role::Referencing)?;
+                let compiled = PathPatterns::new(&c.test, Role::Referencing).map_err(wrap)?;
                 c.production.then_some(compiled)
             },
-            dev_entries: Some(PathPatterns::new(&c.dev_entries, Role::Referencing)?),
-            ignore: Some(PathPatterns::new(&c.ignore, Role::Referencing)?),
+            dev_entries: Some(PathPatterns::new(&c.dev_entries, Role::Referencing).map_err(wrap)?),
+            ignore: Some(PathPatterns::new(&c.ignore, Role::Referencing).map_err(wrap)?),
         })
     }
 

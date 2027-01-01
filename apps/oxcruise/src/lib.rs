@@ -11,7 +11,7 @@ mod config_io;
 mod fix;
 mod git_diff;
 mod init;
-pub mod js_plugins;
+mod js_plugins;
 mod options;
 mod result;
 mod rules_list;

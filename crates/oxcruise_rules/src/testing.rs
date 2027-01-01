@@ -194,7 +194,7 @@ impl Tester {
             .iter_mut()
             .find(|d| d.name == dep_name)
             .expect("dep declared in manifest");
-        d.bins = bins.iter().map(|s| s.to_string()).collect();
+        d.bins = bins.iter().map(std::string::ToString::to_string).collect();
         d.installed = true;
         self
     }
@@ -211,7 +211,7 @@ impl Tester {
             .iter_mut()
             .find(|d| d.name == dep_name)
             .expect("dep declared in manifest");
-        d.peers = peers.iter().map(|s| s.to_string()).collect();
+        d.peers = peers.iter().map(std::string::ToString::to_string).collect();
         d.installed = true;
         self
     }
@@ -248,8 +248,14 @@ impl Tester {
             .expect("manifest added first");
         m.tool_configs.push(ToolConfigFact {
             convention: convention.to_string(),
-            entries: entries.iter().map(|s| s.to_string()).collect(),
-            packages: packages.iter().map(|s| s.to_string()).collect(),
+            entries: entries
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
+            packages: packages
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             bins: vec![],
         });
         self
@@ -268,7 +274,10 @@ impl Tester {
             .iter_mut()
             .find(|m| m.rel_dir == rel_dir)
             .expect("manifest added first");
-        m.entry_files = entry_files.iter().map(|s| s.to_string()).collect();
+        m.entry_files = entry_files
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         m.out_dir = dirs.0.map(str::to_string);
         m.root_dir = dirs.1.map(str::to_string);
         self
@@ -277,13 +286,15 @@ impl Tester {
     /// Files of the project that are not modules (paths relative to the root). The file tree of a
     /// run has these and the local modules of the graph.
     pub fn with_files(mut self, files: &[&str]) -> Self {
-        self.files.extend(files.iter().map(|f| f.to_string()));
+        self.files
+            .extend(files.iter().map(std::string::ToString::to_string));
         self
     }
 
     /// Folders of the project whose content is not in the file tree (paths relative to the root).
     pub fn with_unlisted_folders(mut self, folders: &[&str]) -> Self {
-        self.unlisted.extend(folders.iter().map(|f| f.to_string()));
+        self.unlisted
+            .extend(folders.iter().map(std::string::ToString::to_string));
         self
     }
 
@@ -498,7 +509,7 @@ impl Tester {
                     .map(|m| m.path.clone())
                     .chain(self.files.iter().cloned())
                     .collect(),
-                self.unlisted.clone(),
+                &self.unlisted,
             )
         });
         engine.run(

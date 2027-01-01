@@ -166,7 +166,9 @@ fn normalize_glob(g: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             out.push('\\');
-            let ch = g[i + 1..].chars().next().unwrap();
+            let Some(ch) = g[i + 1..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += 1 + ch.len_utf8();
             continue;
@@ -192,7 +194,9 @@ fn normalize_glob(g: &str) -> String {
             let mut j = i + 1;
             while j < bytes.len() {
                 if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    let ch = g[j + 1..].chars().next().unwrap();
+                    let Some(ch) = g[j + 1..].chars().next() else {
+                        break;
+                    };
                     j += 1 + ch.len_utf8();
                     continue;
                 }
@@ -200,7 +204,9 @@ fn normalize_glob(g: &str) -> String {
                     close = Some(j);
                     break;
                 }
-                let ch = g[j..].chars().next().unwrap();
+                let Some(ch) = g[j..].chars().next() else {
+                    break;
+                };
                 j += ch.len_utf8();
             }
             if let Some(end) = close {
@@ -212,7 +218,9 @@ fn normalize_glob(g: &str) -> String {
             }
             continue;
         }
-        let ch = g[i..].chars().next().unwrap();
+        let Some(ch) = g[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

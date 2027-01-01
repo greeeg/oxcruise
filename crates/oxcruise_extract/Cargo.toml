@@ -3,6 +3,8 @@ name = "oxcruise_extract"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Per-file dependency extraction for oxcruise, built on the oxc parser"
 
 [lints]

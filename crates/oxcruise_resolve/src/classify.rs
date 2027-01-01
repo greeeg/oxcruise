@@ -135,11 +135,11 @@ fn npm(
     let manifest = match from_manifest {
         ManifestLookup::Known(m) => m,
         ManifestLookup::Uncached => {
-            owned_manifest = r.manifest_for(from_dir);
+            owned_manifest = r.nearest_manifest(from_dir);
             owned_manifest.as_deref()
         }
         ManifestLookup::Lazy(slot) => slot
-            .get_or_insert_with(|| r.manifest_for(from_dir))
+            .get_or_insert_with(|| r.nearest_manifest(from_dir))
             .as_deref(),
     };
     if let Some(m) = manifest {
@@ -214,28 +214,7 @@ pub(crate) fn package_from_path(path: &Path) -> Option<String> {
 }
 
 /// `lodash/fp` -> `lodash`, `@a/b/c` -> `@a/b`; `None` for relative, `#`, or scheme specifiers.
-pub fn bare_package_name(spec: &str) -> Option<&str> {
-    if is_relative_or_absolute(spec)
-        || spec.starts_with('#')
-        || spec.is_empty()
-        || spec.contains(':')
-    {
-        return None;
-    }
-    if spec.starts_with('@') {
-        let first_slash = spec.find('/')?;
-        let rest = &spec[first_slash + 1..];
-        match rest.find('/') {
-            Some(second_slash) => Some(&spec[..first_slash + 1 + second_slash]),
-            None => Some(spec),
-        }
-    } else {
-        match spec.find('/') {
-            Some(slash) => Some(&spec[..slash]),
-            None => Some(spec),
-        }
-    }
-}
+pub use oxcruise_core::bare_package_name_str as bare_package_name;
 
 fn is_relative_or_absolute(spec: &str) -> bool {
     spec == "."

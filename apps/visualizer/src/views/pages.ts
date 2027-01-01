@@ -11,7 +11,8 @@ import { scopeInfo } from "../state/scope";
 import { FolderTree } from "./tree";
 import type { LinkTarget } from "./panel";
 import { filteredViolationIndices, openViolationInGraph } from "./violations";
-import { el, formatNumber, icon, Tooltip } from "../ui/ui";
+import { el, formatNumber, icon } from "../ui/ui";
+import type { Tooltip } from "../ui/ui";
 
 /** What the panel lists for a pseudo-box or a folded row. */
 export interface Members {

@@ -1,6 +1,6 @@
 ---
-source: apps/oxcruise/tests/cli.rs
-expression: report(&text)
+source: apps/oxcruise/tests/cli/common.rs
+expression: value.as_ref()
 ---
 exit: 1
 --- stdout
@@ -22,5 +22,5 @@ error[folder-structure]: Put shared helpers in src/lib.
 error[folder-structure]: `src/pages/about` must contain `codeowners.ts`
   --> src/pages/about/codeowners.ts
 
-✖ 6 problems (6 errors, 0 warnings) in 11 modules, 0 dependencies
+✖ 6 violations (6 errors, 0 warnings) in 11 modules, 0 dependencies
 --- stderr

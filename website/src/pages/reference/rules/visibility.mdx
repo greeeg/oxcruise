@@ -14,18 +14,20 @@ Category: [restriction](/reference/rules#restriction). Default: off. Fixable: no
 Restricts what a folder shows to the code outside it.
 A module inside a folder can import every module in that folder.
 A module outside it can import only the modules that the folder makes visible.
+When `respectInternal` is `true`, the rule also reports cross-folder or cross-package imports of exports tagged with JSDoc `@internal`.
 The rule checks dependencies on local modules.
 
 ## Options
 
 * `folders`: a list of entries. Each entry has a `path` and at least one of `public` and `private`.
-  The rule does nothing when the list is empty.
+  The rule does nothing when the list is empty, unless `respectInternal` is `true`.
   * `path`: globs of the folders. `{name}` captures a path segment. `**` matches every folder.
   * `public`: globs of the modules that code outside the folder can import. The globs are relative to the folder.
     Without `public`, every module is public.
   * `private`: globs of the modules that code outside the folder cannot import. The globs are relative to the folder.
     `private` wins over `public`.
   * `message`: Oxcruise shows this text instead of the generic message.
+* `respectInternal`: report cross-folder or cross-package imports of exports tagged with JSDoc `@internal` (default: `false`).
 
 `public` and `private` can use the captures of `path`, and `path` must capture each one that they use.
 A folder is relevant to a dependency only when it contains the target and not the importing module.

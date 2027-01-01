@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used)]
+
 use std::path::Path;
 
 use oxc_allocator::Allocator;

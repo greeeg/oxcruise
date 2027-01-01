@@ -3,20 +3,28 @@ set shell := ["bash", "-cu"]
 default:
     @just --list
 
-# Everything CI checks: fmt, clippy, Rust tests, JS typecheck and tests
-ready: fmt-check lint test node-test visualizer-check
+# Everything CI checks: fmt, clippy, oxlint, Rust tests, JS build/typecheck/tests, visualizer, website, dogfooding
+ready: fmt-check lint js-lint test oxcruise-node-debug node-test visualizer-check website-typecheck website-lint dogfood
 
 fmt:
     cargo fmt --all
-    pnpm exec oxfmt '**/*.{js,mjs,cjs,ts,mts,cts}'
+    pnpm exec oxfmt '**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}'
 
 fmt-check:
     cargo fmt --all --check
-    pnpm exec oxfmt --check '**/*.{js,mjs,cjs,ts,mts,cts}'
+    pnpm exec oxfmt --check '**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}'
 
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p oxcruise --lib --features napi -- -D warnings
+
+js-lint:
+    pnpm exec oxlint --deny-warnings
+    pnpm -C apps/oxcruise exec tsc -p ../../tasks/conformance/tsconfig.json --noEmit
+
+dogfood:
+    cargo run -q -p oxcruise -- --cwd apps/oxcruise
+    cargo run -q -p oxcruise -- --cwd apps/visualizer
 
 test:
     cargo test --workspace
@@ -76,7 +84,7 @@ smoke: oxcruise-node-debug
 # Diff oxcruise against dependency-cruiser 18.9 (see tasks/conformance/README.md)
 conformance:
     cargo build -q -p oxcruise
-    node --experimental-strip-types tasks/conformance/run.ts
+    node tasks/conformance/run.ts
 
 # Performance comparison and criterion benchmarks (see tasks/benchmark/README.md)
 bench:
@@ -87,7 +95,7 @@ bench-real-world:
     cargo build --release -p oxcruise
     node tasks/benchmark/real-world.mjs
 
-# Copy README.md and LICENSE into npm/oxcruise/ with absolute links (the pre-commit hook does this too)
+# Copy README.md, LICENSE and skills/oxcruise/SKILL.md into npm/oxcruise/ with absolute links (the pre-commit hook does this too)
 sync-readme:
     node tasks/npm/sync-readme.mjs
 
@@ -105,6 +113,10 @@ cli-docs:
 
 # Generate all reference pages of the website
 website-gen: rule-docs config-docs cli-docs
+
+# Typecheck the website TypeScript files
+website-typecheck:
+    pnpm -C website run typecheck
 
 # Check the website text against the Simplified Technical English rules (website/STYLE.md)
 website-lint:

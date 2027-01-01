@@ -147,7 +147,9 @@ pub(crate) fn to_oxc(c: &ResolveConfig, mode: ResolveMode) -> ResolveOptions {
     let ext_alias = |from: &str, to: &[&str]| {
         (
             from.to_string(),
-            to.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            to.iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>(),
         )
     };
 
@@ -180,7 +182,10 @@ pub(crate) fn to_oxc(c: &ResolveConfig, mode: ResolveMode) -> ResolveOptions {
             ext_alias(".mjs", &[".mjs", ".mts"]),
             ext_alias(".cjs", &[".cjs", ".cts"]),
         ],
-        extensions: DEFAULT_EXTENSIONS.iter().map(|s| s.to_string()).collect(),
+        extensions: DEFAULT_EXTENSIONS
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect(),
         main_fields: match mode {
             ResolveMode::Esm => vec!["module".into(), "main".into()],
             ResolveMode::Cjs => vec!["main".into()],

@@ -108,7 +108,7 @@ pub fn render(
         OutputFormat::Github => github::render(result, out),
         OutputFormat::Gitlab => gitlab::render(result, out),
         OutputFormat::Markdown => markdown::render(result, out),
-        OutputFormat::Sarif => sarif::render(result, out),
+        OutputFormat::Sarif => sarif::render(result, &opts.rule_docs, out),
         OutputFormat::Text => text::render(result, out),
         OutputFormat::External(name) => {
             let host = external.ok_or_else(|| {
@@ -185,7 +185,7 @@ fn render_graph_with_pool(
         }
         OutputFormat::Sarif => {
             let violations = violation_outs(report.graph, report.violations);
-            sarif::render_violations(&violations, out)
+            sarif::render_violations(&violations, &opts.rule_docs, out)
         }
         OutputFormat::Text => text::render_graph(report.graph, out),
         OutputFormat::Json => {

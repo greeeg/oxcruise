@@ -28,7 +28,7 @@ impl Serialize for ExportFlags {
 
 impl<'de> Deserialize<'de> for ExportFlags {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(ExportFlags::from_bits_truncate(u8::deserialize(d)?))
+        Ok(Self::from_bits_truncate(u8::deserialize(d)?))
     }
 }
 
@@ -46,7 +46,7 @@ pub enum UsedNames {
 
 impl UsedNames {
     pub fn none() -> Self {
-        UsedNames::Names(Box::default())
+        Self::Names(Box::default())
     }
 }
 
@@ -103,16 +103,29 @@ pub struct Export {
     /// Byte range to delete to remove the export from its file, when that is safe.
     #[serde(default)]
     pub fix: Option<(u32, u32)>,
-    /// Built-in JSDoc tags (`@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`).
+    /// Built-in `JSDoc` tags (`@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`).
     #[serde(default)]
     pub flags: ExportFlags,
-    /// Custom JSDoc tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
+    /// Custom `JSDoc` tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
     /// Boxed behind `Option` so projects without custom tags pay only 8 bytes per export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Box<Vec<String>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// A dependency section in `package.json`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum DepSection {
     Dependencies,
@@ -122,19 +135,19 @@ pub enum DepSection {
 }
 
 impl DepSection {
-    pub const ALL: [DepSection; 4] = [
-        DepSection::Dependencies,
-        DepSection::DevDependencies,
-        DepSection::PeerDependencies,
-        DepSection::OptionalDependencies,
+    pub const ALL: [Self; 4] = [
+        Self::Dependencies,
+        Self::DevDependencies,
+        Self::PeerDependencies,
+        Self::OptionalDependencies,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            DepSection::Dependencies => "dependencies",
-            DepSection::DevDependencies => "devDependencies",
-            DepSection::PeerDependencies => "peerDependencies",
-            DepSection::OptionalDependencies => "optionalDependencies",
+            Self::Dependencies => "dependencies",
+            Self::DevDependencies => "devDependencies",
+            Self::PeerDependencies => "peerDependencies",
+            Self::OptionalDependencies => "optionalDependencies",
         }
     }
 }
@@ -204,8 +217,9 @@ pub struct DeclaredManifest {
     pub tool_configs: Vec<ToolConfigFact>,
 }
 
-/// Extract bare npm package name (`@scope/pkg/sub` -> `@scope/pkg`, `pkg/sub` -> `pkg`).
-pub fn bare_package_name(spec: &str) -> Option<String> {
+/// Extract bare npm package name as a zero-allocation slice (`@scope/pkg/sub` -> `@scope/pkg`,
+/// `pkg/sub` -> `pkg`).
+pub fn bare_package_name_str(spec: &str) -> Option<&str> {
     let spec = spec.trim();
     if spec.is_empty()
         || spec.starts_with(['.', '/', '~', '$', '#', '-'])
@@ -215,14 +229,23 @@ pub fn bare_package_name(spec: &str) -> Option<String> {
         return None;
     }
     if let Some(rest) = spec.strip_prefix('@') {
-        let (scope, after) = rest.split_once('/')?;
-        let pkg = after.split('/').next().unwrap_or(after);
+        let first_slash = rest.find('/')?;
+        let scope = &rest[..first_slash];
+        let after = &rest[first_slash + 1..];
+        let pkg_end = after.find('/').unwrap_or(after.len());
+        let pkg = &after[..pkg_end];
         if scope.is_empty() || pkg.is_empty() {
             return None;
         }
-        Some(format!("@{scope}/{pkg}"))
+        Some(&spec[..1 + first_slash + 1 + pkg_end])
     } else {
-        let pkg = spec.split('/').next().unwrap_or(spec);
-        (!pkg.is_empty()).then(|| pkg.to_string())
+        let end = spec.find('/').unwrap_or(spec.len());
+        let pkg = &spec[..end];
+        (!pkg.is_empty()).then_some(pkg)
     }
+}
+
+/// Extract bare npm package name (`@scope/pkg/sub` -> `@scope/pkg`, `pkg/sub` -> `pkg`).
+pub fn bare_package_name(spec: &str) -> Option<String> {
+    bare_package_name_str(spec).map(str::to_string)
 }

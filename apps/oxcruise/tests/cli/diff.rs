@@ -223,7 +223,7 @@ fn diff_with_multipass_fix_converges_and_keeps_preexisting_untouched() {
     let fixed = run_in(d.path(), &["--diff=HEAD", "--fix", "-f", "json"]);
     assert_eq!(fixed.result.code(), 0, "{}\n{}", fixed.stdout, fixed.stderr);
     assert!(
-        fixed.stderr.contains("fixed 2 problem(s)"),
+        fixed.stderr.contains("fixed 2 violation(s)"),
         "expected 2-pass convergence: {}",
         fixed.stderr
     );

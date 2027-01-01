@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub struct FolderId(pub u32);
 
 impl FolderId {
-    pub const ROOT: FolderId = FolderId(0);
+    pub const ROOT: Self = Self(0);
 
     pub fn idx(self) -> usize {
         self.0 as usize
@@ -47,13 +47,13 @@ pub fn parent_path(path: &str) -> &str {
 
 impl FileTree {
     /// Build the tree of `files`: paths relative to the root. Duplicates are dropped.
-    pub fn new(files: Vec<String>) -> FileTree {
-        FileTree::with_unlisted(files, vec![])
+    pub fn new(files: Vec<String>) -> Self {
+        Self::with_unlisted(files, &[])
     }
 
     /// Like [`FileTree::new`], with folders whose content is not in `files`: `unlisted` are
     /// folder paths, and the folders above them are derived as for a file.
-    pub fn with_unlisted(mut files: Vec<String>, unlisted: Vec<String>) -> FileTree {
+    pub fn with_unlisted(mut files: Vec<String>, unlisted: &[String]) -> Self {
         if files.len() > 1 {
             let mut strictly_sorted = true;
             let mut non_decreasing = true;
@@ -91,18 +91,18 @@ impl FileTree {
                 cur = parent_path(cur);
             }
         }
-        for dir in &unlisted {
+        for dir in unlisted {
             let mut cur = dir.as_str();
             while seen.insert(cur) {
                 cur = parent_path(cur);
             }
         }
         let mut folders: Vec<String> = Vec::with_capacity(seen.len());
-        folders.extend(seen.iter().map(|p| p.to_string()));
+        folders.extend(seen.iter().map(std::string::ToString::to_string));
         drop(seen);
         folders.sort_unstable();
         let mut listed = vec![true; folders.len()];
-        for dir in &unlisted {
+        for dir in unlisted {
             if let Ok(i) = folders.binary_search(dir) {
                 listed[i] = false;
             }
@@ -171,7 +171,7 @@ impl FileTree {
             file_cursor[p as usize] += count;
         }
 
-        FileTree {
+        Self {
             files,
             folders,
             listed,
@@ -272,7 +272,7 @@ mod tests {
     use super::*;
 
     fn tree(files: &[&str]) -> FileTree {
-        FileTree::new(files.iter().map(|f| f.to_string()).collect())
+        FileTree::new(files.iter().map(std::string::ToString::to_string).collect())
     }
 
     fn names(t: &FileTree, ids: &[FolderId]) -> Vec<String> {
@@ -336,7 +336,7 @@ mod tests {
     fn unlisted_folders_exist_but_are_not_listed() {
         let t = FileTree::with_unlisted(
             vec!["package.json".into(), "src/a.ts".into()],
-            vec!["lib".into(), "docs/api".into()],
+            &["lib".into(), "docs/api".into()],
         );
         assert_eq!(t.folders(), ["", "docs", "docs/api", "lib", "src"]);
         let listed: Vec<bool> = (0..t.folder_count() as u32)

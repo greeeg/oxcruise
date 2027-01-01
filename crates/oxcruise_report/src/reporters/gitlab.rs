@@ -56,11 +56,14 @@ fn fingerprint(v: &ViolationOut, occurrence: u32) -> String {
 }
 
 /// GitLab Code Quality JSON report.
-pub fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
+pub(super) fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
     render_violations(&result.violations, out)
 }
 
-pub fn render_violations(violations: &[ViolationOut], out: &mut dyn Write) -> io::Result<()> {
+pub(super) fn render_violations(
+    violations: &[ViolationOut],
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let mut seen: FxHashMap<(&str, &str, Option<&str>, &str), u32> =
         FxHashMap::with_capacity_and_hasher(violations.len(), Default::default());
     let mut w = ChunkedWriter::new(out);

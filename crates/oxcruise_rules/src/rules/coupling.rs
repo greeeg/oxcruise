@@ -6,16 +6,35 @@ use serde::Deserialize;
 use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
 
+/// Options for Robert Martin's Stable Dependencies Principle check.
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct StableDependenciesConfig {
+    /// Minimum instability delta (`to.instability - from.instability > minDelta`) required to report.
+    pub min_delta: f64,
+}
+
 /// Configuration for Robert Martin's Stable Dependencies Principle check.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, JsonSchema)]
 #[serde(untagged)]
 pub enum StableDependenciesOption {
     Switch(bool),
-    Detail {
-        /// Minimum instability delta (`to.instability - from.instability > minDelta`) required to report.
-        #[serde(rename = "minDelta", default)]
-        min_delta: f64,
-    },
+    Detail(StableDependenciesConfig),
+}
+
+impl<'de> Deserialize<'de> for StableDependenciesOption {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Bool(b) => Ok(Self::Switch(b)),
+            v @ serde_json::Value::Object(_) => StableDependenciesConfig::deserialize(&v)
+                .map(Self::Detail)
+                .map_err(D::Error::custom),
+            _ => Err(D::Error::custom(
+                "expected a boolean or `{ minDelta }` object",
+            )),
+        }
+    }
 }
 
 impl Default for StableDependenciesOption {
@@ -29,7 +48,7 @@ impl StableDependenciesOption {
         match self {
             Self::Switch(false) => None,
             Self::Switch(true) => Some(0.0),
-            Self::Detail { min_delta } => Some(*min_delta),
+            Self::Detail(cfg) => Some(cfg.min_delta),
         }
     }
 }
@@ -44,7 +63,7 @@ pub struct CouplingConfig {
     /// Flag local dependencies where a more stable module depends on a less stable one
     /// (`from.instability + minDelta < to.instability`).
     pub stable_dependencies: StableDependenciesOption,
-    /// Ignore `import type` and `export type` edges for `stableDependencies` (default: `false`).
+    /// Ignore `import type` and `export type` dependencies for `stableDependencies` (default: `false`).
     pub ignore_type_only: bool,
     /// Globs of modules exempt from this rule.
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
@@ -70,8 +89,17 @@ declare_rule! {
     /// * `maxFanIn`: maximum distinct incoming dependents (`ca`) for a local module.
     /// * `stableDependencies`: `true` or `{ "minDelta": 0.2 }` to flag local dependencies where
     ///   `from.instability + minDelta < to.instability`.
-    /// * `ignoreTypeOnly`: ignore `import type` / `export type` edges when checking `stableDependencies`.
+    /// * `ignoreTypeOnly`: ignore `import type` and `export type` dependencies when checking `stableDependencies`.
     /// * `ignore`: globs of modules exempt from this rule.
+    ///
+    /// ### Example
+    ///
+    /// ```json
+    /// {
+    ///   "maxFanOut": 15,
+    ///   "stableDependencies": { "minDelta": 0.2 }
+    /// }
+    /// ```
     Coupling, category = restriction, version = "0.1.0", config = CouplingConfig
 }
 
@@ -87,8 +115,23 @@ pub struct Coupling {
 impl Rule for Coupling {
     const HOOKS: Hooks = Hooks::MODULE.union(Hooks::EDGE);
 
+    fn active_hooks(&self) -> Hooks {
+        let mut h = Hooks::empty();
+        if self.max_fan_out.is_some() || self.max_fan_in.is_some() {
+            h |= Hooks::MODULE;
+        }
+        if self.stable_min_delta.is_some() {
+            h |= Hooks::EDGE;
+        }
+        h
+    }
+
     fn requirements(&self) -> Analyses {
-        Analyses::METRICS
+        if self.active_hooks().is_empty() {
+            Analyses::empty()
+        } else {
+            Analyses::METRICS
+        }
     }
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
@@ -107,7 +150,10 @@ impl Rule for Coupling {
             stable_min_delta: c.stable_dependencies.min_delta(),
             ignore_type_only: c.ignore_type_only,
             ignore: (!c.ignore.is_empty())
-                .then(|| PathPatterns::new(&c.ignore, Role::Referencing))
+                .then(|| {
+                    PathPatterns::new(&c.ignore, Role::Referencing)
+                        .map_err(|e| format!("invalid options for `{}`: {e}", Self::NAME))
+                })
                 .transpose()?,
         })
     }
@@ -131,23 +177,25 @@ impl Rule for Coupling {
         if let Some(max) = self.max_fan_out
             && metrics.ce > max
         {
-            cx.report_module(
+            cx.report_module_detail(
                 m,
                 format!(
                     "module has {} outgoing dependencies (max fan-out is {max})",
                     metrics.ce
                 ),
+                "max-fan-out",
             );
         }
         if let Some(max) = self.max_fan_in
             && metrics.ca > max
         {
-            cx.report_module(
+            cx.report_module_detail(
                 m,
                 format!(
                     "module has {} incoming dependents (max fan-in is {max})",
                     metrics.ca
                 ),
+                "max-fan-in",
             );
         }
     }

@@ -26,7 +26,7 @@ impl OxcruiseConfig {
     /// * `forbid`: merged by name (the child replaces a matching name; new names are appended).
     /// * `overrides`/`calls`/`jsPlugins`: concatenated, base first.
     /// * `symbols`: the child overrides the base when set.
-    pub fn layered(&self, child: &OxcruiseConfig) -> OxcruiseConfig {
+    pub fn layered(&self, child: &Self) -> Self {
         let mut categories = self.categories.clone();
         categories.extend(child.categories.clone());
         let mut rules = self.rules.clone();
@@ -41,7 +41,7 @@ impl OxcruiseConfig {
                 forbid.push(c.clone());
             }
         }
-        OxcruiseConfig {
+        Self {
             schema: child.schema.clone().or_else(|| self.schema.clone()),
             extends: vec![],
             entries: pick(&self.entries, &child.entries),

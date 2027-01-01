@@ -175,9 +175,9 @@ pub fn discover(dir: &Path) -> Result<Option<PathBuf>, ConfigError> {
             p.is_file().then_some((n, p))
         })
         .collect();
-    match found.len() {
-        0 => Ok(None),
-        1 => Ok(Some(found.into_iter().next().unwrap().1)),
+    match found.as_slice() {
+        [] => Ok(None),
+        [(_, path)] => Ok(Some(path.clone())),
         _ => Err(ConfigError::MultipleConfigs {
             dir: dir.to_path_buf(),
             files: found.into_iter().map(|(n, _)| n.to_string()).collect(),

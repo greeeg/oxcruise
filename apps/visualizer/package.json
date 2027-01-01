@@ -15,6 +15,7 @@
   "devDependencies": {
     "@types/d3-selection": "3.0.14",
     "@types/d3-zoom": "3.0.9",
+    "@types/node": "22.20.7",
     "typescript": "7.0.2",
     "vite": "8.4.2",
     "vitest": "5.1.2"

@@ -31,7 +31,7 @@ fn refs(f: &FileFacts, local: &str) -> UsedRefs {
 }
 
 fn members(list: &[&str]) -> UsedRefs {
-    UsedRefs::Members(list.iter().map(|s| s.to_string()).collect())
+    UsedRefs::Members(list.iter().map(std::string::ToString::to_string).collect())
 }
 
 #[test]

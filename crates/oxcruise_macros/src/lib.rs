@@ -82,7 +82,7 @@ impl Parse for Declaration {
         }
         let version =
             version.ok_or_else(|| syn::Error::new(name.span(), "missing `version = \"x.y.z\"`"))?;
-        Ok(Declaration {
+        Ok(Self {
             docs,
             name,
             category,

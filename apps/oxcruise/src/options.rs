@@ -8,7 +8,11 @@ use oxcruise_resolve::TsconfigMode;
 
 use crate::args::Cli;
 
-pub fn build(root: &Path, cfg: &OxcruiseConfig, args: &Cli) -> Result<CruiseOptions, Vec<String>> {
+pub(crate) fn build(
+    root: &Path,
+    cfg: &OxcruiseConfig,
+    args: &Cli,
+) -> Result<CruiseOptions, Vec<String>> {
     let entries = if !args.paths.is_empty() {
         args.paths.clone()
     } else if !cfg.entries.is_empty() {

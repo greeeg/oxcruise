@@ -15,6 +15,6 @@ pre-commit:
       run: node tasks/npm/sync-readme.mjs && git add npm/oxcruise/README.md npm/oxcruise/LICENSE npm/oxcruise/skills/oxcruise/SKILL.md
 
     - name: oxfmt
-      glob: "*.{js,mjs,cjs,ts,mts,cts}"
+      glob: "*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}"
       run: pnpm exec oxfmt --no-error-on-unmatched-pattern {staged_files}
       stage_fixed: true

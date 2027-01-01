@@ -245,7 +245,7 @@ impl Engine {
     pub fn new(
         config: &OxcruiseConfig,
         external: Option<Arc<dyn ExternalRules>>,
-    ) -> Result<Engine, Vec<String>> {
+    ) -> Result<Self, Vec<String>> {
         let mut errors = vec![];
         let mut plans: Vec<Plan> = vec![];
         let mut next_external = 0u32;
@@ -488,7 +488,7 @@ impl Engine {
         }
 
         if errors.is_empty() {
-            Ok(Engine {
+            Ok(Self {
                 plans,
                 override_files,
                 settings,
@@ -511,7 +511,7 @@ impl Engine {
     /// Set option `key` of built-in rule `rule` to `value`, in the rule's configuration and in
     /// every override of it, so a command-line flag wins over the config file. Rules that are
     /// off stay off.
-    pub fn set_option(&mut self, rule: &str, key: &str, value: serde_json::Value) {
+    pub fn set_option(&mut self, rule: &str, key: &str, value: &serde_json::Value) {
         self.wanted = OnceLock::new();
         let patch = |options: &mut serde_json::Value| {
             if options.is_null() {
@@ -554,7 +554,7 @@ impl Engine {
             .map(|p| p.name.clone())
             .collect();
         for name in names {
-            self.set_option(&name, "production", serde_json::json!(true));
+            self.set_option(&name, "production", &serde_json::json!(true));
         }
     }
 
@@ -764,7 +764,7 @@ impl Engine {
         self.wanted().contains(Analyses::SYMBOLS)
     }
 
-    /// Custom JSDoc tag names (without leading `@`) configured in any active `unused-exports` rule.
+    /// Custom `JSDoc` tag names (without leading `@`) configured in any active `unused-exports` rule.
     pub fn custom_jsdoc_tags(&self) -> Vec<String> {
         let mut tags: Vec<String> = vec![];
         for plan in &self.plans {
@@ -785,8 +785,13 @@ impl Engine {
 
     /// Whether `cruise` must read the `package.json` of every module.
     pub fn wants_manifests(&self) -> bool {
-        self.wanted()
-            .intersects(Analyses::MANIFESTS | Analyses::ENTRIES | Analyses::DEP_PEERS)
+        self.wanted().intersects(
+            Analyses::MANIFESTS
+                | Analyses::ENTRIES
+                | Analyses::DEP_PEERS
+                | Analyses::TOOL_CONFIGS
+                | Analyses::TOOL_CONFIG_ENTRIES,
+        )
     }
 
     /// Whether `cruise` must record every file of the project, not only the source files.
@@ -802,7 +807,8 @@ impl Engine {
 
     /// Whether `cruise` must inspect tool configuration files beside each `package.json`.
     pub fn wants_tool_configs(&self) -> bool {
-        self.wanted().contains(Analyses::TOOL_CONFIGS)
+        self.wanted()
+            .intersects(Analyses::TOOL_CONFIGS | Analyses::TOOL_CONFIG_ENTRIES)
     }
 
     /// Whether `cruise` must also inspect entry-only tool sources (such as Vite `index.html`).
@@ -829,7 +835,7 @@ impl Engine {
 
     /// Like [`Engine::run`], letting callers omit the shared `ExportUsage` pass when the report
     /// does not need it and no plain `unused-exports` rule will reuse it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn run_for_report(
         &self,
         graph: &Graph,
@@ -859,7 +865,6 @@ impl Engine {
 
     /// Like [`Engine::run_for_report`], additionally returning opt-in visualization metadata
     /// (`entries` and active `layers` summary).
-    #[allow(clippy::too_many_arguments)]
     pub fn run_for_visualize(
         &self,
         graph: &Graph,
@@ -888,7 +893,7 @@ impl Engine {
 
     /// Like [`Engine::run`], allowing callers to specify exactly which report metadata and
     /// violation fixes to compute.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn run_with_needs(
         &self,
         graph: &Graph,
@@ -1042,10 +1047,17 @@ impl Engine {
             resolved.par_iter().map(|r| run_rule(r, &shared)).collect();
         let all_cycles_pre_deduped =
             rule_outputs.len() == 1 && externals.is_empty() && rule_outputs[0].1;
-        let mut violations: Vec<Violation> = if rule_outputs.len() == 1 {
-            rule_outputs.into_iter().next().unwrap().0
-        } else {
-            rule_outputs.into_iter().flat_map(|(v, _)| v).collect()
+        let mut iter = rule_outputs.into_iter();
+        let mut violations: Vec<Violation> = match (iter.next(), iter.next()) {
+            (Some((v, _)), None) => v,
+            (Some((mut v, _)), Some((v2, _))) => {
+                v.extend(v2);
+                for (more, _) in iter {
+                    v.extend(more);
+                }
+                v
+            }
+            _ => vec![],
         };
         let rules_elapsed = t_rules.elapsed();
 
@@ -1060,6 +1072,7 @@ impl Engine {
             match &self.external {
                 Some(x) => match x.run(graph, workspace, &externals, usage.as_ref(), &analyses) {
                     Ok(found) => {
+                        warnings.extend(x.take_warnings());
                         let specs: BTreeMap<ExternalRuleId, &ExternalRuleSpec> =
                             externals.iter().map(|s| (s.id, s)).collect();
                         let plans_by_ext: BTreeMap<ExternalRuleId, &Plan> = self
@@ -1587,7 +1600,6 @@ fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> (Vec<Violation>, bool) {
     (out, cycles_pre_deduped)
 }
 
-#[allow(clippy::type_complexity)]
 fn sort_key(v: &Violation) -> (u8, ModuleId, Option<Loc>, Option<ModuleId>, &str, &str) {
     (
         rank(v.level),
@@ -1650,7 +1662,7 @@ impl Engine {
         used: &UsedDirectives,
         out: &mut Vec<Violation>,
     ) {
-        let make = |m: ModuleId, loc: Option<Loc>, msg: String| Violation {
+        let make = |m: ModuleId, loc: Option<Loc>, msg: String, detail: String| Violation {
             rule: "unused-disable-directive".to_string(),
             level,
             from: m,
@@ -1660,7 +1672,7 @@ impl Engine {
             loc,
             path: vec![],
             subject: Subject::Module,
-            detail: None,
+            detail: Some(std::borrow::Cow::Owned(detail)),
             fix: None,
         };
 
@@ -1672,6 +1684,7 @@ impl Engine {
                         m,
                         None,
                         self.unknown_directive_message(rule, "oxcruise-ignore-file"),
+                        format!("file:{rule}"),
                     ));
                 } else if !used.file.contains(&(m, idx)) {
                     let msg = if rule == "*" {
@@ -1679,7 +1692,7 @@ impl Engine {
                     } else {
                         format!("unused `oxcruise-ignore-file` directive for `{rule}`")
                     };
-                    out.push(make(m, None, msg));
+                    out.push(make(m, None, msg, format!("file:{rule}")));
                 }
             }
             for (ei, exp) in module.exports.iter().enumerate() {
@@ -1690,6 +1703,7 @@ impl Engine {
                             m,
                             exp_loc,
                             self.unknown_directive_message(rule, "oxcruise-ignore"),
+                            format!("export:{}:{rule}", exp.name),
                         ));
                     } else if !used.export.contains(&(m, ei as u32, idx)) {
                         let msg = if rule == "*" {
@@ -1697,7 +1711,7 @@ impl Engine {
                         } else {
                             format!("unused `oxcruise-ignore` directive for `{rule}`")
                         };
-                        out.push(make(m, exp_loc, msg));
+                        out.push(make(m, exp_loc, msg, format!("export:{}:{rule}", exp.name)));
                     }
                 }
                 for (mem_i, mem) in exp.members.iter().enumerate() {
@@ -1708,6 +1722,7 @@ impl Engine {
                                 m,
                                 mem_loc,
                                 self.unknown_directive_message(rule, "oxcruise-ignore"),
+                                format!("member:{}.{}:{rule}", exp.name, mem.name),
                             ));
                         } else if !used.member.contains(&(m, ei as u32, mem_i, idx)) {
                             let msg = if rule == "*" {
@@ -1715,7 +1730,12 @@ impl Engine {
                             } else {
                                 format!("unused `oxcruise-ignore` directive for `{rule}`")
                             };
-                            out.push(make(m, mem_loc, msg));
+                            out.push(make(
+                                m,
+                                mem_loc,
+                                msg,
+                                format!("member:{}.{}:{rule}", exp.name, mem.name),
+                            ));
                         }
                     }
                 }
@@ -1724,12 +1744,14 @@ impl Engine {
 
         for (ei, edge) in g.edges().iter().enumerate() {
             let e = oxcruise_core::EdgeId(ei as u32);
+            let to_path = &g.module(edge.to).path;
             for (idx, rule) in edge.suppressed.iter().enumerate() {
                 if !self.is_known_rule(rule) {
                     out.push(make(
                         edge.from,
                         edge.loc,
                         self.unknown_directive_message(rule, "oxcruise-ignore"),
+                        format!("edge:{to_path}:{rule}"),
                     ));
                 } else if !used.edge.contains(&(e, idx)) {
                     let msg = if rule == "*" {
@@ -1737,7 +1759,12 @@ impl Engine {
                     } else {
                         format!("unused `oxcruise-ignore` directive for `{rule}`")
                     };
-                    out.push(make(edge.from, edge.loc, msg));
+                    out.push(make(
+                        edge.from,
+                        edge.loc,
+                        msg,
+                        format!("edge:{to_path}:{rule}"),
+                    ));
                 }
             }
         }

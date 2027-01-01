@@ -327,7 +327,7 @@ expression: data
       "to": 2,
       "line": 8,
       "col": 21,
-      "message": "`left-pad` is not declared in package.json"
+      "message": "`left-pad` is not declared in `package.json`"
     },
     {
       "rule": 3,

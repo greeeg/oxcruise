@@ -239,7 +239,7 @@ fn fix_dangerously_prunes_deleted_explicit_entries_on_reanalysis() {
     );
     assert_eq!(multi.result.code(), 0, "{}\n{}", multi.stdout, multi.stderr);
     assert!(
-        multi.stderr.contains("fixed 2 problem(s)"),
+        multi.stderr.contains("fixed 2 violation(s)"),
         "{}",
         multi.stderr
     );

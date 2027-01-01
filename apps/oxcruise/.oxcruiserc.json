@@ -1,0 +1,24 @@
+{
+  "$schema": "../../npm/oxcruise/configuration_schema.json",
+  "entries": ["src-js", "tests"],
+  "ignorePatterns": [
+    "src-js/bindings.js",
+    "src-js/bindings.d.ts",
+    "src-js/config.generated.ts",
+    "tests/fixtures/**"
+  ],
+  "rules": {
+    "circular-dependencies": "error",
+    "dependencies-on-tests": "error",
+    "orphan-modules": "error",
+    "unused-exports": {
+      "level": "error",
+      "types": false,
+      "entries": ["src-js/cli.ts", "src-js/index.ts", "src-js/plugin.ts", "src-js/presets.ts"]
+    },
+    "unused-modules": {
+      "level": "error",
+      "entries": ["src-js/cli.ts", "src-js/index.ts", "src-js/plugin.ts", "src-js/presets.ts"]
+    }
+  }
+}

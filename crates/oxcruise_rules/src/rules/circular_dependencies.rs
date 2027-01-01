@@ -29,7 +29,13 @@ pub struct CircularFolder {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+const DEFAULT_MAX_CYCLES_PER_COMPONENT: u32 = 100;
+
+fn default_max_cycles_per_component() -> u32 {
+    DEFAULT_MAX_CYCLES_PER_COMPONENT
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct CircularDependenciesConfig {
     /// Also report cycles that exist only through type-only imports (`import type`).
@@ -41,7 +47,8 @@ pub struct CircularDependenciesConfig {
     pub ignore: Vec<String>,
     /// How many dependencies of one strongly connected component are searched for their shortest
     /// cycle (default 100); `0` removes the limit. Several of them can share one cycle.
-    pub max_cycles_per_component: Option<u32>,
+    #[serde(default = "default_max_cycles_per_component")]
+    pub max_cycles_per_component: u32,
     /// Entries for cycles between folders. Each entry has a `path`. A dependency from a module in
     /// one folder to a module in another folder of the same entry is a dependency between the
     /// folders. A cycle between two or more of them is a violation. The limit
@@ -49,7 +56,16 @@ pub struct CircularDependenciesConfig {
     pub folders: Vec<CircularFolder>,
 }
 
-const DEFAULT_MAX_CYCLES_PER_COMPONENT: u32 = 100;
+impl Default for CircularDependenciesConfig {
+    fn default() -> Self {
+        Self {
+            include_type_only: false,
+            ignore: vec![],
+            max_cycles_per_component: DEFAULT_MAX_CYCLES_PER_COMPONENT,
+            folders: vec![],
+        }
+    }
+}
 
 declare_rule! {
     /// ### What it does
@@ -116,13 +132,25 @@ struct FolderEntry {
     message: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CircularDependencies {
     folders: Arc<[FolderEntry]>,
     include_type_only: bool,
     ignore: Option<Arc<PathPatterns>>,
     max_per_component: u32,
     plan: OnceLock<Plan>,
+}
+
+impl Default for CircularDependencies {
+    fn default() -> Self {
+        Self {
+            folders: Arc::from([]),
+            include_type_only: false,
+            ignore: None,
+            max_per_component: DEFAULT_MAX_CYCLES_PER_COMPONENT,
+            plan: OnceLock::new(),
+        }
+    }
 }
 
 impl CircularDependencies {
@@ -240,11 +268,13 @@ impl Rule for CircularDependencies {
             folders: folders.into(),
             include_type_only: c.include_type_only,
             ignore: (!c.ignore.is_empty())
-                .then(|| PathPatterns::new(&c.ignore, Role::Referencing).map(Arc::new))
+                .then(|| {
+                    PathPatterns::new(&c.ignore, Role::Referencing)
+                        .map(Arc::new)
+                        .map_err(|e| format!("invalid options for `{}`: {e}", Self::NAME))
+                })
                 .transpose()?,
-            max_per_component: c
-                .max_cycles_per_component
-                .unwrap_or(DEFAULT_MAX_CYCLES_PER_COMPONENT),
+            max_per_component: c.max_cycles_per_component,
             plan: OnceLock::new(),
         })
     }
@@ -262,7 +292,7 @@ impl Rule for CircularDependencies {
         let g = cx.graph();
         let plan = self.plan(cx);
         for &(m, size, n) in &plan.omitted {
-            cx.report_module(
+            cx.report_module_detail(
                 m,
                 format!(
                     "circular dependencies: {n} more dependencies in this group of {size} \
@@ -270,6 +300,7 @@ impl Rule for CircularDependencies {
                      (maxCyclesPerComponent: {}); fix the cycles reported first, or raise the limit",
                     self.max_per_component
                 ),
+                "truncated:modules",
             );
         }
         if !plan.searched.is_empty() {
@@ -667,7 +698,7 @@ impl CircularDependencies {
                 let count = left_out[c];
                 if count > 0 {
                     left_out[c] = 0;
-                    cx.report_module(
+                    cx.report_module_detail(
                         m,
                         format!(
                             "circular dependencies: {count} more dependencies in this group of {} \
@@ -675,6 +706,7 @@ impl CircularDependencies {
                              (maxCyclesPerComponent: {}); fix the cycles reported first, or raise the limit",
                             components.sizes[c], self.max_per_component
                         ),
+                        "truncated:folders",
                     );
                 }
             }
