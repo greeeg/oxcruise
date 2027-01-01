@@ -104,6 +104,13 @@ pub trait ExternalRules: Send + Sync {
         false
     }
 
+    /// Mark whether the current evaluation is a secondary run (such as `--diff` base evaluation),
+    /// returning the previous value. Secondary runs do not overwrite the cached head graph for
+    /// `cruise()` or custom plugin reporters.
+    fn swap_secondary_run(&self, _secondary: bool) -> bool {
+        false
+    }
+
     /// Run every given rule over the finished graph in **one** call.
     fn run(
         &self,

@@ -6,7 +6,7 @@ import type { Graph, ReporterContext } from "./plugins/types.ts";
 
 export interface Host {
   loadPlugin(request: string): Promise<string>;
-  runRules(request: { graph: Uint8Array; rules: string }): Promise<string>;
+  runRules(request: { graph: Uint8Array; rules: string; retainGraph?: boolean }): Promise<string>;
   renderReport(request: { name: string; resultJson: string }): Promise<string>;
   loadJsConfig(path: string): Promise<string>;
 }
@@ -30,10 +30,10 @@ export function createHost(): Host {
       lastCwd = parsed.cwd;
       return JSON.stringify(await rt.loadPlugin(parsed, registry));
     },
-    async runRules({ graph, rules }) {
+    async runRules({ graph, rules, retainGraph }) {
       const { rt, registry } = await plugins();
       return rt.runRules(graph, rules, registry, (g) => {
-        lastGraph = g;
+        if (retainGraph !== false) lastGraph = g;
       });
     },
     async renderReport({ name, resultJson }) {

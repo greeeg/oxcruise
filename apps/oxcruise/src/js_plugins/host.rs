@@ -41,6 +41,9 @@ pub struct RunRulesRequest {
     pub graph: Buffer,
     /// JSON `[{ id, name, level, options }]`.
     pub rules: String,
+    /// Whether the host should cache this graph as the primary run's graph for custom reporters.
+    /// `false` during secondary runs such as `--diff` base evaluation.
+    pub retain_graph: bool,
 }
 
 #[expect(unreachable_pub)]
@@ -100,6 +103,9 @@ pub(crate) struct Host {
     encoded: Mutex<Option<Encoded>>,
     /// Keep a copy of the buffer in `encoded`; only `cruise()` reuses it.
     keep_encoded: AtomicBool,
+    /// True during secondary runs (such as `--diff` base evaluation) so neither `encoded` nor the
+    /// JS reporter's cached head graph is overwritten by the base revision.
+    secondary_run: AtomicBool,
     /// Warnings emitted via `ctx.warn()` during the last `run()` call.
     warnings: Mutex<Vec<String>>,
 }
@@ -112,6 +118,7 @@ impl Host {
             cwd: Mutex::new(None),
             encoded: Mutex::new(None),
             keep_encoded: AtomicBool::new(false),
+            secondary_run: AtomicBool::new(false),
             warnings: Mutex::new(vec![]),
         }
     }
@@ -259,6 +266,10 @@ impl ExternalRules for Host {
         self.keep_encoded.swap(retain, Ordering::Relaxed)
     }
 
+    fn swap_secondary_run(&self, secondary: bool) -> bool {
+        self.secondary_run.swap(secondary, Ordering::Relaxed)
+    }
+
     fn run(
         &self,
         graph: &Graph,
@@ -271,7 +282,8 @@ impl ExternalRules for Host {
         let bytes =
             graph_buffer::encode_with_cwd(graph, workspace, usage, analyses, cwd.as_deref());
         let shape = (graph.module_count(), graph.edge_count());
-        if self.keep_encoded.load(Ordering::Relaxed) {
+        let retain_graph = !self.secondary_run.load(Ordering::Relaxed);
+        if retain_graph && self.keep_encoded.load(Ordering::Relaxed) {
             *self.encoded.lock().expect("poisoned") = Some((shape, bytes.clone()));
         }
         let buffer = Buffer::from(bytes);
@@ -293,6 +305,7 @@ impl ExternalRules for Host {
                 .call_async(RunRulesRequest {
                     graph: buffer,
                     rules: serde_json::Value::Array(specs).to_string(),
+                    retain_graph,
                 })
                 .await?;
             promise.await

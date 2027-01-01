@@ -260,7 +260,11 @@ export interface OptionPropertySchema {
  */
 export type OptionsSchema = Record<string, OptionPropertySchema>;
 
-type RequiredKeys<P> = P extends { required: readonly (infer R extends string)[] } ? R : never;
+type RequiredKeys<P> = P extends { required: readonly (infer R extends string)[] }
+  ? string extends R
+    ? never
+    : R
+  : never;
 
 type InferSchemaType<P extends OptionPropertySchema> = P extends { enum: readonly (infer E)[] }
   ? E

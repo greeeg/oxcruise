@@ -5,7 +5,7 @@ use std::sync::Arc;
 use napi::bindgen_prelude::{Buffer, spawn_blocking};
 use napi_derive::napi;
 
-use oxcruise_report::{Summary, Totals, violation_outs};
+use oxcruise_report::{Summary, Totals, edge_annotations, violation_outs};
 
 use crate::CliRunner;
 use crate::js_plugins::graph_buffer;
@@ -151,6 +151,7 @@ pub(crate) async fn run_cruise(
                     },
                 ))),
                 report: Some({
+                    let ann = edge_annotations(&a.graph, &a.violations);
                     let mut obj = serde_json::json!({
                         "violations": violation_outs(&a.graph, &a.violations),
                         "summary": Summary::new(
@@ -164,10 +165,16 @@ pub(crate) async fn run_cruise(
                         ),
                         "warnings": a.report_warnings,
                     });
-                    if !a.stale_baseline.is_empty()
-                        && let Some(map) = obj.as_object_mut()
-                    {
-                        map.insert("staleBaseline".into(), serde_json::json!(a.stale_baseline));
+                    if let Some(map) = obj.as_object_mut() {
+                        if !a.stale_baseline.is_empty() {
+                            map.insert("staleBaseline".into(), serde_json::json!(a.stale_baseline));
+                        }
+                        if !ann.rules.is_empty() {
+                            map.insert("edgeRules".into(), serde_json::json!(ann.rules));
+                        }
+                        if !ann.cycles.is_empty() {
+                            map.insert("edgeCycles".into(), serde_json::json!(ann.cycles));
+                        }
                     }
                     obj.to_string()
                 }),

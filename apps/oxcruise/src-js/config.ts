@@ -24,11 +24,7 @@ function concatUniq(base: unknown[], child: unknown[]): unknown[] {
 
 function omitUndefined(obj: ConfigObj | undefined): ConfigObj {
   if (!obj) return {};
-  const out: ConfigObj = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) out[k] = v;
-  }
-  return out;
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
 }
 
 function layerConfig(base: ConfigObj, child: ConfigObj): ConfigObj {

@@ -227,6 +227,9 @@ fn finalize_parts(parts: Vec<CompiledPart<'_>>) -> Result<(Vec<Item>, Option<Reg
             CompiledPart::Ready(Item::Static(re)) if re.captures_len() > 1 => {
                 any_capturing = true;
             }
+            CompiledPart::Ready(Item::SingleCaptureExact { .. }) => {
+                any_capturing = true;
+            }
             CompiledPart::Ready(_) => {}
         }
     }
@@ -1082,6 +1085,15 @@ mod tests {
         assert_eq!(cap.capture("src/auth/index.ts"), Some(Captures::default()));
         let cap2 = exact(&["src/{f}/index.ts", "src/**"], Role::Capturing);
         assert_eq!(cap2.capture("src/auth/index.ts").unwrap()["f"], "auth");
+
+        // `SingleCaptureExact` after two static regexes must keep first-match precedence and not
+        // reorder the static regexes into `positive_set`.
+        let cap_order = exact(
+            &["src/*", "other/*", "src/{f}", "!src/{f}"],
+            Role::Capturing,
+        );
+        assert!(cap_order.positive_set.is_none());
+        assert_eq!(cap_order.capture("src/auth"), Some(Captures::default()));
 
         // `GlobstarLiteral` must report `refers_to_captures() == true`.
         let cap_globstar = pats(&["src/features/{f}/**"], Role::Referencing);

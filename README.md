@@ -43,8 +43,8 @@ Real-world monorepo benchmark on [`twentyhq/twenty`](https://github.com/twentyhq
 
 | Workload (`twentyhq/twenty`, 20,437 modules)                      | oxcruise (cold)     | Fallow 4.2 (cold)      | Knip 6.59               | dependency-cruiser 18.9        |
 | ----------------------------------------------------------------- | ------------------- | ---------------------- | ----------------------- | ------------------------------ |
-| Dead code (`unused-modules`, `unused-exports`, `unused-packages`) | **0.27 s** / 253 MB | 1.33 s / 540 MB (5.0×) | 2.73 s / 849 MB (10.2×) | —                              |
-| Circular dependencies                                             | **0.25 s** / 211 MB | 1.23 s / 532 MB (4.8×) | —                       | 35.22 s / 1671 MB (**138.8×**) |
+| Dead code (`unused-modules`, `unused-exports`, `unused-packages`) | **0.26 s** / 250 MB | 1.26 s / 541 MB (4.9×) | 2.85 s / 667 MB (11.1×) | —                              |
+| Circular dependencies                                             | **0.24 s** / 229 MB | 1.21 s / 543 MB (5.1×) | —                       | 43.61 s / 1594 MB (**185.4×**) |
 
 See [full benchmark results](tasks/benchmark/results.md) (including warm-cache Fallow numbers, `--production`, synthetic 1k–100k module scaling, and Criterion micro-benchmarks) and [reproduction instructions](tasks/benchmark/README.md).
 

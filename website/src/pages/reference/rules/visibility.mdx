@@ -28,6 +28,8 @@ The rule checks dependencies on local modules.
     `private` wins over `public`.
   * `message`: Oxcruise shows this text instead of the generic message.
 * `respectInternal`: report cross-folder or cross-package imports of exports tagged with JSDoc `@internal` (default: `false`).
+  The rule checks named imports and direct property reads on a namespace import (`ns.foo`).
+  It does not report a namespace import that a module destructures or passes as a value.
 
 `public` and `private` can use the captures of `path`, and `path` must capture each one that they use.
 A folder is relevant to a dependency only when it contains the target and not the importing module.

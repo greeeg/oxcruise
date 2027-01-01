@@ -520,7 +520,10 @@ fn write_violation(buf: &mut Vec<u8>, graph: &Graph, v: &Violation, any_path_nee
         write_u32(buf, l.line);
         if let Some(e) = v.edge {
             buf.extend_from_slice(b",\n      \"endCol\": ");
-            write_u32(buf, l.col + graph.edge(e).specifier.len() as u32 + 2);
+            write_u32(
+                buf,
+                l.col + graph.edge(e).specifier.chars().count() as u32 + 2,
+            );
         }
     }
     buf.extend_from_slice(b",\n      \"message\": ");

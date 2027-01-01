@@ -1287,14 +1287,42 @@ fn coupling_rejects_unknown_stable_dependencies_field_and_disambiguates_baseline
     let t = Tester::rule("coupling", json!({ "maxFanOut": 0, "maxFanIn": 0 }));
     let g = t.graph(&["src/a.ts -> src/mid.ts", "src/mid.ts -> src/b.ts"]);
     let res = t.run_graph(&g);
-    let mid_keys: Vec<String> = res
+    let mut all_keys: Vec<String> = res.violations.iter().map(|v| v.baseline_key(&g)).collect();
+    all_keys.sort();
+    assert_eq!(
+        all_keys,
+        vec![
+            "coupling:src/a.ts:max-fan-out",
+            "coupling:src/b.ts:max-fan-in",
+            "coupling:src/mid.ts:max-fan-in",
+            "coupling:src/mid.ts:max-fan-out",
+        ]
+    );
+
+    // unused-disable-directive keys include the declaring module path so two files never collide
+    let mut eng =
+        oxcruise_rules::Engine::new(&oxcruise_config::OxcruiseConfig::default(), None).unwrap();
+    eng.set_report_unused_disable_directives(oxcruise_config::Level::Error);
+    let mut ma = oxcruise_core::Module::new("src/a.ts", oxcruise_core::ModuleKind::Local);
+    ma.suppressed.push("circular-dependencies".into());
+    let mut mb = oxcruise_core::Module::new("src/b.ts", oxcruise_core::ModuleKind::Local);
+    mb.suppressed.push("circular-dependencies".into());
+    let g2 = oxcruise_core::Graph::build(vec![ma, mb], vec![]);
+    let r2 = eng.run(&g2, std::path::Path::new("."), &[], &[], None, false);
+    let mut dir_keys: Vec<String> = r2
         .violations
         .iter()
-        .filter(|v| g.module(v.from).path == "src/mid.ts")
-        .map(|v| v.baseline_key(&g))
+        .filter(|v| v.rule == "unused-disable-directive")
+        .map(|v| v.baseline_key(&g2))
         .collect();
-    assert_eq!(mid_keys.len(), 2, "{mid_keys:?}");
-    assert_ne!(mid_keys[0], mid_keys[1]);
+    dir_keys.sort();
+    assert_eq!(
+        dir_keys,
+        vec![
+            "unused-disable-directive:src/a.ts:file:circular-dependencies",
+            "unused-disable-directive:src/b.ts:file:circular-dependencies",
+        ]
+    );
 }
 
 #[test]

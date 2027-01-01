@@ -553,7 +553,7 @@ impl VizData {
             }
         }
 
-        let mut exports = if let Some(used) = report.symbols {
+        let mut exports = if has_symbols && let Some(used) = report.symbols {
             let mut out = Vec::with_capacity(viz_to_graph.len() + extra_mods);
             for &gi in &viz_to_graph {
                 let m = oxcruise_core::ModuleId(gi as u32);

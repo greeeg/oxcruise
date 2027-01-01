@@ -1326,10 +1326,10 @@ impl CliRunner {
                     let t_rules = Instant::now();
                     let plugins_need_symbols = prep.plugins_need_symbols;
                     let base_violations = if engine.has_active_rules() {
-                        let prev_retain = self
+                        let prev_secondary = self
                             .external_rules
                             .as_deref()
-                            .is_some_and(|r| r.swap_retain_encoded(false));
+                            .is_some_and(|r| r.swap_secondary_run(true));
                         let base_run = prep.pool.install(|| {
                             engine.run_with_needs(
                                 &base_out.graph,
@@ -1347,8 +1347,8 @@ impl CliRunner {
                                 },
                             )
                         });
-                        if prev_retain && let Some(r) = self.external_rules.as_deref() {
-                            r.swap_retain_encoded(true);
+                        if let Some(r) = self.external_rules.as_deref() {
+                            r.swap_secondary_run(prev_secondary);
                         }
                         if !base_run.fatal.is_empty() {
                             for f in &base_run.fatal {

@@ -653,4 +653,51 @@ describe("plugin entries, devEntries, baselines, jsdocTags, and fixes", () => {
     expect(delRes.code).toBe(2);
     expect(delRes.stderr).toContain("deleteFile");
   });
+
+  test("custom plugin reporter receives the head graph (not base) under --diff", async () => {
+    const dir = project({
+      "plugin.mjs": `export default {
+        meta: { name: "diffrep" },
+        rules: {
+          flag: {
+            create(ctx) {
+              return {
+                module(m) {
+                  if (m.path === "src/new.ts") {
+                    ctx.report({ module: m, message: "flagged new" });
+                  }
+                },
+              };
+            },
+          },
+        },
+        reporters: {
+          dump(result, ctx) {
+            return JSON.stringify({
+              reportModules: result.modules.map((m) => m.path).sort(),
+              graphModules: ctx?.graph?.modules.map((m) => m.path).sort() ?? null,
+            });
+          },
+        },
+      };\n`,
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./plugin.mjs"],
+        rules: { "diffrep/flag": "error" },
+      }),
+      "src/base.ts": "export const base = 1;\n",
+    });
+    initGitRepo(dir);
+    writeFileSync(join(dir, "src/new.ts"), 'import "./base";\nexport const added = 2;\n');
+
+    const out = await runCli(dir, ["--diff=HEAD", "-f", "diffrep/dump"]);
+    expect(out.code).toBe(1);
+    const parsed = JSON.parse(out.stdout) as {
+      reportModules: string[];
+      graphModules: string[] | null;
+    };
+    expect(parsed.reportModules).toContain("src/new.ts");
+    expect(parsed.graphModules).toEqual(parsed.reportModules);
+  });
 });

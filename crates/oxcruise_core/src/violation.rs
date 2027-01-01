@@ -174,7 +174,13 @@ impl Violation {
                 }
             }
             Subject::Module => {
-                if let Some(d) = &self.detail {
+                // Canonical folder cycles carry their full identity in `detail` (`folders:a->b->a`)
+                // with no single owning module (`to: None`, `edge: Some`).
+                if self.to.is_none()
+                    && self.edge.is_some()
+                    && let Some(d) = &self.detail
+                    && d.starts_with("folders:")
+                {
                     buf.push_str(d);
                     return;
                 }
@@ -197,6 +203,10 @@ impl Violation {
                         let step = &self.path[(start + offset) % len];
                         buf.push_str(&graph.module(step.module).path);
                     }
+                    if let Some(d) = &self.detail {
+                        buf.push(':');
+                        buf.push_str(d);
+                    }
                     return;
                 }
                 let from = &graph.module(self.from).path;
@@ -210,6 +220,10 @@ impl Violation {
                     };
                     buf.push_str("->");
                     buf.push_str(target);
+                }
+                if let Some(d) = &self.detail {
+                    buf.push(':');
+                    buf.push_str(d);
                 }
             }
         }
@@ -515,6 +529,20 @@ mod tests {
         assert_eq!(
             v.baseline_key(&g),
             "folder-structure:src/components/myWidget.tsx:case"
+        );
+
+        // 12. Subject::Module with detail discriminator retains module and dependency identity
+        let mut v = Violation::module("coupling", ViolationLevel::Error, ma, "fan-out".into());
+        v.detail = Some(Cow::Borrowed("max-fan-out"));
+        assert_eq!(v.baseline_key(&g), "coupling:src/a.ts:max-fan-out");
+
+        let mut v = Violation::module("visibility", ViolationLevel::Error, ma, "internal".into());
+        v.to = Some(mb);
+        v.edge = Some(e_ab);
+        v.detail = Some(Cow::Borrowed("internal:secret"));
+        assert_eq!(
+            v.baseline_key(&g),
+            "visibility:src/a.ts->src/b.ts:internal:secret"
         );
     }
 }

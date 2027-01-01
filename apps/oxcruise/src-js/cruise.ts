@@ -22,6 +22,7 @@ import type { OxcruiseConfigInput } from "./package/define.ts";
 import { GraphFacade } from "./plugins/graph.ts";
 import type {
   CruiseResultJson,
+  CycleHopJson,
   Dependency,
   Export,
   GlobPaths,
@@ -30,6 +31,7 @@ import type {
   ModuleKind,
   ModuleMetrics,
   ReporterFunction,
+  RuleRefJson,
   TraversalOptions,
   ViolationJson,
 } from "./plugins/types.ts";
@@ -121,6 +123,8 @@ interface Report {
   summary: CruiseResultJson["summary"];
   staleBaseline?: string[];
   warnings?: string[];
+  edgeRules?: Record<string, RuleRefJson[]>;
+  edgeCycles?: Record<string, CycleHopJson[]>;
 }
 
 export class ModuleHandle {
@@ -252,6 +256,8 @@ export class CruiseResult {
   /** Config and engine warnings (dead `forbid` rules, no-entry warnings, etc.). */
   readonly warnings: readonly string[];
   private readonly handles: (ModuleHandle | undefined)[];
+  private readonly edgeRules: Record<string, RuleRefJson[]> | undefined;
+  private readonly edgeCycles: Record<string, CycleHopJson[]> | undefined;
   private all: readonly ModuleHandle[] | undefined;
   private byModule: Map<string, ViolationJson[]> | undefined;
 
@@ -261,6 +267,8 @@ export class CruiseResult {
     this.summary = report.summary;
     this.staleBaseline = report.staleBaseline ?? [];
     this.warnings = report.warnings ?? [];
+    this.edgeRules = report.edgeRules;
+    this.edgeCycles = report.edgeCycles;
     this.handles = new Array(graph.moduleCount);
   }
 
@@ -324,21 +332,6 @@ export class CruiseResult {
 
   /** Format this result using a custom reporter function. */
   async format(reporter: ReporterFunction): Promise<string> {
-    const edgeRules = new Map<string, { name: string; level: "error" | "warn" }[]>();
-    const edgeCycles = new Map<string, ViolationJson["path"]>();
-    for (const v of this.violations) {
-      if (v.to !== undefined) {
-        const key = `${v.from}\0${v.to}`;
-        const list = edgeRules.get(key) ?? [];
-        if (!list.some((r) => r.name === v.rule)) {
-          list.push({ name: v.rule, level: v.level });
-          edgeRules.set(key, list);
-        }
-        if (v.kind === "cycle" && v.path?.length && !edgeCycles.has(key)) {
-          edgeCycles.set(key, v.path);
-        }
-      }
-    }
     const resultJson: CruiseResultJson = {
       version: 6,
       modules: this.modules.map((m) => ({
@@ -348,9 +341,9 @@ export class CruiseResult {
         notFollowed: m.notFollowed,
         orphan: m.orphan,
         dependencies: m.dependencies.map((d) => {
-          const key = `${m.path}\0${d.to.path}`;
-          const rules = edgeRules.get(key);
-          const cycle = edgeCycles.get(key);
+          const edgeKey = String(d.index);
+          const rules = this.edgeRules?.[edgeKey];
+          const cycle = this.edgeCycles?.[edgeKey];
           const names = this.graph.symbols
             ? d.names === "*"
               ? ("*" as const)

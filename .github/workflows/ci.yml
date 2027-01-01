@@ -24,8 +24,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p oxcruise --lib --features napi -- -D warnings
       - run: cargo test --workspace
-      - run: cargo run -q -p oxcruise -- --cwd apps/oxcruise
-      - run: cargo run -q -p oxcruise -- --cwd apps/visualizer
 
   node:
     runs-on: ubuntu-latest
@@ -47,6 +45,8 @@ jobs:
       - run: pnpm -C apps/oxcruise run typecheck
       - run: pnpm -C apps/oxcruise run test
       - run: node tasks/smoke/smoke.mjs
+      - run: cargo run -q -p oxcruise -- --cwd apps/oxcruise
+      - run: cargo run -q -p oxcruise -- --cwd apps/visualizer
 
   generated-files-are-current:
     runs-on: ubuntu-latest

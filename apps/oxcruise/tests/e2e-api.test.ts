@@ -517,4 +517,54 @@ describe("cruise() with symbols", () => {
     });
     expect(rule.meta?.fixKind).toBe("dangerous");
   });
+
+  test("format() keeps annotations edge-specific and annotates every hop of a cycle", async () => {
+    const dir = project({
+      "src/a.ts": 'import "./b";\nexport function load() { return import("./b.ts"); }\n',
+      "src/b.ts": 'import "./a";\nexport const b = 1;\n',
+    });
+    const g = await cruise({
+      cwd: dir,
+      entries: ["src"],
+      config: {
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        rules: { "circular-dependencies": "error" },
+        forbid: [
+          {
+            name: "no-dynamic-b",
+            level: "warn",
+            from: "src/a.ts",
+            to: { path: "src/b.ts", depKinds: ["dynamic-import"] },
+          },
+        ],
+      },
+    });
+
+    const rendered = JSON.parse(await g.format((res) => JSON.stringify(res))) as {
+      modules: {
+        path: string;
+        dependencies: {
+          to: string;
+          specifier: string;
+          rules?: { name: string; level: string }[];
+          cycle?: { module: string }[];
+        }[];
+      }[];
+    };
+    const modA = rendered.modules.find((m) => m.path === "src/a.ts")!;
+    const staticDep = modA.dependencies.find((d) => d.specifier === "./b")!;
+    const dynamicDep = modA.dependencies.find((d) => d.specifier === "./b.ts")!;
+    // Only the dynamic edge gets `no-dynamic-b`; the static edge only gets `circular-dependencies`.
+    expect(staticDep.rules?.map((r) => r.name)).toEqual(["circular-dependencies"]);
+    expect(dynamicDep.rules?.map((r) => r.name)).toEqual(["no-dynamic-b"]);
+    expect(staticDep.cycle?.map((h) => h.module)).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(dynamicDep.cycle).toBeUndefined();
+
+    // The return hop b.ts -> a.ts also carries both the rule and its rotated cycle starting at b.ts.
+    const modB = rendered.modules.find((m) => m.path === "src/b.ts")!;
+    const returnDep = modB.dependencies.find((d) => d.to === "src/a.ts")!;
+    expect(returnDep.rules?.map((r) => r.name)).toEqual(["circular-dependencies"]);
+    expect(returnDep.cycle?.map((h) => h.module)).toEqual(["src/b.ts", "src/a.ts"]);
+  });
 });

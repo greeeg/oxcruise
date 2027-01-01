@@ -44,8 +44,10 @@ struct SarifDoc<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SarifRun<'a> {
     tool: SarifTool<'a>,
+    column_kind: &'static str,
     results: SarifResults<'a>,
 }
 
@@ -249,6 +251,7 @@ pub(crate) fn render_violations(
                     },
                 },
             },
+            column_kind: "unicodeCodePoints",
             results: SarifResults(violations),
         }],
     };
@@ -295,6 +298,7 @@ mod tests {
         render_violations(&[v], &[], &mut buf).unwrap();
         let parsed: Value = serde_json::from_slice(&buf).unwrap();
         assert_eq!(parsed["version"], "2.1.0");
+        assert_eq!(parsed["runs"][0]["columnKind"], "unicodeCodePoints");
         assert_eq!(parsed["runs"][0]["tool"]["driver"]["name"], "oxcruise");
         assert_eq!(
             parsed["runs"][0]["tool"]["driver"]["rules"][0]["id"],

@@ -254,12 +254,12 @@ pub struct GraphReport<'a> {
     pub symbols: Option<&'a ExportUsed<'a>>,
 }
 
-pub(crate) struct EdgeAnnotations {
-    pub(crate) rules: FxHashMap<u32, Vec<RuleRef>>,
-    pub(crate) cycles: FxHashMap<u32, Vec<CycleHop>>,
+pub struct EdgeAnnotations {
+    pub rules: FxHashMap<u32, Vec<RuleRef>>,
+    pub cycles: FxHashMap<u32, Vec<CycleHop>>,
 }
 
-pub(crate) fn edge_annotations(graph: &Graph, violations: &[Violation]) -> EdgeAnnotations {
+pub fn edge_annotations(graph: &Graph, violations: &[Violation]) -> EdgeAnnotations {
     let mut rules: FxHashMap<u32, Vec<RuleRef>> = FxHashMap::default();
     let mut cycles: FxHashMap<u32, Vec<CycleHop>> = FxHashMap::default();
     for v in violations {
@@ -425,16 +425,13 @@ impl CruiseResult {
                         })
                         .collect()
                 }),
-                metrics: metrics.and_then(|slice| {
-                    (module.kind == ModuleKind::Local).then(|| {
-                        let mt = slice[m.idx()];
-                        MetricsOut {
-                            ca: mt.ca,
-                            ce: mt.ce,
-                            instability: mt.instability,
-                        }
-                    })
-                }),
+                metrics: metrics
+                    .and_then(|slice| slice.get(m.idx()))
+                    .map(|mt| MetricsOut {
+                        ca: mt.ca,
+                        ce: mt.ce,
+                        instability: mt.instability,
+                    }),
             });
         }
 
@@ -806,7 +803,7 @@ pub fn violation_outs(graph: &Graph, violations: &[Violation]) -> Vec<ViolationO
                 end_line: v.loc.map(|l| l.line),
                 end_col: v.edge.and_then(|e| {
                     v.loc
-                        .map(|l| l.col + graph.edge(e).specifier.len() as u32 + 2)
+                        .map(|l| l.col + graph.edge(e).specifier.chars().count() as u32 + 2)
                 }),
                 message: v.message.clone(),
                 path: if kind == ViolationKind::Cycle || kind == ViolationKind::Reachability {
