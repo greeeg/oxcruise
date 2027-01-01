@@ -672,3 +672,159 @@ fn baseline_rejects_directory_path_and_deduplicates_entries() {
     );
     assert_eq!(dedup.result, CliRunResult::Success, "{}", dedup.stderr);
 }
+
+#[test]
+fn baseline_for_unused_directive_is_scoped_per_file() {
+    let d = project(&[
+        ("package.json", r#"{ "name": "demo" }"#),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "circular-dependencies": "error" }
+            }"#,
+        ),
+        (
+            "src/a.ts",
+            "// oxcruise-ignore-file circular-dependencies\nexport const a = 1;\n",
+        ),
+    ]);
+
+    let wb = run_in(
+        d.path(),
+        &[
+            "--report-unused-disable-directives=error",
+            "--write-baseline",
+            "base.json",
+        ],
+    );
+    assert_eq!(wb.result, CliRunResult::Success, "{}", wb.stderr);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.path().join("base.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        written["violations"],
+        serde_json::json!(["unused-disable-directive:src/a.ts:file:circular-dependencies"])
+    );
+
+    // Adding an identical unused directive in a second file must NOT be suppressed by src/a.ts's baseline.
+    std::fs::write(
+        d.path().join("src/b.ts"),
+        "// oxcruise-ignore-file circular-dependencies\nexport const b = 2;\n",
+    )
+    .unwrap();
+    let check = run_in(
+        d.path(),
+        &[
+            "--report-unused-disable-directives=error",
+            "--baseline",
+            "base.json",
+            "-f",
+            "json",
+        ],
+    );
+    assert_eq!(check.result.code(), 1, "{}\n{}", check.stdout, check.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&check.stdout).unwrap();
+    assert_eq!(parsed["summary"]["baselined"], 1);
+    let viols = parsed["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1);
+    assert_eq!(viols[0]["rule"], "unused-disable-directive");
+    assert_eq!(viols[0]["from"], "src/b.ts");
+}
+
+#[test]
+fn legacy_v1_baseline_keys_match_and_survive_prune() {
+    let d = project(&[
+        ("package.json", r#"{ "name": "demo" }"#),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "coupling": { "level": "error", "maxFanOut": 1 },
+                "visibility": {
+                  "level": "error",
+                  "folders": [{ "path": "src/priv", "private": ["**"] }]
+                }
+              }
+            }"#,
+        ),
+        (
+            "src/a.ts",
+            "// oxcruise-ignore-file circular-dependencies\nimport './priv/secret';\n",
+        ),
+        ("src/b.ts", "import './other';\nimport './c';\n"),
+        ("src/priv/secret.ts", "export const s = 1;\n"),
+        ("src/other.ts", "export const o = 1;\n"),
+        ("src/c.ts", "export const c = 1;\n"),
+    ]);
+
+    // Pre-discriminator version 1 baseline keys (from oxcruise 0.11.0).
+    let base_path = d.path().join("base.json");
+    std::fs::write(
+        &base_path,
+        serde_json::json!({
+            "version": 1,
+            "violations": [
+                "coupling:src/b.ts",
+                "coupling:src/fixed.ts",
+                "unused-disable-directive:src/a.ts",
+                "visibility:src/a.ts->src/priv/secret.ts"
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let check = run_in(
+        d.path(),
+        &[
+            "--report-unused-disable-directives=error",
+            "--baseline",
+            "base.json",
+            "-f",
+            "json",
+        ],
+    );
+    assert_eq!(check.result, CliRunResult::Success, "{}", check.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&check.stdout).unwrap();
+    assert_eq!(parsed["summary"]["baselined"], 3);
+    assert_eq!(
+        parsed["staleBaseline"],
+        serde_json::json!(["coupling:src/fixed.ts"])
+    );
+
+    // Pruning keeps all three active legacy entries and removes only the stale entry.
+    let pruned = run_in(
+        d.path(),
+        &[
+            "--report-unused-disable-directives=error",
+            "--prune-baseline",
+            "base.json",
+        ],
+    );
+    assert_eq!(pruned.result, CliRunResult::Success, "{}", pruned.stderr);
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&base_path).unwrap()).unwrap();
+    assert_eq!(
+        after["violations"],
+        serde_json::json!([
+            "coupling:src/b.ts",
+            "unused-disable-directive:src/a.ts",
+            "visibility:src/a.ts->src/priv/secret.ts"
+        ])
+    );
+
+    let clean = run_in(
+        d.path(),
+        &[
+            "--report-unused-disable-directives=error",
+            "--baseline",
+            "base.json",
+            "--fail-on-stale-baseline",
+        ],
+    );
+    assert_eq!(clean.result, CliRunResult::Success, "{}", clean.stderr);
+}

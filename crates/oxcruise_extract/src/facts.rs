@@ -300,7 +300,7 @@ pub(crate) enum SuppressionKind {
 
 pub(crate) struct FactsBuilder<'s> {
     pub source: &'s str,
-    line_index: std::cell::OnceCell<LineIndex>,
+    line_index: std::cell::OnceCell<LineIndex<'s>>,
     pub opts: &'s ExtractOptions,
     pub deps: Vec<PendingDep>,
     pub suppressions: Vec<PendingSuppression>,
@@ -334,7 +334,7 @@ impl<'s> FactsBuilder<'s> {
         }
     }
 
-    pub(crate) fn line_index(&self) -> &LineIndex {
+    pub(crate) fn line_index(&self) -> &LineIndex<'s> {
         self.line_index.get_or_init(|| LineIndex::new(self.source))
     }
 
@@ -835,7 +835,7 @@ impl<'a> LineCursor<'a> {
         }
         Loc {
             line: self.line,
-            col: (target - self.line_start) as u32 + 1,
+            col: oxcruise_core::utf8_col(&self.bytes[self.line_start..target]),
         }
     }
 }
@@ -1114,6 +1114,8 @@ export { /** @public */ aliasSrc
             "export * from './star';\r\nexport { foo as bar } from './reexp';\r\nexport const localA = 1;\r\nexport type LocalT = string;\r\n",
             // Mixed import/re-export/local with multiple specifiers on separate lines.
             "import { m } from './m';\nexport {\n  alpha,\n  beta as gamma,\n} from './ab';\nexport const z = m;\n",
+            // Non-ASCII characters (2-byte and 4-byte UTF-8) before imports and exports.
+            "/* é */ import { a } from './é';\n/* 🚀 */ export const x = a;\n",
         ];
 
         let opts = ExtractOptions {

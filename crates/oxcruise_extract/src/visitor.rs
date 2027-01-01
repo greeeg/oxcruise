@@ -545,7 +545,7 @@ fn declared_members(
 ) -> FxHashMap<String, Vec<ExportMember>> {
     let is_export_local = |name: &str| slots.get(name).is_some_and(|s| s.export_local != u32::MAX);
     let mut out: FxHashMap<String, Vec<ExportMember>> = FxHashMap::default();
-    let mut li: Option<&oxcruise_core::LineIndex> = None;
+    let mut li: Option<&oxcruise_core::LineIndex<'_>> = None;
     for st in stmts {
         let decl = match st {
             Statement::ExportDeclaration(x) => Some(&x.declaration),
