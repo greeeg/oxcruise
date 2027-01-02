@@ -44,10 +44,10 @@ npx oxcruise --visualize
 
 These results come from a real monorepo ([`twentyhq/twenty`](https://github.com/twentyhq/twenty) `v2.9.0`, 20,437 modules across 19 TypeScript workspaces) on an 11-core Apple M3 Pro.
 
-| Workload | Oxcruise (cold) | Fallow 4.2 (cold) | Knip 6.59 | dependency-cruiser 18.9 |
+| Workload | Oxcruise (cold) | Fallow 4.3 (cold) | Knip 6.59 | dependency-cruiser 18.9 |
 | --- | --- | --- | --- | --- |
-| Dead code | 0.26 s / 250 MB | 1.26 s / 541 MB (4.9×) | 2.85 s / 667 MB (11.1×) | — |
-| Circular dependencies | 0.24 s / 229 MB | 1.21 s / 543 MB (5.1×) | — | 43.61 s / 1594 MB (185.4×) |
+| Dead code | 0.28 s / 208 MB | 1.15 s / 486 MB (4.1×) | 3.00 s / 677 MB (10.6×) | — |
+| Circular dependencies | 0.24 s / 176 MB | 1.05 s / 483 MB (4.4×) | — | 34.17 s / 1775 MB (141.2×) |
 
 See [Performance](/features/performance) for full tables, warm-cache runs, and reproduction commands.
 
