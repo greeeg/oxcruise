@@ -2,7 +2,7 @@
   "$schema": "../../npm/oxcruise/configuration_schema.json",
   "entries": ["src-js", "tests"],
   "ignorePatterns": [
-    "src-js/bindings.js",
+    "**/bindings.js",
     "src-js/bindings.d.ts",
     "src-js/config.generated.ts",
     "tests/fixtures/**"

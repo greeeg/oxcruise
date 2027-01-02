@@ -522,7 +522,9 @@ fn write_violation(buf: &mut Vec<u8>, graph: &Graph, v: &Violation, any_path_nee
             buf.extend_from_slice(b",\n      \"endCol\": ");
             write_u32(
                 buf,
-                l.col + graph.edge(e).specifier.chars().count() as u32 + 2,
+                l.col
+                    .saturating_add(graph.edge(e).specifier.chars().count() as u32)
+                    .saturating_add(2),
             );
         }
     }

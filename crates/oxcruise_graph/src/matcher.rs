@@ -54,6 +54,9 @@ impl PathMatcher {
                 if let Some(dir_pat) = g.strip_suffix("/**")
                     && !dir_pat.is_empty()
                     && !dir_pat.ends_with('\\')
+                    && dir_pat != "**"
+                    && !dir_pat.ends_with("/**")
+                    && !(dir_pat.contains('{') && dir_pat.contains("**"))
                 {
                     if let Ok(dg) = GlobBuilder::new(dir_pat)
                         .literal_separator(true)
@@ -297,6 +300,17 @@ mod tests {
         let neg = PathMatcher::new(&["src/**", "!src/keep/**"]).unwrap();
         assert!(!neg.only_dir_globstars());
         assert!(!neg.prunes_dir("src"));
+        // Repeated trailing `/**`, brace-nested globstars, and bare `**/**` fall back to
+        // file-level checks so `only_dir_globstars` never skips matching direct child files.
+        let repeated = PathMatcher::new(&["src/**/**"]).unwrap();
+        assert!(!repeated.only_dir_globstars());
+        assert!(repeated.is_match("src/index.ts"));
+        assert!(repeated.prunes_dir("src"));
+        let brace_nested = PathMatcher::new(&["src/{**,foo}/**"]).unwrap();
+        assert!(!brace_nested.only_dir_globstars());
+        assert!(brace_nested.is_match("src/sub/index.ts"));
+        let all = PathMatcher::new(&["**/**"]).unwrap();
+        assert!(!all.only_dir_globstars());
     }
 
     #[test]

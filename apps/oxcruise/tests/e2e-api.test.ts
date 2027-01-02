@@ -566,5 +566,26 @@ describe("cruise() with symbols", () => {
     const returnDep = modB.dependencies.find((d) => d.to === "src/a.ts")!;
     expect(returnDep.rules?.map((r) => r.name)).toEqual(["circular-dependencies"]);
     expect(returnDep.cycle?.map((h) => h.module)).toEqual(["src/b.ts", "src/a.ts"]);
+
+    // Without `coupling` enabled, `format()` omits `metrics` just like Rust JSON output.
+    const parsedNoMetrics = JSON.parse(await g.format((res) => JSON.stringify(res))) as {
+      modules: { metrics?: unknown }[];
+    };
+    expect(parsedNoMetrics.modules.every((m) => m.metrics === undefined)).toBe(true);
+
+    // With `coupling` enabled, `format()` includes `metrics`.
+    const gWithMetrics = await cruise({
+      cwd: dir,
+      entries: ["src"],
+      config: {
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        rules: { coupling: { level: "warn", maxFanOut: 10 } },
+      },
+    });
+    const parsedWithMetrics = JSON.parse(
+      await gWithMetrics.format((res) => JSON.stringify(res)),
+    ) as { modules: { metrics?: { ca: number; ce: number; instability: number } }[] };
+    expect(parsedWithMetrics.modules.every((m) => m.metrics !== undefined)).toBe(true);
   });
 });

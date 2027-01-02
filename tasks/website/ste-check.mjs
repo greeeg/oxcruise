@@ -1,6 +1,6 @@
 // A heuristic check of the website text against website/STYLE.md (Simplified Technical English).
 // Usage: node tasks/website/ste-check.mjs [files...]   (default: website/src/pages/**/*.mdx)
-// Ignored: frontmatter, code blocks, tables, JSX lines and comments. Inline code counts as one word.
+// Ignored: frontmatter, code blocks, non-Description table columns, JSX lines and comments. Inline code counts as one word.
 // Errors (the exit code is 1): too many words in a sentence, too many sentences in a paragraph,
 // banned words, passive voice. Warnings: "should", phrasal verbs, abbreviations.
 import { readFileSync, readdirSync } from "node:fs";
@@ -93,6 +93,7 @@ function blocks(source) {
   }
   let current = null;
   let fenced = false;
+  let inTable = false;
   let tableDescCol = -1;
   const flush = () => {
     if (current) out.push(current);
@@ -109,6 +110,7 @@ function blocks(source) {
     const line = lines[i];
     if (/^\s*(```|~~~)/.test(line)) {
       fenced = !fenced;
+      inTable = false;
       tableDescCol = -1;
       flush();
       continue;
@@ -118,14 +120,20 @@ function blocks(source) {
       flush();
       const cells = splitRow(line);
       if (cells.every((c) => /^:?-+:?$/.test(c))) continue;
-      if (tableDescCol === -1) {
+      if (!inTable) {
+        inTable = true;
         tableDescCol = cells.findIndex((c) => c === "Description");
         continue;
       }
-      const desc = cells[tableDescCol];
-      if (desc) out.push({ line: i + 1, text: desc, list: true, numbered: false, tableCell: true });
+      if (tableDescCol >= 0) {
+        const desc = cells[tableDescCol];
+        if (desc) {
+          out.push({ line: i + 1, text: desc, list: true, numbered: false, tableCell: true });
+        }
+      }
       continue;
     }
+    inTable = false;
     tableDescCol = -1;
     if (
       !line.trim() ||

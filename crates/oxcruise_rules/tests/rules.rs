@@ -1356,4 +1356,204 @@ fn forbid_validates_reachable_edge_only_fields_and_all_capture_targets() {
         .err()
         .expect("uncaptured placeholder in message must fail");
     assert!(errs.iter().any(|e| e.contains("{missing}")), "{errs:?}");
+
+    // Escaped `\{api}` passes validation and unescapes in the emitted diagnostic message.
+    let escaped_msg: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "forbid": [{
+            "name": "use-facade",
+            "from": "src/a/**",
+            "to": "src/b/**",
+            "message": "Use import \\{api} from '@app/api'"
+        }]
+    }))
+    .unwrap();
+    let eng = oxcruise_rules::Engine::new(&escaped_msg, None).unwrap();
+    let g = Tester::config(json!({})).graph(&["src/a/x.ts -> src/b/y.ts"]);
+    let res = eng.run(&g, std::path::Path::new("."), &[], &[], None, false);
+    assert_eq!(res.violations.len(), 1);
+    assert_eq!(
+        res.violations[0].message,
+        "Use import {api} from '@app/api'"
+    );
+}
+
+#[test]
+fn folder_structure_empty_base_still_respects_overrides_and_path_scoping() {
+    let cfg: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "folder-structure": "error" },
+        "overrides": [
+            {
+                "files": ["src/features/**"],
+                "rules": {
+                    "folder-structure": {
+                        "level": "error",
+                        "folders": [{ "path": "src/features/{f}", "require": "index.ts" }]
+                    }
+                }
+            },
+            {
+                "files": ["src/features/legacy/**"],
+                "rules": { "folder-structure": "off" }
+            }
+        ]
+    }))
+    .unwrap();
+    let eng = oxcruise_rules::Engine::new(&cfg, None).unwrap();
+    let g = oxcruise_core::Graph::build(
+        vec![
+            oxcruise_core::Module::new(
+                "src/features/auth/login.ts",
+                oxcruise_core::ModuleKind::Local,
+            ),
+            oxcruise_core::Module::new(
+                "src/features/legacy/old.ts",
+                oxcruise_core::ModuleKind::Local,
+            ),
+        ],
+        vec![],
+    );
+    let tree = oxcruise_core::FileTree::new(vec![
+        "src/features/auth/login.ts".into(),
+        "src/features/legacy/old.ts".into(),
+    ]);
+    let res = eng.run(&g, std::path::Path::new("."), &[], &[], Some(&tree), false);
+    let paths: Vec<&str> = res
+        .violations
+        .iter()
+        .filter(|v| v.rule == "folder-structure")
+        .map(|v| match &v.subject {
+            oxcruise_core::Subject::Path(p) => p.as_str(),
+            _ => "",
+        })
+        .collect();
+    assert_eq!(paths, vec!["src/features/auth/index.ts"]);
+}
+
+#[test]
+fn root_tool_config_glob_matches_workspace_subpackage_modules() {
+    let manifest = |rel_path: &str, rel_dir: &str| oxcruise_core::DeclaredManifest {
+        rel_path: rel_path.into(),
+        rel_dir: rel_dir.into(),
+        name: None,
+        deps: vec![],
+        declared: vec![],
+        entry_files: vec![],
+        browser_entries: vec![],
+        out_dir: None,
+        root_dir: None,
+        script_bins: vec![],
+        script_packages: vec![],
+        tool_configs: vec![],
+    };
+    let mut root_manifest = manifest("package.json", "");
+    root_manifest
+        .tool_configs
+        .push(oxcruise_core::ToolConfigFact {
+            convention: "storybook".into(),
+            entries: vec!["packages/**/*.stories.tsx".into()],
+            packages: vec![],
+            bins: vec![],
+        });
+    let pkg_manifest = manifest("packages/ui/package.json", "packages/ui");
+    let mut story = oxcruise_core::Module::new(
+        "packages/ui/src/Button.stories.tsx",
+        oxcruise_core::ModuleKind::Local,
+    );
+    story.manifest = Some(1);
+    let mut dead =
+        oxcruise_core::Module::new("packages/ui/src/dead.ts", oxcruise_core::ModuleKind::Local);
+    dead.manifest = Some(1);
+    let g = oxcruise_core::Graph::build(vec![story, dead], vec![]);
+    let cfg: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": { "unused-modules": "error" }
+    }))
+    .unwrap();
+    let eng = oxcruise_rules::Engine::new(&cfg, None).unwrap();
+    let res = eng.run(
+        &g,
+        std::path::Path::new("."),
+        &[],
+        &[root_manifest, pkg_manifest],
+        None,
+        false,
+    );
+    let unused: Vec<&str> = res
+        .violations
+        .iter()
+        .map(|v| g.module(v.from).path.as_str())
+        .collect();
+    assert_eq!(unused, vec!["packages/ui/src/dead.ts"]);
+}
+
+#[test]
+fn unused_disable_directive_uses_specifier_for_package_edges_and_keeps_distinct_folder_cycles() {
+    let mut eng =
+        oxcruise_rules::Engine::new(&oxcruise_config::OxcruiseConfig::default(), None).unwrap();
+    eng.set_report_unused_disable_directives(oxcruise_config::Level::Error);
+    let local = oxcruise_core::Module::new("src/a.ts", oxcruise_core::ModuleKind::Local);
+    let pkg = oxcruise_core::Module::new(
+        "node_modules/.pnpm/lodash@4.17.21/node_modules/lodash/lodash.js",
+        oxcruise_core::ModuleKind::Package,
+    );
+    let mut edge = oxcruise_core::Edge {
+        from: oxcruise_core::ModuleId(0),
+        to: oxcruise_core::ModuleId(1),
+        specifier: "lodash".into(),
+        kinds: oxcruise_core::DepKinds::IMPORT,
+        module_system: oxcruise_core::ModuleSystem::Esm,
+        loc: Some(oxcruise_core::Loc { line: 2, col: 1 }),
+        suppressed: vec!["dev-dependencies-in-production".into()],
+        used: oxcruise_core::UsedNames::All,
+    };
+    edge.kinds |= oxcruise_core::DepKinds::NPM;
+    let g = oxcruise_core::Graph::build(vec![local, pkg], vec![edge]);
+    let res = eng.run(&g, std::path::Path::new("."), &[], &[], None, false);
+    let keys: Vec<String> = res
+        .violations
+        .iter()
+        .filter(|v| v.rule == "unused-disable-directive")
+        .map(|v| v.baseline_key(&g))
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["unused-disable-directive:src/a.ts:edge:lodash:dev-dependencies-in-production"]
+    );
+
+    // Distinct folder-cycle specs sharing the same representative module edges must both be kept.
+    let cfg: oxcruise_config::OxcruiseConfig = serde_json::from_value(json!({
+        "categories": { "correctness": "off", "suspicious": "off" },
+        "rules": {
+            "circular-dependencies": {
+                "level": "error",
+                "folders": [
+                    { "path": "src/features/{f}" },
+                    { "path": "src/features/{f}/sub" }
+                ]
+            }
+        }
+    }))
+    .unwrap();
+    let f_eng = oxcruise_rules::Engine::new(&cfg, None).unwrap();
+    let fg = Tester::config(json!({})).graph(&[
+        "src/features/a/sub/x.ts -> src/features/b/sub/y.ts",
+        "src/features/b/sub/y.ts -> src/features/a/sub/x.ts",
+    ]);
+    let fres = f_eng.run(&fg, std::path::Path::new("."), &[], &[], None, false);
+    let mut folder_keys: Vec<String> = fres
+        .violations
+        .iter()
+        .filter(|v| v.to.is_none())
+        .map(|v| v.baseline_key(&fg))
+        .collect();
+    folder_keys.sort();
+    assert_eq!(
+        folder_keys,
+        vec![
+            "circular-dependencies:folders:src/features/a->src/features/b->src/features/a",
+            "circular-dependencies:folders:src/features/a/sub->src/features/b/sub->src/features/a/sub",
+        ]
+    );
 }

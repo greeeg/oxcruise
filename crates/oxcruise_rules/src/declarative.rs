@@ -626,7 +626,7 @@ impl CompiledRule {
     /// message is the rule's own `message` when it has one (with `{capture}` interpolated).
     fn message(&self, what: &str, caps: &Captures) -> String {
         match &self.spec.message {
-            Some(m) if caps.is_empty() => m.clone(),
+            Some(m) if caps.is_empty() && !m.contains("\\{") => m.clone(),
             Some(m) => fill_captures(m, caps),
             None => what.to_string(),
         }

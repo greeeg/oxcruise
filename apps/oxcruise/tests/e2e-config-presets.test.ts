@@ -327,4 +327,11 @@ describe("presets and flattenConfigExtends E2E", () => {
     expect(Object.hasOwn(flattened.resolve?.alias ?? {}, "__proto__")).toBe(true);
     expect(flattened.resolve?.alias?.["__proto__"]).toEqual(["./proto.ts"]);
   });
+
+  test("defineConfig accepts readonly depKinds array literals", () => {
+    const cfg = defineConfig({
+      forbid: [{ name: "no-req", to: { depKinds: ["require", "call"] } }],
+    });
+    expect(cfg.forbid[0].name).toBe("no-req");
+  });
 });

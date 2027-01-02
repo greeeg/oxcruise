@@ -114,16 +114,6 @@ impl Baseline {
         Ok(count)
     }
 
-    /// Match `v` against this baseline, falling back to the legacy (pre-discriminator) v1 key
-    /// when a `Subject::Module` violation carries a `:detail` suffix.
-    fn lookup(&self, graph: &Graph, v: &Violation, key_buf: &mut String) -> Option<usize> {
-        let legacy_len = v.write_baseline_key_with_legacy(graph, key_buf);
-        self.index
-            .get(key_buf.as_str())
-            .copied()
-            .or_else(|| legacy_len.and_then(|n| self.index.get(&key_buf[..n]).copied()))
-    }
-
     /// Filter `violations` against this baseline without cloning the loaded key map.
     pub(crate) fn apply(&self, graph: &Graph, violations: Vec<Violation>) -> Applied {
         let mut remaining = Vec::with_capacity(violations.len());
@@ -131,7 +121,8 @@ impl Baseline {
         let mut matched = vec![false; self.sorted_keys.len()];
         let mut key_buf = String::new();
         for v in violations {
-            if let Some(idx) = self.lookup(graph, &v, &mut key_buf) {
+            v.write_baseline_key(graph, &mut key_buf);
+            if let Some(&idx) = self.index.get(key_buf.as_str()) {
                 matched[idx] = true;
                 baselined += 1;
             } else {
@@ -164,7 +155,8 @@ impl Baseline {
         let mut matched = vec![false; total];
         let mut key_buf = String::new();
         for v in violations {
-            if let Some(idx) = loaded.lookup(graph, v, &mut key_buf) {
+            v.write_baseline_key(graph, &mut key_buf);
+            if let Some(&idx) = loaded.index.get(key_buf.as_str()) {
                 matched[idx] = true;
             }
         }
@@ -274,59 +266,5 @@ mod tests {
         assert_eq!(applied.remaining.len(), 1);
         assert_eq!(applied.remaining[0].from, mb);
         assert_eq!(applied.stale, vec!["unused-modules:src/c.ts"]);
-    }
-
-    #[test]
-    fn legacy_v1_keys_match_during_apply_and_prune() {
-        let dir = tempdir().unwrap();
-        let g = sample_graph();
-        let ma = g.find("src/a.ts").unwrap();
-        let mb = g.find("src/b.ts").unwrap();
-
-        let path = dir.path().join("legacy-v1.json");
-        std::fs::write(
-            &path,
-            serde_json::json!({
-                "version": 1,
-                "violations": [
-                    "coupling:src/a.ts",
-                    "coupling:src/b.ts:max-fan-out",
-                    "coupling:src/c.ts"
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut a_fan_out = v_mod("coupling", ma);
-        a_fan_out.detail = Some("max-fan-out".into());
-        let mut b_fan_out = v_mod("coupling", mb);
-        b_fan_out.detail = Some("max-fan-out".into());
-        let mut b_fan_in = v_mod("coupling", mb);
-        b_fan_in.detail = Some("max-fan-in".into());
-
-        let loaded = Baseline::load(&path).unwrap();
-        let applied = loaded.apply(
-            &g,
-            vec![a_fan_out.clone(), b_fan_out.clone(), b_fan_in.clone()],
-        );
-        // `coupling:src/a.ts` matches `a_fan_out` via legacy fallback;
-        // `coupling:src/b.ts:max-fan-out` matches `b_fan_out` but NOT `b_fan_in`;
-        // `coupling:src/c.ts` matches nothing and is stale.
-        assert_eq!(applied.baselined, 2);
-        assert_eq!(applied.remaining.len(), 1);
-        assert_eq!(applied.remaining[0].from, mb);
-        assert_eq!(applied.remaining[0].detail.as_deref(), Some("max-fan-in"));
-        assert_eq!(applied.stale, vec!["coupling:src/c.ts"]);
-
-        let (kept, removed) =
-            Baseline::prune(&path, &g, &[a_fan_out, b_fan_out, b_fan_in]).unwrap();
-        assert_eq!((kept, removed), (2, 1));
-        let after: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            after["violations"],
-            serde_json::json!(["coupling:src/a.ts", "coupling:src/b.ts:max-fan-out"])
-        );
     }
 }

@@ -102,7 +102,12 @@ impl Item {
     ) -> Result<CompiledPart<'a>, String> {
         let src = glob.strip_prefix("./").unwrap_or(glob);
         if !capturing && placeholder_spans(src).next().is_some() {
-            if let Some(literal) = Literal::parse(src) {
+            let lit_src = if !exact && src.len() > 1 {
+                src.trim_end_matches('/')
+            } else {
+                src
+            };
+            if let Some(literal) = Literal::parse(lit_src) {
                 return Ok(CompiledPart::Ready(Self::Literal { literal, exact }));
             }
             if let Some(prefix) = src.strip_suffix("/**")
@@ -713,20 +718,48 @@ impl Literal {
     }
 }
 
-/// `src`, with each `{name}` that `caps` has replaced by its value. For messages.
+/// `src`, with each `{name}` that `caps` has replaced by its value and escaped `\{` unescaped.
+/// For messages.
 pub(crate) fn fill_captures(src: &str, caps: &Captures) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(src.len());
     let mut last = 0;
     for (start, end, name) in placeholder_spans(src) {
-        out.push_str(&src[last..start]);
+        push_unescaped_braces(&mut out, &src[last..start]);
         match caps.get(name) {
             Some(v) => out.push_str(v),
             None => out.push_str(&src[start..end]),
         }
         last = end;
     }
-    out.push_str(&src[last..]);
+    push_unescaped_braces(&mut out, &src[last..]);
     out
+}
+
+/// Append `segment` to `out`, removing one escaping backslash before `{` when preceded by an odd
+/// run of backslashes (matching `placeholder_spans`).
+fn push_unescaped_braces(out: &mut String, segment: &str) {
+    if !segment.contains("\\{") {
+        out.push_str(segment);
+        return;
+    }
+    let bytes = segment.as_bytes();
+    let mut last = 0;
+    let mut idx = 0;
+    while let Some(rel) = segment[idx..].find('{') {
+        let pos = idx + rel;
+        let backslashes = bytes[..pos]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if backslashes % 2 == 1 {
+            out.push_str(&segment[last..pos - 1]);
+            out.push('{');
+            last = pos + 1;
+        }
+        idx = pos + 1;
+    }
+    out.push_str(&segment[last..]);
 }
 
 /// Translate a glob to an anchored regex; `exact` makes a glob match only the paths it names.
@@ -1060,6 +1093,14 @@ mod tests {
         }
         assert_eq!(fill_captures("{c}.{ts,tsx}", &caps), "Button.{ts,tsx}");
         assert_eq!(fill_captures("{d}.ts", &caps), "{d}.ts");
+        assert_eq!(
+            fill_captures("Use import \\{api} from '{c}'", &caps),
+            "Use import {api} from 'Button'"
+        );
+        assert_eq!(
+            fill_captures("Use \\{api}", &Captures::default()),
+            "Use {api}"
+        );
     }
 
     #[test]
@@ -1108,5 +1149,14 @@ mod tests {
         let multi_slash = pats(&["src//"], Role::Referencing);
         assert!(multi_slash.is_match("src", &none()));
         assert!(multi_slash.is_match("src/a.ts", &none()));
+
+        // `Item::Literal` (with `{capture}`) trims trailing slashes in non-exact mode too.
+        let lit_slash = pats(&["src/features/{f}/"], Role::Referencing);
+        let auth: Captures = [("f".to_string(), "auth".to_string())]
+            .into_iter()
+            .collect();
+        assert!(lit_slash.is_match("src/features/auth", &auth));
+        assert!(lit_slash.is_match("src/features/auth/index.ts", &auth));
+        assert!(!lit_slash.is_match("src/features/auth-extra/index.ts", &auth));
     }
 }

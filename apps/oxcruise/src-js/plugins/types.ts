@@ -14,7 +14,7 @@ export type ModuleKind = "local" | "package" | "builtin" | "unresolved";
 export interface Loc {
   /** 1-based. */
   line: number;
-  /** 1-based, in bytes. */
+  /** 1-based, in Unicode code points. */
   col: number;
 }
 
@@ -211,13 +211,12 @@ export type Report = {
   message: string;
   detail?: string;
   loc?: Loc;
-  path?: readonly ReportPathHop[];
   fix?: PluginFix;
 } & (
-  | { module: Module }
-  | { dependency: Dependency }
-  | { export: Export }
-  | { file: string }
+  | { module: Module; path?: readonly ReportPathHop[] }
+  | { dependency: Dependency; path?: readonly ReportPathHop[] }
+  | { export: Export; path?: readonly ReportPathHop[] }
+  | { file: string; path?: readonly ReportPathHop[] }
   | { path: string }
 );
 

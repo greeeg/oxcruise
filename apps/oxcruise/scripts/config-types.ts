@@ -47,6 +47,7 @@ for (const [dup, base] of stripped) {
 }
 
 // Emit readonly arrays so `as const` config literals typecheck directly.
+ts = ts.replace(/(?<!readonly )(\(\n(?:[ \t]+\| [^\n]+\n)+[ \t]+\))\[\]/g, "readonly $1[]");
 ts = ts
   .split("\n")
   .map((line) => {

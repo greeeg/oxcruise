@@ -244,7 +244,7 @@ impl CliRunner {
                 CliRunResult::Success
             }
             "default" => {
-                rules_list::table(out, config.as_ref());
+                rules_list::table(out, config.as_ref(), self.external_rules.as_deref());
                 CliRunResult::Success
             }
             other => fail(
@@ -370,10 +370,18 @@ impl CliRunner {
 
         let reporter_opts = ReporterOptions {
             color: self.color(),
-            rule_docs: if matches!(format, OutputFormat::Long | OutputFormat::Sarif) {
+            rule_docs: if format == OutputFormat::Long {
                 builtin_rules()
                     .into_iter()
                     .map(|r| (r.name.to_string(), r.docs.to_string()))
+                    .collect()
+            } else {
+                vec![]
+            },
+            builtin_rules: if format == OutputFormat::Sarif {
+                builtin_rules()
+                    .into_iter()
+                    .map(|r| r.name.to_string())
                     .collect()
             } else {
                 vec![]

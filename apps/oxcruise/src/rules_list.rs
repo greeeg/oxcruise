@@ -124,7 +124,11 @@ pub(crate) fn json(
     );
 }
 
-pub(crate) fn table(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
+pub(crate) fn table(
+    out: &mut dyn Write,
+    config: Option<&OxcruiseConfig>,
+    external_rules: Option<&dyn ExternalRules>,
+) {
     let rules = builtin_rules();
     let eff = effective_builtin_levels(config);
     let mut width = rules.iter().map(|r| r.name.len()).max().unwrap_or(0);
@@ -175,18 +179,31 @@ pub(crate) fn table(out: &mut dyn Write, config: Option<&OxcruiseConfig>) {
             let _ = writeln!(out, "plugin");
             for (name, entry) in plugin_rules {
                 let level = entry.parts().0.unwrap_or(Level::Error);
-                let _ = writeln!(
-                    out,
-                    "  {:width$}  [{:5}]  plugin rule",
-                    name,
-                    level_str(level)
-                );
+                let docs = external_rules
+                    .and_then(|e| e.rule_docs(name))
+                    .map(|d| plugin_summary(&d))
+                    .filter(|s| !s.is_empty());
+                let desc = docs.as_deref().unwrap_or("plugin rule");
+                let _ = writeln!(out, "  {:width$}  [{:5}]  {desc}", name, level_str(level));
                 total += 1;
             }
             let _ = writeln!(out);
         }
     }
     let _ = writeln!(out, "{total} rules");
+}
+
+/// First sentence or first non-empty line of a plugin rule's `meta.docs`.
+fn plugin_summary(docs: &str) -> String {
+    let s = summary(docs);
+    if !s.is_empty() {
+        return s;
+    }
+    docs.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// The first sentence of the "What it does" paragraph.

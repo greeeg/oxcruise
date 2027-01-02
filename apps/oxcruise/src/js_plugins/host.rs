@@ -53,6 +53,8 @@ pub struct RenderRequest {
     pub name: String,
     /// The native `json` result.
     pub result_json: String,
+    /// Whether ANSI colors are enabled for this CLI run.
+    pub color: bool,
 }
 
 /// The four functions `src-js/cli.ts` hands to `run()`.
@@ -260,10 +262,6 @@ impl ExternalRules for Host {
 
     fn take_warnings(&self) -> Vec<String> {
         std::mem::take(&mut *self.warnings.lock().expect("poisoned"))
-    }
-
-    fn swap_retain_encoded(&self, retain: bool) -> bool {
-        self.keep_encoded.swap(retain, Ordering::Relaxed)
     }
 
     fn swap_secondary_run(&self, secondary: bool) -> bool {
@@ -522,7 +520,7 @@ impl ExternalReporters for Host {
             .any(|p| p.reporters.iter().any(|r| is_qualified(name, &p.name, r)))
     }
 
-    fn render(&self, name: &str, result_json: &str) -> Result<String, String> {
+    fn render(&self, name: &str, result_json: &str, color: bool) -> Result<String, String> {
         if !self.reporter_exists(name) {
             return Err(format!(
                 "no loaded plugin provides the reporter `{name}`; is its plugin listed in `jsPlugins`?"
@@ -535,6 +533,7 @@ impl ExternalReporters for Host {
                 .call_async(RenderRequest {
                     name: name.to_string(),
                     result_json: result_json.to_string(),
+                    color,
                 })
                 .await?;
             promise.await

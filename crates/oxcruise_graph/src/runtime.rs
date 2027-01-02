@@ -194,6 +194,7 @@ fn cruise_inner(
     // Preload workspace discovery concurrently with `expand_entries` whenever `prewalked_pkgs`
     // cannot be used (either `ignore` is non-empty, or no entry walks the cruise root itself).
     let may_use_prewalked = opts.ignore.is_empty()
+        && opts.resolve.root == opts.root
         && opts.entries.iter().any(|e| {
             !e.starts_with('!')
                 && !e.contains(['*', '?', '[', '{'])
@@ -202,7 +203,11 @@ fn cruise_inner(
     let (expanded_res, preloaded_ws) = if !may_use_prewalked {
         std::thread::scope(|s| {
             let ws_handle = s.spawn(|| {
-                Resolver::preload_workspace(&opts.root, opts.resolve.overlay.clone(), opts.threads)
+                Resolver::preload_workspace(
+                    &opts.resolve.root,
+                    opts.resolve.overlay.clone(),
+                    opts.threads,
+                )
             });
             let exp = pool.install(|| expand_entries(opts));
             (
@@ -252,6 +257,7 @@ fn cruise_inner(
         Resolver::new_with_preloaded_workspace(resolve_cfg, preloaded)
     } else {
         let prewalked_pkgs = (opts.ignore.is_empty()
+            && opts.resolve.root == opts.root
             && !walk_meta.has_symlinks
             && !walk_meta.has_gitignore
             && walk_meta.walked_dirs.iter().any(|d| d == &opts.root))

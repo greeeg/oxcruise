@@ -109,7 +109,7 @@ fn saved_json_renders_the_same_as_a_live_run() {
 
 struct Upper;
 impl ExternalReporters for Upper {
-    fn render(&self, name: &str, result_json: &str) -> Result<String, String> {
+    fn render(&self, name: &str, result_json: &str, _color: bool) -> Result<String, String> {
         let v: serde_json::Value = serde_json::from_str(result_json).map_err(|e| e.to_string())?;
         Ok(format!(
             "{name}: {} violations",

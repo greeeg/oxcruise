@@ -105,6 +105,26 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
         }
     }
 
+    // Whether manifest `i` has any descendant manifest nested under its `rel_dir`.
+    // When it does, a glob rooted at `manifest.rel_dir` can match modules owned by a child
+    // `package.json`, so it must be matched globally rather than restricted to `owned_by[i]`.
+    let has_child_manifest: Vec<bool> = inputs
+        .manifests
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let dir = m.rel_dir.as_str();
+            inputs.manifests.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && (dir.is_empty()
+                        || other
+                            .rel_dir
+                            .strip_prefix(dir)
+                            .is_some_and(|r| r.starts_with('/')))
+            })
+        })
+        .collect();
+
     let mut global_prod_tool_globs: Vec<String> = vec![];
     let mut global_dev_tool_globs: Vec<String> = vec![];
 
@@ -156,7 +176,8 @@ pub fn compute(graph: &Graph, inputs: &EntryInputs<'_>) -> EntrySet {
                     continue;
                 }
                 if is_glob_pattern(&full) {
-                    let stays_local = !entry.starts_with("..")
+                    let stays_local = !has_child_manifest[i]
+                        && !entry.starts_with("..")
                         && (rel_dir.is_empty()
                             || full
                                 .strip_prefix(rel_dir)

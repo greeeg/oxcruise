@@ -125,6 +125,7 @@ interface Report {
   warnings?: string[];
   edgeRules?: Record<string, RuleRefJson[]>;
   edgeCycles?: Record<string, CycleHopJson[]>;
+  hasMetrics?: boolean;
 }
 
 export class ModuleHandle {
@@ -258,6 +259,7 @@ export class CruiseResult {
   private readonly handles: (ModuleHandle | undefined)[];
   private readonly edgeRules: Record<string, RuleRefJson[]> | undefined;
   private readonly edgeCycles: Record<string, CycleHopJson[]> | undefined;
+  private readonly hasMetrics: boolean;
   private all: readonly ModuleHandle[] | undefined;
   private byModule: Map<string, ViolationJson[]> | undefined;
 
@@ -269,6 +271,7 @@ export class CruiseResult {
     this.warnings = report.warnings ?? [];
     this.edgeRules = report.edgeRules;
     this.edgeCycles = report.edgeCycles;
+    this.hasMetrics = report.hasMetrics === true;
     this.handles = new Array(graph.moduleCount);
   }
 
@@ -377,7 +380,7 @@ export class CruiseResult {
               })),
             }
           : {}),
-        metrics: m.metrics,
+        ...(this.hasMetrics ? { metrics: m.metrics } : {}),
       })),
       violations: [...this.violations],
       summary: this.summary,

@@ -270,7 +270,7 @@ export interface ToCondition {
         | "worker"
         | "call"
       )
-    | (
+    | readonly (
         | "core"
         | "local"
         | "npm"

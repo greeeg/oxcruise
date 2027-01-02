@@ -152,13 +152,6 @@ impl Violation {
     /// Write [`Violation::baseline_key`] into `buf` (clearing it first), avoiding per-violation
     /// heap allocations when matching against a baseline map.
     pub fn write_baseline_key(&self, graph: &Graph, buf: &mut String) {
-        let _ = self.write_baseline_key_with_legacy(graph, buf);
-    }
-
-    /// Like [`Violation::write_baseline_key`], also returning the byte length of the legacy
-    /// (pre-discriminator) version 1 key prefix when a `Subject::Module` violation carries a
-    /// `:detail` suffix, so existing v1 baselines remain compatible across upgrades.
-    pub fn write_baseline_key_with_legacy(&self, graph: &Graph, buf: &mut String) -> Option<usize> {
         buf.clear();
         buf.push_str(&self.rule);
         buf.push(':');
@@ -172,7 +165,6 @@ impl Violation {
                 buf.push_str(&module.path);
                 buf.push(':');
                 buf.push_str(sym);
-                None
             }
             Subject::File(path) | Subject::Path(path) => {
                 buf.push_str(path);
@@ -180,7 +172,6 @@ impl Violation {
                     buf.push(':');
                     buf.push_str(d);
                 }
-                None
             }
             Subject::Module => {
                 // Canonical folder cycles carry their full identity in `detail` (`folders:a->b->a`)
@@ -191,7 +182,7 @@ impl Violation {
                     && d.starts_with("folders:")
                 {
                     buf.push_str(d);
-                    return None;
+                    return;
                 }
                 // Module cycle: canonicalize by rotating to the lexicographically smallest module
                 // and closing the loop back to the first module (distinguishes self-cycles `a->a`
@@ -213,12 +204,10 @@ impl Violation {
                         buf.push_str(&graph.module(step.module).path);
                     }
                     if let Some(d) = &self.detail {
-                        let legacy_len = buf.len();
                         buf.push(':');
                         buf.push_str(d);
-                        return Some(legacy_len);
                     }
-                    return None;
+                    return;
                 }
                 let from = &graph.module(self.from).path;
                 buf.push_str(from);
@@ -233,12 +222,9 @@ impl Violation {
                     buf.push_str(target);
                 }
                 if let Some(d) = &self.detail {
-                    let legacy_len = buf.len();
                     buf.push(':');
                     buf.push_str(d);
-                    return Some(legacy_len);
                 }
-                None
             }
         }
     }

@@ -10,7 +10,7 @@ import {
   validatePlugin,
 } from "../src-js/plugins/load.ts";
 import { withDefaults } from "../src-js/plugins/run.ts";
-import type { InferOptions } from "../src-js/plugins/types.ts";
+import type { InferOptions, Report } from "../src-js/plugins/types.ts";
 
 let dir: string;
 let registry: PluginRegistry;
@@ -259,6 +259,7 @@ describe("rule options", () => {
     type WidenedOpts = InferOptions<typeof widenedSchema>;
     const okWidened: WidenedOpts = { obj: { name: "ok" } };
     const labelMaybe: string | undefined = okWidened.obj?.label;
-    expect([okLiteral, missingRequired, okWidened, labelMaybe]).toBeDefined();
+    const pathReport: Report = { path: "src/components", message: "missing index" };
+    expect([okLiteral, missingRequired, okWidened, labelMaybe, pathReport]).toBeDefined();
   });
 });

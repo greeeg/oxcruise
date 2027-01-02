@@ -97,13 +97,6 @@ pub trait ExternalRules: Send + Sync {
         vec![]
     }
 
-    /// Set whether the host retains its last encoded graph buffer, returning the previous value.
-    /// Secondary runs such as `--diff` base evaluation temporarily disable retention so the head
-    /// graph buffer is preserved for `cruise()`.
-    fn swap_retain_encoded(&self, _retain: bool) -> bool {
-        false
-    }
-
     /// Mark whether the current evaluation is a secondary run (such as `--diff` base evaluation),
     /// returning the previous value. Secondary runs do not overwrite the cached head graph for
     /// `cruise()` or custom plugin reporters.

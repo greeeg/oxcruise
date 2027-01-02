@@ -802,8 +802,11 @@ pub fn violation_outs(graph: &Graph, violations: &[Violation]) -> Vec<ViolationO
                 col: v.loc.map(|l| l.col),
                 end_line: v.loc.map(|l| l.line),
                 end_col: v.edge.and_then(|e| {
-                    v.loc
-                        .map(|l| l.col + graph.edge(e).specifier.chars().count() as u32 + 2)
+                    v.loc.map(|l| {
+                        l.col
+                            .saturating_add(graph.edge(e).specifier.chars().count() as u32)
+                            .saturating_add(2)
+                    })
                 }),
                 message: v.message.clone(),
                 path: if kind == ViolationKind::Cycle || kind == ViolationKind::Reachability {

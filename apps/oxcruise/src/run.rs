@@ -175,6 +175,9 @@ pub(crate) async fn run_cruise(
                         if !ann.cycles.is_empty() {
                             map.insert("edgeCycles".into(), serde_json::json!(ann.cycles));
                         }
+                        if a.metrics.is_some() {
+                            map.insert("hasMetrics".into(), serde_json::Value::Bool(true));
+                        }
                     }
                     obj.to_string()
                 }),
