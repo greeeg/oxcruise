@@ -13,11 +13,11 @@
     "config-ts": "node scripts/config-types.ts"
   },
   "devDependencies": {
-    "@napi-rs/cli": "3.12.0",
-    "@types/node": "22.20.7",
-    "json-schema-to-typescript": "16.0.0",
-    "tsdown": "0.23.9",
-    "typescript": "7.0.2",
+    "@napi-rs/cli": "3.13.0",
+    "@types/node": "22.20.8",
+    "json-schema-to-typescript": "18.5.0",
+    "tsdown": "0.23.13",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   },
   "napi": {

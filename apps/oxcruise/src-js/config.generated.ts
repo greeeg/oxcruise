@@ -2,69 +2,140 @@
 
 /**
  * The level of a rule. `off` disables the rule, `warn` reports violations as warnings, and `error` reports them as errors.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "Level".
  */
 export type Level = "off" | "warn" | "error";
 /**
  * The importing module condition of a `forbid` rule: globs, or an object with conditions.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "FromSpec".
  */
-export type FromSpec = (string | readonly string[]) | FromCondition;
+export type FromSpec = string | readonly string[] | FromCondition;
 /**
  * What a module is. The names are the ones the config (`to.kind`), the JSON and plugins use.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "ModuleKind".
  */
-export type ModuleKind = "local" | "package" | "builtin" | "unresolved";
-/**
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "ToSpec".
- */
-export type ToSpec = (string | readonly string[]) | ToCondition;
-/**
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "ModuleSystem".
- */
+export type ModuleKind =
+  /**
+   * A file of the project, parsed.
+   */
+  | "local"
+  /**
+   * A file inside `node_modules`: resolved, not parsed.
+   */
+  | "package"
+  /**
+   * A Node.js built-in module.
+   */
+  | "builtin"
+  /**
+   * An import that oxcruise cannot resolve.
+   */
+  | "unresolved";
+export type ToSpec = string | readonly string[] | ToCondition;
 export type ModuleSystem = "esm" | "cjs" | "amd" | "tsd";
 /**
  * How two modules relate, for the `relation` condition.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "Relation".
  */
 export type Relation =
-  "same-folder" | "descendant-of-from" | "descendant-of-from-parent" | "sibling" | "same-package" | "cross-package";
+  /**
+   * `to` is in the same folder as `from`.
+   */
+  | "same-folder"
+  /**
+   * `to` is below the folder of `from`.
+   */
+  | "descendant-of-from"
+  /**
+   * `to` is below the parent folder of `from`.
+   */
+  | "descendant-of-from-parent"
+  /**
+   * `to` is in a sibling folder of `from`'s folder.
+   */
+  | "sibling"
+  /**
+   * `to` is in the same workspace package as `from`.
+   */
+  | "same-package"
+  /**
+   * `to` is in another workspace package than `from`.
+   */
+  | "cross-package";
 /**
  * A JS or TS plugin: a path or package name, or an object that also gives the prefix of its rules.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "JsPlugin".
  */
 export type JsPlugin = string | AliasedPlugin;
 /**
- * The case of a name.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "Case".
+ * Configuration for Robert Martin's Stable Dependencies Principle check.
  */
-export type Case = "kebab-case" | "camel-case" | "pascal-case" | "snake-case";
+export type StableDependenciesOption = boolean | StableDependenciesConfig;
+/**
+ * The case of a name.
+ */
+export type Case =
+  /**
+   * `my-file`
+   */
+  | "kebab-case"
+  /**
+   * `myFile`
+   */
+  | "camel-case"
+  /**
+   * `MyFile`
+   */
+  | "pascal-case"
+  /**
+   * `my_file`
+   */
+  | "snake-case";
+/**
+ * How the rule handles unlisted layers and unmatched local targets.
+ */
+export type LayerDefault =
+  /**
+   * Unlisted layers and unmatched local targets are unrestricted (default).
+   */
+  | "allow"
+  /**
+   * Unlisted layers cannot import other layers, and layers cannot import unmatched local modules.
+   */
+  | "disallow"
+  /**
+   * Same dependency restrictions as `"disallow"`, and also reports every local module that does not
+   * belong to any declared layer.
+   */
+  | "strict";
+/**
+ * Which conventions a rule takes into account: `true` (all, the default), `false` (none), a single name, or the names of the ones to use.
+ */
+export type ConventionFilter = boolean | string | readonly string[];
+/**
+ * Which duplicate exports of the same binding `unused-exports` reports.
+ */
+export type DuplicateExports =
+  /**
+   * Report every binding that a module exports under more than one name, including `default`
+   * and a named export.
+   */
+  | "all"
+  /**
+   * Report bindings that a module exports under more than one named export. Skip `default`
+   * with one named export.
+   */
+  | "aliases"
+  /**
+   * Do not report duplicate exports.
+   */
+  | "off";
+/**
+ * Report unused members of exported enums and namespaces: `true` (all, the default), `false`
+ * (none), or `{ enum, namespace }` to configure each kind on its own.
+ */
+export type MemberFilter = boolean | MemberKinds;
 /**
  * A dependency section in `package.json`.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "DepSection".
  */
 export type DepSection = "dependencies" | "devDependencies" | "peerDependencies" | "optionalDependencies";
 /**
  * The setting of a rule: a level, or an object with a `level` and the options of the rule.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "RuleEntry".
  */
 export type RuleEntry =
   | Level
@@ -72,42 +143,6 @@ export type RuleEntry =
       level?: Level;
       [k: string]: unknown;
     };
-/**
- * Which conventions a rule takes into account: `true` (all, the default), `false` (none), a single name, or the names of the ones to use.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "ConventionFilter".
- */
-export type ConventionFilter = boolean | string | readonly string[];
-/**
- * Which duplicate exports of the same binding `unused-exports` reports.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "DuplicateExports".
- */
-export type DuplicateExports = "all" | "aliases" | "off";
-/**
- * How the rule handles unlisted layers and unmatched local targets.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "LayerDefault".
- */
-export type LayerDefault = "allow" | "disallow" | "strict";
-/**
- * Report unused members of exported enums and namespaces: `true` (all, the default), `false`
- * (none), or `{ enum, namespace }` to configure each kind on its own.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "MemberFilter".
- */
-export type MemberFilter = boolean | MemberKinds;
-/**
- * Configuration for Robert Martin's Stable Dependencies Principle check.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "StableDependenciesOption".
- */
-export type StableDependenciesOption = boolean | StableDependenciesConfig;
 
 /**
  * The oxcruise config file.
@@ -119,11 +154,15 @@ export interface OxcruiseConfig {
   $schema?: string | null;
   /**
    * Names of functions whose first string argument is a dependency, for example `jest.mock`.
+   *
+   * @default []
    */
   calls?: string | readonly string[];
   /**
    * The level of each category of built-in rules. The categories are `correctness`, `suspicious`,
    * `style` and `restriction`. The default is `correctness: error, suspicious: warn`.
+   *
+   * @default {}
    */
   categories?: {
     correctness?: Level;
@@ -133,34 +172,61 @@ export interface OxcruiseConfig {
   };
   /**
    * Globs of modules that stay in the graph. Oxcruise does not parse their imports.
+   *
+   * @default []
    */
   doNotFollow?: string | readonly string[];
   /**
    * Files, directories or globs where the graph starts. The default is `["."]`.
+   *
+   * @default []
    */
   entries?: string | readonly string[];
   /**
    * Paths to other config files. Their settings are the base, and this file changes them.
+   *
+   * @default []
    */
   extends?: string | readonly string[];
   /**
    * Forbidden dependencies, written as rules.
+   *
+   * @default []
    */
   forbid?: readonly ForbidRule[];
   /**
    * Globs of modules to leave out of the graph. Oxcruise also uses the rules of `.gitignore` when it looks for modules.
+   *
+   * @default []
    */
   ignorePatterns?: string | readonly string[];
   /**
    * JS or TS plugins: paths or package names.
+   *
+   * @default []
    */
   jsPlugins?: readonly JsPlugin[];
   /**
    * Settings that change rules for some modules.
+   *
+   * @default []
    */
   overrides?: readonly Override[];
+  /**
+   * How oxcruise resolves imports.
+   *
+   * @default {"alias":{},"conditions":[]}
+   */
   resolve?: ResolveSection;
+  /**
+   * @default {}
+   */
   rules?: Rules;
+  /**
+   * Shared defaults inherited by built-in rules unless overridden per rule.
+   *
+   * @default {}
+   */
   settings?: Settings;
   /**
    * Extract exports and the names that each import uses, for `json` output, `--visualize` and plugins.
@@ -171,9 +237,6 @@ export interface OxcruiseConfig {
 /**
  * A dependency that the project does not allow.
  * An import from a module that matches `from` to a target that matches `to` is a violation.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "ForbidRule".
  */
 export interface ForbidRule {
   /**
@@ -182,8 +245,10 @@ export interface ForbidRule {
   from?: FromSpec | null;
   /**
    * The level of the rule.
+   *
+   * @default "error"
    */
-  level?: "off" | "warn" | "error";
+  level?: Level;
   /**
    * Why the dependency is forbidden. Oxcruise shows it instead of the generic message.
    */
@@ -198,13 +263,13 @@ export interface ForbidRule {
   to?: ToSpec | null;
 }
 /**
- * An object with conditions on the importing module.
+ * Conditions on the importing module in a `forbid` rule.
  */
 export interface FromCondition {
   /**
    * What kind of module the importer is (`local`, `package`, `builtin`, `unresolved`).
    */
-  kind?: (ModuleKind | readonly ModuleKind[]) | null;
+  kind?: ModuleKind | readonly ModuleKind[] | null;
   /**
    * Matches modules excluded by `doNotFollow` (`true`) or followed modules (`false`).
    */
@@ -216,14 +281,14 @@ export interface FromCondition {
   /**
    * Workspace package name globs of the importing module.
    */
-  package?: (string | readonly string[]) | null;
+  package?: string | readonly string[] | null;
   /**
    * Globs of the importing module. `{name}` captures a path segment, and `to` can use the capture.
    */
-  path?: (string | readonly string[]) | null;
+  path?: string | readonly string[] | null;
 }
 /**
- * An object with conditions on the dependency and its target.
+ * Conditions on the dependency and the module it points to.
  */
 export interface ToCondition {
   /**
@@ -231,45 +296,43 @@ export interface ToCondition {
    * A dependency matches when it has any of these flags.
    */
   depKinds?:
-    | (
-        | "core"
-        | "local"
-        | "npm"
-        | "npm-dev"
-        | "npm-optional"
-        | "npm-peer"
-        | "npm-bundled"
-        | "npm-no-pkg"
-        | "npm-unknown"
-        | "deprecated"
-        | "unknown"
-        | "aliased"
-        | "aliased-subpath-import"
-        | "aliased-tsconfig"
-        | "aliased-tsconfig-base-url"
-        | "aliased-tsconfig-paths"
-        | "aliased-config"
-        | "aliased-workspace"
-        | "type-only"
-        | "import"
-        | "export"
-        | "require"
-        | "dynamic-import"
-        | "import-equals"
-        | "type-import"
-        | "triple-slash-directive"
-        | "triple-slash-file-reference"
-        | "triple-slash-type-reference"
-        | "triple-slash-amd-dependency"
-        | "amd-define"
-        | "amd-require"
-        | "jsdoc"
-        | "jsdoc-import-tag"
-        | "jsdoc-bracket-import"
-        | "url"
-        | "worker"
-        | "call"
-      )
+    | "core"
+    | "local"
+    | "npm"
+    | "npm-dev"
+    | "npm-optional"
+    | "npm-peer"
+    | "npm-bundled"
+    | "npm-no-pkg"
+    | "npm-unknown"
+    | "deprecated"
+    | "unknown"
+    | "aliased"
+    | "aliased-subpath-import"
+    | "aliased-tsconfig"
+    | "aliased-tsconfig-base-url"
+    | "aliased-tsconfig-paths"
+    | "aliased-config"
+    | "aliased-workspace"
+    | "type-only"
+    | "import"
+    | "export"
+    | "require"
+    | "dynamic-import"
+    | "import-equals"
+    | "type-import"
+    | "triple-slash-directive"
+    | "triple-slash-file-reference"
+    | "triple-slash-type-reference"
+    | "triple-slash-amd-dependency"
+    | "amd-define"
+    | "amd-require"
+    | "jsdoc"
+    | "jsdoc-import-tag"
+    | "jsdoc-bracket-import"
+    | "url"
+    | "worker"
+    | "call"
     | readonly (
         | "core"
         | "local"
@@ -317,11 +380,11 @@ export interface ToCondition {
    * What the dependency points to. A dependency matches when it has any of these kinds.
    * By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules.
    */
-  kind?: (ModuleKind | readonly ModuleKind[]) | null;
+  kind?: ModuleKind | readonly ModuleKind[] | null;
   /**
    * Module syntax of the dependency (`esm`, `cjs`, `amd`, `tsd`).
    */
-  moduleSystem?: (ModuleSystem | readonly ModuleSystem[]) | null;
+  moduleSystem?: ModuleSystem | readonly ModuleSystem[] | null;
   /**
    * Matches targets excluded by `doNotFollow` (`true`) or followed targets (`false`).
    */
@@ -329,11 +392,11 @@ export interface ToCondition {
   /**
    * Workspace or npm package name globs of the target module.
    */
-  package?: (string | readonly string[]) | null;
+  package?: string | readonly string[] | null;
   /**
    * Globs that the target of the dependency must match.
    */
-  path?: (string | readonly string[]) | null;
+  path?: string | readonly string[] | null;
   /**
    * `to` is reachable from `from` through other modules (`false`, the default, checks direct dependencies only).
    */
@@ -341,11 +404,11 @@ export interface ToCondition {
   /**
    * How `to` relates to `from`. A dependency matches when it has any of these relations.
    */
-  relation?: (Relation | readonly Relation[]) | null;
+  relation?: Relation | readonly Relation[] | null;
   /**
    * Globs matched against the raw import specifier as written in source (for example `"lodash/*"`).
    */
-  specifier?: (string | readonly string[]) | null;
+  specifier?: string | readonly string[] | null;
   /**
    * The dependency is only `import type` or `export type`. With `reachable: true`,
    * `typeOnly: false` follows only non-type-only dependencies and `typeOnly: true` follows only type-only dependencies.
@@ -354,15 +417,12 @@ export interface ToCondition {
   /**
    * For `reachable: true`: paths from `from` to `to` must pass through at least one intermediate module matching these globs.
    */
-  via?: (string | readonly string[]) | null;
+  via?: string | readonly string[] | null;
   /**
    * For `reachable: true`: forbid paths from `from` to `to` that avoid all modules matching these globs.
    */
-  viaNot?: (string | readonly string[]) | null;
+  viaNot?: string | readonly string[] | null;
 }
-/**
- * An object with the specifier of the plugin and the prefix of its rules.
- */
 export interface AliasedPlugin {
   /**
    * The prefix of the rules: `<name>/<rule>`. It replaces the `meta.name` of the plugin.
@@ -375,13 +435,12 @@ export interface AliasedPlugin {
 }
 /**
  * Changes the settings of rules for some modules.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "Override".
  */
 export interface Override {
   /**
    * Rule categories to change for matched modules.
+   *
+   * @default {}
    */
   categories?: {
     correctness?: Level;
@@ -393,10 +452,15 @@ export interface Override {
    * Globs of the importing modules that this override applies to.
    */
   files: string | readonly string[];
+  /**
+   * The built-in, forbid and plugin rules to change, by name.
+   *
+   * @default {}
+   */
   rules?: Rules;
 }
 /**
- * The built-in, forbid and plugin rules to change, by name.
+ * The built-in and plugin rules, by name. A rule listed here wins over its category.
  */
 export interface Rules {
   /**
@@ -408,26 +472,36 @@ export interface Rules {
         /**
          * Flag any pure re-export module containing `export * from "..."` even if it re-exports from
          * a single source (default: `true`).
+         *
+         * @default true
          */
         forbidStar?: boolean;
         /**
          * Globs of modules to skip.
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         /**
          * Skip package entry points declared in `package.json` (`main`, `module`, `types`, `exports`, `bin`)
          * (default: `true`).
+         *
+         * @default true
          */
         ignoreEntries?: boolean;
         /**
          * Ignore type-only re-exports (`export type { ... } from "..."`) so pure type barrels are not
          * reported (default: `false`).
+         *
+         * @default false
          */
         ignoreTypeOnly?: boolean;
         level?: Level;
         /**
          * Minimum number of distinct re-exported source modules before a pure re-export module is
          * flagged as a barrel file (default: `1`, minimum: `1`).
+         *
+         * @default 1
          */
         minReexports?: number;
       };
@@ -446,17 +520,23 @@ export interface Rules {
         folders?: readonly CircularFolder[];
         /**
          * Globs of modules to leave out before looking for cycles, so no cycle goes through them.
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         /**
          * Also report cycles that exist only through type-only imports (`import type`).
          * By default only cycles that exist at runtime are reported.
+         *
+         * @default false
          */
         includeTypeOnly?: boolean;
         level?: Level;
         /**
          * How many dependencies of one strongly connected component are searched for their shortest
          * cycle (default 100); `0` removes the limit. Several of them can share one cycle.
+         *
+         * @default 100
          */
         maxCyclesPerComponent?: number;
       };
@@ -468,26 +548,34 @@ export interface Rules {
     | {
         /**
          * Globs of modules exempt from this rule.
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         /**
          * Ignore `import type` and `export type` dependencies for `stableDependencies` (default: `false`).
+         *
+         * @default false
          */
         ignoreTypeOnly?: boolean;
         level?: Level;
         /**
          * Maximum distinct incoming dependents (`ca`) allowed for a local module.
+         *
+         * @default null
          */
         maxFanIn?: number | null;
         /**
          * Maximum distinct outgoing dependencies (`ce`) allowed for a local module.
+         *
+         * @default null
          */
         maxFanOut?: number | null;
         /**
          * Flag local dependencies where a more stable module depends on a less stable one
          * (`from.instability + minDelta < to.instability`).
          */
-        stableDependencies?: boolean | StableDependenciesConfig;
+        stableDependencies?: StableDependenciesOption;
       };
   /**
    * Reports relative imports that reach into another workspace package, for example `../other-package/src/x`.
@@ -506,6 +594,8 @@ export interface Rules {
         level?: Level;
         /**
          * Extra globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+         *
+         * @default []
          */
         test?: string | readonly string[];
       };
@@ -526,10 +616,14 @@ export interface Rules {
         level?: Level;
         /**
          * Globs of production code. Defaults to `src`, `app`, `lib`, `packages/* /src`, `apps/* /src`, and `services/* /src`.
+         *
+         * @default []
          */
         prod?: string | readonly string[];
         /**
          * Globs of test code, exempt from the rule (on top of `*.test.*`, `*.spec.*` and test directories).
+         *
+         * @default []
          */
         test?: string | readonly string[];
       };
@@ -562,12 +656,16 @@ export interface Rules {
         /**
          * Layer name to the layers it may import. A layer missing here follows `default`.
          * Importing within the same layer is always allowed unless listed in `isolate`.
+         *
+         * @default {}
          */
         allow?: {
           [k: string]: string | readonly string[];
         };
         /**
          * Optional per-layer package/builtin allowlists (for example `{ "domain": ["!react", "!node:*"] }`).
+         *
+         * @default {}
          */
         allowExternal?: {
           [k: string]: string | readonly string[];
@@ -577,21 +675,31 @@ export interface Rules {
          * `"disallow"` denies unlisted layers and imports into unmatched local modules;
          * `"strict"` enforces `"disallow"` and also reports unlayered local modules.
          */
-        default?: "allow" | "disallow" | "strict";
+        default?: LayerDefault;
         /**
          * Globs of unlayered local modules excluded from `default: "disallow"` and `"strict"` checks
          * (neither flagged as unlayered nor rejected as import targets).
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         /**
          * Ignore `import type` and `export type` dependencies (default: `false`).
+         *
+         * @default false
          */
         ignoreTypeOnly?: boolean;
         /**
          * Layer names whose `{capture}` slices are isolated from each other (imports within the
          * layer must share the same captured values).
+         *
+         * @default []
          */
         isolate?: string | readonly string[];
+        /**
+         * Layer name to the paths it contains. When layers overlap, the first declared layer wins.
+         * Globs may include `{name}` captures for same-layer isolation (`isolate`).
+         */
         layers?: OrderedLayers;
         level?: Level;
       };
@@ -612,6 +720,8 @@ export interface Rules {
         /**
          * Globs of modules that are never reported, on top of the defaults
          * (`** /.*`, `** /*.d.ts`, `** /tsconfig*.json`, `** /*.config.*`).
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         level?: Level;
@@ -624,10 +734,14 @@ export interface Rules {
     | {
         /**
          * Globs of importing modules exempt from this rule.
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         /**
          * Ignore `import type` and `export type` dependencies (default: `false`).
+         *
+         * @default false
          */
         ignoreTypeOnly?: boolean;
         level?: Level;
@@ -649,25 +763,35 @@ export interface Rules {
         /**
          * Which tool conventions and tool configuration files count as runtime usage: `true` (all,
          * the default), `false`, or names.
+         *
+         * @default true
          */
-        conventions?: boolean | string | readonly string[];
+        conventions?: ConventionFilter;
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
          * mode, the rule ignores their direct dependencies (not helpers they import).
+         *
+         * @default []
          */
         devEntries?: string | readonly string[];
         /**
          * Globs of package names to skip.
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         level?: Level;
         /**
          * Production mode: tests, dev entries, and tool configuration files do not count as runtime
          * usage. `package.json` scripts still count as runtime usage.
+         *
+         * @default false
          */
         production?: boolean;
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+         *
+         * @default []
          */
         test?: string | readonly string[];
       };
@@ -688,6 +812,8 @@ export interface Rules {
         /**
          * Globs of imports that are allowed to be unresolvable. An import is skipped when its
          * specifier (`virtual:icons`) or the importing module's path matches.
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         level?: Level;
@@ -701,39 +827,53 @@ export interface Rules {
         /**
          * Which tool conventions and tool configuration files count as entry points: `true` (all, the
          * default), `false`, or names.
+         *
+         * @default true
          */
-        conventions?: boolean | string | readonly string[];
+        conventions?: ConventionFilter;
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public
          * modules in a normal run, and `production` mode skips them.
+         *
+         * @default []
          */
         devEntries?: string | readonly string[];
         /**
          * Which duplicate exports of the same binding to report: `"all"` (default), `"aliases"`
          * (skip `default` with one named export), or `"off"`.
          */
-        duplicates?: "all" | "aliases" | "off";
+        duplicates?: DuplicateExports;
         /**
          * Globs of modules whose exports are public API, on top of the entry points oxcruise finds
          * (`package.json` entries, conventions, `index`/`main`/`cli` files, plugins).
+         *
+         * @default []
          */
         entries?: string | readonly string[];
         /**
          * Globs of modules that are never reported.
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         /**
          * Do not report an export that the file itself uses.
+         *
+         * @default false
          */
         ignoreExportsUsedInFile?: boolean;
         /**
          * `JSDoc` tags that mark an export as intentionally retained (built-in `@public`, `@internal`,
          * `@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).
          * Defaults to `["@public", "@ignore"]`.
+         *
+         * @default ["@public","@ignore"]
          */
         ignoreTagged?: string | readonly string[];
         /**
          * Also report unused exports of entry points, checking them against their importers only.
+         *
+         * @default false
          */
         includeEntryExports?: boolean;
         level?: Level;
@@ -741,18 +881,24 @@ export interface Rules {
          * Report unused members of exported enums and namespaces: `true` (all, the default), `false`
          * (none), or `{ enum, namespace }` to configure each kind on its own.
          */
-        members?: boolean | MemberKinds;
+        members?: MemberFilter;
         /**
          * Production mode: tests and dev entries neither are entry points nor use anything, so an
          * export used only by them is reported.
+         *
+         * @default false
          */
         production?: boolean;
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+         *
+         * @default []
          */
         test?: string | readonly string[];
         /**
          * Report unused types and interfaces too (default `true`).
+         *
+         * @default true
          */
         types?: boolean;
       };
@@ -765,31 +911,43 @@ export interface Rules {
         /**
          * Which tool conventions and tool configuration files count as entry points: `true` (all, the
          * default), `false`, or names.
+         *
+         * @default true
          */
-        conventions?: boolean | string | readonly string[];
+        conventions?: ConventionFilter;
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry
          * points in a normal run, and `production` mode skips them.
+         *
+         * @default []
          */
         devEntries?: string | readonly string[];
         /**
          * Globs of entry points, on top of the ones oxcruise finds (`package.json` entry files, the
          * conventions of the tools you use, `index`, `main` and `cli` files, plugins).
+         *
+         * @default []
          */
         entries?: string | readonly string[];
         /**
          * Globs of modules that are never reported, on top of the defaults
          * (`** /.*`, `** /*.d.ts`, `** /*.d.mts`, `** /*.d.cts`, `** /*.config.*`).
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         level?: Level;
         /**
          * Production mode: tests and dev entries are not entry points and are not reported, so a
          * module that only they use is reported.
+         *
+         * @default false
          */
         production?: boolean;
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+         *
+         * @default []
          */
         test?: string | readonly string[];
       };
@@ -802,30 +960,42 @@ export interface Rules {
         /**
          * Whether packages loaded by tool conventions or tool configuration files count as used:
          * `true` (all, the default), `false`, or the names of the conventions to use.
+         *
+         * @default true
          */
-        conventions?: boolean | string | readonly string[];
+        conventions?: ConventionFilter;
         /**
          * Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`
          * mode, the rule ignores their dependencies.
+         *
+         * @default []
          */
         devEntries?: string | readonly string[];
         /**
          * Globs of package names that are never reported.
+         *
+         * @default []
          */
         ignore?: string | readonly string[];
         level?: Level;
         /**
          * Production mode: `devDependencies` are not checked and tests and dev entries do not use
          * anything.
+         *
+         * @default false
          */
         production?: boolean;
         /**
          * The `package.json` sections to check (default `dependencies`, `peerDependencies` and
          * `optionalDependencies`; `devDependencies` are mostly tools that are never imported).
+         *
+         * @default ["dependencies","peerDependencies","optionalDependencies"]
          */
         sections?: DepSection | readonly DepSection[];
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
+         *
+         * @default []
          */
         test?: string | readonly string[];
       };
@@ -842,6 +1012,8 @@ export interface Rules {
         level?: Level;
         /**
          * Flag cross-folder or cross-package imports of exports tagged with `JSDoc` `@internal` (default: `false`).
+         *
+         * @default false
          */
         respectInternal?: boolean;
       };
@@ -849,9 +1021,6 @@ export interface Rules {
 }
 /**
  * One entry of `folders`: the folders whose dependencies on each other the rule checks.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "CircularFolder".
  */
 export interface CircularFolder {
   /**
@@ -866,28 +1035,24 @@ export interface CircularFolder {
 }
 /**
  * Options for Robert Martin's Stable Dependencies Principle check.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "StableDependenciesConfig".
  */
 export interface StableDependenciesConfig {
   /**
    * Minimum instability delta (`to.instability - from.instability > minDelta`) required to report.
+   *
+   * @default 0
    */
   minDelta?: number;
 }
 /**
  * One entry of `folders`: the folders it matches and the checks for each of them.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "FolderStructureFolder".
  */
 export interface FolderStructureFolder {
   /**
    * Globs of the names that the files and folders directly in the folder can have.
    * A glob that starts with `!` forbids a name. A list of only such globs allows every other name.
    */
-  allow?: (string | readonly string[]) | null;
+  allow?: string | readonly string[] | null;
   /**
    * The case that the names of the files and folders directly in the folder must have.
    * The rule checks the name before its first `.`, so it checks `Button.test.tsx` as `Button`.
@@ -907,33 +1072,33 @@ export interface FolderStructureFolder {
    * Globs of the files and folders that must be in the folder. A glob is relative to the
    * folder and can contain `/`. Each glob needs a match.
    */
-  require?: (string | readonly string[]) | null;
+  require?: string | readonly string[] | null;
 }
 /**
- * Layer name to the paths it contains. When layers overlap, the first declared layer wins.
- * Globs may include `{name}` captures for same-layer isolation (`isolate`).
+ * An ordered map of layer names to path globs. When layers overlap, the first declared layer wins.
  */
 export interface OrderedLayers {
   [k: string]: string | readonly string[];
 }
 /**
- * Configure enum and namespace member checks on their own.
+ * Which member kinds `unused-exports` checks.
  */
 export interface MemberKinds {
   /**
    * Report unused members of exported enums (default `true`).
+   *
+   * @default true
    */
   enum?: boolean;
   /**
    * Report unused members of exported TypeScript namespaces (default `true`).
+   *
+   * @default true
    */
   namespace?: boolean;
 }
 /**
  * One entry of `folders`: a folder and what it shows to the code outside it.
- *
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "VisibilityFolder".
  */
 export interface VisibilityFolder {
   /**
@@ -949,12 +1114,12 @@ export interface VisibilityFolder {
    * Globs of the modules in the folder that code outside it cannot import. A glob is relative
    * to the folder. `private` wins over `public`.
    */
-  private?: (string | readonly string[]) | null;
+  private?: string | readonly string[] | null;
   /**
    * Globs of the modules in the folder that code outside it can import. A glob is relative to
    * the folder. Without `public`, every module is public.
    */
-  public?: (string | readonly string[]) | null;
+  public?: string | readonly string[] | null;
 }
 /**
  * How oxcruise resolves imports.
@@ -962,6 +1127,8 @@ export interface VisibilityFolder {
 export interface ResolveSection {
   /**
    * Path aliases. For example `{ "~": "./src" }`.
+   *
+   * @default {}
    */
   alias?: {
     [k: string]: string | readonly string[];
@@ -969,6 +1136,8 @@ export interface ResolveSection {
   /**
    * Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.
    * For example, use `["source"]` to resolve workspace packages to their source.
+   *
+   * @default []
    */
   conditions?: string | readonly string[];
   /**
@@ -987,11 +1156,11 @@ export interface Settings {
   /**
    * Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules and `type-only-dependencies`).
    */
-  devEntries?: (string | readonly string[]) | null;
+  devEntries?: string | readonly string[] | null;
   /**
    * Globs of test modules (inherited by `dependencies-on-tests`,
    * `dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`,
    * `unused-modules`, `unused-packages`).
    */
-  test?: (string | readonly string[]) | null;
+  test?: string | readonly string[] | null;
 }
