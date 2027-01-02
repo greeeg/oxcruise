@@ -1611,34 +1611,37 @@ fn source_only_ts_workspace_sibling_and_leading_slash_alias() {
 
 #[test]
 fn review_regressions_jsx_pragma_prod_configs_framework_reexports_and_workspace_credits() {
-    // 1. `@jsxImportSource` is runtime usage: not flagged by `type-only-dependencies`,
-    //    and flagged by `undeclared-packages` when undeclared.
+    // 1. `@jsxImportSource` resolves the implicit `/jsx-runtime` subpath as runtime usage:
+    //    not flagged by `unresolved-dependencies` (even when the package only exports
+    //    `./jsx-runtime` without a root `.` export) or `type-only-dependencies`, and flagged
+    //    by `undeclared-packages` when undeclared.
     let jsx_proj = project(&[
         (
             "package.json",
-            r#"{ "main": "src/index.tsx", "dependencies": { "preact": "^10.0.0" } }"#,
+            r#"{ "main": "src/index.tsx", "dependencies": { "only-runtime": "^1.0.0" } }"#,
         ),
         (
-            "node_modules/preact/package.json",
-            r#"{ "name": "preact", "main": "index.js" }"#,
+            "node_modules/only-runtime/package.json",
+            r#"{ "name": "only-runtime", "exports": { "./jsx-runtime": "./jsx-runtime.js" } }"#,
         ),
         (
-            "node_modules/preact/index.js",
-            "export const h = () => {};\n",
+            "node_modules/only-runtime/jsx-runtime.js",
+            "export const jsx = () => {};\n",
         ),
         (
             "node_modules/unlisted-jsx/package.json",
-            r#"{ "name": "unlisted-jsx", "main": "index.js" }"#,
+            r#"{ "name": "unlisted-jsx", "exports": { "./jsx-runtime": "./jsx-runtime.js" } }"#,
         ),
         (
-            "node_modules/unlisted-jsx/index.js",
-            "export const h = () => {};\n",
+            "node_modules/unlisted-jsx/jsx-runtime.js",
+            "export const jsx = () => {};\n",
         ),
         (
             ".oxcruiserc.json",
             r#"{
               "categories": { "correctness": "off", "suspicious": "off" },
               "rules": {
+                "unresolved-dependencies": "error",
                 "type-only-dependencies": "error",
                 "undeclared-packages": "error"
               }
@@ -1646,7 +1649,7 @@ fn review_regressions_jsx_pragma_prod_configs_framework_reexports_and_workspace_
         ),
         (
             "src/index.tsx",
-            "/** @jsxImportSource preact */\nimport './other';\nexport const A = () => <div />;\n",
+            "/** @jsxImportSource only-runtime */\nimport './other';\nexport const A = () => <div />;\n",
         ),
         (
             "src/other.tsx",
@@ -1664,8 +1667,14 @@ fn review_regressions_jsx_pragma_prod_configs_framework_reexports_and_workspace_
     assert!(
         !jsx_viols
             .iter()
-            .any(|(r, m)| *r == "type-only-dependencies" && m.contains("preact")),
-        "preact from @jsxImportSource is runtime usage: {jsx_viols:?}"
+            .any(|(r, _)| *r == "unresolved-dependencies"),
+        "@jsxImportSource must resolve /jsx-runtime without false unresolved errors: {jsx_viols:?}"
+    );
+    assert!(
+        !jsx_viols
+            .iter()
+            .any(|(r, m)| *r == "type-only-dependencies" && m.contains("only-runtime")),
+        "only-runtime from @jsxImportSource is runtime usage: {jsx_viols:?}"
     );
     assert!(
         jsx_viols

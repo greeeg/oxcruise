@@ -848,6 +848,82 @@ impl<'de> Deserialize<'de> for BrowserField {
     }
 }
 
+/// Deserializes `package.json`'s `"exports"` field without building a `serde_json::Value` tree,
+/// collecting all entry string leaves while ignoring `"types"` condition branches when computing
+/// `has_ts_runtime` (matching [`manifest_entries_from_doc`]).
+#[derive(Default)]
+struct ExportsField {
+    entries: Vec<String>,
+    has_ts_runtime: bool,
+}
+
+impl<'de> Deserialize<'de> for ExportsField {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ExportsField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string, array, or object of export paths")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ExportsField {
+                    has_ts_runtime: is_ts_runtime_path(v),
+                    entries: vec![v.to_string()],
+                })
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ExportsField {
+                    has_ts_runtime: is_ts_runtime_path(&v),
+                    entries: vec![v],
+                })
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = ExportsField::default();
+                while let Some(part) = seq.next_element::<ExportsField>()? {
+                    out.has_ts_runtime |= part.has_ts_runtime;
+                    out.entries.extend(part.entries);
+                }
+                Ok(out)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = ExportsField::default();
+                while let Some((key, part)) = map.next_entry::<String, ExportsField>()? {
+                    if key != "types" {
+                        out.has_ts_runtime |= part.has_ts_runtime;
+                    }
+                    out.entries.extend(part.entries);
+                }
+                Ok(out)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct PkgEntries {
     #[serde(default)]
@@ -865,7 +941,7 @@ struct PkgEntries {
     #[serde(default)]
     bin: EntryStrings,
     #[serde(default)]
-    exports: EntryStrings,
+    exports: ExportsField,
 }
 
 fn normalize_manifest_entries(raw: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -888,14 +964,14 @@ fn is_ts_runtime_path(p: &str) -> bool {
 
 impl PkgEntries {
     fn into_entries(self) -> (Vec<String>, Vec<String>, bool) {
-        let has_ts_runtime_entry = self
-            .main
-            .0
-            .iter()
-            .chain(self.module.0.iter())
-            .chain(self.browser.scalar_entry.iter())
-            .chain(self.exports.0.iter())
-            .any(|p| is_ts_runtime_path(p));
+        let has_ts_runtime_entry = self.exports.has_ts_runtime
+            || self
+                .main
+                .0
+                .iter()
+                .chain(self.module.0.iter())
+                .chain(self.browser.scalar_entry.iter())
+                .any(|p| is_ts_runtime_path(p));
         let entry_files = normalize_manifest_entries(
             self.main
                 .0
@@ -906,7 +982,7 @@ impl PkgEntries {
                 .chain(self.typings.0)
                 .chain(self.source.0)
                 .chain(self.bin.0)
-                .chain(self.exports.0),
+                .chain(self.exports.entries),
         );
         let browser_entries = normalize_manifest_entries(self.browser.map_entries);
         (entry_files, browser_entries, has_ts_runtime_entry)
@@ -2577,6 +2653,33 @@ mod tests {
             let info = installed_package_info(repo.path(), "knex", repo.path(), None, None);
             assert!(info.found);
             assert_eq!(info.peers, vec!["pg"]);
+        }
+    }
+
+    #[test]
+    fn lightweight_and_doc_entry_parsers_exclude_types_export_branch_for_ts_runtime() {
+        for (raw, expected_ts_runtime) in [
+            (
+                r#"{ "exports": { "types": "./src/api.ts", "default": "./dist/api.js" } }"#,
+                false,
+            ),
+            (
+                r#"{ "exports": { ".": { "types": { "import": "./src/api.ts" }, "default": "./dist/api.js" } } }"#,
+                false,
+            ),
+            (
+                r#"{ "exports": { "types": "./dist/api.d.ts", "import": "./src/api.ts" } }"#,
+                true,
+            ),
+            (r#"{ "exports": "./src/api.ts" }"#, true),
+        ] {
+            let light = serde_json::from_str::<PkgEntries>(raw)
+                .unwrap()
+                .into_entries();
+            let doc_val: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let doc = manifest_entries_from_doc(&doc_val);
+            assert_eq!(light, doc, "lightweight and doc parsers disagreed on {raw}");
+            assert_eq!(light.2, expected_ts_runtime, "for {raw}");
         }
     }
 }

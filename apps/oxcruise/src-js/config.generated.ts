@@ -162,7 +162,7 @@ export interface OxcruiseConfig {
    * The level of each category of built-in rules. The categories are `correctness`, `suspicious`,
    * `style` and `restriction`. The default is `correctness: error, suspicious: warn`.
    *
-   * @default {}
+   * @default {"correctness":"error","suspicious":"warn"}
    */
   categories?: {
     correctness?: Level;
@@ -179,7 +179,7 @@ export interface OxcruiseConfig {
   /**
    * Files, directories or globs where the graph starts. The default is `["."]`.
    *
-   * @default []
+   * @default ["."]
    */
   entries?: string | readonly string[];
   /**

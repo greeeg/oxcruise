@@ -189,7 +189,7 @@ Oxcruise does not ship an automatic config migrator. Start with `npx oxcruise --
 
 ## Contributing
 
-Requires Rust (stable), Node.js 22.18+, pnpm, and `just`:
+Requires Rust (stable), Node.js 22.22.2+, pnpm, and `just`:
 
 ```sh
 just install   # install JS dependencies and git hooks

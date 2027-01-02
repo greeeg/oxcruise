@@ -95,6 +95,26 @@ pub(crate) enum ManifestLookup<'a> {
     Lazy(&'a mut Option<Option<std::sync::Arc<Manifest>>>),
 }
 
+/// Like [`resolved`], but skips alias classification (used when a `tsconfig.paths` pattern
+/// matched the specifier without resolving a target, so fallback probes do not mark the result
+/// as aliased while still preserving `Target::Npm` classification for `node_modules` paths).
+pub(crate) fn resolved_without_alias(
+    r: &Resolver,
+    from_file: &Path,
+    from_manifest: ManifestLookup<'_>,
+    spec: &str,
+    path: PathBuf,
+) -> Resolved {
+    if let Some((package, pkg_dir)) = npm_package_and_dir(&path) {
+        let from_dir = from_file.parent().unwrap_or(from_file);
+        return npm(r, from_dir, from_manifest, spec, path, package, &pkg_dir);
+    }
+    Resolved {
+        target: Target::Local(path),
+        kinds: DepKinds::LOCAL,
+    }
+}
+
 pub(crate) fn resolved(
     r: &Resolver,
     from_file: &Path,
@@ -188,7 +208,7 @@ fn types_counterpart(name: &str) -> String {
 
 /// `a/b/node_modules/@scope/pkg/x.js` -> `("@scope/pkg", "a/b/node_modules/@scope/pkg")`
 /// (last `node_modules` wins, which handles pnpm stores). Zero allocations for local paths.
-fn npm_package_and_dir(path: &Path) -> Option<(String, PathBuf)> {
+pub(crate) fn npm_package_and_dir(path: &Path) -> Option<(String, PathBuf)> {
     let mut prev1: Option<&str> = None;
     let mut prev2: Option<&str> = None;
     let mut cur = path;

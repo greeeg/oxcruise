@@ -339,9 +339,10 @@ fn jsx_import_source(body: &str, content_start: u32, stmt_start: u32, b: &mut Fa
                 .take_while(|&ch| !ch.is_ascii_whitespace())
                 .count();
             let spec = &val_rest[..val_len];
-            if !spec.is_empty()
-                && !spec.starts_with(['"', '\'', '`', '(', '{', '['])
-                && !spec.contains('*')
+            let base = spec.trim_end_matches('/');
+            if !base.is_empty()
+                && !base.starts_with(['"', '\'', '`', '(', '{', '['])
+                && !base.contains('*')
             {
                 let spec_offset = line_start
                     + trimmed_start
@@ -350,8 +351,9 @@ fn jsx_import_source(body: &str, content_start: u32, stmt_start: u32, b: &mut Fa
                     + "@jsxImportSource".len()
                     + ws_after_tag;
                 let span_start = content_start + spec_offset as u32;
+                let runtime_spec = format!("{base}/jsx-runtime");
                 b.push_dep(
-                    spec,
+                    &runtime_spec,
                     DepKinds::IMPORT,
                     ModuleSystem::Esm,
                     Span::new(span_start, span_start + val_len as u32),
@@ -359,7 +361,7 @@ fn jsx_import_source(body: &str, content_start: u32, stmt_start: u32, b: &mut Fa
                 );
                 if b.opts.symbols {
                     b.imports.push(ImportFact {
-                        specifier: spec.to_string(),
+                        specifier: runtime_spec,
                         imported: "*".to_string(),
                         local: None,
                         is_type: false,

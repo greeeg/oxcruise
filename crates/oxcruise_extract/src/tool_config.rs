@@ -1701,20 +1701,26 @@ fn extract_jest_object(
         }
     }
 
-    // `reporters` and `watchPlugins`: string or `[string, options]`
+    // `reporters` and `watchPlugins`: string or `[string, options]` (and conditional alternatives)
     for key in ["reporters", "watchPlugins"] {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
             for item in arr {
-                let s = item.as_str().or_else(|| {
-                    item.as_array()
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                });
-                if let Some(s) = s {
+                let mut push_ref = |s: &str| {
                     if key == "reporters" && matches!(s, "default" | "summary" | "github-actions") {
-                        continue;
+                        return;
                     }
                     classify_jest_ref(s, entries, packages);
+                };
+                match item {
+                    Value::String(s) => push_ref(s),
+                    Value::Array(a) => {
+                        for el in a {
+                            if let Some(s) = el.as_str() {
+                                push_ref(s);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1725,29 +1731,32 @@ fn extract_jest_object(
         let mut handle_transform = |v: &Value| match v {
             Value::String(s) => classify_jest_ref(s, entries, packages),
             Value::Array(a) => {
-                if let Some(s) = a.first().and_then(Value::as_str)
-                    && a.get(1).is_some_and(Value::is_object)
-                {
-                    classify_jest_ref(s, entries, packages);
-                    if let Some(opts) = a.get(1) {
-                        extract_jest_transformer_options(s, opts, entries, packages);
-                    }
-                } else {
-                    for item in a {
-                        match item {
-                            Value::String(s) => classify_jest_ref(s, entries, packages),
-                            Value::Array(inner) => {
-                                if let Some(s) = inner.first().and_then(Value::as_str) {
-                                    classify_jest_ref(s, entries, packages);
-                                    if let Some(opts) = inner.get(1) {
-                                        extract_jest_transformer_options(
-                                            s, opts, entries, packages,
-                                        );
-                                    }
+                // `combine_branch_values` concatenates conditional `[transformer, options]`
+                // tuples into one flat array (e.g. `[t1, opts1, t2, opts2]`), so walk every
+                // element and pair each string transformer with an immediately following options
+                // object.
+                let mut i = 0;
+                while i < a.len() {
+                    match &a[i] {
+                        Value::String(s) => {
+                            classify_jest_ref(s, entries, packages);
+                            if let Some(opts) = a.get(i + 1).filter(|v| v.is_object()) {
+                                extract_jest_transformer_options(s, opts, entries, packages);
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        Value::Array(inner) => {
+                            if let Some(s) = inner.first().and_then(Value::as_str) {
+                                classify_jest_ref(s, entries, packages);
+                                if let Some(opts) = inner.get(1) {
+                                    extract_jest_transformer_options(s, opts, entries, packages);
                                 }
                             }
-                            _ => {}
+                            i += 1;
                         }
+                        _ => i += 1,
                     }
                 }
             }
@@ -5145,15 +5154,21 @@ main = "src/not-a-prod-entry.ts"
         assert_eq!(oclif_fact.packages, ["@oclif/plugin-help"]);
         assert!(!oclif_fact.entries.is_empty());
 
-        // Conditional scalar alternatives in Jest/Vitest preserve both branches.
+        // Conditional scalar alternatives and transformer tuples in Jest/Vitest preserve both branches.
         let cond_jest = eval(
             "jest.config.js",
             r#"
             module.exports = {
                 resolver: process.env.CI ? "./tools/resolve-ci.ts" : "./tools/resolve-dev.ts",
                 testEnvironment: process.env.BROWSER ? "jsdom" : "./tools/custom-env.ts",
+                reporters: [
+                    process.env.CI ? ["jest-junit", {}] : ["jest-sonar", {}],
+                ],
                 transform: {
                     "^.+\\.tsx?$": process.env.SWC ? "@swc/jest" : "ts-jest",
+                    ".*": process.env.CI
+                        ? ["./tools/a.cjs", { plugins: ["babel-plugin-a"] }]
+                        : ["./tools/b.cjs", {}],
                 },
             };
             "#,
@@ -5163,13 +5178,21 @@ main = "src/not-a-prod-entry.ts"
             "tools/resolve-ci.ts",
             "tools/resolve-dev.ts",
             "tools/custom-env.ts",
+            "tools/a.cjs",
+            "tools/b.cjs",
         ] {
             assert!(
                 cond_jest_fact.entries.contains(&entry.to_string()),
                 "missing conditional entry {entry} in {cond_jest_fact:?}"
             );
         }
-        for pkg in ["jest-environment-jsdom", "@swc/jest", "ts-jest"] {
+        for pkg in [
+            "jest-environment-jsdom",
+            "jest-junit",
+            "jest-sonar",
+            "@swc/jest",
+            "ts-jest",
+        ] {
             assert!(
                 cond_jest_fact.packages.contains(&pkg.to_string()),
                 "missing conditional pkg {pkg} in {cond_jest_fact:?}"

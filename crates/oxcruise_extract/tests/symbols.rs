@@ -827,7 +827,7 @@ fn require_bindings_jsx_members_url_consts_resolve_helpers_and_pragmas() {
     let jsx_src = "// Mentioning @jsxImportSource fake-pkg in prose must not match\n/**\n * @jsxImportSource preact\n */\nimport * as Icons from './icons';\nimport * as Passed from './passed';\nexport const App = () => <><Icons.Home /><Widget ns={Passed} /></>;\n";
     let jsx = extract(Path::new("a.tsx"), jsx_src, &opts, &alloc);
     assert!(
-        jsx.deps.iter().any(|d| d.specifier == "preact"
+        jsx.deps.iter().any(|d| d.specifier == "preact/jsx-runtime"
             && d.kinds.contains(oxcruise_core::DepKinds::IMPORT)
             && !d.kinds.contains(oxcruise_core::DepKinds::TYPE_ONLY)
             && !d.kinds.contains(oxcruise_core::DepKinds::JSDOC)),

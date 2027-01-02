@@ -1905,6 +1905,80 @@ fn unused_exports_skips_duplicate_exports_consumed_by_framework_conventions() {
             .any(|v| v.from == util_id && v.message.contains("`GET` and `HEAD`")),
         "non-route file must still report GET/HEAD duplicate export: {route_dups:?}"
     );
+
+    // When a route star-re-exports `src/helper.ts` (`export * from "../../src/helper"`) AND
+    // shadows `GET` with its own explicit `export const GET = ...`, the helper's `GET` is NOT
+    // forwarded by the route, so the helper's duplicate-export violation must still be reported.
+    let mut star_graph = Tester::config(json!({})).graph(&[
+        "app/api/shadow/route.ts -> src/helper.ts [names=*]",
+        "src/helper.ts",
+    ]);
+    let helper_id = star_graph.find("src/helper.ts").unwrap();
+    let mut star_modules = star_graph.modules().to_vec();
+    for m in &mut star_modules {
+        m.manifest = Some(0);
+        if m.path == "app/api/shadow/route.ts" {
+            m.exports = vec![
+                Export {
+                    name: "*".into(),
+                    kind: ExportKind::Star,
+                    is_type: false,
+                    from: Some(helper_id),
+                    imported: None,
+                    loc: Loc { line: 1, col: 1 },
+                    suppressed: vec![],
+                    members: vec![],
+                    used_in_file: false,
+                    duplicate_of: None,
+                    fix: None,
+                    flags: oxcruise_core::ExportFlags::empty(),
+                    tags: None,
+                },
+                make_export("GET", None),
+            ];
+        } else if m.path == "src/helper.ts" {
+            m.exports = vec![make_export("GET", None), make_export("HEAD", Some("GET"))];
+        }
+    }
+    star_graph = oxcruise_core::Graph::build(star_modules, star_graph.edges().to_vec());
+    let star_res = engine.run(
+        &star_graph,
+        std::path::Path::new("/"),
+        &[],
+        &[DeclaredManifest {
+            rel_path: "package.json".into(),
+            rel_dir: String::new(),
+            name: Some("web".into()),
+            deps: vec![DeclaredDep {
+                name: "next".into(),
+                section: DepSection::Dependencies,
+                loc: Loc { line: 1, col: 1 },
+                range: (0, 0),
+                peers: vec![],
+                bins: vec![],
+                installed: true,
+            }],
+            declared: vec!["next".into()],
+            entry_files: vec![],
+            browser_entries: vec![],
+            has_ts_runtime_entry: false,
+            out_dir: None,
+            root_dir: None,
+            script_bins: vec![],
+            script_packages: vec![],
+            tool_configs: vec![],
+        }],
+        None,
+        false,
+    );
+    assert!(
+        star_res
+            .violations
+            .iter()
+            .any(|v| v.from == helper_id && v.message.contains("`GET` and `HEAD`")),
+        "shadowed GET must not let star re-export suppress helper's duplicate export: {:?}",
+        star_res.violations
+    );
 }
 
 #[test]

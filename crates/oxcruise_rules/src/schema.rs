@@ -63,6 +63,11 @@ pub fn config_json_schema() -> Value {
         }),
     );
     root["$defs"] = Value::Object(defs);
+    root["properties"]["entries"]["default"] = json!(["."]);
+    root["properties"]["categories"]["default"] = json!({
+        "correctness": "error",
+        "suspicious": "warn"
+    });
     root["properties"]["rules"] = json!({ "$ref": "#/$defs/Rules" });
     root["$defs"]["Override"]["properties"]["rules"] = json!({
         "description": "The built-in, forbid and plugin rules to change, by name.",

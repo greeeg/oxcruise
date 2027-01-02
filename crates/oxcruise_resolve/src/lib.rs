@@ -484,13 +484,15 @@ impl Resolver {
             );
         }
 
+        let is_relative_or_sass_sibling = specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || (allow_sass_partial
+                && !specifier.starts_with(['/', '@', '#'])
+                && !specifier.contains(':'));
+
         // Relative paths (and bare Sass `@use "tokens"` relative to the current directory).
         if !has_config_alias
-            && (specifier.starts_with("./")
-                || specifier.starts_with("../")
-                || (allow_sass_partial
-                    && !specifier.starts_with(['/', '@', '#'])
-                    && !specifier.contains(':')))
+            && is_relative_or_sass_sibling
             && let Some(found) =
                 self.probe_stylesheet_path(from_dir, specifier, kind, allow_sass_partial)
         {
@@ -506,129 +508,126 @@ impl Resolver {
 
         // Primary stylesheet resolver (aliases, tsconfig paths, node_modules `style`/`sass` exports).
         let primary = self.stylesheet_oxc(kind);
-        if let Ok(res) = primary.resolve_file(from_file, specifier) {
-            return classify::resolved(
-                self,
-                from_file,
-                from_manifest,
-                from_tsconfig,
-                specifier,
-                res.into_path_buf(),
-            );
-        }
+        let mut resolved_path = primary
+            .resolve_file(from_file, specifier)
+            .ok()
+            .map(oxc_resolver::Resolution::into_path_buf);
 
         // For `@import url(...)` in Sass where `.css` didn't exist, fall back to Sass extensions.
-        if prefer_css
-            && is_sass
-            && let Ok(res) = self
+        if resolved_path.is_none() && prefer_css && is_sass {
+            resolved_path = self
                 .stylesheet_oxc(options::StylesheetKind::Sass)
                 .resolve_file(from_file, specifier)
-        {
-            return classify::resolved(
-                self,
-                from_file,
-                from_manifest,
-                from_tsconfig,
-                specifier,
-                res.into_path_buf(),
-            );
+                .ok()
+                .map(oxc_resolver::Resolution::into_path_buf);
         }
 
         // Aliased / package Sass partials (`@/styles/tokens` -> `@/styles/_tokens`, `/_index`).
-        if allow_sass_partial {
+        if resolved_path.is_none() && allow_sass_partial {
             let sass = self.stylesheet_oxc(options::StylesheetKind::Sass);
             if let Some(partial_spec) = sass_partial_specifier(specifier)
                 && let Ok(res) = sass.resolve_file(from_file, &partial_spec)
             {
-                return classify::resolved(
-                    self,
-                    from_file,
-                    from_manifest,
-                    from_tsconfig,
-                    specifier,
-                    res.into_path_buf(),
-                );
-            }
-            if !specifier.ends_with('/') {
+                resolved_path = Some(res.into_path_buf());
+            } else if !specifier.ends_with('/') {
                 let index_spec = format!("{specifier}/_index");
                 if let Ok(res) = sass.resolve_file(from_file, &index_spec) {
-                    return classify::resolved(
-                        self,
-                        from_file,
-                        from_manifest,
-                        from_tsconfig,
-                        specifier,
-                        res.into_path_buf(),
-                    );
+                    resolved_path = Some(res.into_path_buf());
                 }
             }
         }
 
         // Fallback to JS/TS resolver for `@plugin` / `@config` (e.g. `@tailwindcss/typography`,
         // `./tailwind.config.ts`).
-        match self.oxc(mode).resolve_file(from_file, specifier) {
-            Ok(res) => classify::resolved(
+        let path = match resolved_path {
+            Some(path) => path,
+            None => match self.oxc(mode).resolve_file(from_file, specifier) {
+                Ok(res) => res.into_path_buf(),
+                Err(ResolveError::Builtin { resolved, .. }) => return classify::core(&resolved),
+                Err(_)
+                    if classify::is_custom_scheme_specifier(specifier)
+                        && !classify::has_explicit_alias_or_tsconfig_path(
+                            self,
+                            from_file,
+                            from_tsconfig,
+                            specifier,
+                        ) =>
+                {
+                    return Resolved {
+                        target: Target::Skip,
+                        kinds: DepKinds::empty(),
+                    };
+                }
+                Err(e) => {
+                    // When a catch-all or unmatched `tsconfig.paths` pattern (e.g. `"*": ["types/*"]`)
+                    // matched `specifier` without resolving any target, retain package-root and
+                    // relative stylesheet probing rather than failing resolution.
+                    if has_config_alias && !has_explicit_alias {
+                        if let Some(root_rel) = specifier.strip_prefix('/')
+                            && let Some(found) = self.probe_root_relative_stylesheet(
+                                from_dir,
+                                root_rel,
+                                kind,
+                                allow_sass_partial,
+                            )
+                        {
+                            return classify::resolved_without_alias(
+                                self,
+                                from_file,
+                                from_manifest,
+                                specifier,
+                                found,
+                            );
+                        }
+                        if is_relative_or_sass_sibling
+                            && let Some(found) = self.probe_stylesheet_path(
+                                from_dir,
+                                specifier,
+                                kind,
+                                allow_sass_partial,
+                            )
+                        {
+                            return classify::resolved_without_alias(
+                                self,
+                                from_file,
+                                from_manifest,
+                                specifier,
+                                found,
+                            );
+                        }
+                    }
+                    return classify::unresolved(&e);
+                }
+            },
+        };
+
+        // When only a `tsconfig.paths` catch-all matched and fell through to `node_modules`
+        // without resolving a local alias target, keep the sibling Sass partial ahead of the
+        // installed package (matching pre-tsconfig resolution order).
+        if has_config_alias
+            && !has_explicit_alias
+            && is_relative_or_sass_sibling
+            && classify::npm_package_and_dir(&path).is_some()
+            && let Some(found) =
+                self.probe_stylesheet_path(from_dir, specifier, kind, allow_sass_partial)
+        {
+            return classify::resolved_without_alias(
                 self,
                 from_file,
                 from_manifest,
-                from_tsconfig,
                 specifier,
-                res.into_path_buf(),
-            ),
-            Err(ResolveError::Builtin { resolved, .. }) => classify::core(&resolved),
-            Err(_)
-                if classify::is_custom_scheme_specifier(specifier)
-                    && !classify::has_explicit_alias_or_tsconfig_path(
-                        self,
-                        from_file,
-                        from_tsconfig,
-                        specifier,
-                    ) =>
-            {
-                Resolved {
-                    target: Target::Skip,
-                    kinds: DepKinds::empty(),
-                }
-            }
-            Err(e) => {
-                // When a catch-all or unmatched `tsconfig.paths` pattern (e.g. `"*": ["types/*"]`)
-                // matched `specifier` without resolving any target, retain package-root and
-                // relative stylesheet probing rather than failing resolution.
-                if has_config_alias && !has_explicit_alias {
-                    if let Some(root_rel) = specifier.strip_prefix('/')
-                        && let Some(found) = self.probe_root_relative_stylesheet(
-                            from_dir,
-                            root_rel,
-                            kind,
-                            allow_sass_partial,
-                        )
-                    {
-                        return Resolved {
-                            target: Target::Local(found),
-                            kinds: DepKinds::LOCAL,
-                        };
-                    }
-                    if (specifier.starts_with("./")
-                        || specifier.starts_with("../")
-                        || (allow_sass_partial
-                            && !specifier.starts_with(['/', '@', '#'])
-                            && !specifier.contains(':')))
-                        && let Some(found) = self.probe_stylesheet_path(
-                            from_dir,
-                            specifier,
-                            kind,
-                            allow_sass_partial,
-                        )
-                    {
-                        return Resolved {
-                            target: Target::Local(found),
-                            kinds: DepKinds::LOCAL,
-                        };
-                    }
-                }
-                classify::unresolved(&e)
-            }
+                found,
+            );
         }
+
+        classify::resolved(
+            self,
+            from_file,
+            from_manifest,
+            from_tsconfig,
+            specifier,
+            path,
+        )
     }
 
     fn probe_root_relative_stylesheet(
@@ -1588,12 +1587,33 @@ mod path_tests {
         .unwrap();
         std::fs::write(root.join("src/app.css"), "").unwrap();
         std::fs::write(root.join("src/theme.css"), "body {}").unwrap();
+        std::fs::write(root.join("src/app.scss"), "").unwrap();
+        std::fs::write(root.join("src/_tokens.scss"), "$c: red;").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/tokens")).unwrap();
+        std::fs::write(
+            root.join("node_modules/tokens/package.json"),
+            r#"{"name":"tokens","style":"./index.css"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("node_modules/tokens/index.css"), "body {}").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/bootstrap/dist/css")).unwrap();
+        std::fs::write(
+            root.join("node_modules/bootstrap/package.json"),
+            r#"{"name":"bootstrap"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("node_modules/bootstrap/dist/css/bootstrap.css"),
+            "body {}",
+        )
+        .unwrap();
         std::fs::write(root.join("src/app.ts"), "").unwrap();
         std::fs::write(root.join("src/util.ts"), "export const u = 1;\n").unwrap();
         std::fs::write(root.join("src/special/util.ts"), "export const s = 2;\n").unwrap();
 
         let resolver = Resolver::new(ResolveConfig::new(&root));
         let app_css = root.join("src/app.css");
+        let app_scss = root.join("src/app.scss");
         let mut manifest_slot = None;
 
         // Catch-all `"*": ["types/*"]` does not resolve `/src/theme.css`, so package-root
@@ -1611,6 +1631,40 @@ mod path_tests {
                 .target,
             Target::Local(root.join("src/theme.css"))
         );
+
+        // Root-relative retry into `node_modules` must preserve `Target::Npm` classification.
+        assert_eq!(
+            resolver
+                .resolve_stylesheet_with_cached_context(
+                    &app_css,
+                    "/node_modules/bootstrap/dist/css/bootstrap.css",
+                    ResolveMode::Esm,
+                    &mut manifest_slot,
+                    None,
+                    StylesheetResolveMode::Default,
+                )
+                .target,
+            Target::Npm {
+                path: root.join("node_modules/bootstrap/dist/css/bootstrap.css"),
+                package: "bootstrap".to_string(),
+            }
+        );
+
+        // Catch-all `"*": ["types/*"]` must not let an installed `tokens` package shadow the
+        // sibling `_tokens.scss` partial on `@use "tokens"`.
+        let sass_res = resolver.resolve_stylesheet_with_cached_context(
+            &app_scss,
+            "tokens",
+            ResolveMode::Esm,
+            &mut manifest_slot,
+            None,
+            StylesheetResolveMode::Default,
+        );
+        assert_eq!(
+            sass_res.target,
+            Target::Local(root.join("src/_tokens.scss"))
+        );
+        assert_eq!(sass_res.kinds, oxcruise_core::DepKinds::LOCAL);
 
         let app_ts = root.join("src/app.ts");
         // `/@/util` matches `/@/*` and resolves to `src/util.ts`.
