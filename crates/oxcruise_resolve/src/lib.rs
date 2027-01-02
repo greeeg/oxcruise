@@ -454,37 +454,34 @@ impl Resolver {
         };
         let allow_sass_partial = is_sass && !prefer_css && !specifier.ends_with(".css");
         let from_dir = from_file.parent().unwrap_or(from_file);
-        let has_config_alias = classify::has_explicit_alias_or_tsconfig_path(
-            self,
-            from_file,
-            from_tsconfig,
-            specifier,
-        );
+        let has_explicit_alias = self
+            .config
+            .alias
+            .iter()
+            .any(|(k, _)| classify::alias_matches(k, specifier));
+        let has_config_alias = has_explicit_alias
+            || classify::has_explicit_alias_or_tsconfig_path(
+                self,
+                from_file,
+                from_tsconfig,
+                specifier,
+            );
 
         // Vite-style root-relative `/src/...` stylesheet imports resolve from the nearest
         // package/app root (falling back to the cruise root).
-        if !has_config_alias && let Some(root_rel) = specifier.strip_prefix('/') {
-            let mut roots: Vec<PathBuf> = vec![];
-            if let Some(m) = self.manifests.nearest(from_dir) {
-                roots.push(m.dir.clone());
-            }
-            if !roots.iter().any(|r| r == &self.plain_root) {
-                roots.push(self.plain_root.clone());
-            }
-            for root_dir in roots {
-                if let Some(found) =
-                    self.probe_stylesheet_path(&root_dir, root_rel, kind, allow_sass_partial)
-                {
-                    return classify::resolved(
-                        self,
-                        from_file,
-                        from_manifest,
-                        from_tsconfig,
-                        specifier,
-                        found,
-                    );
-                }
-            }
+        if !has_config_alias
+            && let Some(root_rel) = specifier.strip_prefix('/')
+            && let Some(found) =
+                self.probe_root_relative_stylesheet(from_dir, root_rel, kind, allow_sass_partial)
+        {
+            return classify::resolved(
+                self,
+                from_file,
+                from_manifest,
+                from_tsconfig,
+                specifier,
+                found,
+            );
         }
 
         // Relative paths (and bare Sass `@use "tokens"` relative to the current directory).
@@ -593,8 +590,69 @@ impl Resolver {
                     kinds: DepKinds::empty(),
                 }
             }
-            Err(e) => classify::unresolved(&e),
+            Err(e) => {
+                // When a catch-all or unmatched `tsconfig.paths` pattern (e.g. `"*": ["types/*"]`)
+                // matched `specifier` without resolving any target, retain package-root and
+                // relative stylesheet probing rather than failing resolution.
+                if has_config_alias && !has_explicit_alias {
+                    if let Some(root_rel) = specifier.strip_prefix('/')
+                        && let Some(found) = self.probe_root_relative_stylesheet(
+                            from_dir,
+                            root_rel,
+                            kind,
+                            allow_sass_partial,
+                        )
+                    {
+                        return Resolved {
+                            target: Target::Local(found),
+                            kinds: DepKinds::LOCAL,
+                        };
+                    }
+                    if (specifier.starts_with("./")
+                        || specifier.starts_with("../")
+                        || (allow_sass_partial
+                            && !specifier.starts_with(['/', '@', '#'])
+                            && !specifier.contains(':')))
+                        && let Some(found) = self.probe_stylesheet_path(
+                            from_dir,
+                            specifier,
+                            kind,
+                            allow_sass_partial,
+                        )
+                    {
+                        return Resolved {
+                            target: Target::Local(found),
+                            kinds: DepKinds::LOCAL,
+                        };
+                    }
+                }
+                classify::unresolved(&e)
+            }
         }
+    }
+
+    fn probe_root_relative_stylesheet(
+        &self,
+        from_dir: &Path,
+        root_rel: &str,
+        kind: options::StylesheetKind,
+        allow_sass_partial: bool,
+    ) -> Option<PathBuf> {
+        let mut roots: Vec<PathBuf> = vec![];
+        if let Some(m) = self.manifests.nearest(from_dir) {
+            roots.push(m.dir.clone());
+        }
+        if !roots.iter().any(|r| r == &self.plain_root) {
+            roots.push(self.plain_root.clone());
+        }
+        for root_dir in roots {
+            if let Some(found) =
+                self.probe_stylesheet_path(&root_dir, root_rel, kind, allow_sass_partial)
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 
     fn resolve_inner(
@@ -792,24 +850,45 @@ impl Resolver {
                     .as_deref()
                     .or_else(|| ts.path.parent());
                 if let Some(base_dir) = base_dir {
+                    let mut exact_match: Option<&[PathBuf]> = None;
+                    let mut best_wild: Option<(usize, usize, &str, &str, &[PathBuf])> = None;
                     for (pattern, targets) in paths.iter() {
                         if !pattern.starts_with('/') {
                             continue;
                         }
-                        let matched_mid = match pattern.split_once('*') {
-                            None => (pattern == specifier).then_some(""),
+                        match pattern.split_once('*') {
+                            None => {
+                                if pattern == specifier {
+                                    exact_match = Some(targets.as_slice());
+                                    break;
+                                }
+                            }
                             Some((pre, post)) => {
                                 if specifier.len() >= pre.len() + post.len()
                                     && specifier.starts_with(pre)
                                     && specifier.ends_with(post)
                                 {
-                                    Some(&specifier[pre.len()..specifier.len() - post.len()])
-                                } else {
-                                    None
+                                    let mid = &specifier[pre.len()..specifier.len() - post.len()];
+                                    let key = (pre.len(), post.len(), pattern.as_str());
+                                    if best_wild
+                                        .is_none_or(|(bp, bs, bpat, _, _)| key > (bp, bs, bpat))
+                                    {
+                                        best_wild = Some((
+                                            pre.len(),
+                                            post.len(),
+                                            pattern.as_str(),
+                                            mid,
+                                            targets.as_slice(),
+                                        ));
+                                    }
                                 }
                             }
-                        };
-                        let Some(mid) = matched_mid else { continue };
+                        }
+                    }
+                    let selected = exact_match
+                        .map(|targets| ("", targets))
+                        .or_else(|| best_wild.map(|(_, _, _, mid, targets)| (mid, targets)));
+                    if let Some((mid, targets)) = selected {
                         for target in targets {
                             let Some(target_str) = target.to_str() else {
                                 continue;
@@ -1485,5 +1564,69 @@ mod path_tests {
                 package: "ui-kit".into(),
             }
         );
+    }
+
+    #[test]
+    fn catch_all_tsconfig_paths_keeps_stylesheet_root_probe_and_leading_slash_uses_longest_prefix()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir_all(root.join("src/special")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {
+                        "*": ["types/*"],
+                        "/@/special/*": ["missing/*"],
+                        "/@/*": ["src/*"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/app.css"), "").unwrap();
+        std::fs::write(root.join("src/theme.css"), "body {}").unwrap();
+        std::fs::write(root.join("src/app.ts"), "").unwrap();
+        std::fs::write(root.join("src/util.ts"), "export const u = 1;\n").unwrap();
+        std::fs::write(root.join("src/special/util.ts"), "export const s = 2;\n").unwrap();
+
+        let resolver = Resolver::new(ResolveConfig::new(&root));
+        let app_css = root.join("src/app.css");
+        let mut manifest_slot = None;
+
+        // Catch-all `"*": ["types/*"]` does not resolve `/src/theme.css`, so package-root
+        // stylesheet probing must still resolve `src/theme.css`.
+        assert_eq!(
+            resolver
+                .resolve_stylesheet_with_cached_context(
+                    &app_css,
+                    "/src/theme.css",
+                    ResolveMode::Esm,
+                    &mut manifest_slot,
+                    None,
+                    StylesheetResolveMode::Default,
+                )
+                .target,
+            Target::Local(root.join("src/theme.css"))
+        );
+
+        let app_ts = root.join("src/app.ts");
+        // `/@/util` matches `/@/*` and resolves to `src/util.ts`.
+        assert_eq!(
+            resolver
+                .resolve(&app_ts, "/@/util", ResolveMode::Esm)
+                .target,
+            Target::Local(root.join("src/util.ts"))
+        );
+        // `/@/special/util` selects the more-specific `/@/special/*` -> `missing/*` mapping and
+        // must NOT fall back to the broader `/@/*` -> `src/*` pattern.
+        assert!(matches!(
+            resolver
+                .resolve(&app_ts, "/@/special/util", ResolveMode::Esm)
+                .target,
+            Target::Unresolved(_)
+        ));
     }
 }

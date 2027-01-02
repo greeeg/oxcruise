@@ -784,7 +784,7 @@ fn is_reexported_framework_duplicate_pair(
         let mut reexp_a: Option<&str> = None;
         let mut reexp_b: Option<&str> = None;
         for ex in &imp_mod.exports {
-            if ex.from != Some(m) {
+            if ex.is_type || ex.from != Some(m) {
                 continue;
             }
             match ex.kind {
@@ -801,8 +801,8 @@ fn is_reexported_framework_duplicate_pair(
                 ExportKind::Local | ExportKind::Namespace => {}
             }
         }
-        let name_a = reexp_a.or_else(|| has_star.then_some(a));
-        let name_b = reexp_b.or_else(|| has_star.then_some(b));
+        let name_a = reexp_a.or_else(|| (has_star && a != "default").then_some(a));
+        let name_b = reexp_b.or_else(|| (has_star && b != "default").then_some(b));
         if let (Some(na), Some(nb)) = (name_a, name_b)
             && cands
                 .iter()

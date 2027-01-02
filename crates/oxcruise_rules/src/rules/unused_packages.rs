@@ -317,9 +317,9 @@ impl Rule for UnusedPackages {
         } else {
             vec![]
         };
-        // Cross-manifest import pairs `(importer_manifest, target_manifest)` for crediting
-        // dependencies of source-only TypeScript workspace siblings.
-        let mut cross_manifest_imports: FxHashSet<(usize, usize)> = FxHashSet::default();
+        // Cross-manifest import pairs `(importer_manifest, target_manifest)` where the app
+        // consumes a TypeScript source runtime entry from a sibling workspace package.
+        let mut cross_manifest_ts_imports: FxHashSet<(usize, usize)> = FxHashSet::default();
         let manifest_by_name: FxHashMap<&str, usize> = manifests
             .iter()
             .enumerate()
@@ -400,15 +400,26 @@ impl Rule for UnusedPackages {
                     target_used.insert(package_name(&e.specifier));
                 }
                 if !is_non_prod {
-                    if let Some(target_m) = g.module(e.to).manifest
-                        && target_m != i
-                    {
-                        cross_manifest_imports.insert((i as usize, target_m as usize));
-                    } else if bare
-                        && let Some(&target_m) = manifest_by_name.get(package_name(&e.specifier))
-                        && target_m != i as usize
-                    {
-                        cross_manifest_imports.insert((i as usize, target_m));
+                    let target_mod = g.module(e.to);
+                    match target_mod.kind {
+                        ModuleKind::Local => {
+                            if let Some(target_m) = target_mod.manifest
+                                && target_m != i
+                                && is_ts_source_path(&target_mod.path)
+                            {
+                                cross_manifest_ts_imports.insert((i as usize, target_m as usize));
+                            }
+                        }
+                        ModuleKind::Unresolved if bare => {
+                            if let Some(&target_m) =
+                                manifest_by_name.get(package_name(&e.specifier))
+                                && target_m != i as usize
+                                && manifests[target_m].has_ts_runtime_entry
+                            {
+                                cross_manifest_ts_imports.insert((i as usize, target_m));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -422,44 +433,23 @@ impl Rule for UnusedPackages {
             .map(|m| m.declared.iter().map(String::as_str).collect())
             .collect();
 
-        // Source-only TypeScript workspace packages (whose `main`/`module`/`exports` point
-        // directly to `.ts`/`.tsx`/`.mts`/`.cts` source files) are compiled by the consuming app;
-        // credit packages used by such siblings against the importing app's manifest when declared.
-        if !cross_manifest_imports.is_empty() {
-            let is_source_ts_pkg: Vec<bool> = manifests
-                .iter()
-                .map(|m| {
-                    m.entry_files.iter().any(|p| {
-                        !p.ends_with(".d.ts")
-                            && !p.ends_with(".d.mts")
-                            && !p.ends_with(".d.cts")
-                            && (p.ends_with(".ts")
-                                || p.ends_with(".tsx")
-                                || p.ends_with(".mts")
-                                || p.ends_with(".cts"))
-                    })
-                })
-                .collect();
-            let pairs: Vec<(usize, usize)> = cross_manifest_imports
-                .into_iter()
-                .filter(|&(_, ws)| is_source_ts_pkg[ws])
-                .collect();
-            if !pairs.is_empty() {
-                let mut changed = true;
-                while changed {
-                    changed = false;
-                    for &(app, ws) in &pairs {
-                        let to_add: Vec<&str> = used[ws]
-                            .iter()
-                            .copied()
-                            .filter(|pkg| {
-                                declared_sets[app].contains(pkg) && !used[app].contains(pkg)
-                            })
-                            .collect();
-                        if !to_add.is_empty() {
-                            used[app].extend(to_add);
-                            changed = true;
-                        }
+        // Source-only TypeScript workspace packages (whose consumed runtime entry is a
+        // `.ts`/`.tsx`/`.mts`/`.cts` source file) are compiled by the consuming app; credit
+        // packages used by such siblings against the importing app's manifest when declared.
+        if !cross_manifest_ts_imports.is_empty() {
+            let pairs: Vec<(usize, usize)> = cross_manifest_ts_imports.into_iter().collect();
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &(app, ws) in &pairs {
+                    let to_add: Vec<&str> = used[ws]
+                        .iter()
+                        .copied()
+                        .filter(|pkg| declared_sets[app].contains(pkg) && !used[app].contains(pkg))
+                        .collect();
+                    if !to_add.is_empty() {
+                        used[app].extend(to_add);
+                        changed = true;
                     }
                 }
             }
@@ -726,6 +716,13 @@ impl Rule for UnusedPackages {
             }
         }
     }
+}
+
+fn is_ts_source_path(p: &str) -> bool {
+    !p.ends_with(".d.ts")
+        && !p.ends_with(".d.mts")
+        && !p.ends_with(".d.cts")
+        && (p.ends_with(".ts") || p.ends_with(".tsx") || p.ends_with(".mts") || p.ends_with(".cts"))
 }
 
 #[cfg(test)]

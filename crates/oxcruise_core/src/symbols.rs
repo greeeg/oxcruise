@@ -203,6 +203,10 @@ pub struct DeclaredManifest {
     /// analysis without exposing them as public package interface entries.
     #[serde(default)]
     pub browser_entries: Vec<String>,
+    /// Whether a runtime entry field (`main`, `module`, scalar `browser`, or `exports` — excluding
+    /// `source`, `bin`, `types`, and `typings`) points directly to a TypeScript source file.
+    #[serde(default)]
+    pub has_ts_runtime_entry: bool,
     /// `outDir` and `rootDir` of the `tsconfig.json` next to it, to map those files back to source.
     pub out_dir: Option<String>,
     pub root_dir: Option<String>,

@@ -4,6 +4,7 @@ use oxc_span::GetSpan;
 use oxc_syntax::module_record::{
     ExportExportName, ExportImportName, ExportLocalName, ImportImportName, ModuleRecord,
 };
+use oxc_syntax::scope::ScopeFlags;
 use oxcruise_core::{DepKinds, ExportMember, MemberKind, ModuleSystem};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -113,6 +114,7 @@ pub(crate) fn collect_module_record(
             imported,
             local,
             is_type: e.is_type,
+            module_system: ModuleSystem::Esm,
             // the AST walk narrows this when it runs
             refs: if b.opts.symbols {
                 UsedRefs::Members(vec![])
@@ -260,6 +262,7 @@ pub(crate) fn collect_ast_stmts<'a>(
             stmt_start: None,
             skip_url_new: None,
             locals: &locals,
+            shadows: ShadowScopes::default(),
         };
         for st in stmts {
             v.visit_statement(st);
@@ -274,6 +277,7 @@ pub(crate) fn collect_ast_stmts<'a>(
         stmt_start: None,
         skip_url_new: None,
         locals: &locals,
+        shadows: ShadowScopes::default(),
         symbols,
     };
     for st in stmts {
@@ -292,6 +296,17 @@ struct LocalBindings<'a> {
 }
 
 impl<'a> LocalBindings<'a> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.url_consts.is_empty() && self.resolve_helpers.is_empty()
+    }
+
+    #[inline]
+    fn contains_name(&self, name: &str) -> bool {
+        self.url_consts.iter().any(|&(k, _)| k == name)
+            || self.resolve_helpers.iter().any(|&(k, _)| k == name)
+    }
+
     fn url_target(&self, name: &str) -> Option<&'a str> {
         self.url_consts
             .iter()
@@ -304,6 +319,148 @@ impl<'a> LocalBindings<'a> {
             .iter()
             .rev()
             .find_map(|&(k, is_cjs)| (k == name).then_some(is_cjs))
+    }
+}
+
+/// Tracks names from [`LocalBindings`] that are shadowed by an inner lexical or function scope.
+/// Stays completely empty (zero allocations) when `LocalBindings` is empty or unshadowed.
+#[derive(Default)]
+struct ShadowScopes<'a> {
+    names: Vec<&'a str>,
+}
+
+impl<'a> ShadowScopes<'a> {
+    #[inline]
+    fn mark(&self) -> usize {
+        self.names.len()
+    }
+
+    #[inline]
+    fn restore(&mut self, mark: usize) {
+        self.names.truncate(mark);
+    }
+
+    #[inline]
+    fn is_shadowed(&self, name: &str) -> bool {
+        self.names.contains(&name)
+    }
+
+    #[inline]
+    fn push_if_tracked(&mut self, name: &'a str, locals: &LocalBindings<'a>) {
+        if locals.contains_name(name) {
+            self.names.push(name);
+        }
+    }
+
+    fn push_pattern(&mut self, pat: &BindingPattern<'a>, locals: &LocalBindings<'a>) {
+        for id in pat.get_binding_identifiers() {
+            self.push_if_tracked(id.name.as_str(), locals);
+        }
+    }
+
+    fn push_params(&mut self, params: &FormalParameters<'a>, locals: &LocalBindings<'a>) {
+        for item in &params.items {
+            self.push_pattern(&item.pattern, locals);
+        }
+        if let Some(rest) = &params.rest {
+            self.push_pattern(&rest.rest.argument, locals);
+        }
+    }
+
+    fn push_block_decls(&mut self, stmts: &[Statement<'a>], locals: &LocalBindings<'a>) {
+        for st in stmts {
+            match st {
+                Statement::VariableDeclaration(v) => {
+                    for d in &v.declarations {
+                        self.push_pattern(&d.id, locals);
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        self.push_if_tracked(id.name.as_str(), locals);
+                    }
+                }
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        self.push_if_tracked(id.name.as_str(), locals);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Collect `var` bindings hoisted to the enclosing function body from nested statements.
+    fn push_hoisted_vars(&mut self, stmts: &[Statement<'a>], locals: &LocalBindings<'a>) {
+        for st in stmts {
+            self.push_hoisted_vars_stmt(st, locals);
+        }
+    }
+
+    fn push_hoisted_vars_stmt(&mut self, st: &Statement<'a>, locals: &LocalBindings<'a>) {
+        match st {
+            Statement::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Var => {
+                for d in &v.declarations {
+                    self.push_pattern(&d.id, locals);
+                }
+            }
+            Statement::BlockStatement(b) => self.push_hoisted_vars(&b.body, locals),
+            Statement::IfStatement(i) => {
+                self.push_hoisted_vars_stmt(&i.consequent, locals);
+                if let Some(alt) = &i.alternate {
+                    self.push_hoisted_vars_stmt(alt, locals);
+                }
+            }
+            Statement::ForStatement(f) => {
+                if let Some(ForStatementInit::VariableDeclaration(v)) = &f.init
+                    && v.kind == VariableDeclarationKind::Var
+                {
+                    for d in &v.declarations {
+                        self.push_pattern(&d.id, locals);
+                    }
+                }
+                self.push_hoisted_vars_stmt(&f.body, locals);
+            }
+            Statement::ForInStatement(f) => {
+                if let ForStatementLeft::VariableDeclaration(v) = &f.left
+                    && v.kind == VariableDeclarationKind::Var
+                {
+                    for d in &v.declarations {
+                        self.push_pattern(&d.id, locals);
+                    }
+                }
+                self.push_hoisted_vars_stmt(&f.body, locals);
+            }
+            Statement::ForOfStatement(f) => {
+                if let ForStatementLeft::VariableDeclaration(v) = &f.left
+                    && v.kind == VariableDeclarationKind::Var
+                {
+                    for d in &v.declarations {
+                        self.push_pattern(&d.id, locals);
+                    }
+                }
+                self.push_hoisted_vars_stmt(&f.body, locals);
+            }
+            Statement::WhileStatement(w) => self.push_hoisted_vars_stmt(&w.body, locals),
+            Statement::DoWhileStatement(w) => self.push_hoisted_vars_stmt(&w.body, locals),
+            Statement::LabeledStatement(l) => self.push_hoisted_vars_stmt(&l.body, locals),
+            Statement::WithStatement(w) => self.push_hoisted_vars_stmt(&w.body, locals),
+            Statement::TryStatement(t) => {
+                self.push_hoisted_vars(&t.block.body, locals);
+                if let Some(h) = &t.handler {
+                    self.push_hoisted_vars(&h.body.body, locals);
+                }
+                if let Some(fin) = &t.finalizer {
+                    self.push_hoisted_vars(&fin.body, locals);
+                }
+            }
+            Statement::SwitchStatement(s) => {
+                for case in &s.cases {
+                    self.push_hoisted_vars(&case.consequent, locals);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -454,6 +611,7 @@ fn collect_top_level_requires<'a>(
                         imported: "*".to_string(),
                         local: Some(name.to_string()),
                         is_type: false,
+                        module_system: ModuleSystem::Cjs,
                         refs: UsedRefs::Members(vec![]),
                     });
                     symbols.slots.insert(
@@ -473,8 +631,12 @@ fn collect_top_level_requires<'a>(
                     for prop in &obj.properties {
                         match &prop.key {
                             PropertyKey::StaticIdentifier(id) => names.push(id.name.as_str()),
-                            PropertyKey::StringLiteral(s) => {
-                                if let Some(v) = s.value.as_str() {
+                            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                                // Dotted keys (`"a.b"`) collide with `exports.rs`'s `export.member`
+                                // encoding, so leave the require unbound to keep it opaque.
+                                if let Some(v) = s.value.as_str()
+                                    && !v.contains('.')
+                                {
                                     names.push(v);
                                 } else {
                                     all_static = false;
@@ -494,6 +656,7 @@ fn collect_top_level_requires<'a>(
                                 imported: k.to_string(),
                                 local: None,
                                 is_type: false,
+                                module_system: ModuleSystem::Cjs,
                                 refs: UsedRefs::Opaque,
                             });
                         }
@@ -951,6 +1114,7 @@ struct DepsVisitor<'a, 'b, 's> {
     stmt_start: Option<u32>,
     skip_url_new: Option<oxc_span::Span>,
     locals: &'a LocalBindings<'a>,
+    shadows: ShadowScopes<'a>,
 }
 
 impl DepsVisitor<'_, '_, '_> {
@@ -973,6 +1137,112 @@ impl<'a> Visit<'a> for DepsVisitor<'a, '_, '_> {
     fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
     fn visit_export_from_declaration(&mut self, _it: &ExportFromDeclaration<'a>) {}
 
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_block_statement(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        self.shadows.push_block_decls(&it.body, self.locals);
+        walk::walk_block_statement(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        if self.locals.is_empty() {
+            walk::walk_function(self, it, flags);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if it.is_expression()
+            && let Some(id) = &it.id
+        {
+            self.shadows.push_if_tracked(id.name.as_str(), self.locals);
+        }
+        self.shadows.push_params(&it.params, self.locals);
+        if let Some(body) = &it.body {
+            self.shadows.push_block_decls(&body.statements, self.locals);
+            self.shadows
+                .push_hoisted_vars(&body.statements, self.locals);
+        }
+        walk::walk_function(self, it, flags);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_arrow_function_expression(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        self.shadows.push_params(&it.params, self.locals);
+        if let ArrowFunctionBody::FunctionBody(body) = &it.body {
+            self.shadows.push_block_decls(&body.statements, self.locals);
+            self.shadows
+                .push_hoisted_vars(&body.statements, self.locals);
+        }
+        walk::walk_arrow_function_expression(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_catch_clause(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if let Some(param) = &it.param {
+            self.shadows.push_pattern(&param.pattern, self.locals);
+        }
+        walk::walk_catch_clause(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_for_statement(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if let Some(ForStatementInit::VariableDeclaration(v)) = &it.init {
+            for d in &v.declarations {
+                self.shadows.push_pattern(&d.id, self.locals);
+            }
+        }
+        walk::walk_for_statement(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_for_in_statement(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if let ForStatementLeft::VariableDeclaration(v) = &it.left {
+            for d in &v.declarations {
+                self.shadows.push_pattern(&d.id, self.locals);
+            }
+        }
+        walk::walk_for_in_statement(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_for_of_statement(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if let ForStatementLeft::VariableDeclaration(v) = &it.left {
+            for d in &v.declarations {
+                self.shadows.push_pattern(&d.id, self.locals);
+            }
+        }
+        walk::walk_for_of_statement(self, it);
+        self.shadows.restore(mark);
+    }
+
     fn visit_statement(&mut self, it: &Statement<'a>) {
         let prev = self.stmt_start;
         self.stmt_start = Some(it.span().start);
@@ -982,9 +1252,14 @@ impl<'a> Visit<'a> for DepsVisitor<'a, '_, '_> {
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
         let prev_skip = self.skip_url_new;
-        if let Some(span) =
-            visit_import_expr_deps(it, self.b, self.offset, self.stmt_start, self.locals)
-        {
+        if let Some(span) = visit_import_expr_deps(
+            it,
+            self.b,
+            self.offset,
+            self.stmt_start,
+            self.locals,
+            &self.shadows,
+        ) {
             self.skip_url_new = Some(span);
         }
         walk::walk_import_expression(self, it);
@@ -992,7 +1267,14 @@ impl<'a> Visit<'a> for DepsVisitor<'a, '_, '_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        visit_call_deps(it, self.b, self.offset, self.stmt_start, self.locals);
+        visit_call_deps(
+            it,
+            self.b,
+            self.offset,
+            self.stmt_start,
+            self.locals,
+            &self.shadows,
+        );
         walk::walk_call_expression(self, it);
     }
 
@@ -1040,6 +1322,7 @@ fn visit_call_deps(
     offset: u32,
     stmt_start: Option<u32>,
     locals: &LocalBindings<'_>,
+    shadows: &ShadowScopes<'_>,
 ) {
     if let Some(lit) = it.common_js_require() {
         if let Some(v) = lit.value.as_str() {
@@ -1120,6 +1403,7 @@ fn visit_call_deps(
     }
     if !locals.resolve_helpers.is_empty()
         && let Expression::Identifier(id) = it.callee.without_parentheses()
+        && !shadows.is_shadowed(id.name.as_str())
         && let Some(is_cjs) = locals.resolve_helper_is_cjs(id.name.as_str())
         && let Some(first) = it.arguments.first().and_then(|a| a.as_expression())
         && let Some(spec) = static_string(first)
@@ -1234,6 +1518,7 @@ fn visit_import_expr_deps(
     offset: u32,
     stmt_start: Option<u32>,
     locals: &LocalBindings<'_>,
+    shadows: &ShadowScopes<'_>,
 ) -> Option<oxc_span::Span> {
     if let Some(s) = static_string(&it.source) {
         push_dep_at(
@@ -1259,7 +1544,7 @@ fn visit_import_expr_deps(
         );
         return None;
     }
-    if let Some((t, span, new_span)) = import_url_target(&it.source, locals) {
+    if let Some((t, span, new_span)) = import_url_target(&it.source, locals, shadows) {
         push_dep_at(
             b,
             offset,
@@ -1306,6 +1591,7 @@ struct AstVisitor<'a, 'b, 's> {
     stmt_start: Option<u32>,
     skip_url_new: Option<oxc_span::Span>,
     locals: &'a LocalBindings<'a>,
+    shadows: ShadowScopes<'a>,
     symbols: Symbols<'a>,
 }
 
@@ -1653,32 +1939,37 @@ fn static_or_query_busted_relative_path<'a>(
 fn import_url_target<'a>(
     e: &'a Expression<'a>,
     locals: &LocalBindings<'a>,
+    shadows: &ShadowScopes<'a>,
 ) -> Option<(&'a str, oxc_span::Span, Option<oxc_span::Span>)> {
     match e.without_parentheses() {
         Expression::NewExpression(ne) => {
             url_target(ne).map(|t| (t, ne.arguments[0].span(), Some(ne.span)))
         }
-        Expression::Identifier(id) if !locals.url_consts.is_empty() => locals
-            .url_target(id.name.as_str())
-            .map(|t| (t, id.span, None)),
+        Expression::Identifier(id)
+            if !locals.url_consts.is_empty() && !shadows.is_shadowed(id.name.as_str()) =>
+        {
+            locals
+                .url_target(id.name.as_str())
+                .map(|t| (t, id.span, None))
+        }
         Expression::StaticMemberExpression(m)
             if matches!(m.property.name.as_str(), "href" | "pathname") =>
         {
-            import_url_target(&m.object, locals)
+            import_url_target(&m.object, locals, shadows)
         }
         Expression::CallExpression(c) => {
             if c.arguments.is_empty()
                 && let Expression::StaticMemberExpression(m) = c.callee.without_parentheses()
                 && m.property.name == "toString"
             {
-                return import_url_target(&m.object, locals);
+                return import_url_target(&m.object, locals, shadows);
             }
             if c.arguments.len() == 1
                 && matches!(c.callee.without_parentheses(), Expression::Identifier(i) if i.name == "String")
             {
                 return c.arguments[0]
                     .as_expression()
-                    .and_then(|arg| import_url_target(arg, locals));
+                    .and_then(|arg| import_url_target(arg, locals, shadows));
             }
             None
         }
@@ -1815,6 +2106,7 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
                 imported: it.property.name.to_string(),
                 local: None,
                 is_type: false,
+                module_system: ModuleSystem::Cjs,
                 refs: UsedRefs::Opaque,
             });
             self.symbols.bound_requires.push(call.span.start);
@@ -1921,6 +2213,112 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
         walk::walk_export_declaration(self, it);
     }
 
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_block_statement(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        self.shadows.push_block_decls(&it.body, self.locals);
+        walk::walk_block_statement(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        if self.locals.is_empty() {
+            walk::walk_function(self, it, flags);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if it.is_expression()
+            && let Some(id) = &it.id
+        {
+            self.shadows.push_if_tracked(id.name.as_str(), self.locals);
+        }
+        self.shadows.push_params(&it.params, self.locals);
+        if let Some(body) = &it.body {
+            self.shadows.push_block_decls(&body.statements, self.locals);
+            self.shadows
+                .push_hoisted_vars(&body.statements, self.locals);
+        }
+        walk::walk_function(self, it, flags);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_arrow_function_expression(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        self.shadows.push_params(&it.params, self.locals);
+        if let ArrowFunctionBody::FunctionBody(body) = &it.body {
+            self.shadows.push_block_decls(&body.statements, self.locals);
+            self.shadows
+                .push_hoisted_vars(&body.statements, self.locals);
+        }
+        walk::walk_arrow_function_expression(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_catch_clause(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if let Some(param) = &it.param {
+            self.shadows.push_pattern(&param.pattern, self.locals);
+        }
+        walk::walk_catch_clause(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_for_statement(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if let Some(ForStatementInit::VariableDeclaration(v)) = &it.init {
+            for d in &v.declarations {
+                self.shadows.push_pattern(&d.id, self.locals);
+            }
+        }
+        walk::walk_for_statement(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_for_in_statement(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if let ForStatementLeft::VariableDeclaration(v) = &it.left {
+            for d in &v.declarations {
+                self.shadows.push_pattern(&d.id, self.locals);
+            }
+        }
+        walk::walk_for_in_statement(self, it);
+        self.shadows.restore(mark);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        if self.locals.is_empty() {
+            walk::walk_for_of_statement(self, it);
+            return;
+        }
+        let mark = self.shadows.mark();
+        if let ForStatementLeft::VariableDeclaration(v) = &it.left {
+            for d in &v.declarations {
+                self.shadows.push_pattern(&d.id, self.locals);
+            }
+        }
+        walk::walk_for_of_statement(self, it);
+        self.shadows.restore(mark);
+    }
+
     fn visit_statement(&mut self, it: &Statement<'a>) {
         let prev = self.stmt_start;
         self.stmt_start = Some(it.span().start);
@@ -1930,9 +2328,14 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
         let prev_skip = self.skip_url_new;
-        if let Some(span) =
-            visit_import_expr_deps(it, self.b, self.offset, self.stmt_start, self.locals)
-        {
+        if let Some(span) = visit_import_expr_deps(
+            it,
+            self.b,
+            self.offset,
+            self.stmt_start,
+            self.locals,
+            &self.shadows,
+        ) {
             self.skip_url_new = Some(span);
         }
         walk::walk_import_expression(self, it);
@@ -1940,7 +2343,14 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        visit_call_deps(it, self.b, self.offset, self.stmt_start, self.locals);
+        visit_call_deps(
+            it,
+            self.b,
+            self.offset,
+            self.stmt_start,
+            self.locals,
+            &self.shadows,
+        );
         if let Some(lit) = it.common_js_require() {
             if let Some(spec) = lit.value.as_str()
                 && !self.symbols.bound_requires.contains(&it.span.start)
@@ -1950,6 +2360,7 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
                     imported: "*".to_string(),
                     local: None,
                     is_type: false,
+                    module_system: ModuleSystem::Cjs,
                     refs: UsedRefs::Opaque,
                 });
             }
@@ -1959,6 +2370,7 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
                 imported: "*".to_string(),
                 local: None,
                 is_type: false,
+                module_system: ModuleSystem::Cjs,
                 refs: UsedRefs::Opaque,
             });
         }
@@ -2004,6 +2416,7 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
                 imported,
                 local: None,
                 is_type: true,
+                module_system: ModuleSystem::Esm,
                 refs: UsedRefs::Opaque,
             });
             if let Some(args) = &imp.type_arguments {
@@ -2031,6 +2444,7 @@ impl<'a> Visit<'a> for AstVisitor<'a, '_, '_> {
                 imported,
                 local: None,
                 is_type: true,
+                module_system: ModuleSystem::Esm,
                 refs,
             });
         }

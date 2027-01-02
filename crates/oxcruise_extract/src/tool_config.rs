@@ -1663,7 +1663,7 @@ fn extract_jest_object(
         return;
     };
 
-    // Single string fields (path or package)
+    // Single string fields (path or package, or conditional string alternatives)
     for key in [
         "globalSetup",
         "globalTeardown",
@@ -1676,18 +1676,18 @@ fn extract_jest_object(
         "prettierPath",
         "preset",
     ] {
-        if let Some(s) = obj.get(key).and_then(Value::as_str) {
-            classify_jest_ref(s, entries, packages);
+        if let Some(val) = obj.get(key) {
+            for_each_str_value(val, |s| classify_jest_ref(s, entries, packages));
         }
     }
 
     // `testEnvironment`
-    if let Some(env) = obj.get("testEnvironment").and_then(Value::as_str) {
-        match env {
+    if let Some(env_val) = obj.get("testEnvironment") {
+        for_each_str_value(env_val, |env| match env {
             "node" => {}
             "jsdom" => packages.push("jest-environment-jsdom".to_string()),
             other => classify_jest_ref(other, entries, packages),
-        }
+        });
     }
 
     // String array fields
@@ -1720,20 +1720,41 @@ fn extract_jest_object(
         }
     }
 
-    // `transform`: `{ pattern: string | [string, options] }`
+    // `transform`: `{ pattern: string | [string, options] }` (and conditional alternatives)
     if let Some(map) = obj.get("transform").and_then(Value::as_object) {
-        for v in map.values() {
-            let (s, opts) = match v {
-                Value::String(s) => (Some(s.as_str()), None),
-                Value::Array(a) => (a.first().and_then(Value::as_str), a.get(1)),
-                _ => (None, None),
-            };
-            if let Some(s) = s {
-                classify_jest_ref(s, entries, packages);
-                if let Some(opts) = opts {
-                    extract_jest_transformer_options(s, opts, entries, packages);
+        let mut handle_transform = |v: &Value| match v {
+            Value::String(s) => classify_jest_ref(s, entries, packages),
+            Value::Array(a) => {
+                if let Some(s) = a.first().and_then(Value::as_str)
+                    && a.get(1).is_some_and(Value::is_object)
+                {
+                    classify_jest_ref(s, entries, packages);
+                    if let Some(opts) = a.get(1) {
+                        extract_jest_transformer_options(s, opts, entries, packages);
+                    }
+                } else {
+                    for item in a {
+                        match item {
+                            Value::String(s) => classify_jest_ref(s, entries, packages),
+                            Value::Array(inner) => {
+                                if let Some(s) = inner.first().and_then(Value::as_str) {
+                                    classify_jest_ref(s, entries, packages);
+                                    if let Some(opts) = inner.get(1) {
+                                        extract_jest_transformer_options(
+                                            s, opts, entries, packages,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
+            _ => {}
+        };
+        for v in map.values() {
+            handle_transform(v);
         }
     }
 
@@ -1924,14 +1945,14 @@ fn extract_vitest_test_block(
         }
     }
 
-    if let Some(env) = obj.get("environment").and_then(Value::as_str) {
-        match env {
+    if let Some(env_val) = obj.get("environment") {
+        for_each_str_value(env_val, |env| match env {
             "node" | "threads" | "forks" | "vmThreads" | "vmForks" => {}
             "jsdom" => packages.push("jsdom".to_string()),
             "happy-dom" => packages.push("happy-dom".to_string()),
             "edge-runtime" => packages.push("@edge-runtime/vm".to_string()),
             other => classify_rel_or_pkg(other, entries, packages),
-        }
+        });
     }
 
     if let Some(reporters) = obj.get("reporters") {
@@ -1974,21 +1995,17 @@ fn extract_vitest_test_block(
         }
     }
 
-    if let Some(runner) = obj.get("runner").and_then(Value::as_str) {
-        classify_rel_or_pkg(runner, entries, packages);
+    if let Some(runner) = obj.get("runner") {
+        for_each_str_value(runner, |r| classify_rel_or_pkg(r, entries, packages));
     }
 
-    if let Some(seq) = obj
-        .get("sequence")
-        .and_then(|s| s.get("sequencer"))
-        .and_then(Value::as_str)
-    {
-        classify_rel_or_pkg(seq, entries, packages);
+    if let Some(seq) = obj.get("sequence").and_then(|s| s.get("sequencer")) {
+        for_each_str_value(seq, |s| classify_rel_or_pkg(s, entries, packages));
     }
 
     if let Some(cov) = obj.get("coverage") {
-        if let Some(provider) = cov.get("provider").and_then(Value::as_str) {
-            match provider {
+        if let Some(provider_val) = cov.get("provider") {
+            for_each_str_value(provider_val, |provider| match provider {
                 "v8" => packages.push("@vitest/coverage-v8".to_string()),
                 "istanbul" => packages.push("@vitest/coverage-istanbul".to_string()),
                 "custom" => {}
@@ -1997,16 +2014,16 @@ fn extract_vitest_test_block(
                         packages.push(pkg);
                     }
                 }
-            }
+            });
         }
-        if let Some(custom) = cov.get("customProviderModule").and_then(Value::as_str) {
-            classify_rel_or_pkg(custom, entries, packages);
+        if let Some(custom) = cov.get("customProviderModule") {
+            for_each_str_value(custom, |c| classify_rel_or_pkg(c, entries, packages));
         }
     }
 
     if let Some(browser) = obj.get("browser") {
-        if let Some(provider) = browser.get("provider").and_then(Value::as_str) {
-            match provider {
+        if let Some(provider_val) = browser.get("provider") {
+            for_each_str_value(provider_val, |provider| match provider {
                 "playwright" => packages.push("playwright".to_string()),
                 "webdriverio" => packages.push("webdriverio".to_string()),
                 other => {
@@ -2014,7 +2031,7 @@ fn extract_vitest_test_block(
                         packages.push(pkg);
                     }
                 }
-            }
+            });
         }
         if let Some(instances) = browser.get("instances").and_then(Value::as_array) {
             for inst in instances {
@@ -2077,13 +2094,13 @@ pub fn extract_playwright_config(val: &Value, imports: &[String]) -> ToolConfigF
             }
         }
 
-        if let Some(dir) = obj.get("testDir").and_then(Value::as_str) {
-            push_playwright_test_dir(dir, &mut entries);
+        if let Some(dir) = obj.get("testDir") {
+            for_each_str_value(dir, |d| push_playwright_test_dir(d, &mut entries));
         }
         if let Some(projects) = obj.get("projects").and_then(Value::as_array) {
             for proj in projects {
-                if let Some(dir) = proj.get("testDir").and_then(Value::as_str) {
-                    push_playwright_test_dir(dir, &mut entries);
+                if let Some(dir) = proj.get("testDir") {
+                    for_each_str_value(dir, |d| push_playwright_test_dir(d, &mut entries));
                 }
             }
         }
@@ -3240,8 +3257,8 @@ pub fn extract_semantic_release_config(val: &Value, imports: &[String]) -> ToolC
                 classify_rel_or_pkg(&s, &mut entries, &mut packages);
             }
         }
-        if let Some(preset) = obj.get("preset").and_then(Value::as_str) {
-            push_preset(preset, &mut packages);
+        if let Some(preset) = obj.get("preset") {
+            for_each_str_value(preset, |p| push_preset(p, &mut packages));
         }
         if let Some(plugins) = obj.get("plugins").and_then(Value::as_array) {
             for item in plugins {
@@ -3603,8 +3620,10 @@ pub fn extract_oclif_config(val: &Value) -> ToolConfigFact {
                 }
             }
         }
-        if let Some(help) = obj.get("helpClass").and_then(Value::as_str) {
-            classify_rel_or_pkg(help, &mut entries, &mut packages);
+        if let Some(help) = obj.get("helpClass") {
+            for_each_str_value(help, |h| {
+                classify_rel_or_pkg(h, &mut entries, &mut packages);
+            });
         }
     }
     finish_fact("oclif", entries, packages)
@@ -3950,6 +3969,22 @@ fn collect_string_leaves(v: &Value, out: &mut Vec<String>) {
         Value::String(s) if !s.is_empty() => out.push(s.clone()),
         Value::Array(a) => a.iter().for_each(|x| collect_string_leaves(x, out)),
         Value::Object(o) => o.values().for_each(|x| collect_string_leaves(x, out)),
+        _ => {}
+    }
+}
+
+/// Visit a single string value or an array of string alternatives produced by
+/// `combine_branch_values` (e.g. `process.env.CI ? "./a.ts" : "./b.ts"`).
+fn for_each_str_value(val: &Value, mut f: impl FnMut(&str)) {
+    match val {
+        Value::String(s) => f(s),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    f(s);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -5109,5 +5144,36 @@ main = "src/not-a-prod-entry.ts"
         );
         assert_eq!(oclif_fact.packages, ["@oclif/plugin-help"]);
         assert!(!oclif_fact.entries.is_empty());
+
+        // Conditional scalar alternatives in Jest/Vitest preserve both branches.
+        let cond_jest = eval(
+            "jest.config.js",
+            r#"
+            module.exports = {
+                resolver: process.env.CI ? "./tools/resolve-ci.ts" : "./tools/resolve-dev.ts",
+                testEnvironment: process.env.BROWSER ? "jsdom" : "./tools/custom-env.ts",
+                transform: {
+                    "^.+\\.tsx?$": process.env.SWC ? "@swc/jest" : "ts-jest",
+                },
+            };
+            "#,
+        );
+        let cond_jest_fact = extract_jest_config(&cond_jest.value, &cond_jest.imports);
+        for entry in [
+            "tools/resolve-ci.ts",
+            "tools/resolve-dev.ts",
+            "tools/custom-env.ts",
+        ] {
+            assert!(
+                cond_jest_fact.entries.contains(&entry.to_string()),
+                "missing conditional entry {entry} in {cond_jest_fact:?}"
+            );
+        }
+        for pkg in ["jest-environment-jsdom", "@swc/jest", "ts-jest"] {
+            assert!(
+                cond_jest_fact.packages.contains(&pkg.to_string()),
+                "missing conditional pkg {pkg} in {cond_jest_fact:?}"
+            );
+        }
     }
 }

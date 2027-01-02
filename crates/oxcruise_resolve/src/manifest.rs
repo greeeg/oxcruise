@@ -230,53 +230,71 @@ impl Manifest {
         declared.dedup();
 
         let json_text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-        let (entry_files, browser_entries, mut script_uses, extra_pkgs, doc) = if need_doc {
-            let doc = serde_json::from_str::<serde_json::Value>(json_text).ok();
-            let (entry_files, browser_entries) = doc
-                .as_ref()
-                .map(manifest_entries_from_doc)
-                .unwrap_or_default();
-            let extra_pkgs = if peers {
-                doc.as_ref()
-                    .map(install_override_packages_from_doc)
-                    .unwrap_or_default()
-            } else {
-                vec![]
-            };
-            let script_uses = if peers {
-                doc.as_ref()
-                    .map(scripts_from_doc)
-                    .map(|s| crate::scripts::extract_script_uses(&s))
-                    .unwrap_or_default()
-            } else {
-                Default::default()
-            };
-            (entry_files, browser_entries, script_uses, extra_pkgs, doc)
-        } else if peers {
-            let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
-            let (entry_files, browser_entries, extra_pkgs) = extras.into_entries_and_packages();
-            let script_uses = {
-                let pkg_scripts = serde_json::from_str::<PkgScripts>(json_text).unwrap_or_default();
-                let mut scripts = pkg_scripts.scripts.0;
-                append_wireit_commands(&mut scripts, pkg_scripts.wireit.as_ref());
-                if scripts.is_empty() {
-                    Default::default()
+        let (entry_files, browser_entries, has_ts_runtime_entry, mut script_uses, extra_pkgs, doc) =
+            if need_doc {
+                let doc = serde_json::from_str::<serde_json::Value>(json_text).ok();
+                let (entry_files, browser_entries, has_ts_runtime_entry) = doc
+                    .as_ref()
+                    .map(manifest_entries_from_doc)
+                    .unwrap_or_default();
+                let extra_pkgs = if peers {
+                    doc.as_ref()
+                        .map(install_override_packages_from_doc)
+                        .unwrap_or_default()
                 } else {
-                    crate::scripts::extract_script_uses(&scripts)
-                }
+                    vec![]
+                };
+                let script_uses = if peers {
+                    doc.as_ref()
+                        .map(scripts_from_doc)
+                        .map(|s| crate::scripts::extract_script_uses(&s))
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                (
+                    entry_files,
+                    browser_entries,
+                    has_ts_runtime_entry,
+                    script_uses,
+                    extra_pkgs,
+                    doc,
+                )
+            } else if peers {
+                let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
+                let (entry_files, browser_entries, has_ts_runtime_entry, extra_pkgs) =
+                    extras.into_entries_and_packages();
+                let script_uses = {
+                    let pkg_scripts =
+                        serde_json::from_str::<PkgScripts>(json_text).unwrap_or_default();
+                    let mut scripts = pkg_scripts.scripts.0;
+                    append_wireit_commands(&mut scripts, pkg_scripts.wireit.as_ref());
+                    if scripts.is_empty() {
+                        Default::default()
+                    } else {
+                        crate::scripts::extract_script_uses(&scripts)
+                    }
+                };
+                (
+                    entry_files,
+                    browser_entries,
+                    has_ts_runtime_entry,
+                    script_uses,
+                    extra_pkgs,
+                    None,
+                )
+            } else {
+                let entries = serde_json::from_str::<PkgEntries>(json_text).unwrap_or_default();
+                let (entry_files, browser_entries, has_ts_runtime_entry) = entries.into_entries();
+                (
+                    entry_files,
+                    browser_entries,
+                    has_ts_runtime_entry,
+                    Default::default(),
+                    vec![],
+                    None,
+                )
             };
-            (entry_files, browser_entries, script_uses, extra_pkgs, None)
-        } else {
-            let entries = serde_json::from_str::<PkgEntries>(json_text).unwrap_or_default();
-            let (entry_files, browser_entries) = entries.into_entries();
-            (
-                entry_files,
-                browser_entries,
-                Default::default(),
-                vec![],
-                None,
-            )
-        };
         if peers {
             if !extra_pkgs.is_empty() {
                 script_uses.packages.extend(extra_pkgs);
@@ -337,6 +355,7 @@ impl Manifest {
             declared,
             entry_files,
             browser_entries,
+            has_ts_runtime_entry,
             out_dir,
             root_dir,
             script_bins: script_uses.bins,
@@ -860,8 +879,23 @@ fn normalize_manifest_entries(raw: impl IntoIterator<Item = String>) -> Vec<Stri
     out
 }
 
+fn is_ts_runtime_path(p: &str) -> bool {
+    !p.ends_with(".d.ts")
+        && !p.ends_with(".d.mts")
+        && !p.ends_with(".d.cts")
+        && (p.ends_with(".ts") || p.ends_with(".tsx") || p.ends_with(".mts") || p.ends_with(".cts"))
+}
+
 impl PkgEntries {
-    fn into_entries(self) -> (Vec<String>, Vec<String>) {
+    fn into_entries(self) -> (Vec<String>, Vec<String>, bool) {
+        let has_ts_runtime_entry = self
+            .main
+            .0
+            .iter()
+            .chain(self.module.0.iter())
+            .chain(self.browser.scalar_entry.iter())
+            .chain(self.exports.0.iter())
+            .any(|p| is_ts_runtime_path(p));
         let entry_files = normalize_manifest_entries(
             self.main
                 .0
@@ -875,7 +909,7 @@ impl PkgEntries {
                 .chain(self.exports.0),
         );
         let browser_entries = normalize_manifest_entries(self.browser.map_entries);
-        (entry_files, browser_entries)
+        (entry_files, browser_entries, has_ts_runtime_entry)
     }
 }
 
@@ -892,7 +926,7 @@ struct PkgExtras {
 }
 
 impl PkgExtras {
-    fn into_entries_and_packages(mut self) -> (Vec<String>, Vec<String>, Vec<String>) {
+    fn into_entries_and_packages(mut self) -> (Vec<String>, Vec<String>, bool, Vec<String>) {
         let mut pkgs = std::mem::take(&mut self.entries.browser.packages);
         if let Some(ref ov) = self.overrides {
             collect_override_packages(ov, &mut pkgs);
@@ -908,10 +942,10 @@ impl PkgExtras {
                 collect_override_packages(patched, &mut pkgs);
             }
         }
-        let (entry_files, browser_entries) = self.entries.into_entries();
+        let (entry_files, browser_entries, has_ts_runtime_entry) = self.entries.into_entries();
         pkgs.sort();
         pkgs.dedup();
-        (entry_files, browser_entries, pkgs)
+        (entry_files, browser_entries, has_ts_runtime_entry, pkgs)
     }
 }
 
@@ -1198,7 +1232,7 @@ struct PkgScripts {
 
 /// The files a package.json publishes (`main`, `module`, scalar `browser`, `types`, `bin`,
 /// `exports`) separated from local replacement targets in an object `"browser"` map.
-fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<String>, bool) {
     fn collect(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) => out.push(s.clone()),
@@ -1207,18 +1241,37 @@ fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<Strin
             _ => {}
         }
     }
+    fn has_ts_runtime_export(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => is_ts_runtime_path(s),
+            serde_json::Value::Array(a) => a.iter().any(has_ts_runtime_export),
+            serde_json::Value::Object(o) => o
+                .iter()
+                .any(|(k, val)| k != "types" && has_ts_runtime_export(val)),
+            _ => false,
+        }
+    }
     let mut raw = vec![];
     let mut raw_browser = vec![];
+    let mut has_ts_runtime_entry = false;
     for key in [
         "main", "module", "types", "typings", "source", "bin", "exports",
     ] {
         if let Some(v) = doc.get(key) {
+            if matches!(key, "main" | "module" | "exports") && has_ts_runtime_export(v) {
+                has_ts_runtime_entry = true;
+            }
             collect(v, &mut raw);
         }
     }
     if let Some(browser) = doc.get("browser") {
         match browser {
-            serde_json::Value::String(s) => raw.push(s.clone()),
+            serde_json::Value::String(s) => {
+                if is_ts_runtime_path(s) {
+                    has_ts_runtime_entry = true;
+                }
+                raw.push(s.clone());
+            }
             serde_json::Value::Object(o) => {
                 for v in o.values() {
                     if let Some(s) = v.as_str()
@@ -1234,6 +1287,7 @@ fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<Strin
     (
         normalize_manifest_entries(raw),
         normalize_manifest_entries(raw_browser),
+        has_ts_runtime_entry,
     )
 }
 

@@ -215,7 +215,29 @@ fn collect_extended_tsconfig_facts(
                 let Ok(ext_val) = serde_json::from_str::<Value>(&strip_jsonc(&source)) else {
                     break;
                 };
-                push_fact(extract_tsconfig(&ext_val));
+                let mut fact = extract_tsconfig(&ext_val);
+                if let Some(parent) = cand.parent()
+                    && parent != start_dir
+                    && !fact.entries.is_empty()
+                {
+                    let base = oxcruise_resolve::simplify_path(start_dir);
+                    fact.entries = fact
+                        .entries
+                        .into_iter()
+                        .map(|entry| {
+                            if Path::new(&entry).is_absolute() {
+                                entry
+                            } else {
+                                let abs = oxcruise_resolve::simplify_path(&parent.join(&entry));
+                                oxcruise_resolve::relative_to(&base, &abs)
+                            }
+                        })
+                        .filter(|e| !e.is_empty() && e != ".")
+                        .collect();
+                    fact.entries.sort();
+                    fact.entries.dedup();
+                }
+                push_fact(fact);
                 if let Some(parent) = cand.parent() {
                     queue.push_back((parent.to_path_buf(), ext_val, depth + 1));
                 }
@@ -292,7 +314,7 @@ pub(crate) fn discover_with_canon_root(
         }
         let Some(kind) = classify_config_file(name) else {
             // Shared TypeScript configs not named `tsconfig*.json` (e.g. `node.json`, `base.json`).
-            if is_candidate_shared_tsconfig(name) {
+            if is_candidate_shared_tsconfig_name(name) {
                 let path = dir.join(name);
                 if let Ok(source) =
                     read_file_to_string(&path, canon_root, canon_dir.as_deref(), overlay)
@@ -301,6 +323,14 @@ pub(crate) fn discover_with_canon_root(
                     && is_tsconfig_shape(&val)
                 {
                     push_fact(extract_tsconfig(&val));
+                    collect_extended_tsconfig_facts(
+                        dir,
+                        &val,
+                        canon_root,
+                        canon_dir.as_deref(),
+                        overlay,
+                        &mut push_fact,
+                    );
                 }
             }
             continue;
@@ -772,9 +802,30 @@ fn is_json_config(name: &str) -> bool {
         || name.ends_with(".jsonc")
 }
 
+/// Whether `path` is a known static tool config file inspected by [`discover`] (excluding
+/// `tsconfig*.json` / `jsconfig*.json`, which are handled as resolve configs).
+pub fn is_known_tool_config_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        == Some(".storybook")
+        && is_js_config_stem(name, "main")
+    {
+        return true;
+    }
+    matches!(
+        classify_config_file(name),
+        Some(kind) if !matches!(kind, ConfigKind::Tsconfig)
+    )
+}
+
 /// Whether `name` is a non-standard `.json` file next to `package.json` that could be a shared
 /// TypeScript config (e.g. `node.json`, `base.json`, `react-library.json`).
-fn is_candidate_shared_tsconfig(name: &str) -> bool {
+pub fn is_candidate_shared_tsconfig_name(name: &str) -> bool {
     if !name.ends_with(".json") {
         return false;
     }
@@ -797,6 +848,15 @@ fn is_candidate_shared_tsconfig(name: &str) -> bool {
             | ".oxlintrc.json"
             | ".oxfmtrc.json"
     )
+}
+
+/// Whether `source` is JSONC with a TypeScript config shape (`compilerOptions` object or
+/// tsconfig-style `extends`).
+pub fn is_tsconfig_source(source: &str) -> bool {
+    (source.contains("\"compilerOptions\"") || source.contains("\"extends\""))
+        && serde_json::from_str::<Value>(&strip_jsonc(source))
+            .ok()
+            .is_some_and(|val| is_tsconfig_shape(&val))
 }
 
 fn is_tsconfig_shape(val: &Value) -> bool {
@@ -827,6 +887,7 @@ mod tests {
             declared: vec![],
             entry_files: vec![],
             browser_entries: vec![],
+            has_ts_runtime_entry: false,
             out_dir: None,
             root_dir: None,
             script_bins: vec![],
@@ -1063,5 +1124,59 @@ mod tests {
                     .unwrap_err();
             assert_eq!(canon_err.kind(), std::io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn inherited_tsconfig_rebases_ts_node_entries_and_shared_tsconfig_follows_extends() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("config/internal")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "./config/base.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/base.json"),
+            r#"{
+                "ts-node": {
+                    "require": ["./register.ts"],
+                    "compiler": "./custom-compiler.ts"
+                }
+            }"#,
+        )
+        .unwrap();
+        // Shared non-standard tsconfig file (`node.json`) extending a nested local config.
+        std::fs::write(
+            root.join("node.json"),
+            r#"{ "extends": "./config/internal/shared.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/internal/shared.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "preact" } }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(
+            ts.entries.contains(&"config/register.ts".to_string()),
+            "ts-node.require must be rebased to config/: {ts:?}"
+        );
+        assert!(
+            ts.entries
+                .contains(&"config/custom-compiler.ts".to_string()),
+            "ts-node.compiler must be rebased to config/: {ts:?}"
+        );
+        assert!(
+            !ts.entries.contains(&"register.ts".to_string()),
+            "unrebased entry must not be emitted: {ts:?}"
+        );
+        assert!(
+            ts.packages.contains(&"preact".to_string()),
+            "shared tsconfig must follow local extends: {ts:?}"
+        );
     }
 }

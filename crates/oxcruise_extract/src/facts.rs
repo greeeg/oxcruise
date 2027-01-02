@@ -234,6 +234,7 @@ pub struct ImportFact {
     /// `None` when `local == imported`, avoiding a duplicate heap allocation.
     pub local: Option<String>,
     pub is_type: bool,
+    pub module_system: ModuleSystem,
     pub refs: UsedRefs,
 }
 

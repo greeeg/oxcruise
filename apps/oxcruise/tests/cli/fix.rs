@@ -301,4 +301,22 @@ fn fix_keeps_export_named_type_and_skips_when_graph_has_parse_error() {
         "export const used = 1;\n",
         "must not strip `export` from lib.ts while index.ts fails to parse"
     );
+
+    // 3. Deferred pass warnings (e.g. unmatched `--workspace`) are still emitted when `--fix`
+    // skips due to a parse error.
+    let r3 = run_in(
+        broken.path(),
+        &["--fix", "--workspace", "no-such-ws", "src"],
+    );
+    assert!(
+        r3.stderr
+            .contains("skipping --fix because 1 file(s) failed to parse"),
+        "{}",
+        r3.stderr
+    );
+    assert!(
+        r3.stderr.contains("warning:"),
+        "deferred pass warnings must still be printed when --fix skips on parse error: {}",
+        r3.stderr
+    );
 }

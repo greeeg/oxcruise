@@ -89,6 +89,7 @@ pub fn extract(
                     imported: "default".to_string(),
                     local: None,
                     is_type: false,
+                    module_system: ModuleSystem::Esm,
                     refs: UsedRefs::Opaque,
                 });
             }

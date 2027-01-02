@@ -261,6 +261,7 @@ mod tests {
             declared,
             entry_files: vec![],
             browser_entries: vec![],
+            has_ts_runtime_entry: false,
             out_dir: None,
             root_dir: None,
             script_bins: vec![],

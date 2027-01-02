@@ -4,7 +4,7 @@ use oxc_ast::ast::Program;
 use oxc_span::GetSpan;
 use oxcruise_core::{DepKinds, ExportFlags, ModuleSystem, Span};
 
-use crate::facts::{FactsBuilder, PendingSuppression, SuppressionKind};
+use crate::facts::{FactsBuilder, ImportFact, PendingSuppression, SuppressionKind, UsedRefs};
 
 static FIND_IMPORT: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"import"));
@@ -352,11 +352,21 @@ fn jsx_import_source(body: &str, content_start: u32, stmt_start: u32, b: &mut Fa
                 let span_start = content_start + spec_offset as u32;
                 b.push_dep(
                     spec,
-                    DepKinds::JSDOC | DepKinds::TYPE_ONLY,
+                    DepKinds::IMPORT,
                     ModuleSystem::Esm,
                     Span::new(span_start, span_start + val_len as u32),
                     stmt_start,
                 );
+                if b.opts.symbols {
+                    b.imports.push(ImportFact {
+                        specifier: spec.to_string(),
+                        imported: "*".to_string(),
+                        local: None,
+                        is_type: false,
+                        module_system: ModuleSystem::Esm,
+                        refs: UsedRefs::Opaque,
+                    });
+                }
             }
         }
         line_start += raw_line.len() + 1;

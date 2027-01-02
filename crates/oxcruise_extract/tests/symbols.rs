@@ -827,9 +827,10 @@ fn require_bindings_jsx_members_url_consts_resolve_helpers_and_pragmas() {
     let jsx_src = "// Mentioning @jsxImportSource fake-pkg in prose must not match\n/**\n * @jsxImportSource preact\n */\nimport * as Icons from './icons';\nimport * as Passed from './passed';\nexport const App = () => <><Icons.Home /><Widget ns={Passed} /></>;\n";
     let jsx = extract(Path::new("a.tsx"), jsx_src, &opts, &alloc);
     assert!(
-        jsx.deps
-            .iter()
-            .any(|d| d.specifier == "preact" && d.kinds.contains(oxcruise_core::DepKinds::JSDOC)),
+        jsx.deps.iter().any(|d| d.specifier == "preact"
+            && d.kinds.contains(oxcruise_core::DepKinds::IMPORT)
+            && !d.kinds.contains(oxcruise_core::DepKinds::TYPE_ONLY)
+            && !d.kinds.contains(oxcruise_core::DepKinds::JSDOC)),
         "{:?}",
         jsx.deps
     );
@@ -919,4 +920,73 @@ fn require_bindings_jsx_members_url_consts_resolve_helpers_and_pragmas() {
         .map(|i| i.imported.as_str())
         .collect();
     assert_eq!(side_imp, vec!["*"]);
+
+    // Dotted destructured require keys stay opaque, and shadowed local helpers/URLs are ignored.
+    let scoped_src = r#"
+        const { "a.b": dottedVal } = require('./dotted.mjs');
+        const { "plain": plainVal } = require('./plain.cjs');
+        const resolveLocal = p => import.meta.resolve(p);
+        const urlConst = new URL('./real-url.js', import.meta.url);
+
+        function shadowedParam(resolveLocal, urlConst) {
+            resolveLocal('./shadowed-param');
+            return import(urlConst);
+        }
+        {
+            const resolveLocal = x => x;
+            const urlConst = './not-a-url';
+            resolveLocal('./shadowed-block');
+            import(urlConst);
+        }
+        const arrowShadow = (resolveLocal) => resolveLocal('./shadowed-arrow');
+        function hoistedVarShadow() {
+            resolveLocal('./shadowed-hoisted-var');
+            if (Math.random() > 0.5) {
+                var resolveLocal = x => x;
+            }
+        }
+        resolveLocal('./real-helper');
+        import(urlConst);
+    "#;
+    for symbols in [false, true] {
+        let f_scoped = extract(
+            Path::new("scoped.js"),
+            scoped_src,
+            &ExtractOptions {
+                symbols,
+                ..Default::default()
+            },
+            &alloc,
+        );
+        let specs: Vec<&str> = f_scoped.deps.iter().map(|d| d.specifier.as_str()).collect();
+        assert!(specs.contains(&"./real-helper"), "{specs:?}");
+        assert!(specs.contains(&"./real-url.js"), "{specs:?}");
+        for forbidden in [
+            "./shadowed-param",
+            "./shadowed-block",
+            "./shadowed-arrow",
+            "./shadowed-hoisted-var",
+        ] {
+            assert!(
+                !specs.contains(&forbidden),
+                "shadowed binding must not emit dep {forbidden} (symbols={symbols}): {specs:?}"
+            );
+        }
+        if symbols {
+            let dotted_imp: Vec<&str> = f_scoped
+                .imports
+                .iter()
+                .filter(|i| i.specifier == "./dotted.mjs")
+                .map(|i| i.imported.as_str())
+                .collect();
+            assert_eq!(dotted_imp, vec!["*"]);
+            let plain_imp: Vec<&str> = f_scoped
+                .imports
+                .iter()
+                .filter(|i| i.specifier == "./plain.cjs")
+                .map(|i| i.imported.as_str())
+                .collect();
+            assert_eq!(plain_imp, vec!["plain"]);
+        }
+    }
 }

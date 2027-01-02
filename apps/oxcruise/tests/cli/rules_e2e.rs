@@ -1608,3 +1608,217 @@ fn source_only_ts_workspace_sibling_and_leading_slash_alias() {
         "leading-slash alias must be tagged aliased-config: {kinds:?}"
     );
 }
+
+#[test]
+fn review_regressions_jsx_pragma_prod_configs_framework_reexports_and_workspace_credits() {
+    // 1. `@jsxImportSource` is runtime usage: not flagged by `type-only-dependencies`,
+    //    and flagged by `undeclared-packages` when undeclared.
+    let jsx_proj = project(&[
+        (
+            "package.json",
+            r#"{ "main": "src/index.tsx", "dependencies": { "preact": "^10.0.0" } }"#,
+        ),
+        (
+            "node_modules/preact/package.json",
+            r#"{ "name": "preact", "main": "index.js" }"#,
+        ),
+        (
+            "node_modules/preact/index.js",
+            "export const h = () => {};\n",
+        ),
+        (
+            "node_modules/unlisted-jsx/package.json",
+            r#"{ "name": "unlisted-jsx", "main": "index.js" }"#,
+        ),
+        (
+            "node_modules/unlisted-jsx/index.js",
+            "export const h = () => {};\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": {
+                "type-only-dependencies": "error",
+                "undeclared-packages": "error"
+              }
+            }"#,
+        ),
+        (
+            "src/index.tsx",
+            "/** @jsxImportSource preact */\nimport './other';\nexport const A = () => <div />;\n",
+        ),
+        (
+            "src/other.tsx",
+            "/** @jsxImportSource unlisted-jsx */\nexport const B = () => <span />;\n",
+        ),
+    ]);
+    let jsx_out = run_in(jsx_proj.path(), &["-f", "json"]);
+    let jsx_json: serde_json::Value = serde_json::from_str(&jsx_out.stdout).unwrap();
+    let jsx_viols: Vec<(&str, &str)> = jsx_json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["rule"].as_str().unwrap(), x["message"].as_str().unwrap()))
+        .collect();
+    assert!(
+        !jsx_viols
+            .iter()
+            .any(|(r, m)| *r == "type-only-dependencies" && m.contains("preact")),
+        "preact from @jsxImportSource is runtime usage: {jsx_viols:?}"
+    );
+    assert!(
+        jsx_viols
+            .iter()
+            .any(|(r, m)| *r == "undeclared-packages" && m.contains("unlisted-jsx")),
+        "undeclared @jsxImportSource package must be flagged: {jsx_viols:?}"
+    );
+
+    // 2. `esbuild.config.*` entries stay production entries under `--production`.
+    let esbuild_proj = project(&[
+        (
+            "package.json",
+            r#"{ "name": "esbuild-app", "main": "src/server.ts", "devDependencies": { "esbuild": "^0.24.0" } }"#,
+        ),
+        (
+            "esbuild.config.mjs",
+            r#"export default { entryPoints: ["src/client.ts"] };"#,
+        ),
+        ("src/server.ts", "export const s = 1;\n"),
+        (
+            "src/client.ts",
+            "import { helper } from './client-helper';\nconsole.log(helper);\n",
+        ),
+        ("src/client-helper.ts", "export const helper = 2;\n"),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-modules": "error" }
+            }"#,
+        ),
+    ]);
+    let esbuild_out = run_in(esbuild_proj.path(), &["--production", "-f", "json"]);
+    let esbuild_json: serde_json::Value = serde_json::from_str(&esbuild_out.stdout).unwrap();
+    assert_eq!(
+        esbuild_json["violations"].as_array().unwrap().len(),
+        0,
+        "esbuild entryPoints must stay production entries: {esbuild_json}"
+    );
+
+    // 3. `unused-exports` duplicate suppression ignores type-only re-exports and `export *`
+    //    forwarding of `default`.
+    let next_proj = project(&[
+        (
+            "package.json",
+            r#"{ "dependencies": { "next": "^15.0.0" } }"#,
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-exports": "error" }
+            }"#,
+        ),
+        (
+            "app/type-route/route.ts",
+            "export type { A as GET, B as POST } from './helper';\nexport const PUT = () => {};\n",
+        ),
+        (
+            "app/type-route/helper.ts",
+            "const fn = () => {};\nexport { fn as A, fn as B };\n",
+        ),
+        ("app/star-route/route.ts", "export * from './helper';\n"),
+        (
+            "app/star-route/helper.ts",
+            "const handler = () => {};\nexport default handler;\nexport { handler as GET };\n",
+        ),
+    ]);
+    let next_out = run_in(next_proj.path(), &["-f", "json"]);
+    let next_json: serde_json::Value = serde_json::from_str(&next_out.stdout).unwrap();
+    let dup_msgs: Vec<(&str, &str)> = next_json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["from"].as_str().unwrap(), x["message"].as_str().unwrap()))
+        .collect();
+    assert!(
+        dup_msgs
+            .iter()
+            .any(|(f, m)| *f == "app/type-route/helper.ts"
+                && m.contains("export the same binding")),
+        "type-only re-export must not suppress duplicate export: {dup_msgs:?}"
+    );
+    assert!(
+        dup_msgs
+            .iter()
+            .any(|(f, m)| *f == "app/star-route/helper.ts"
+                && m.contains("export the same binding")),
+        "`export *` must not suppress duplicate `default` export: {dup_msgs:?}"
+    );
+
+    // 4. `unused-packages` does not credit workspace deps when an alias resolves `@mono/ui` to an
+    //    app-local file, nor when the workspace's runtime entry is JS (`source` is TS only).
+    let ws_proj = project(&[
+        (
+            "node_modules/clsx/package.json",
+            r#"{ "name": "clsx", "main": "index.js" }"#,
+        ),
+        (
+            "node_modules/clsx/index.js",
+            "export const clsx = () => '';\n",
+        ),
+        (
+            "package.json",
+            r#"{ "name": "mono", "workspaces": ["apps/*", "packages/*"] }"#,
+        ),
+        (
+            "packages/ui/package.json",
+            r#"{ "name": "@mono/ui", "main": "./src/index.ts" }"#,
+        ),
+        (
+            "packages/ui/src/index.ts",
+            "import { clsx } from 'clsx';\nexport const ui = () => clsx();\n",
+        ),
+        (
+            "packages/built/package.json",
+            r#"{ "name": "@mono/built", "main": "./index.js", "source": "./src/index.ts" }"#,
+        ),
+        ("packages/built/index.js", "export const b = () => '';\n"),
+        (
+            "packages/built/src/index.ts",
+            "import { clsx } from 'clsx';\nexport const b = () => clsx();\n",
+        ),
+        (
+            "apps/web/package.json",
+            r#"{ "name": "@mono/web", "main": "src/index.ts", "dependencies": { "@mono/ui": "workspace:*", "@mono/built": "workspace:*", "clsx": "^2.0.0" } }"#,
+        ),
+        ("apps/web/src/local-ui.ts", "export const ui = () => '';\n"),
+        (
+            "apps/web/src/index.ts",
+            "import { ui } from '@mono/ui';\nimport { b } from '@mono/built';\nconsole.log(ui(), b());\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["apps", "packages"],
+              "resolve": { "alias": { "@mono/ui": "./apps/web/src/local-ui.ts" } },
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-packages": "error" }
+            }"#,
+        ),
+    ]);
+    let ws_out = run_in(ws_proj.path(), &["-f", "json"]);
+    let ws_json: serde_json::Value = serde_json::from_str(&ws_out.stdout).unwrap();
+    let ws_viols: Vec<&str> = ws_json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        ws_viols.iter().any(|m| m.contains("`clsx`")),
+        "clsx must remain unused on app when @mono/ui is aliased locally and @mono/built has JS main: {ws_viols:?}"
+    );
+}
