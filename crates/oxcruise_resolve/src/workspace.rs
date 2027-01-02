@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Manifest;
@@ -57,7 +58,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn discover(root: &Path) -> Workspace {
+    pub fn discover(root: &Path) -> Self {
         Self::discover_inner(root, None, None, None)
     }
 
@@ -66,7 +67,7 @@ impl Workspace {
         cache: &crate::manifest::ManifestCache,
         threads: Option<usize>,
         pkg_json_dirs: Option<&[PathBuf]>,
-    ) -> Workspace {
+    ) -> Self {
         Self::discover_inner(root, Some(cache), threads, pkg_json_dirs)
     }
 
@@ -75,15 +76,15 @@ impl Workspace {
         cache: Option<&crate::manifest::ManifestCache>,
         threads: Option<usize>,
         pkg_json_dirs: Option<&[PathBuf]>,
-    ) -> Workspace {
+    ) -> Self {
         let overlay = cache.and_then(|c| c.overlay());
         let (patterns, catalogs, install_packages) =
             workspace_patterns_and_catalogs(root, cache, overlay);
         if patterns.is_empty() {
-            return Workspace {
+            return Self {
                 catalogs,
                 install_packages,
-                ..Workspace::default()
+                ..Self::default()
             };
         }
         let (include, exclude) = build_sets(&patterns);
@@ -163,7 +164,7 @@ impl Workspace {
             }
             by_dir.insert(p.dir.clone(), i);
         }
-        Workspace {
+        Self {
             packages,
             by_name,
             by_dir,
@@ -302,16 +303,13 @@ fn discover_from_pkg_json_dirs(
 }
 
 /// Fast segment-by-segment `std::fs::read_dir` expansion for simple workspace patterns (no `**`,
-/// no brace expansion, no `.git` ancestor, and no wildcard pattern shallower than `max_depth`).
-/// Returns `None` to fall back to `WalkBuilder`.
+/// no brace expansion, and no wildcard pattern shallower than `max_depth`), respecting `.gitignore`
+/// files under `root` when inside a git repository. Returns `None` to fall back to `WalkBuilder`.
 fn try_expand_simple_patterns(
     root: &Path,
     patterns: &[String],
     max_depth: usize,
 ) -> Option<Vec<PathBuf>> {
-    if has_git_ancestor(root) {
-        return None;
-    }
     let mut positive: Vec<&str> = Vec::new();
     for p in patterns {
         if p.starts_with('!') {
@@ -332,6 +330,53 @@ fn try_expand_simple_patterns(
         positive.push(p);
     }
 
+    let in_git = has_git_ancestor(root);
+    // Lazily loaded `.gitignore` per traversed directory (`None` = no `.gitignore` or empty).
+    let mut gi_cache: FxHashMap<PathBuf, Option<Gitignore>> = FxHashMap::default();
+    let load_gi = |dir: &Path, cache: &mut FxHashMap<PathBuf, Option<Gitignore>>| -> Option<()> {
+        if !in_git || cache.contains_key(dir) {
+            return Some(());
+        }
+        if dir != root && std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return None;
+        }
+        let gi_path = dir.join(".gitignore");
+        let gi = match std::fs::symlink_metadata(&gi_path) {
+            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(meta) if meta.file_type().is_file() => {
+                let mut b = GitignoreBuilder::new(dir);
+                let _ = b.add(&gi_path);
+                b.build().ok().filter(|g| !g.is_empty())
+            }
+            _ => None,
+        };
+        cache.insert(dir.to_path_buf(), gi);
+        Some(())
+    };
+    let is_gitignored =
+        |path: &Path, parent: &Path, cache: &FxHashMap<PathBuf, Option<Gitignore>>| -> bool {
+            if !in_git {
+                return false;
+            }
+            let mut cur = Some(parent);
+            while let Some(dir) = cur {
+                if let Some(Some(gi)) = cache.get(dir) {
+                    match gi.matched(path, true) {
+                        ignore::Match::Ignore(_) => return true,
+                        ignore::Match::Whitelist(_) => return false,
+                        ignore::Match::None => {}
+                    }
+                }
+                if dir == root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+            false
+        };
+
+    load_gi(root, &mut gi_cache)?;
+
     let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
     let mut out = Vec::new();
     for p in positive {
@@ -344,8 +389,11 @@ fn try_expand_simple_patterns(
             if !seg.contains(['*', '?', '[']) {
                 let mut next = Vec::with_capacity(current.len());
                 for dir in current {
+                    load_gi(&dir, &mut gi_cache)?;
                     let child = dir.join(seg);
-                    if std::fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_dir()) {
+                    if std::fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_dir())
+                        && !is_gitignored(&child, &dir, &gi_cache)
+                    {
                         next.push(child);
                     }
                 }
@@ -353,6 +401,7 @@ fn try_expand_simple_patterns(
             } else if seg == "*" {
                 let mut next = Vec::new();
                 for dir in current {
+                    load_gi(&dir, &mut gi_cache)?;
                     let Ok(rd) = std::fs::read_dir(&dir) else {
                         continue;
                     };
@@ -370,7 +419,9 @@ fn try_expand_simple_patterns(
                         if name == "node_modules" || name == ".git" {
                             continue;
                         }
-                        next.push(path);
+                        if !is_gitignored(&path, &dir, &gi_cache) {
+                            next.push(path);
+                        }
                     }
                 }
                 current = next;
@@ -381,6 +432,7 @@ fn try_expand_simple_patterns(
                 };
                 let mut next = Vec::new();
                 for dir in current {
+                    load_gi(&dir, &mut gi_cache)?;
                     let Ok(rd) = std::fs::read_dir(&dir) else {
                         continue;
                     };
@@ -398,7 +450,9 @@ fn try_expand_simple_patterns(
                         if name == "node_modules" || name == ".git" {
                             continue;
                         }
-                        if name.to_str().is_some_and(|s| matcher.is_match(s)) {
+                        if name.to_str().is_some_and(|s| matcher.is_match(s))
+                            && !is_gitignored(&path, &dir, &gi_cache)
+                        {
                             next.push(path);
                         }
                     }
@@ -1271,8 +1325,8 @@ fn pnpm_install_override_packages(yaml: &str) -> Vec<String> {
                     }
                 }
                 if let Some((k, v)) = parse_yaml_kv(trimmed) {
-                    let dst = if in_override_rules {
-                        grouped_overrides.as_mut().unwrap()
+                    let dst = if in_override_rules && let Some(g) = grouped_overrides.as_mut() {
+                        g
                     } else {
                         &mut flat_overrides
                     };

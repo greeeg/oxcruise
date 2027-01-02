@@ -66,7 +66,7 @@ declare_rule! {
     ///
     /// ### Options
     ///
-    /// * `minReexports`: minimum number of distinct source modules re-exported before flagging a
+    /// * `minReexports`: minimum number of distinct source modules re-exported before reporting a
     ///   pure re-export module (default: `1`, must be at least `1`).
     /// * `forbidStar`: flag pure re-export modules containing `export *` regardless of
     ///   `minReexports` (default: `true`).
@@ -87,13 +87,19 @@ declare_rule! {
     BarrelFiles, category = restriction, version = "0.9.0", config = BarrelFilesConfig
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BarrelFiles {
     min_reexports: usize,
     forbid_star: bool,
     ignore_entries: bool,
     ignore_type_only: bool,
     ignore: Option<PathPatterns>,
+}
+
+impl Default for BarrelFiles {
+    fn default() -> Self {
+        Self::from_configuration(serde_json::Value::Null).expect("default config is valid")
+    }
 }
 
 impl Rule for BarrelFiles {
@@ -110,7 +116,10 @@ impl Rule for BarrelFiles {
         let ignore = if c.ignore.is_empty() {
             None
         } else {
-            Some(PathPatterns::new(&c.ignore, Role::Referencing)?)
+            Some(
+                PathPatterns::new(&c.ignore, Role::Referencing)
+                    .map_err(|e| format!("invalid options for `{}`: {e}", Self::NAME))?,
+            )
         };
         Ok(Self {
             min_reexports: c.min_reexports,

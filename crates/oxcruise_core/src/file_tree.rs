@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub struct FolderId(pub u32);
 
 impl FolderId {
-    pub const ROOT: FolderId = FolderId(0);
+    pub const ROOT: Self = Self(0);
 
     pub fn idx(self) -> usize {
         self.0 as usize
@@ -47,13 +47,13 @@ pub fn parent_path(path: &str) -> &str {
 
 impl FileTree {
     /// Build the tree of `files`: paths relative to the root. Duplicates are dropped.
-    pub fn new(files: Vec<String>) -> FileTree {
-        FileTree::with_unlisted(files, vec![])
+    pub fn new(files: Vec<String>) -> Self {
+        Self::with_unlisted(files, &[])
     }
 
     /// Like [`FileTree::new`], with folders whose content is not in `files`: `unlisted` are
     /// folder paths, and the folders above them are derived as for a file.
-    pub fn with_unlisted(mut files: Vec<String>, unlisted: Vec<String>) -> FileTree {
+    pub fn with_unlisted(mut files: Vec<String>, unlisted: &[String]) -> Self {
         if files.len() > 1 {
             let mut strictly_sorted = true;
             let mut non_decreasing = true;
@@ -91,18 +91,18 @@ impl FileTree {
                 cur = parent_path(cur);
             }
         }
-        for dir in &unlisted {
+        for dir in unlisted {
             let mut cur = dir.as_str();
             while seen.insert(cur) {
                 cur = parent_path(cur);
             }
         }
         let mut folders: Vec<String> = Vec::with_capacity(seen.len());
-        folders.extend(seen.iter().map(|p| p.to_string()));
+        folders.extend(seen.iter().map(std::string::ToString::to_string));
         drop(seen);
         folders.sort_unstable();
         let mut listed = vec![true; folders.len()];
-        for dir in &unlisted {
+        for dir in unlisted {
             if let Ok(i) = folders.binary_search(dir) {
                 listed[i] = false;
             }
@@ -123,10 +123,11 @@ impl FileTree {
             folder_parent.push(p);
             folder_counts[p as usize + 1] += 1;
         }
-        let mut file_parent: Vec<u32> = Vec::with_capacity(files.len());
+        // Run-length encode `(parent_id, start_file, count)` since sorted `files` cluster by folder.
+        let mut file_runs: Vec<(u32, u32, u32)> = Vec::with_capacity(n);
         let mut last_parent_str = "";
         let mut last_parent_id = 0u32;
-        for f in &files {
+        for (i, f) in files.iter().enumerate() {
             let p_str = parent_path(f);
             let p = if p_str == last_parent_str {
                 last_parent_id
@@ -136,8 +137,15 @@ impl FileTree {
                 last_parent_id = id;
                 id
             };
-            file_parent.push(p);
             file_counts[p as usize + 1] += 1;
+            if let Some(last) = file_runs.last_mut()
+                && last.0 == p
+                && last.1 + last.2 == i as u32
+            {
+                last.2 += 1;
+            } else {
+                file_runs.push((p, i as u32, 1));
+            }
         }
         for i in 0..n {
             folder_counts[i + 1] += folder_counts[i];
@@ -154,12 +162,16 @@ impl FileTree {
             child_folders[folder_cursor[p] as usize] = FolderId((idx + 1) as u32);
             folder_cursor[p] += 1;
         }
-        for (i, &p) in file_parent.iter().enumerate() {
-            child_files[file_cursor[p as usize] as usize] = i as u32;
-            file_cursor[p as usize] += 1;
+        for (p, start, count) in file_runs {
+            let dst_start = file_cursor[p as usize] as usize;
+            let dst = &mut child_files[dst_start..dst_start + count as usize];
+            for (k, slot) in dst.iter_mut().enumerate() {
+                *slot = start + k as u32;
+            }
+            file_cursor[p as usize] += count;
         }
 
-        FileTree {
+        Self {
             files,
             folders,
             listed,
@@ -260,7 +272,7 @@ mod tests {
     use super::*;
 
     fn tree(files: &[&str]) -> FileTree {
-        FileTree::new(files.iter().map(|f| f.to_string()).collect())
+        FileTree::new(files.iter().map(std::string::ToString::to_string).collect())
     }
 
     fn names(t: &FileTree, ids: &[FolderId]) -> Vec<String> {
@@ -324,7 +336,7 @@ mod tests {
     fn unlisted_folders_exist_but_are_not_listed() {
         let t = FileTree::with_unlisted(
             vec!["package.json".into(), "src/a.ts".into()],
-            vec!["lib".into(), "docs/api".into()],
+            &["lib".into(), "docs/api".into()],
         );
         assert_eq!(t.folders(), ["", "docs", "docs/api", "lib", "src"]);
         let listed: Vec<bool> = (0..t.folder_count() as u32)

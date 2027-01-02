@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used)]
+
 use std::path::PathBuf;
 
 use oxcruise_core::DepKinds;

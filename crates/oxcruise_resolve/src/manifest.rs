@@ -118,18 +118,18 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn read(dir: &Path) -> Option<Manifest> {
+    pub fn read(dir: &Path) -> Option<Self> {
         Self::read_with_overlay(dir, None)
     }
 
-    pub fn read_with_overlay(dir: &Path, overlay: Option<&crate::OverlayFs>) -> Option<Manifest> {
+    pub fn read_with_overlay(dir: &Path, overlay: Option<&crate::OverlayFs>) -> Option<Self> {
         let path = dir.join("package.json");
         let text = match overlay {
             Some(ov) => ov.read_to_string(&path).ok()?,
             None => read_regular_to_string_capped(&path)?,
         };
         let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-        let mut m: Manifest = serde_json::from_str(clean).ok()?;
+        let mut m: Self = serde_json::from_str(clean).ok()?;
         m.dir = dir.to_path_buf();
         Some(m)
     }
@@ -170,7 +170,7 @@ impl Manifest {
         self.declared_from_text(&text, root, peers, need_doc, workspace, cache, preloaded)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn declared_from_text(
         &self,
         text: &str,
@@ -548,7 +548,7 @@ impl Default for ManifestCache {
 }
 
 impl ManifestCache {
-    pub fn new(overlay: Option<Arc<crate::OverlayFs>>) -> Self {
+    pub(crate) fn new(overlay: Option<Arc<crate::OverlayFs>>) -> Self {
         Self {
             id: NEXT_MANIFEST_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             overlay,
@@ -560,11 +560,11 @@ impl ManifestCache {
         }
     }
 
-    pub fn overlay(&self) -> Option<&crate::OverlayFs> {
+    pub(crate) fn overlay(&self) -> Option<&crate::OverlayFs> {
         self.overlay.as_deref()
     }
     /// Whether `dir/package.json` carries a truthy `"deprecated"` field, pre-filtered via byte scan.
-    pub fn is_deprecated(&self, dir: &Path) -> bool {
+    pub(crate) fn is_deprecated(&self, dir: &Path) -> bool {
         let hit = LOCAL_MANIFESTS.with(|cell| {
             let mut local = cell.borrow_mut();
             local.sync(self.id);
@@ -608,7 +608,7 @@ impl ManifestCache {
         val
     }
     /// Seed a manifest already read (e.g. during workspace discovery) so it is not re-read.
-    pub fn seed(&self, manifest: Manifest) {
+    pub(crate) fn seed(&self, manifest: Manifest) {
         let dir = manifest.dir.clone();
         self.by_dir
             .write()
@@ -617,7 +617,7 @@ impl ManifestCache {
     }
 
     /// Manifest in `dir` itself (cached).
-    pub fn at(&self, dir: &Path) -> Option<Arc<Manifest>> {
+    pub(crate) fn at(&self, dir: &Path) -> Option<Arc<Manifest>> {
         let hit = LOCAL_MANIFESTS.with(|cell| {
             let mut local = cell.borrow_mut();
             local.sync(self.id);
@@ -645,7 +645,7 @@ impl ManifestCache {
     }
 
     /// Nearest manifest in `dir` or an ancestor.
-    pub fn nearest(&self, dir: &Path) -> Option<Arc<Manifest>> {
+    pub(crate) fn nearest(&self, dir: &Path) -> Option<Arc<Manifest>> {
         let hit = LOCAL_MANIFESTS.with(|cell| {
             let mut local = cell.borrow_mut();
             local.sync(self.id);
@@ -1339,7 +1339,6 @@ const MAX_EXTENDS_DEPTH: u8 = 8;
 
 /// `(outDir, rootDir)` declared by `file` or the configs it extends, as normalized paths,
 /// constrained to stay inside `plain_boundary` / `canon_boundary`.
-#[allow(clippy::too_many_arguments)]
 fn tsconfig_options(
     file: &Path,
     depth: u8,

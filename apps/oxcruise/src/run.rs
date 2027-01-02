@@ -5,16 +5,14 @@ use std::sync::Arc;
 use napi::bindgen_prelude::{Buffer, spawn_blocking};
 use napi_derive::napi;
 
-use oxcruise_report::{Summary, Totals, violation_outs};
+use oxcruise_report::{Summary, Totals, edge_annotations, violation_outs};
 
 use crate::CliRunner;
 use crate::js_plugins::graph_buffer;
-#[allow(unused_imports)]
-use crate::js_plugins::host::{
-    Callbacks, GraphCb, Host, HostConfigLoader, PairCb, RenderRequest, RunRulesRequest, StringCb,
-};
+use crate::js_plugins::host::{Callbacks, GraphCb, Host, HostConfigLoader, PairCb, StringCb};
 
 /// What a run produced, for callers that want the output as data (the `cruise()` API).
+#[expect(unreachable_pub)]
 #[napi(object)]
 pub struct RunOutcome {
     pub exit_code: u32,
@@ -24,6 +22,7 @@ pub struct RunOutcome {
 
 /// A run's graph and violations, for the `cruise()` API: the graph travels as the binary buffer
 /// the plugin host reads, so a large graph is never rendered to JSON and parsed again.
+#[expect(unreachable_pub)]
 #[napi(object)]
 pub struct CruiseOutcome {
     /// 0 or 1 when the run produced a result (1: it found errors), 2 when it failed.
@@ -32,7 +31,7 @@ pub struct CruiseOutcome {
     pub stderr: String,
     /// The graph in the layout of `graph_buffer`; absent when the run failed.
     pub graph: Option<Buffer>,
-    /// JSON `{ violations, summary, staleBaseline }`; absent when the run failed.
+    /// JSON `{ violations, summary, warnings, staleBaseline }`; absent when the run failed.
     pub report: Option<String>,
 }
 
@@ -59,7 +58,7 @@ impl oxcruise_config::JsConfigLoader for OwnedHostLoader {
     ts_args_type = "args: string[], loadPlugin: (request: string) => Promise<string>, runRules: (request: RunRulesRequest) => Promise<string>, renderReport: (request: RenderRequest) => Promise<string>, loadJsConfig: (path: string) => Promise<string>",
     ts_return_type = "Promise<number>"
 )]
-pub async fn run(
+pub(crate) async fn run(
     args: Vec<String>,
     load_plugin: StringCb,
     run_rules: GraphCb,
@@ -83,7 +82,7 @@ pub async fn run(
     ts_args_type = "args: string[], loadPlugin: (request: string) => Promise<string>, runRules: (request: RunRulesRequest) => Promise<string>, renderReport: (request: RenderRequest) => Promise<string>, loadJsConfig: (path: string) => Promise<string>",
     ts_return_type = "Promise<RunOutcome>"
 )]
-pub async fn run_captured(
+pub(crate) async fn run_captured(
     args: Vec<String>,
     load_plugin: StringCb,
     run_rules: GraphCb,
@@ -114,7 +113,7 @@ pub async fn run_captured(
     ts_args_type = "args: string[], loadPlugin: (request: string) => Promise<string>, runRules: (request: RunRulesRequest) => Promise<string>, renderReport: (request: RenderRequest) => Promise<string>, loadJsConfig: (path: string) => Promise<string>",
     ts_return_type = "Promise<CruiseOutcome>"
 )]
-pub async fn run_cruise(
+pub(crate) async fn run_cruise(
     args: Vec<String>,
     load_plugin: StringCb,
     run_rules: GraphCb,
@@ -152,6 +151,7 @@ pub async fn run_cruise(
                     },
                 ))),
                 report: Some({
+                    let ann = edge_annotations(&a.graph, &a.violations);
                     let mut obj = serde_json::json!({
                         "violations": violation_outs(&a.graph, &a.violations),
                         "summary": Summary::new(
@@ -165,10 +165,19 @@ pub async fn run_cruise(
                         ),
                         "warnings": a.report_warnings,
                     });
-                    if !a.stale_baseline.is_empty()
-                        && let Some(map) = obj.as_object_mut()
-                    {
-                        map.insert("staleBaseline".into(), serde_json::json!(a.stale_baseline));
+                    if let Some(map) = obj.as_object_mut() {
+                        if !a.stale_baseline.is_empty() {
+                            map.insert("staleBaseline".into(), serde_json::json!(a.stale_baseline));
+                        }
+                        if !ann.rules.is_empty() {
+                            map.insert("edgeRules".into(), serde_json::json!(ann.rules));
+                        }
+                        if !ann.cycles.is_empty() {
+                            map.insert("edgeCycles".into(), serde_json::json!(ann.cycles));
+                        }
+                        if a.metrics.is_some() {
+                            map.insert("hasMetrics".into(), serde_json::Value::Bool(true));
+                        }
                     }
                     obj.to_string()
                 }),

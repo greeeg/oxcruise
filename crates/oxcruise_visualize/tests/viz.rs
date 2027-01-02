@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used)]
+
 use std::path::PathBuf;
 
 use oxcruise_config::OxcruiseConfig;
@@ -241,4 +243,31 @@ fn write_html_writes_single_self_contained_file() {
     assert!(written.starts_with("<!doctype html>"));
     assert!(written.contains("globalThis.OXCRUISE_DATA = JSON.parse('"));
     assert!(!written.contains("src=\"data.js\""));
+}
+
+#[test]
+fn build_from_graph_keeps_exports_empty_when_has_symbols_is_false() {
+    let graph = oxcruise_core::Graph::build(
+        vec![oxcruise_core::Module::new(
+            "src/isolated.ts",
+            oxcruise_core::ModuleKind::Local,
+        )],
+        vec![],
+    );
+    let used = |_: oxcruise_core::ModuleId, _: usize| false;
+    let report = GraphReport {
+        graph: &graph,
+        workspace: &[],
+        root: std::path::Path::new("."),
+        violations: &[],
+        totals: Totals::of(&[], 0),
+        warnings: &[],
+        stale_baseline: &[],
+        scc_all: None,
+        metrics: None,
+        symbols: Some(&used),
+    };
+    let v = VizData::build_from_graph(&report, &VizContext::default(), 0);
+    assert!(!v.symbols);
+    assert!(v.exports.is_empty());
 }

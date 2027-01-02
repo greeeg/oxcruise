@@ -3,6 +3,8 @@ name = "oxcruise"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Zero-config architecture rules, unused code detection, and graph visualization. Built on oxc."
 publish = false
 
@@ -17,7 +19,7 @@ doc = false
 
 [features]
 default = ["allocator"]
-# napi bindings and JS plugin host (filled in by the napi task).
+# napi bindings and JS plugin host.
 napi = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
 # mimalloc as the global allocator.
 allocator = ["dep:mimalloc"]
@@ -40,10 +42,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 napi = { workspace = true, optional = true }
 napi-derive = { workspace = true, optional = true }
-mimalloc = { version = "0.1", optional = true }
+mimalloc = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-mimalloc = { version = "0.1", optional = true, features = ["local_dynamic_tls"] }
+mimalloc = { workspace = true, optional = true, features = ["local_dynamic_tls"] }
 
 [build-dependencies]
 napi-build = { workspace = true, optional = true }

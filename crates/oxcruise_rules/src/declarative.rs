@@ -120,6 +120,11 @@ fn compile_to(spec: &Option<ToSpec>, rule: &str) -> Result<To, String> {
             "rule `{rule}`: `via` and `viaNot` require `reachable: true`"
         ));
     }
+    if reachable && (c.dep_kinds.is_some() || c.module_system.is_some() || c.specifier.is_some()) {
+        return Err(format!(
+            "rule `{rule}`: `depKinds`, `moduleSystem` and `specifier` cannot be combined with `reachable: true`"
+        ));
+    }
     if let Some(p) = &c.path {
         let globs = many(p);
         if globs.is_empty() {
@@ -188,34 +193,60 @@ impl ForbidSpec {
         let (from, from_globs) = compile_from(&r.from, &r.name).map_err(err)?;
         let to = compile_to(&r.to, &r.name).map_err(err)?;
 
-        // Validate that every `{name}` placeholder in `to.path` is captured by a positive glob in `from`.
-        let to_globs = match &r.to {
-            Some(ToSpec::Paths(p)) => Some(many(p)),
-            Some(ToSpec::Cond(c)) => c.path.as_ref().map(many),
-            None => None,
-        };
-        if let Some(globs) = to_globs {
-            let captured: Vec<&str> = from_globs
-                .iter()
-                .filter(|g| !g.starts_with('!'))
-                .flat_map(|g| crate::pattern::placeholder_names(g.strip_prefix("./").unwrap_or(g)))
-                .collect();
-            let mut ref_errors = vec![];
-            for glob in &globs {
+        // Validate that every `{name}` placeholder in `to` fields and `message` is captured by a positive glob in `from`.
+        let captured: Vec<&str> = from_globs
+            .iter()
+            .filter(|g| !g.starts_with('!'))
+            .flat_map(|g| crate::pattern::placeholder_names(g.strip_prefix("./").unwrap_or(g)))
+            .collect();
+        let mut ref_errors = vec![];
+        let mut check_globs = |field: &str, globs: Vec<String>| {
+            for glob in globs {
                 for name in
-                    crate::pattern::placeholder_names(glob.strip_prefix('!').unwrap_or(glob))
+                    crate::pattern::placeholder_names(glob.strip_prefix('!').unwrap_or(&glob))
                 {
                     if !captured.contains(&name) {
                         ref_errors.push(format!(
-                            "rule `{}`: `to.path`: `{{{name}}}` in `{glob}` is not captured by `from`",
+                            "rule `{}`: `{field}`: `{{{name}}}` in `{glob}` is not captured by `from`",
                             r.name
                         ));
                     }
                 }
             }
-            if !ref_errors.is_empty() {
-                return Err(ref_errors.join("\n"));
+        };
+        match &r.to {
+            Some(ToSpec::Paths(p)) => check_globs("to.path", many(p)),
+            Some(ToSpec::Cond(c)) => {
+                if let Some(p) = &c.path {
+                    check_globs("to.path", many(p));
+                }
+                if let Some(p) = &c.package {
+                    check_globs("to.package", many(p));
+                }
+                if let Some(p) = &c.specifier {
+                    check_globs("to.specifier", many(p));
+                }
+                if let Some(p) = &c.via {
+                    check_globs("to.via", many(p));
+                }
+                if let Some(p) = &c.via_not {
+                    check_globs("to.viaNot", many(p));
+                }
             }
+            None => {}
+        }
+        if let Some(msg) = &r.message {
+            for name in crate::pattern::placeholder_names(msg) {
+                if !captured.contains(&name) {
+                    ref_errors.push(format!(
+                        "rule `{}`: `message`: `{{{name}}}` is not captured by `from`",
+                        r.name
+                    ));
+                }
+            }
+        }
+        if !ref_errors.is_empty() {
+            return Err(ref_errors.join("\n"));
         }
 
         Ok(Self {
@@ -397,8 +428,12 @@ impl CompiledRule {
         self.can_reach_target
             .get_or_init(|| {
                 let t = &self.spec.to;
-                if t.path.as_ref().is_some_and(|p| p.refers_to_captures())
-                    || t.package.as_ref().is_some_and(|p| p.refers_to_captures())
+                if t.path
+                    .as_ref()
+                    .is_some_and(super::pattern::PathPatterns::refers_to_captures)
+                    || t.package
+                        .as_ref()
+                        .is_some_and(super::pattern::PathPatterns::refers_to_captures)
                     || t.dynamic.is_some()
                     || t.type_only == Some(true)
                     || t.via.is_some()
@@ -591,7 +626,7 @@ impl CompiledRule {
     /// message is the rule's own `message` when it has one (with `{capture}` interpolated).
     fn message(&self, what: &str, caps: &Captures) -> String {
         match &self.spec.message {
-            Some(m) if caps.is_empty() => m.clone(),
+            Some(m) if caps.is_empty() && !m.contains("\\{") => m.clone(),
             Some(m) => fill_captures(m, caps),
             None => what.to_string(),
         }

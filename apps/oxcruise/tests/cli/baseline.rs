@@ -408,7 +408,7 @@ fn baseline_with_fix_only_fixes_new_violations_and_protects_package_json() {
     ]);
     let wb = run_in(d2.path(), &["--write-baseline", "base.json", "--fix"]);
     assert_eq!(wb.result, CliRunResult::Success, "{}", wb.stderr);
-    assert!(wb.stderr.contains("fixed 1 problem(s)"), "{}", wb.stderr);
+    assert!(wb.stderr.contains("fixed 1 violation(s)"), "{}", wb.stderr);
     let written: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(d2.path().join("base.json")).unwrap())
             .unwrap();
@@ -671,4 +671,64 @@ fn baseline_rejects_directory_path_and_deduplicates_entries() {
         &["--baseline", "base.json", "--fail-on-stale-baseline"],
     );
     assert_eq!(dedup.result, CliRunResult::Success, "{}", dedup.stderr);
+}
+
+#[test]
+fn baseline_for_unused_directive_is_scoped_per_file() {
+    let d = project(&[
+        ("package.json", r#"{ "name": "demo" }"#),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "circular-dependencies": "error" }
+            }"#,
+        ),
+        (
+            "src/a.ts",
+            "// oxcruise-ignore-file circular-dependencies\nexport const a = 1;\n",
+        ),
+    ]);
+
+    let wb = run_in(
+        d.path(),
+        &[
+            "--report-unused-disable-directives=error",
+            "--write-baseline",
+            "base.json",
+        ],
+    );
+    assert_eq!(wb.result, CliRunResult::Success, "{}", wb.stderr);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.path().join("base.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        written["violations"],
+        serde_json::json!(["unused-disable-directive:src/a.ts:file:circular-dependencies"])
+    );
+
+    // Adding an identical unused directive in a second file must NOT be suppressed by src/a.ts's baseline.
+    std::fs::write(
+        d.path().join("src/b.ts"),
+        "// oxcruise-ignore-file circular-dependencies\nexport const b = 2;\n",
+    )
+    .unwrap();
+    let check = run_in(
+        d.path(),
+        &[
+            "--report-unused-disable-directives=error",
+            "--baseline",
+            "base.json",
+            "-f",
+            "json",
+        ],
+    );
+    assert_eq!(check.result.code(), 1, "{}\n{}", check.stdout, check.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&check.stdout).unwrap();
+    assert_eq!(parsed["summary"]["baselined"], 1);
+    let viols = parsed["violations"].as_array().unwrap();
+    assert_eq!(viols.len(), 1);
+    assert_eq!(viols[0]["rule"], "unused-disable-directive");
+    assert_eq!(viols[0]["from"], "src/b.ts");
 }

@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
+import { flattenConfigExtends } from "../src-js/config.ts";
 import { defineConfig } from "../src-js/package/define.ts";
 import { project, root, runCli } from "./helpers.ts";
 
@@ -316,5 +317,21 @@ describe("presets and flattenConfigExtends E2E", () => {
     const disabled = await runCli(dir, ["--disable-nested-config", "-f", "json"]);
     expect(disabled.code).toBe(0);
     expect(JSON.parse(disabled.stdout).violations).toEqual([]);
+  });
+
+  test("flattenConfigExtends preserves __proto__ keys in resolve.alias", () => {
+    const flattened = flattenConfigExtends({
+      extends: [{}],
+      resolve: { alias: { ["__proto__"]: ["./proto.ts"] } },
+    }) as { resolve?: { alias?: Record<string, string[]> } };
+    expect(Object.hasOwn(flattened.resolve?.alias ?? {}, "__proto__")).toBe(true);
+    expect(flattened.resolve?.alias?.["__proto__"]).toEqual(["./proto.ts"]);
+  });
+
+  test("defineConfig accepts readonly depKinds array literals", () => {
+    const cfg = defineConfig({
+      forbid: [{ name: "no-req", to: { depKinds: ["require", "call"] } }],
+    });
+    expect(cfg.forbid[0].name).toBe("no-req");
   });
 });

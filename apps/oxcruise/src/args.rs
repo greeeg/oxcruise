@@ -53,7 +53,7 @@ const NOT_FOR_WRITE_BASELINE: &[&str] = &[
     "diff",
 ];
 
-/// Flags that `--prune-baseline` refuses: pruning operates on the full graph and does not fix or scope by workspace.
+/// Flags that `--prune-baseline` refuses: pruning operates on the full graph and does not fix or scope by workspace or affected set.
 const NOT_FOR_PRUNE_BASELINE: &[&str] = &[
     "format",
     "fix",
@@ -63,6 +63,8 @@ const NOT_FOR_PRUNE_BASELINE: &[&str] = &[
     "max_warnings",
     "baseline",
     "fail_on_stale_baseline",
+    "affected",
+    "affected_files",
     "diff",
     "workspace",
 ];
@@ -113,7 +115,12 @@ pub struct Cli {
     pub paths: Vec<String>,
 
     /// Write a starter config file. The default is `oxcruise.config.ts`. Use `-c` to choose the file and its format
-    #[arg(long, help_heading = "Mode Options", conflicts_with_all = CHECK_ONLY)]
+    #[arg(
+        long,
+        help_heading = "Mode Options",
+        conflicts_with = "disable_nested_config",
+        conflicts_with_all = CHECK_ONLY
+    )]
     pub init: bool,
     /// Write a self-contained HTML architecture report (graph, insights and violations) to FILE. The default is `oxcruise-report.html`
     #[arg(
@@ -128,7 +135,7 @@ pub struct Cli {
     /// Open the generated report in the default browser. Requires `--visualize`
     #[arg(long, help_heading = "Mode Options", requires = "visualize")]
     pub open: bool,
-    /// List the built-in rules by category. Use `-f json` to print them as JSON
+    /// List the built-in rules by category. Use `-f json` to print them as JSON. Pass `-c` or `--cwd` to include effective levels, `forbid` rules, and plugin rules
     #[arg(long, help_heading = "Mode Options", conflicts_with_all = NOT_FOR_RULES)]
     pub rules: bool,
     /// Print the resolved config as JSON, with `extends` applied and the level of every category
@@ -138,7 +145,7 @@ pub struct Cli {
     /// The config file to read. With `--init`, the file to write
     #[arg(short, long, value_name = "FILE", help_heading = "Config Options")]
     pub config: Option<PathBuf>,
-    /// Opt out of automatic per-package nested config discovery in monorepos
+    /// Disable automatic per-package nested config discovery in monorepos
     #[arg(long, help_heading = "Config Options")]
     pub disable_nested_config: bool,
     /// Override a rule level (`<rule>=<level>`) or option (`<rule>:<option>=<value>`).
@@ -151,6 +158,7 @@ pub struct Cli {
         long,
         value_name = "LEVEL",
         num_args = 0..=1,
+        require_equals = true,
         default_missing_value = "warn",
         value_parser = parse_level_arg,
         help_heading = "Config Options"
@@ -163,11 +171,12 @@ pub struct Cli {
     /// Follow dependencies at most N hops from the entries. Deeper modules are not in the graph, so no output or rule sees them
     #[arg(long, value_name = "N", help_heading = "Input Options")]
     pub max_depth: Option<u32>,
-    /// Only report violations in files changed since GIT_REF (default: `HEAD`) and their transitive dependents
+    /// Only report violations in files changed since `GIT_REF` (default: `HEAD`) and their transitive dependents
     #[arg(
         long,
         value_name = "GIT_REF",
         num_args = 0..=1,
+        require_equals = true,
         default_missing_value = "HEAD",
         help_heading = "Input Options"
     )]
@@ -175,7 +184,7 @@ pub struct Cli {
     /// Only report violations in these changed files and their transitive dependents (for non-git CI). Repeat the flag for more files
     #[arg(long, value_name = "FILE", help_heading = "Input Options")]
     pub affected_files: Vec<String>,
-    /// Compare against GIT_REF (default: `HEAD`; resolves the merge base with `HEAD` for any branch, tag, or commit SHA other than `HEAD`). In check mode, report only newly introduced violations; with `--visualize`, highlight the diff and blast radius
+    /// Compare against `GIT_REF` (default: `HEAD`; resolves the merge base with `HEAD` for any branch, tag, or commit SHA other than `HEAD`). In check mode, report only newly introduced violations; with `--visualize`, highlight the diff and blast radius
     #[arg(
         long,
         value_name = "GIT_REF",
@@ -224,7 +233,7 @@ pub struct Cli {
     pub quiet: bool,
 
     /// Exit with an error when there are more than N warnings. Use `0` to fail on any warning
-    #[arg(long, value_name = "N", help_heading = "Handle warnings")]
+    #[arg(long, value_name = "N", help_heading = "Warning Options")]
     pub max_warnings: Option<u32>,
 
     /// Ignore violations listed in FILE. Oxcruise reports only violations that are not in the baseline
@@ -322,7 +331,7 @@ impl Cli {
 
 /// Parse repeatable `--rule` specs (`<rule>=<level>` or `<rule>:<option>=<value>`).
 /// Collects all syntax errors and returns them together.
-pub fn parse_rule_overrides(specs: &[String]) -> Result<Vec<RuleOverride>, Vec<String>> {
+pub(crate) fn parse_rule_overrides(specs: &[String]) -> Result<Vec<RuleOverride>, Vec<String>> {
     let parse_level = |rule: &str, raw: &str| -> Result<Level, String> {
         let unquoted = if raw.starts_with('"') {
             serde_json::from_str::<String>(raw).ok()

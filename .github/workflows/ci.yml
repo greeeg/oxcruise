@@ -37,12 +37,16 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec oxfmt --check '**/*.{js,mjs,cjs,ts,mts,cts}'
+      - run: pnpm exec oxfmt --check '**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}'
+      - run: pnpm exec oxlint --deny-warnings
+      - run: pnpm -C apps/oxcruise exec tsc -p ../../tasks/conformance/tsconfig.json --noEmit
       - run: pnpm -C apps/oxcruise run build:binding:debug
       - run: pnpm -C apps/oxcruise run build:js
       - run: pnpm -C apps/oxcruise run typecheck
       - run: pnpm -C apps/oxcruise run test
       - run: node tasks/smoke/smoke.mjs
+      - run: cargo run -q -p oxcruise -- --cwd apps/oxcruise
+      - run: cargo run -q -p oxcruise -- --cwd apps/visualizer
 
   generated-files-are-current:
     runs-on: ubuntu-latest
@@ -77,6 +81,7 @@ jobs:
       - run: cargo install just --locked
       - run: just website-gen
       - run: git diff --exit-code -- website/src
+      - run: pnpm -C website run typecheck
       - run: just website-lint
       - run: pnpm -C website build
 

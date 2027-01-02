@@ -17,25 +17,45 @@ impl Level {
     pub fn to_violation_level(self) -> Option<oxcruise_core::ViolationLevel> {
         use oxcruise_core::ViolationLevel;
         match self {
-            Level::Off => None,
-            Level::Warn => Some(ViolationLevel::Warn),
-            Level::Error => Some(ViolationLevel::Error),
+            Self::Off => None,
+            Self::Warn => Some(ViolationLevel::Warn),
+            Self::Error => Some(ViolationLevel::Error),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OneOrMany<T> {
     One(T),
     Many(Vec<T>),
 }
 
+impl<T: JsonSchema> JsonSchema for OneOrMany<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        format!("OneOrMany_{}", T::schema_name()).into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let single = generator.subschema_for::<T>();
+        schemars::json_schema!({
+            "anyOf": [
+                single.clone(),
+                { "type": "array", "items": single }
+            ]
+        })
+    }
+}
+
 impl<T: Clone> OneOrMany<T> {
     pub fn to_vec(&self) -> Vec<T> {
         match self {
-            OneOrMany::One(t) => vec![t.clone()],
-            OneOrMany::Many(v) => v.clone(),
+            Self::One(t) => vec![t.clone()],
+            Self::Many(v) => v.clone(),
         }
     }
 }
@@ -91,7 +111,7 @@ impl<'de> Deserialize<'de> for RuleEntry {
                     ),
                     None => None,
                 };
-                Ok(RuleEntry::Object { level, options })
+                Ok(Self::Object { level, options })
             }
             other => Level::deserialize(&other)
                 .map(RuleEntry::Level)
@@ -104,8 +124,8 @@ impl Serialize for RuleEntry {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         match self {
-            RuleEntry::Level(l) => l.serialize(s),
-            RuleEntry::Object { level, options } => {
+            Self::Level(l) => l.serialize(s),
+            Self::Object { level, options } => {
                 let mut map =
                     s.serialize_map(Some(options.len() + usize::from(level.is_some())))?;
                 if let Some(level) = level {
@@ -146,13 +166,11 @@ impl RuleEntry {
     /// there are none).
     pub fn parts(&self) -> (Option<Level>, serde_json::Value) {
         match self {
-            RuleEntry::Level(l) => (Some(*l), serde_json::Value::Null),
-            RuleEntry::Object { level, options } if options.is_empty() => {
+            Self::Level(l) => (Some(*l), serde_json::Value::Null),
+            Self::Object { level, options } if options.is_empty() => {
                 (*level, serde_json::Value::Null)
             }
-            RuleEntry::Object { level, options } => {
-                (*level, serde_json::Value::Object(options.clone()))
-            }
+            Self::Object { level, options } => (*level, serde_json::Value::Object(options.clone())),
         }
     }
 }
@@ -174,28 +192,28 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 4] = [
-        Category::Correctness,
-        Category::Suspicious,
-        Category::Style,
-        Category::Restriction,
+    pub const ALL: [Self; 4] = [
+        Self::Correctness,
+        Self::Suspicious,
+        Self::Style,
+        Self::Restriction,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Category::Correctness => "correctness",
-            Category::Suspicious => "suspicious",
-            Category::Style => "style",
-            Category::Restriction => "restriction",
+            Self::Correctness => "correctness",
+            Self::Suspicious => "suspicious",
+            Self::Style => "style",
+            Self::Restriction => "restriction",
         }
     }
 
     /// The level a category has when the config does not mention it.
     pub fn default_level(self) -> Level {
         match self {
-            Category::Correctness => Level::Error,
-            Category::Suspicious => Level::Warn,
-            Category::Style | Category::Restriction => Level::Off,
+            Self::Correctness => Level::Error,
+            Self::Suspicious => Level::Warn,
+            Self::Style | Self::Restriction => Level::Off,
         }
     }
 }
@@ -205,11 +223,12 @@ impl Category {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct ResolveSection {
     /// The tsconfig for every file. By default, each file uses the nearest tsconfig.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tsconfig: Option<String>,
     /// Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.
     /// For example, use `["source"]` to resolve workspace packages to their source.
     #[serde(deserialize_with = "deserialize_paths")]
-    #[schemars(with = "OneOrMany<String>")]
+    #[schemars(with = "Paths")]
     pub conditions: Vec<String>,
     /// Path aliases. For example `{ "~": "./src" }`.
     pub alias: BTreeMap<String, OneOrMany<String>>,
@@ -262,7 +281,7 @@ pub struct FromCondition {
     /// Workspace package name globs of the importing module.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<Paths>,
-    /// What kind of module the importer is (`local`, `package`, `core`, `unresolved`).
+    /// What kind of module the importer is (`local`, `package`, `builtin`, `unresolved`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<OneOrMany<Kind>>,
     /// Matches modules with no incoming and no outgoing dependencies (`true`) or non-orphans (`false`).
@@ -307,14 +326,14 @@ pub struct ToCondition {
     /// Workspace or npm package name globs of the target module.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<Paths>,
-    /// Globs matched against the raw import specifier as written in source (e.g. `"lodash/*"`).
+    /// Globs matched against the raw import specifier as written in source (for example `"lodash/*"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub specifier: Option<Paths>,
     /// What the dependency points to. A dependency matches when it has any of these kinds.
     /// By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<OneOrMany<Kind>>,
-    /// Dependency kind flags (e.g. `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`).
+    /// Dependency kind flags (for example `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`).
     /// A dependency matches when it has any of these flags.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "dep_kinds_schema")]
@@ -329,13 +348,13 @@ pub struct ToCondition {
     /// `typeOnly: false` follows only non-type-only dependencies and `typeOnly: true` follows only type-only dependencies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub type_only: Option<bool>,
-    /// The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` edges.
+    /// The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` dependencies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<bool>,
     /// How `to` relates to `from`. A dependency matches when it has any of these relations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relation: Option<OneOrMany<Relation>>,
-    /// `to` is reachable from `from` through other modules (`false`, the default, checks direct edges only).
+    /// `to` is reachable from `from` through other modules (`false`, the default, checks direct dependencies only).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reachable: bool,
     /// For `reachable: true`: paths from `from` to `to` must pass through at least one intermediate module matching these globs.
@@ -346,7 +365,7 @@ pub struct ToCondition {
     pub via_not: Option<Paths>,
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ToSpec {
@@ -379,13 +398,16 @@ pub struct ForbidRule {
     /// The name of the rule. Reports and `overrides` use it.
     pub name: String,
     /// Why the dependency is forbidden. Oxcruise shows it instead of the generic message.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// The level of the rule.
     #[serde(default)]
     pub level: Level,
     /// The importing module: globs, or an object with conditions. `{name}` captures a path segment, and `to` and `message` can use the capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<FromSpec>,
     /// The target of the dependency: globs, or an object with conditions.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<ToSpec>,
 }
 
@@ -417,8 +439,8 @@ impl JsonSchema for ConventionFilter {
 impl Serialize for ConventionFilter {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            ConventionFilter::Switch(b) => s.serialize_bool(*b),
-            ConventionFilter::Only(names) => names.serialize(s),
+            Self::Switch(b) => s.serialize_bool(*b),
+            Self::Only(names) => names.serialize(s),
         }
     }
 }
@@ -427,8 +449,8 @@ impl<'de> Deserialize<'de> for ConventionFilter {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(d)?;
         match value {
-            serde_json::Value::Bool(b) => Ok(ConventionFilter::Switch(b)),
-            serde_json::Value::String(s) => Ok(ConventionFilter::Only(vec![s])),
+            serde_json::Value::Bool(b) => Ok(Self::Switch(b)),
+            serde_json::Value::String(s) => Ok(Self::Only(vec![s])),
             serde_json::Value::Array(arr) => {
                 let mut names = Vec::with_capacity(arr.len());
                 for item in arr {
@@ -441,7 +463,7 @@ impl<'de> Deserialize<'de> for ConventionFilter {
                         }
                     }
                 }
-                Ok(ConventionFilter::Only(names))
+                Ok(Self::Only(names))
             }
             _ => Err(serde::de::Error::custom(
                 "expected a boolean, convention name, or list of convention names",
@@ -452,22 +474,22 @@ impl<'de> Deserialize<'de> for ConventionFilter {
 
 impl Default for ConventionFilter {
     fn default() -> Self {
-        ConventionFilter::Switch(true)
+        Self::Switch(true)
     }
 }
 
 impl ConventionFilter {
     pub fn allows(&self, name: &str) -> bool {
         match self {
-            ConventionFilter::Switch(on) => *on,
-            ConventionFilter::Only(names) => names.iter().any(|n| n == name),
+            Self::Switch(on) => *on,
+            Self::Only(names) => names.iter().any(|n| n == name),
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         match self {
-            ConventionFilter::Switch(on) => *on,
-            ConventionFilter::Only(names) => !names.is_empty(),
+            Self::Switch(on) => *on,
+            Self::Only(names) => !names.is_empty(),
         }
     }
 }
@@ -476,7 +498,7 @@ impl ConventionFilter {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Settings {
-    /// Globs of test files (inherited by `dependencies-on-tests`,
+    /// Globs of test modules (inherited by `dependencies-on-tests`,
     /// `dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`,
     /// `unused-modules`, `unused-packages`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -521,7 +543,7 @@ impl<'de> Deserialize<'de> for JsPlugin {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(d)?;
         match value {
-            serde_json::Value::String(s) => Ok(JsPlugin::Path(s)),
+            serde_json::Value::String(s) => Ok(Self::Path(s)),
             serde_json::Value::Object(_) => AliasedPlugin::deserialize(&value)
                 .map(JsPlugin::Aliased)
                 .map_err(serde::de::Error::custom),
@@ -533,7 +555,7 @@ impl<'de> Deserialize<'de> for JsPlugin {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AliasedPlugin {
     /// The prefix of the rules: `<name>/<rule>`. It replaces the `meta.name` of the plugin.
     pub name: String,
@@ -544,14 +566,14 @@ pub struct AliasedPlugin {
 impl JsPlugin {
     pub fn specifier(&self) -> &str {
         match self {
-            JsPlugin::Path(p) => p,
-            JsPlugin::Aliased(a) => &a.specifier,
+            Self::Path(p) => p,
+            Self::Aliased(a) => &a.specifier,
         }
     }
     pub fn alias(&self) -> Option<&str> {
         match self {
-            JsPlugin::Path(_) => None,
-            JsPlugin::Aliased(a) => Some(&a.name),
+            Self::Path(_) => None,
+            Self::Aliased(a) => Some(&a.name),
         }
     }
 }
@@ -566,7 +588,7 @@ pub struct OxcruiseConfig {
     pub schema: Option<String>,
     /// Paths to other config files. Their settings are the base, and this file changes them.
     #[serde(deserialize_with = "deserialize_paths")]
-    #[schemars(with = "OneOrMany<String>")]
+    #[schemars(with = "Paths")]
     pub extends: Vec<String>,
     /// Files, directories or globs where the graph starts. The default is `["."]`.
     #[serde(deserialize_with = "deserialize_paths")]
@@ -596,9 +618,9 @@ pub struct OxcruiseConfig {
     pub resolve: ResolveSection,
     /// Names of functions whose first string argument is a dependency, for example `jest.mock`.
     #[serde(deserialize_with = "deserialize_paths")]
-    #[schemars(with = "OneOrMany<String>")]
+    #[schemars(with = "Paths")]
     pub calls: Vec<String>,
-    /// Extract exports and the names that each import uses, for `json` output and plugins.
+    /// Extract exports and the names that each import uses, for `json` output, `--visualize` and plugins.
     /// Rules that need them enable this option.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbols: Option<bool>,
@@ -618,7 +640,7 @@ impl OxcruiseConfig {
     /// JSON with everything that equals its default removed, for writing config files.
     pub fn to_minimal_json(&self) -> serde_json::Value {
         let mut v = serde_json::to_value(self).expect("config serialises");
-        let default = serde_json::to_value(OxcruiseConfig::default()).expect("default serialises");
+        let default = serde_json::to_value(Self::default()).expect("default serialises");
         prune(&mut v, Some(&default));
         v
     }

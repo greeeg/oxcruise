@@ -63,7 +63,7 @@ impl BitSet {
     }
 
     /// Add every bit of `other`, which must have the same length.
-    pub fn union_with(&mut self, other: &BitSet) {
+    pub fn union_with(&mut self, other: &Self) {
         assert_eq!(self.len, other.len, "bitsets of different length");
         for (a, b) in self.words.iter_mut().zip(&other.words) {
             *a |= b;

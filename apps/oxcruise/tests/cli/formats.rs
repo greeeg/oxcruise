@@ -292,6 +292,39 @@ fn sarif_format_emits_valid_schema_on_monorepo_and_clean_project() {
 }
 
 #[test]
+fn sarif_columns_use_unicode_code_points_with_non_ascii_prefixes() {
+    let d = project(&[
+        (
+            "src/a.ts",
+            "/* é */ import './é';\n/* 🚀 */ import './b';\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{ "entries": ["src"], "categories": { "correctness": "off", "suspicious": "off" }, "rules": { "unresolved-dependencies": "error" } }"#,
+        ),
+    ]);
+    let o = run_in(d.path(), &["-f", "sarif"]);
+    assert_eq!(o.result.code(), 1, "{}", o.stderr);
+    let sarif: serde_json::Value = serde_json::from_str(&o.stdout).expect("valid SARIF JSON");
+    let run0 = &sarif["runs"][0];
+    assert_eq!(run0["columnKind"], "unicodeCodePoints");
+    let results = run0["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{results:#?}");
+    // Line 1: `/* é */ import ` is 15 code points -> opening `'` at col 16; `'./é'` is 5 code points -> exclusive end 21.
+    let r1 = &results[0]["locations"][0]["physicalLocation"]["region"];
+    assert_eq!(r1["startLine"], 1);
+    assert_eq!(r1["startColumn"], 16);
+    assert_eq!(r1["endLine"], 1);
+    assert_eq!(r1["endColumn"], 21);
+    // Line 2: `/* 🚀 */ import ` is 15 code points -> opening `'` at col 16; `'./b'` is 5 code points -> exclusive end 21.
+    let r2 = &results[1]["locations"][0]["physicalLocation"]["region"];
+    assert_eq!(r2["startLine"], 2);
+    assert_eq!(r2["startColumn"], 16);
+    assert_eq!(r2["endLine"], 2);
+    assert_eq!(r2["endColumn"], 21);
+}
+
+#[test]
 fn long_format_includes_builtin_rule_documentation() {
     let default_out = run(&["packages"]);
     let long_out = run(&["packages", "-f", "long"]);

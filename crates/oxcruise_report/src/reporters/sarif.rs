@@ -44,8 +44,10 @@ struct SarifDoc<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SarifRun<'a> {
     tool: SarifTool<'a>,
+    column_kind: &'static str,
     results: SarifResults<'a>,
 }
 
@@ -63,15 +65,18 @@ struct SarifDriver<'a> {
     rules: SarifRules<'a>,
 }
 
-struct SarifRules<'a>(&'a BTreeSet<&'a str>);
+struct SarifRules<'a> {
+    ids: &'a BTreeSet<&'a str>,
+    known_builtins: &'a [String],
+}
 
 impl Serialize for SarifRules<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for &id in self.0 {
-            let help_uri =
-                (!id.contains('/')).then(|| format!("https://oxcruise.dev/reference/rules/{id}"));
+        let mut seq = serializer.serialize_seq(Some(self.ids.len()))?;
+        for &id in self.ids {
+            let is_builtin = self.known_builtins.iter().any(|name| name == id);
+            let help_uri = is_builtin.then(|| format!("https://oxcruise.dev/reference/rules/{id}"));
             seq.serialize_element(&SarifRule { id, help_uri })?;
         }
         seq.end()
@@ -116,9 +121,18 @@ impl<'a> SarifResult<'a> {
             ViolationLevel::Error => "error",
             ViolationLevel::Warn => "warning",
         };
-        let region = v.line.map(|start_line| SarifRegion {
-            start_line,
-            start_column: v.col,
+        let region = v.line.filter(|&l| l >= 1).map(|start_line| {
+            let start_column = v.col.filter(|&c| c >= 1);
+            let end_line = v.end_line.filter(|&el| el >= start_line);
+            let end_column = v.end_col.filter(|&ec| {
+                ec >= 1 && (end_line != Some(start_line) || start_column.is_none_or(|sc| ec >= sc))
+            });
+            SarifRegion {
+                start_line,
+                start_column,
+                end_line,
+                end_column,
+            }
         });
         Self {
             rule_id: &v.rule,
@@ -169,6 +183,10 @@ struct SarifRegion {
     start_line: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     start_column: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_column: Option<u32>,
 }
 
 struct SarifRelatedLocations<'a>(&'a [CycleHop]);
@@ -203,12 +221,17 @@ struct SarifRelatedLocation<'a> {
     message: SarifMessage<'a>,
 }
 
-pub(crate) fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
-    render_violations(&result.violations, out)
+pub(crate) fn render(
+    result: &CruiseResult,
+    known_builtins: &[String],
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    render_violations(&result.violations, known_builtins, out)
 }
 
 pub(crate) fn render_violations(
     violations: &[ViolationOut],
+    known_builtins: &[String],
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let mut rule_ids: BTreeSet<&str> = BTreeSet::new();
@@ -225,9 +248,13 @@ pub(crate) fn render_violations(
                     name: "oxcruise",
                     version: env!("CARGO_PKG_VERSION"),
                     information_uri: "https://oxcruise.dev",
-                    rules: SarifRules(&rule_ids),
+                    rules: SarifRules {
+                        ids: &rule_ids,
+                        known_builtins,
+                    },
                 },
             },
+            column_kind: "unicodeCodePoints",
             results: SarifResults(violations),
         }],
     };
@@ -271,9 +298,10 @@ mod tests {
             ],
         };
         let mut buf = Vec::new();
-        render_violations(&[v], &mut buf).unwrap();
+        render_violations(&[v], &[], &mut buf).unwrap();
         let parsed: Value = serde_json::from_slice(&buf).unwrap();
         assert_eq!(parsed["version"], "2.1.0");
+        assert_eq!(parsed["runs"][0]["columnKind"], "unicodeCodePoints");
         assert_eq!(parsed["runs"][0]["tool"]["driver"]["name"], "oxcruise");
         assert_eq!(
             parsed["runs"][0]["tool"]["driver"]["rules"][0]["id"],
@@ -320,7 +348,7 @@ mod tests {
             }],
         };
         let mut buf = Vec::new();
-        render_violations(&[v], &mut buf).unwrap();
+        render_violations(&[v], &[], &mut buf).unwrap();
         let parsed: Value = serde_json::from_slice(&buf).unwrap();
         assert_eq!(
             parsed["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
@@ -332,5 +360,61 @@ mod tests {
                 ["uri"],
             "app/%5B...rest%5D/x%20y.ts"
         );
+    }
+
+    #[test]
+    fn omits_invalid_zero_regions_and_unknown_rule_help_uris() {
+        let zero_line = ViolationOut {
+            kind: ViolationKind::Module,
+            rule: "no-app-to-db".into(),
+            level: ViolationLevel::Error,
+            from: "src/a.ts".into(),
+            to: None,
+            message: "forbidden".into(),
+            line: Some(0),
+            col: Some(0),
+            end_line: Some(0),
+            end_col: Some(0),
+            path: vec![],
+        };
+        let zero_col = ViolationOut {
+            kind: ViolationKind::Module,
+            rule: "circular-dependencies".into(),
+            level: ViolationLevel::Error,
+            from: "src/b.ts".into(),
+            to: None,
+            message: "cycle".into(),
+            line: Some(5),
+            col: Some(0),
+            end_line: Some(5),
+            end_col: Some(0),
+            path: vec![],
+        };
+        let builtins = vec!["circular-dependencies".to_string()];
+        let mut buf = Vec::new();
+        render_violations(&[zero_line, zero_col], &builtins, &mut buf).unwrap();
+        let parsed: Value = serde_json::from_slice(&buf).unwrap();
+        let rules = parsed["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap();
+        let builtin = rules
+            .iter()
+            .find(|r| r["id"] == "circular-dependencies")
+            .unwrap();
+        let custom = rules.iter().find(|r| r["id"] == "no-app-to-db").unwrap();
+        assert!(builtin["helpUri"].as_str().is_some());
+        assert!(custom.get("helpUri").is_none());
+
+        let results = parsed["runs"][0]["results"].as_array().unwrap();
+        assert!(
+            results[0]["locations"][0]["physicalLocation"]
+                .get("region")
+                .is_none()
+        );
+        let region1 = &results[1]["locations"][0]["physicalLocation"]["region"];
+        assert_eq!(region1["startLine"], 5);
+        assert!(region1.get("startColumn").is_none());
+        assert_eq!(region1["endLine"], 5);
+        assert!(region1.get("endColumn").is_none());
     }
 }

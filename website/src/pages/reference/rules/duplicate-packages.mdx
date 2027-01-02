@@ -13,7 +13,7 @@ Category: [suspicious](/reference/rules#suspicious). Default: `warn`. Fixable: n
 
 Reports a package that more than one `package.json` section declares,
 for example both `dependencies` and `devDependencies`.
-The rule ignores type-only imports.
+The rule ignores type-only imports and the `peerDependencies` + `devDependencies` pair (common in libraries that test against their peer dependencies).
 
 ## Configure the rule
 

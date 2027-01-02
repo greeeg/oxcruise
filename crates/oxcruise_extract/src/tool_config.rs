@@ -1999,7 +1999,9 @@ fn convert_extglob(glob: &str) -> String {
             i += 2 + close + 1;
             continue;
         }
-        let ch = glob[i..].chars().next().unwrap();
+        let Some(ch) = glob[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -3947,9 +3949,10 @@ main = "src/not-a-prod-entry.ts"
 
         // Exponential value doubling across top-level declarations must hit the node budget
         // cleanly without exhausting memory.
+        use std::fmt::Write as _;
         let mut blowup = String::from("function pair(x) { return [x, x]; }\nconst v0 = 'leaf';\n");
         for i in 1..=25 {
-            blowup.push_str(&format!("const v{i} = pair(v{});\n", i - 1));
+            let _ = writeln!(blowup, "const v{i} = pair(v{});", i - 1);
         }
         blowup.push_str("module.exports = { entry: v25 };\n");
         let blowup_eval = eval("webpack.config.js", &blowup);
@@ -4003,9 +4006,10 @@ main = "src/not-a-prod-entry.ts"
 
     #[test]
     fn eval_js_config_bounds_string_doubling() {
+        use std::fmt::Write as _;
         let mut doubling = String::from("const s0 = 'a';\n");
         for i in 1..=35 {
-            doubling.push_str(&format!("const s{i} = s{} + s{};\n", i - 1, i - 1));
+            let _ = writeln!(doubling, "const s{i} = s{} + s{};", i - 1, i - 1);
         }
         doubling.push_str("module.exports = { entry: s35 };\n");
         let res = eval("webpack.config.js", &doubling);

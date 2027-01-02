@@ -11,9 +11,15 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 pub struct PathMatcher {
     positive: GlobSet,
     negative: GlobSet,
+    /// When `only_dir_globstars` is true, precompiled matcher for `prunes_dir(dir)` without
+    /// allocating `format!("{dir}/")`.
+    dir_prune: Option<GlobSet>,
     has_negations: bool,
     /// No positive glob: the negated ones then select everything else.
     only_negations: bool,
+    /// True when there are positive patterns, no negations, and every positive pattern ends with
+    /// `/**`, so any file inside a non-pruned directory is guaranteed not to match.
+    only_dir_globstars: bool,
     empty: bool,
 }
 
@@ -26,22 +32,54 @@ impl Default for PathMatcher {
 impl PathMatcher {
     pub fn new<S: AsRef<str>>(patterns: &[S]) -> Result<Self, String> {
         let (mut positive, mut negative) = (GlobSetBuilder::new(), GlobSetBuilder::new());
+        let mut dir_prune_builder = GlobSetBuilder::new();
         let mut any_positive = false;
         let mut any_negative = false;
+        let mut all_dir_globstars = true;
         for p in patterns {
-            let (set, g) = match p.as_ref().strip_prefix('!') {
+            let (set, g, is_pos) = match p.as_ref().strip_prefix('!') {
                 Some(neg) => {
                     any_negative = true;
-                    (&mut negative, neg)
+                    (&mut negative, neg, false)
                 }
                 None => {
                     any_positive = true;
-                    (&mut positive, p.as_ref())
+                    (&mut positive, p.as_ref(), true)
                 }
             };
             let g = g.strip_prefix("./").unwrap_or(g);
             let normalized = normalize_glob(g);
             let g = normalized.as_str();
+            if is_pos {
+                if let Some(dir_pat) = g.strip_suffix("/**")
+                    && !dir_pat.is_empty()
+                    && !dir_pat.ends_with('\\')
+                    && dir_pat != "**"
+                    && !dir_pat.ends_with("/**")
+                    && !(dir_pat.contains('{') && dir_pat.contains("**"))
+                {
+                    if let Ok(dg) = GlobBuilder::new(dir_pat)
+                        .literal_separator(true)
+                        .backslash_escape(true)
+                        .build()
+                    {
+                        dir_prune_builder.add(dg);
+                    } else {
+                        all_dir_globstars = false;
+                    }
+                    if let Ok(pg) = GlobBuilder::new(g)
+                        .literal_separator(true)
+                        .backslash_escape(true)
+                        .build()
+                    {
+                        dir_prune_builder.add(pg);
+                    } else {
+                        all_dir_globstars = false;
+                    }
+                } else {
+                    all_dir_globstars = false;
+                }
+            }
             let mut pats = vec![g.to_string()];
             if !g.is_empty() && !g.ends_with("/**") && !ends_with_unescaped_wildcard(g) {
                 pats.push(format!("{}/**", g.trim_end_matches('/')));
@@ -56,11 +94,19 @@ impl PathMatcher {
                 set.add(glob);
             }
         }
+        let only_dir_globstars = any_positive && !any_negative && all_dir_globstars;
+        let dir_prune = if only_dir_globstars {
+            Some(dir_prune_builder.build().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
         Ok(Self {
             positive: positive.build().map_err(|e| e.to_string())?,
             negative: negative.build().map_err(|e| e.to_string())?,
+            dir_prune,
             has_negations: any_negative,
             only_negations: !patterns.is_empty() && !any_positive,
+            only_dir_globstars,
             empty: patterns.is_empty(),
         })
     }
@@ -85,12 +131,22 @@ impl PathMatcher {
         included && !candidates.iter().any(|c| self.negative.is_match(c))
     }
 
+    /// Whether every positive pattern ends with `/**` and there are no negations, meaning no
+    /// direct file inside a non-pruned directory can match.
+    #[inline]
+    pub fn only_dir_globstars(&self) -> bool {
+        self.only_dir_globstars
+    }
+
     /// Whether a directory at `dir` (without trailing `/`) can be pruned without descending.
     ///
     /// Returns `false` when negated patterns are present so a descendant can still be re-included.
     pub fn prunes_dir(&self, dir: &str) -> bool {
         if self.empty || self.has_negations {
             return false;
+        }
+        if let Some(dp) = &self.dir_prune {
+            return dp.is_match(dir);
         }
         if self.positive.is_match(dir) {
             return true;
@@ -113,7 +169,9 @@ fn normalize_glob(g: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             out.push('\\');
-            let ch = g[i + 1..].chars().next().unwrap();
+            let Some(ch) = g[i + 1..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += 1 + ch.len_utf8();
             continue;
@@ -139,7 +197,9 @@ fn normalize_glob(g: &str) -> String {
             let mut j = i + 1;
             while j < bytes.len() {
                 if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    let ch = g[j + 1..].chars().next().unwrap();
+                    let Some(ch) = g[j + 1..].chars().next() else {
+                        break;
+                    };
                     j += 1 + ch.len_utf8();
                     continue;
                 }
@@ -147,7 +207,9 @@ fn normalize_glob(g: &str) -> String {
                     close = Some(j);
                     break;
                 }
-                let ch = g[j..].chars().next().unwrap();
+                let Some(ch) = g[j..].chars().next() else {
+                    break;
+                };
                 j += ch.len_utf8();
             }
             if let Some(end) = close {
@@ -159,7 +221,9 @@ fn normalize_glob(g: &str) -> String {
             }
             continue;
         }
-        let ch = g[i..].chars().next().unwrap();
+        let Some(ch) = g[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -223,11 +287,30 @@ mod tests {
     #[test]
     fn prunes_dir_handles_globstar_and_negations() {
         let m = PathMatcher::new(&["dist/**", "src/generated"]).unwrap();
+        assert!(!m.only_dir_globstars());
         assert!(m.prunes_dir("dist"));
         assert!(m.prunes_dir("src/generated"));
         assert!(!m.prunes_dir("src"));
+        let dir_only = PathMatcher::new(&["packages/twenty-apps/**", "**/dist/**"]).unwrap();
+        assert!(dir_only.only_dir_globstars());
+        assert!(dir_only.prunes_dir("packages/twenty-apps"));
+        assert!(dir_only.prunes_dir("packages/a/dist"));
+        assert!(dir_only.prunes_dir("dist"));
+        assert!(!dir_only.prunes_dir("packages/a/src"));
         let neg = PathMatcher::new(&["src/**", "!src/keep/**"]).unwrap();
+        assert!(!neg.only_dir_globstars());
         assert!(!neg.prunes_dir("src"));
+        // Repeated trailing `/**`, brace-nested globstars, and bare `**/**` fall back to
+        // file-level checks so `only_dir_globstars` never skips matching direct child files.
+        let repeated = PathMatcher::new(&["src/**/**"]).unwrap();
+        assert!(!repeated.only_dir_globstars());
+        assert!(repeated.is_match("src/index.ts"));
+        assert!(repeated.prunes_dir("src"));
+        let brace_nested = PathMatcher::new(&["src/{**,foo}/**"]).unwrap();
+        assert!(!brace_nested.only_dir_globstars());
+        assert!(brace_nested.is_match("src/sub/index.ts"));
+        let all = PathMatcher::new(&["**/**"]).unwrap();
+        assert!(!all.only_dir_globstars());
     }
 
     #[test]

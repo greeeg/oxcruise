@@ -10,6 +10,7 @@ import {
   validatePlugin,
 } from "../src-js/plugins/load.ts";
 import { withDefaults } from "../src-js/plugins/run.ts";
+import type { InferOptions, Report } from "../src-js/plugins/types.ts";
 
 let dir: string;
 let registry: PluginRegistry;
@@ -74,6 +75,7 @@ describe("loading", () => {
       symbols: false,
       jsdocTags: [],
       ruleFixKinds: {},
+      ruleDocs: {},
     });
     expect(registry.rule("acme/r").rule.create).toBeTypeOf("function");
     expect(registry.reporter("acme/rep")({} as never)).toBe("x");
@@ -187,6 +189,8 @@ describe("validation of bad plugin shapes", () => {
     expect(bad({ meta: { name: "a" }, reporters: { r: "no" } })).toThrow(
       /reporter `r` must be a function/,
     );
+    expect(bad({ meta: { name: "a" }, rules: [] })).toThrow(/`rules` must be an object/);
+    expect(bad({ meta: { name: "a" }, reporters: "bad" })).toThrow(/`reporters` must be an object/);
   });
   test("a valid plugin passes through", () => {
     const p = {
@@ -229,5 +233,33 @@ describe("rule options", () => {
     );
     expect(withDefaults({ list: { type: "array" } }, { list: [] })).toEqual({ list: [] });
     expect(() => withDefaults({}, { a: 1 }, "r")).toThrow("(it takes none)");
+  });
+
+  test("InferOptions requires only literal-tuple required keys and keeps widened required arrays optional", () => {
+    const literalSchema = {
+      obj: {
+        type: "object",
+        properties: { name: { type: "string" }, label: { type: "string" } },
+        required: ["name"],
+      },
+    } as const;
+    type LiteralOpts = InferOptions<typeof literalSchema>;
+    const okLiteral: LiteralOpts = { obj: { name: "ok" } };
+    // @ts-expect-error `name` is required in the literal tuple
+    const missingRequired: LiteralOpts = { obj: { label: "only" } };
+
+    const widenedRequired: string[] = ["name"];
+    const widenedSchema = {
+      obj: {
+        type: "object" as const,
+        properties: { name: { type: "string" as const }, label: { type: "string" as const } },
+        required: widenedRequired,
+      },
+    };
+    type WidenedOpts = InferOptions<typeof widenedSchema>;
+    const okWidened: WidenedOpts = { obj: { name: "ok" } };
+    const labelMaybe: string | undefined = okWidened.obj?.label;
+    const pathReport: Report = { path: "src/components", message: "missing index" };
+    expect([okLiteral, missingRequired, okWidened, labelMaybe, pathReport]).toBeDefined();
   });
 });

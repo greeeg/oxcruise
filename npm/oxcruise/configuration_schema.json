@@ -55,7 +55,17 @@
           ]
         },
         "path": {
-          "$ref": "#/$defs/OneOrMany",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
           "description": "Globs of the folders. `{name}` captures a path segment. A module below a matching folder\nbelongs to it. A glob matches only the folder it names."
         }
       },
@@ -81,7 +91,8 @@
       ],
       "description": "Which conventions a rule takes into account: `true` (all, the default), `false` (none), a single name, or the names of the ones to use."
     },
-    "DepSectionName": {
+    "DepSection": {
+      "description": "A dependency section in `package.json`.",
       "enum": [
         "dependencies",
         "devDependencies",
@@ -117,7 +128,17 @@
         "allow": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -144,13 +165,33 @@
           ]
         },
         "path": {
-          "$ref": "#/$defs/OneOrMany",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
           "description": "Globs of the folders to check. `{name}` captures a path segment, and `require` and `allow`\ncan use the capture. A glob matches only the folder it names.\nA glob can also match a file. Then the checks apply to the folder of the file."
         },
         "require": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -219,13 +260,23 @@
         "kind": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany2"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ModuleKind"
+                },
+                {
+                  "items": {
+                    "$ref": "#/$defs/ModuleKind"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
             }
           ],
-          "description": "What kind of module the importer is (`local`, `package`, `core`, `unresolved`)."
+          "description": "What kind of module the importer is (`local`, `package`, `builtin`, `unresolved`)."
         },
         "notFollowed": {
           "description": "Matches modules excluded by `doNotFollow` (`true`) or followed modules (`false`).",
@@ -244,7 +295,17 @@
         "package": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -255,7 +316,17 @@
         "path": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -269,7 +340,17 @@
     "FromSpec": {
       "anyOf": [
         {
-          "$ref": "#/$defs/OneOrMany",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
           "description": "Globs of the importing module."
         },
         {
@@ -307,7 +388,7 @@
         },
         {
           "const": "strict",
-          "description": "Same edge restrictions as `\"disallow\"`, and also reports every local module that does not\nbelong to any declared layer.",
+          "description": "Same dependency restrictions as `\"disallow\"`, and also reports every local module that does not\nbelong to any declared layer.",
           "type": "string"
         }
       ]
@@ -385,62 +466,21 @@
       ],
       "type": "string"
     },
-    "OneOrMany": {
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      ]
-    },
-    "OneOrMany2": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/ModuleKind"
-        },
-        {
-          "items": {
-            "$ref": "#/$defs/ModuleKind"
-          },
-          "type": "array"
-        }
-      ]
-    },
-    "OneOrMany3": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/ModuleSystem"
-        },
-        {
-          "items": {
-            "$ref": "#/$defs/ModuleSystem"
-          },
-          "type": "array"
-        }
-      ]
-    },
-    "OneOrMany4": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/Relation"
-        },
-        {
-          "items": {
-            "$ref": "#/$defs/Relation"
-          },
-          "type": "array"
-        }
-      ]
-    },
     "OrderedLayers": {
       "additionalProperties": {
-        "$ref": "#/$defs/OneOrMany"
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        ]
       },
+      "description": "An ordered map of layer names to path globs. When layers overlap, the first declared layer wins.",
       "type": "object"
     },
     "Override": {
@@ -468,12 +508,22 @@
           "type": "object"
         },
         "files": {
-          "$ref": "#/$defs/OneOrMany",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
           "description": "Globs of the importing modules that this override applies to."
         },
         "rules": {
           "$ref": "#/$defs/Rules",
-          "description": "The built-in and forbid rules to change, by name. Plugin rules cannot be changed in overrides."
+          "description": "The built-in, forbid and plugin rules to change, by name."
         }
       },
       "required": [
@@ -522,19 +572,38 @@
       "properties": {
         "alias": {
           "additionalProperties": {
-            "$ref": "#/$defs/OneOrMany"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ]
           },
           "default": {},
           "description": "Path aliases. For example `{ \"~\": \"./src\" }`.",
           "type": "object"
         },
         "conditions": {
-          "$ref": "#/$defs/OneOrMany",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
           "default": [],
           "description": "Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.\nFor example, use `[\"source\"]` to resolve workspace packages to their source."
         },
         "tsconfig": {
-          "default": null,
           "description": "The tsconfig for every file. By default, each file uses the nearest tsconfig.",
           "type": [
             "string",
@@ -582,7 +651,17 @@
                   "type": "boolean"
                 },
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of modules to skip."
                 },
@@ -628,7 +707,17 @@
                   "type": "array"
                 },
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of modules to leave out before looking for cycles, so no cycle goes through them."
                 },
@@ -641,14 +730,11 @@
                   "$ref": "#/$defs/Level"
                 },
                 "maxCyclesPerComponent": {
-                  "default": null,
+                  "default": 100,
                   "description": "How many dependencies of one strongly connected component are searched for their shortest\ncycle (default 100); `0` removes the limit. Several of them can share one cycle.",
                   "format": "uint32",
                   "minimum": 0,
-                  "type": [
-                    "integer",
-                    "null"
-                  ]
+                  "type": "integer"
                 }
               },
               "type": "object"
@@ -665,13 +751,23 @@
               "additionalProperties": false,
               "properties": {
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of modules exempt from this rule."
                 },
                 "ignoreTypeOnly": {
                   "default": false,
-                  "description": "Ignore `import type` and `export type` edges for `stableDependencies` (default: `false`).",
+                  "description": "Ignore `import type` and `export type` dependencies for `stableDependencies` (default: `false`).",
                   "type": "boolean"
                 },
                 "level": {
@@ -736,7 +832,17 @@
                   "$ref": "#/$defs/Level"
                 },
                 "test": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Extra globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
                 }
@@ -775,12 +881,32 @@
                   "$ref": "#/$defs/Level"
                 },
                 "prod": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of production code. Defaults to `src`, `app`, `lib`, `packages/*/src`, `apps/*/src`, and `services/*/src`."
                 },
                 "test": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of test code, exempt from the rule (on top of `*.test.*`, `*.spec.*` and test directories)."
                 }
@@ -841,7 +967,17 @@
               "properties": {
                 "allow": {
                   "additionalProperties": {
-                    "$ref": "#/$defs/OneOrMany"
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    ]
                   },
                   "default": {},
                   "description": "Layer name to the layers it may import. A layer missing here follows `default`.\nImporting within the same layer is always allowed unless listed in `isolate`.",
@@ -849,10 +985,20 @@
                 },
                 "allowExternal": {
                   "additionalProperties": {
-                    "$ref": "#/$defs/OneOrMany"
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    ]
                   },
                   "default": {},
-                  "description": "Optional per-layer package/builtin allowlists (e.g. `{ \"domain\": [\"!react\", \"!node:*\"] }`).",
+                  "description": "Optional per-layer package/builtin allowlists (for example `{ \"domain\": [\"!react\", \"!node:*\"] }`).",
                   "type": "object"
                 },
                 "default": {
@@ -860,17 +1006,37 @@
                   "description": "`\"allow\"` (default) leaves unlisted layers and unmatched local targets unrestricted;\n`\"disallow\"` denies unlisted layers and imports into unmatched local modules;\n`\"strict\"` enforces `\"disallow\"` and also reports unlayered local modules."
                 },
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of unlayered local modules excluded from `default: \"disallow\"` and `\"strict\"` checks\n(neither flagged as unlayered nor rejected as import targets)."
                 },
                 "ignoreTypeOnly": {
                   "default": false,
-                  "description": "Ignore `import type` and `export type` edges (default: `false`).",
+                  "description": "Ignore `import type` and `export type` dependencies (default: `false`).",
                   "type": "boolean"
                 },
                 "isolate": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Layer names whose `{capture}` slices are isolated from each other (imports within the\nlayer must share the same captured values)."
                 },
@@ -913,7 +1079,17 @@
               "additionalProperties": false,
               "properties": {
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/tsconfig*.json`, `**/*.config.*`)."
                 },
@@ -935,13 +1111,23 @@
               "additionalProperties": false,
               "properties": {
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of importing modules exempt from this rule."
                 },
                 "ignoreTypeOnly": {
                   "default": false,
-                  "description": "Ignore `import type` and `export type` edges (default: `false`).",
+                  "description": "Ignore `import type` and `export type` dependencies (default: `false`).",
                   "type": "boolean"
                 },
                 "level": {
@@ -984,12 +1170,32 @@
                   "description": "Which tool conventions and tool configuration files count as runtime usage: `true` (all,\nthe default), `false`, or names."
                 },
                 "devEntries": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their direct dependencies (not helpers they import)."
                 },
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of package names to skip."
                 },
@@ -1002,7 +1208,17 @@
                   "type": "boolean"
                 },
                 "test": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
                 }
@@ -1038,7 +1254,17 @@
               "additionalProperties": false,
               "properties": {
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of imports that are allowed to be unresolvable. An import is skipped when its\nspecifier (`virtual:icons`) or the importing module's path matches."
                 },
@@ -1065,7 +1291,17 @@
                   "description": "Which tool conventions and tool configuration files count as entry points: `true` (all, the\ndefault), `false`, or names."
                 },
                 "devEntries": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as public\nmodules in a normal run, and `production` mode skips them."
                 },
@@ -1074,12 +1310,32 @@
                   "description": "Which duplicate exports of the same binding to report: `\"all\"` (default), `\"aliases\"`\n(skip `default` with one named export), or `\"off\"`."
                 },
                 "entries": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of modules whose exports are public API, on top of the entry points oxcruise finds\n(`package.json` entries, conventions, `index`/`main`/`cli` files, plugins)."
                 },
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of modules that are never reported."
                 },
@@ -1089,12 +1345,22 @@
                   "type": "boolean"
                 },
                 "ignoreTagged": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [
                     "@public",
                     "@ignore"
                   ],
-                  "description": "JSDoc tags that mark an export as intentionally retained (built-in `@public`, `@internal`,\n`@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).\nDefaults to `[\"@public\", \"@ignore\"]`."
+                  "description": "`JSDoc` tags that mark an export as intentionally retained (built-in `@public`, `@internal`,\n`@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).\nDefaults to `[\"@public\", \"@ignore\"]`."
                 },
                 "includeEntryExports": {
                   "default": false,
@@ -1114,7 +1380,17 @@
                   "type": "boolean"
                 },
                 "test": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
                 },
@@ -1143,17 +1419,47 @@
                   "description": "Which tool conventions and tool configuration files count as entry points: `true` (all, the\ndefault), `false`, or names."
                 },
                 "devEntries": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. They count as entry\npoints in a normal run, and `production` mode skips them."
                 },
                 "entries": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of entry points, on top of the ones oxcruise finds (`package.json` entry files, the\nconventions of the tools you use, `index`, `main` and `cli` files, plugins)."
                 },
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/*.config.*`)."
                 },
@@ -1166,7 +1472,17 @@
                   "type": "boolean"
                 },
                 "test": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
                 }
@@ -1190,12 +1506,32 @@
                   "description": "Whether packages loaded by tool conventions or tool configuration files count as used:\n`true` (all, the default), `false`, or the names of the conventions to use."
                 },
                 "devEntries": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of dev entry points, such as scripts, Storybook and tool configs. In `production`\nmode, the rule ignores their dependencies."
                 },
                 "ignore": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of package names that are never reported."
                 },
@@ -1208,14 +1544,36 @@
                   "type": "boolean"
                 },
                 "sections": {
-                  "description": "The `package.json` sections to check (default `dependencies`, `peerDependencies` and\n`optionalDependencies`; `devDependencies` are mostly tools that are never imported).",
-                  "items": {
-                    "$ref": "#/$defs/DepSectionName"
-                  },
-                  "type": "array"
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/DepSection"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/DepSection"
+                      },
+                      "type": "array"
+                    }
+                  ],
+                  "default": [
+                    "dependencies",
+                    "peerDependencies",
+                    "optionalDependencies"
+                  ],
+                  "description": "The `package.json` sections to check (default `dependencies`, `peerDependencies` and\n`optionalDependencies`; `devDependencies` are mostly tools that are never imported)."
                 },
                 "test": {
-                  "$ref": "#/$defs/OneOrMany",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
                   "default": [],
                   "description": "Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories."
                 }
@@ -1245,7 +1603,7 @@
                 },
                 "respectInternal": {
                   "default": false,
-                  "description": "Flag cross-folder or cross-package imports of exports tagged with JSDoc `@internal` (default: `false`).",
+                  "description": "Flag cross-folder or cross-package imports of exports tagged with `JSDoc` `@internal` (default: `false`).",
                   "type": "boolean"
                 }
               },
@@ -1275,7 +1633,17 @@
         "devEntries": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1286,13 +1654,36 @@
         "test": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
             }
           ],
-          "description": "Globs of test files (inherited by `dependencies-on-tests`,\n`dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`,\n`unused-modules`, `unused-packages`)."
+          "description": "Globs of test modules (inherited by `dependencies-on-tests`,\n`dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`,\n`unused-modules`, `unused-packages`)."
+        }
+      },
+      "type": "object"
+    },
+    "StableDependenciesConfig": {
+      "additionalProperties": false,
+      "description": "Options for Robert Martin's Stable Dependencies Principle check.",
+      "properties": {
+        "minDelta": {
+          "default": 0.0,
+          "description": "Minimum instability delta (`to.instability - from.instability > minDelta`) required to report.",
+          "format": "double",
+          "type": "number"
         }
       },
       "type": "object"
@@ -1303,15 +1694,7 @@
           "type": "boolean"
         },
         {
-          "properties": {
-            "minDelta": {
-              "default": 0.0,
-              "description": "Minimum instability delta (`to.instability - from.instability > minDelta`) required to report.",
-              "format": "double",
-              "type": "number"
-            }
-          },
-          "type": "object"
+          "$ref": "#/$defs/StableDependenciesConfig"
         }
       ],
       "description": "Configuration for Robert Martin's Stable Dependencies Principle check."
@@ -1410,10 +1793,10 @@
               "type": "array"
             }
           ],
-          "description": "Dependency kind flags (e.g. `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`).\nA dependency matches when it has any of these flags."
+          "description": "Dependency kind flags (for example `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`).\nA dependency matches when it has any of these flags."
         },
         "dynamic": {
-          "description": "The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` edges.",
+          "description": "The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` dependencies.",
           "type": [
             "boolean",
             "null"
@@ -1422,7 +1805,17 @@
         "kind": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany2"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ModuleKind"
+                },
+                {
+                  "items": {
+                    "$ref": "#/$defs/ModuleKind"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1433,7 +1826,17 @@
         "moduleSystem": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany3"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ModuleSystem"
+                },
+                {
+                  "items": {
+                    "$ref": "#/$defs/ModuleSystem"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1451,7 +1854,17 @@
         "package": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1462,7 +1875,17 @@
         "path": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1471,13 +1894,23 @@
           "description": "Globs that the target of the dependency must match."
         },
         "reachable": {
-          "description": "`to` is reachable from `from` through other modules (`false`, the default, checks direct edges only).",
+          "description": "`to` is reachable from `from` through other modules (`false`, the default, checks direct dependencies only).",
           "type": "boolean"
         },
         "relation": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany4"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Relation"
+                },
+                {
+                  "items": {
+                    "$ref": "#/$defs/Relation"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1488,13 +1921,23 @@
         "specifier": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
             }
           ],
-          "description": "Globs matched against the raw import specifier as written in source (e.g. `\"lodash/*\"`)."
+          "description": "Globs matched against the raw import specifier as written in source (for example `\"lodash/*\"`)."
         },
         "typeOnly": {
           "description": "The dependency is only `import type` or `export type`. With `reachable: true`,\n`typeOnly: false` follows only non-type-only dependencies and `typeOnly: true` follows only type-only dependencies.",
@@ -1506,7 +1949,17 @@
         "via": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1517,7 +1970,17 @@
         "viaNot": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1531,7 +1994,17 @@
     "ToSpec": {
       "anyOf": [
         {
-          "$ref": "#/$defs/OneOrMany",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
           "description": "Globs the dependency's target must match."
         },
         {
@@ -1552,13 +2025,33 @@
           ]
         },
         "path": {
-          "$ref": "#/$defs/OneOrMany",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
           "description": "Globs of the folders. `{name}` captures a path segment, and `public` and `private` can use\nthe capture. A glob matches only the folder it names. `**` matches every folder."
         },
         "private": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1569,7 +2062,17 @@
         "public": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OneOrMany"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             {
               "type": "null"
@@ -1596,7 +2099,17 @@
       ]
     },
     "calls": {
-      "$ref": "#/$defs/OneOrMany",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
       "default": [],
       "description": "Names of functions whose first string argument is a dependency, for example `jest.mock`."
     },
@@ -1621,17 +2134,47 @@
       "type": "object"
     },
     "doNotFollow": {
-      "$ref": "#/$defs/OneOrMany",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
       "default": [],
       "description": "Globs of modules that stay in the graph. Oxcruise does not parse their imports."
     },
     "entries": {
-      "$ref": "#/$defs/OneOrMany",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
       "default": [],
       "description": "Files, directories or globs where the graph starts. The default is `[\".\"]`."
     },
     "extends": {
-      "$ref": "#/$defs/OneOrMany",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
       "default": [],
       "description": "Paths to other config files. Their settings are the base, and this file changes them."
     },
@@ -1644,7 +2187,17 @@
       "type": "array"
     },
     "ignorePatterns": {
-      "$ref": "#/$defs/OneOrMany",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
       "default": [],
       "description": "Globs of modules to leave out of the graph. Oxcruise also uses the rules of `.gitignore` when it looks for modules."
     },
@@ -1668,8 +2221,7 @@
       "$ref": "#/$defs/ResolveSection",
       "default": {
         "alias": {},
-        "conditions": [],
-        "tsconfig": null
+        "conditions": []
       },
       "description": "How oxcruise resolves imports."
     },
@@ -1682,7 +2234,7 @@
       "description": "Shared defaults inherited by built-in rules unless overridden per rule."
     },
     "symbols": {
-      "description": "Extract exports and the names that each import uses, for `json` output and plugins.\nRules that need them enable this option.",
+      "description": "Extract exports and the names that each import uses, for `json` output, `--visualize` and plugins.\nRules that need them enable this option.",
       "type": [
         "boolean",
         "null"

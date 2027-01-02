@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::hint::black_box;
 use std::path::Path;
 
@@ -10,17 +11,28 @@ fn module(n: usize) -> String {
     let mut s = String::new();
     for i in 0..n {
         match i % 5 {
-            0 => s.push_str(&format!("import {{ a{i}, b{i} }} from \"./dep{i}\";\n")),
-            1 => s.push_str(&format!("import type {{ T{i} }} from \"./types{i}\";\n")),
-            2 => s.push_str(&format!("export {{ x{i} }} from \"./re{i}\";\n")),
-            3 => s.push_str(&format!("const l{i} = () => import(\"./lazy{i}\");\n")),
-            _ => s.push_str(&format!("const r{i} = require(\"./cjs{i}\");\n")),
+            0 => {
+                let _ = writeln!(s, "import {{ a{i}, b{i} }} from \"./dep{i}\";");
+            }
+            1 => {
+                let _ = writeln!(s, "import type {{ T{i} }} from \"./types{i}\";");
+            }
+            2 => {
+                let _ = writeln!(s, "export {{ x{i} }} from \"./re{i}\";");
+            }
+            3 => {
+                let _ = writeln!(s, "const l{i} = () => import(\"./lazy{i}\");");
+            }
+            _ => {
+                let _ = writeln!(s, "const r{i} = require(\"./cjs{i}\");");
+            }
         }
     }
     for i in 0..n * 4 {
-        s.push_str(&format!(
-            "export function f{i}(a: number, b: string): Promise<{{ ok: boolean }}> {{\n  // comment {i}\n  return fetch(`/api/${{a}}/${{b}}`).then((r) => ({{ ok: r.ok }}));\n}}\n"
-        ));
+        let _ = writeln!(
+            s,
+            "export function f{i}(a: number, b: string): Promise<{{ ok: boolean }}> {{\n  // comment {i}\n  return fetch(`/api/${{a}}/${{b}}`).then((r) => ({{ ok: r.ok }}));\n}}"
+        );
     }
     s
 }
@@ -65,13 +77,14 @@ fn bench(c: &mut Criterion) {
 fn mdx_doc(n: usize) -> String {
     let mut s = String::from("---\ntitle: Benchmark\ndescription: MDX extraction\n---\n\n");
     for i in 0..n {
-        s.push_str(&format!("import {{ C{i} }} from \"./components/C{i}\"\n"));
+        let _ = writeln!(s, "import {{ C{i} }} from \"./components/C{i}\"");
     }
     s.push_str("\n# Heading\n\n");
     for i in 0..n {
-        s.push_str(&format!(
+        let _ = write!(
+            s,
             "Paragraph {i} explaining <C{i} />.\n\n```ts\nimport {{ fake{i} }} from \"./fake{i}\"\nexport const x{i} = {i}\n```\n\n"
-        ));
+        );
     }
     s
 }
@@ -80,9 +93,10 @@ fn mdx_doc(n: usize) -> String {
 fn mdx_prose(n: usize) -> String {
     let mut s = String::from("---\ntitle: Guide\ndescription: Prose only\n---\n\n# Guide\n\n");
     for i in 0..n {
-        s.push_str(&format!(
+        let _ = write!(
+            s,
             "Paragraph {i} describing a feature in plain Markdown.\n\n```ts\nimport {{ fake{i} }} from \"./fake{i}\"\nexport const x{i} = {i}\n```\n\n"
-        ));
+        );
     }
     s
 }
@@ -91,14 +105,15 @@ fn mdx_prose(n: usize) -> String {
 fn mdx_mixed(n: usize) -> String {
     let mut s = String::from("---\ntitle: Mixed\n---\n\n");
     for i in 0..n {
-        s.push_str(&format!("import {{ C{i} }} from \"./components/C{i}\"\n"));
+        let _ = writeln!(s, "import {{ C{i} }} from \"./components/C{i}\"");
     }
     s.push_str("# Heading without blank line\n\n");
     s.push_str("export const meta = {\n  title: 'Mixed',\n\n  sections: [\n\n    'a',\n\n    'b',\n  ],\n}\n<C0 />\n\n");
     for i in 0..n {
-        s.push_str(&format!(
+        let _ = write!(
+            s,
             "Paragraph {i} explaining <C{i} />.\n\n```ts\nimport {{ fake{i} }} from \"./fake{i}\"\n```\n\n"
-        ));
+        );
     }
     s
 }

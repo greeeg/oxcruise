@@ -15,10 +15,12 @@ use crate::{CruiseResult, GraphReport, OutputFormat, Summary, violation_outs};
 
 #[derive(Debug, Clone, Default)]
 pub struct ReporterOptions {
-    /// ANSI colors in `default` output.
+    /// ANSI colors in `default` output (and forwarded to custom plugin reporters).
     pub color: bool,
     /// Rule documentation for `long`: `(rule name, docs)`.
     pub rule_docs: Vec<(String, String)>,
+    /// Names of built-in rules, used by SARIF to emit `helpUri` only for documented built-ins.
+    pub builtin_rules: Vec<String>,
 }
 
 /// Plugin-provided reporters (`-f acme/json-lines`). The `oxcruise` app implements this
@@ -29,7 +31,7 @@ pub trait ExternalReporters: Send + Sync {
         true
     }
     /// Render `result_json` (the native `json` format) with the named reporter.
-    fn render(&self, name: &str, result_json: &str) -> Result<String, String>;
+    fn render(&self, name: &str, result_json: &str, color: bool) -> Result<String, String>;
 }
 
 /// Concrete buffered writer over `&mut dyn Write`: lets `serde_json` inline every byte write
@@ -108,7 +110,7 @@ pub fn render(
         OutputFormat::Github => github::render(result, out),
         OutputFormat::Gitlab => gitlab::render(result, out),
         OutputFormat::Markdown => markdown::render(result, out),
-        OutputFormat::Sarif => sarif::render(result, out),
+        OutputFormat::Sarif => sarif::render(result, &opts.builtin_rules, out),
         OutputFormat::Text => text::render(result, out),
         OutputFormat::External(name) => {
             let host = external.ok_or_else(|| {
@@ -117,7 +119,9 @@ pub fn render(
                 ))
             })?;
             let json = serde_json::to_string(result).map_err(io::Error::other)?;
-            let rendered = host.render(name, &json).map_err(io::Error::other)?;
+            let rendered = host
+                .render(name, &json, opts.color)
+                .map_err(io::Error::other)?;
             out.write_all(rendered.as_bytes())
         }
     }
@@ -185,7 +189,7 @@ fn render_graph_with_pool(
         }
         OutputFormat::Sarif => {
             let violations = violation_outs(report.graph, report.violations);
-            sarif::render_violations(&violations, out)
+            sarif::render_violations(&violations, &opts.builtin_rules, out)
         }
         OutputFormat::Text => text::render_graph(report.graph, out),
         OutputFormat::Json => {
@@ -215,7 +219,9 @@ fn render_graph_with_pool(
             };
             let streamed = StreamedResult::new(report, scc);
             let json = serde_json::to_string(&streamed).map_err(io::Error::other)?;
-            let rendered = host.render(name, &json).map_err(io::Error::other)?;
+            let rendered = host
+                .render(name, &json, opts.color)
+                .map_err(io::Error::other)?;
             out.write_all(rendered.as_bytes())
         }
     }

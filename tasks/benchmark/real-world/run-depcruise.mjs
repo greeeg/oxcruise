@@ -24,7 +24,7 @@ if (cfg.options?.tsConfig?.fileName) {
 const result = await cruise(
   entries,
   {
-    ...(cfg.options ?? {}),
+    ...cfg.options,
     outputType: "json",
     validate: true,
     ruleSet: {

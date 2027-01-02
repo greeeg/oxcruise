@@ -451,8 +451,8 @@ export function layerMatrix(
     if (l >= 0 && l < n) moduleCounts[l]++;
   }
 
-  const cells: LayerCell[][] = Array.from({ length: n }, (_, from) =>
-    Array.from({ length: n }, (_, to) => {
+  const cells: LayerCell[][] = Array.from({ length: n }, (_row, from) =>
+    Array.from({ length: n }, (_col, to) => {
       const rule = layers.allow[from];
       const allowed = from === to ? true : rule === null ? layers.defaultAllow : rule.includes(to);
       return { from, to, count: 0, typeOnly: 0, allowed, violations: 0 };

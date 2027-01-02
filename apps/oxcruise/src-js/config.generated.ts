@@ -15,11 +15,6 @@ export type Level = "off" | "warn" | "error";
  */
 export type FromSpec = (string | readonly string[]) | FromCondition;
 /**
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "OneOrMany2".
- */
-export type OneOrMany2 = ModuleKind | readonly ModuleKind[];
-/**
  * What a module is. The names are the ones the config (`to.kind`), the JSON and plugins use.
  *
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
@@ -28,29 +23,14 @@ export type OneOrMany2 = ModuleKind | readonly ModuleKind[];
 export type ModuleKind = "local" | "package" | "builtin" | "unresolved";
 /**
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "OneOrMany".
- */
-export type OneOrMany = string | readonly string[];
-/**
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "ToSpec".
  */
 export type ToSpec = (string | readonly string[]) | ToCondition;
 /**
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "OneOrMany3".
- */
-export type OneOrMany3 = ModuleSystem | readonly ModuleSystem[];
-/**
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "ModuleSystem".
  */
 export type ModuleSystem = "esm" | "cjs" | "amd" | "tsd";
-/**
- * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "OneOrMany4".
- */
-export type OneOrMany4 = Relation | readonly Relation[];
 /**
  * How two modules relate, for the `relation` condition.
  *
@@ -74,10 +54,12 @@ export type JsPlugin = string | AliasedPlugin;
  */
 export type Case = "kebab-case" | "camel-case" | "pascal-case" | "snake-case";
 /**
+ * A dependency section in `package.json`.
+ *
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
- * via the `definition` "DepSectionName".
+ * via the `definition` "DepSection".
  */
-export type DepSectionName = "dependencies" | "devDependencies" | "peerDependencies" | "optionalDependencies";
+export type DepSection = "dependencies" | "devDependencies" | "peerDependencies" | "optionalDependencies";
 /**
  * The setting of a rule: a level, or an object with a `level` and the options of the rule.
  *
@@ -125,14 +107,7 @@ export type MemberFilter = boolean | MemberKinds;
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
  * via the `definition` "StableDependenciesOption".
  */
-export type StableDependenciesOption =
-  | boolean
-  | {
-      /**
-       * Minimum instability delta (`to.instability - from.instability > minDelta`) required to report.
-       */
-      minDelta?: number;
-    };
+export type StableDependenciesOption = boolean | StableDependenciesConfig;
 
 /**
  * The oxcruise config file.
@@ -188,7 +163,7 @@ export interface OxcruiseConfig {
   rules?: Rules;
   settings?: Settings;
   /**
-   * Extract exports and the names that each import uses, for `json` output and plugins.
+   * Extract exports and the names that each import uses, for `json` output, `--visualize` and plugins.
    * Rules that need them enable this option.
    */
   symbols?: boolean | null;
@@ -227,9 +202,9 @@ export interface ForbidRule {
  */
 export interface FromCondition {
   /**
-   * What kind of module the importer is (`local`, `package`, `core`, `unresolved`).
+   * What kind of module the importer is (`local`, `package`, `builtin`, `unresolved`).
    */
-  kind?: OneOrMany2 | null;
+  kind?: (ModuleKind | readonly ModuleKind[]) | null;
   /**
    * Matches modules excluded by `doNotFollow` (`true`) or followed modules (`false`).
    */
@@ -241,18 +216,18 @@ export interface FromCondition {
   /**
    * Workspace package name globs of the importing module.
    */
-  package?: OneOrMany | null;
+  package?: (string | readonly string[]) | null;
   /**
    * Globs of the importing module. `{name}` captures a path segment, and `to` can use the capture.
    */
-  path?: OneOrMany | null;
+  path?: (string | readonly string[]) | null;
 }
 /**
  * An object with conditions on the dependency and its target.
  */
 export interface ToCondition {
   /**
-   * Dependency kind flags (e.g. `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`).
+   * Dependency kind flags (for example `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`).
    * A dependency matches when it has any of these flags.
    */
   depKinds?:
@@ -295,7 +270,7 @@ export interface ToCondition {
         | "worker"
         | "call"
       )
-    | (
+    | readonly (
         | "core"
         | "local"
         | "npm"
@@ -335,18 +310,18 @@ export interface ToCondition {
         | "call"
       )[];
   /**
-   * The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` edges.
+   * The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` dependencies.
    */
   dynamic?: boolean | null;
   /**
    * What the dependency points to. A dependency matches when it has any of these kinds.
    * By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules.
    */
-  kind?: OneOrMany2 | null;
+  kind?: (ModuleKind | readonly ModuleKind[]) | null;
   /**
    * Module syntax of the dependency (`esm`, `cjs`, `amd`, `tsd`).
    */
-  moduleSystem?: OneOrMany3 | null;
+  moduleSystem?: (ModuleSystem | readonly ModuleSystem[]) | null;
   /**
    * Matches targets excluded by `doNotFollow` (`true`) or followed targets (`false`).
    */
@@ -354,23 +329,23 @@ export interface ToCondition {
   /**
    * Workspace or npm package name globs of the target module.
    */
-  package?: OneOrMany | null;
+  package?: (string | readonly string[]) | null;
   /**
    * Globs that the target of the dependency must match.
    */
-  path?: OneOrMany | null;
+  path?: (string | readonly string[]) | null;
   /**
-   * `to` is reachable from `from` through other modules (`false`, the default, checks direct edges only).
+   * `to` is reachable from `from` through other modules (`false`, the default, checks direct dependencies only).
    */
   reachable?: boolean;
   /**
    * How `to` relates to `from`. A dependency matches when it has any of these relations.
    */
-  relation?: OneOrMany4 | null;
+  relation?: (Relation | readonly Relation[]) | null;
   /**
-   * Globs matched against the raw import specifier as written in source (e.g. `"lodash/*"`).
+   * Globs matched against the raw import specifier as written in source (for example `"lodash/*"`).
    */
-  specifier?: OneOrMany | null;
+  specifier?: (string | readonly string[]) | null;
   /**
    * The dependency is only `import type` or `export type`. With `reachable: true`,
    * `typeOnly: false` follows only non-type-only dependencies and `typeOnly: true` follows only type-only dependencies.
@@ -379,11 +354,11 @@ export interface ToCondition {
   /**
    * For `reachable: true`: paths from `from` to `to` must pass through at least one intermediate module matching these globs.
    */
-  via?: OneOrMany | null;
+  via?: (string | readonly string[]) | null;
   /**
    * For `reachable: true`: forbid paths from `from` to `to` that avoid all modules matching these globs.
    */
-  viaNot?: OneOrMany | null;
+  viaNot?: (string | readonly string[]) | null;
 }
 /**
  * An object with the specifier of the plugin and the prefix of its rules.
@@ -421,7 +396,7 @@ export interface Override {
   rules?: Rules;
 }
 /**
- * The built-in and forbid rules to change, by name. Plugin rules cannot be changed in overrides.
+ * The built-in, forbid and plugin rules to change, by name.
  */
 export interface Rules {
   /**
@@ -483,7 +458,7 @@ export interface Rules {
          * How many dependencies of one strongly connected component are searched for their shortest
          * cycle (default 100); `0` removes the limit. Several of them can share one cycle.
          */
-        maxCyclesPerComponent?: number | null;
+        maxCyclesPerComponent?: number;
       };
   /**
    * Enforces Robert Martin's module coupling thresholds: maximum fan-out (`ce`), maximum fan-in (`ca`), and the Stable Dependencies Principle (`from.instability >= to.instability`).
@@ -496,7 +471,7 @@ export interface Rules {
          */
         ignore?: string | readonly string[];
         /**
-         * Ignore `import type` and `export type` edges for `stableDependencies` (default: `false`).
+         * Ignore `import type` and `export type` dependencies for `stableDependencies` (default: `false`).
          */
         ignoreTypeOnly?: boolean;
         level?: Level;
@@ -512,14 +487,7 @@ export interface Rules {
          * Flag local dependencies where a more stable module depends on a less stable one
          * (`from.instability + minDelta < to.instability`).
          */
-        stableDependencies?:
-          | boolean
-          | {
-              /**
-               * Minimum instability delta (`to.instability - from.instability > minDelta`) required to report.
-               */
-              minDelta?: number;
-            };
+        stableDependencies?: boolean | StableDependenciesConfig;
       };
   /**
    * Reports relative imports that reach into another workspace package, for example `../other-package/src/x`.
@@ -596,13 +564,13 @@ export interface Rules {
          * Importing within the same layer is always allowed unless listed in `isolate`.
          */
         allow?: {
-          [k: string]: OneOrMany;
+          [k: string]: string | readonly string[];
         };
         /**
-         * Optional per-layer package/builtin allowlists (e.g. `{ "domain": ["!react", "!node:*"] }`).
+         * Optional per-layer package/builtin allowlists (for example `{ "domain": ["!react", "!node:*"] }`).
          */
         allowExternal?: {
-          [k: string]: OneOrMany;
+          [k: string]: string | readonly string[];
         };
         /**
          * `"allow"` (default) leaves unlisted layers and unmatched local targets unrestricted;
@@ -616,7 +584,7 @@ export interface Rules {
          */
         ignore?: string | readonly string[];
         /**
-         * Ignore `import type` and `export type` edges (default: `false`).
+         * Ignore `import type` and `export type` dependencies (default: `false`).
          */
         ignoreTypeOnly?: boolean;
         /**
@@ -659,7 +627,7 @@ export interface Rules {
          */
         ignore?: string | readonly string[];
         /**
-         * Ignore `import type` and `export type` edges (default: `false`).
+         * Ignore `import type` and `export type` dependencies (default: `false`).
          */
         ignoreTypeOnly?: boolean;
         level?: Level;
@@ -759,7 +727,7 @@ export interface Rules {
          */
         ignoreExportsUsedInFile?: boolean;
         /**
-         * JSDoc tags that mark an export as intentionally retained (built-in `@public`, `@internal`,
+         * `JSDoc` tags that mark an export as intentionally retained (built-in `@public`, `@internal`,
          * `@ignore`, `@alpha`, `@beta`, `@deprecated`, or any custom `@tag-name`).
          * Defaults to `["@public", "@ignore"]`.
          */
@@ -855,7 +823,7 @@ export interface Rules {
          * The `package.json` sections to check (default `dependencies`, `peerDependencies` and
          * `optionalDependencies`; `devDependencies` are mostly tools that are never imported).
          */
-        sections?: readonly DepSectionName[];
+        sections?: DepSection | readonly DepSection[];
         /**
          * Globs of test modules, on top of `*.test.*`, `*.spec.*` and test directories.
          */
@@ -873,7 +841,7 @@ export interface Rules {
         folders?: readonly VisibilityFolder[];
         level?: Level;
         /**
-         * Flag cross-folder or cross-package imports of exports tagged with JSDoc `@internal` (default: `false`).
+         * Flag cross-folder or cross-package imports of exports tagged with `JSDoc` `@internal` (default: `false`).
          */
         respectInternal?: boolean;
       };
@@ -897,6 +865,18 @@ export interface CircularFolder {
   path: string | readonly string[];
 }
 /**
+ * Options for Robert Martin's Stable Dependencies Principle check.
+ *
+ * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
+ * via the `definition` "StableDependenciesConfig".
+ */
+export interface StableDependenciesConfig {
+  /**
+   * Minimum instability delta (`to.instability - from.instability > minDelta`) required to report.
+   */
+  minDelta?: number;
+}
+/**
  * One entry of `folders`: the folders it matches and the checks for each of them.
  *
  * This interface was referenced by `OxcruiseConfig`'s JSON-Schema
@@ -907,7 +887,7 @@ export interface FolderStructureFolder {
    * Globs of the names that the files and folders directly in the folder can have.
    * A glob that starts with `!` forbids a name. A list of only such globs allows every other name.
    */
-  allow?: OneOrMany | null;
+  allow?: (string | readonly string[]) | null;
   /**
    * The case that the names of the files and folders directly in the folder must have.
    * The rule checks the name before its first `.`, so it checks `Button.test.tsx` as `Button`.
@@ -927,14 +907,14 @@ export interface FolderStructureFolder {
    * Globs of the files and folders that must be in the folder. A glob is relative to the
    * folder and can contain `/`. Each glob needs a match.
    */
-  require?: OneOrMany | null;
+  require?: (string | readonly string[]) | null;
 }
 /**
  * Layer name to the paths it contains. When layers overlap, the first declared layer wins.
  * Globs may include `{name}` captures for same-layer isolation (`isolate`).
  */
 export interface OrderedLayers {
-  [k: string]: OneOrMany;
+  [k: string]: string | readonly string[];
 }
 /**
  * Configure enum and namespace member checks on their own.
@@ -969,12 +949,12 @@ export interface VisibilityFolder {
    * Globs of the modules in the folder that code outside it cannot import. A glob is relative
    * to the folder. `private` wins over `public`.
    */
-  private?: OneOrMany | null;
+  private?: (string | readonly string[]) | null;
   /**
    * Globs of the modules in the folder that code outside it can import. A glob is relative to
    * the folder. Without `public`, every module is public.
    */
-  public?: OneOrMany | null;
+  public?: (string | readonly string[]) | null;
 }
 /**
  * How oxcruise resolves imports.
@@ -984,7 +964,7 @@ export interface ResolveSection {
    * Path aliases. For example `{ "~": "./src" }`.
    */
   alias?: {
-    [k: string]: OneOrMany;
+    [k: string]: string | readonly string[];
   };
   /**
    * Export and import condition names. Oxcruise tries them before `import`, `require`, `node` and `default`.
@@ -1007,11 +987,11 @@ export interface Settings {
   /**
    * Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules and `type-only-dependencies`).
    */
-  devEntries?: OneOrMany | null;
+  devEntries?: (string | readonly string[]) | null;
   /**
-   * Globs of test files (inherited by `dependencies-on-tests`,
+   * Globs of test modules (inherited by `dependencies-on-tests`,
    * `dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`,
    * `unused-modules`, `unused-packages`).
    */
-  test?: OneOrMany | null;
+  test?: (string | readonly string[]) | null;
 }

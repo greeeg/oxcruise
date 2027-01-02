@@ -3,6 +3,8 @@ name = "oxcruise_rules"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Rule engine for oxcruise: built-in rules, declarative rules, suppression"
 
 [features]
@@ -21,7 +23,6 @@ oxcruise_graph = { workspace = true }
 oxcruise_macros = { workspace = true }
 oxcruise_resolve = { workspace = true }
 bitflags = { workspace = true }
-globset = { workspace = true }
 rayon = { workspace = true }
 regex = { workspace = true }
 rustc-hash = { workspace = true }

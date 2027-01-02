@@ -86,12 +86,12 @@ Run Oxcruise in CI to fail a build when a change breaks a rule.
 
 ### Handle warnings
 
-By default, warnings do not change the exit code. Two flags change this:
+By default, warnings do not change the exit code. Use `--max-warnings` to fail on warnings:
 
-- `--max-warnings 0` makes any warning an error.
+- `--max-warnings 0` makes any warning fail the run.
 - `--max-warnings <N>` makes the run fail when there are more than `N` warnings.
 
-`--quiet` hides warnings from the output and summary. They still count for the two limits.
+`--quiet` hides warnings from the output and summary. They still count against `--max-warnings`.
 
 ### GitHub Actions
 

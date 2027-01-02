@@ -40,7 +40,7 @@ export interface LayoutOptions {
   reverse: boolean;
 }
 
-export const DEFAULT_LAYOUT: LayoutOptions = {
+const DEFAULT_LAYOUT: LayoutOptions = {
   rowHeight: 44,
   gapX: 28,
   gapY: 64,

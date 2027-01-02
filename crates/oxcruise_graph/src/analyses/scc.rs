@@ -58,38 +58,36 @@ fn tarjan<'a, T: 'a>(
     out: impl Fn(usize) -> &'a [T],
     to: impl Fn(&T) -> Option<usize>,
 ) -> (Components, Vec<bool>) {
-    const UNVISITED: u32 = u32::MAX;
-    const DONE: u32 = u32::MAX - 1;
-    // `index[w] == UNVISITED` -> not visited yet
-    // `index[w] < DONE`       -> currently on Tarjan's stack (value is DFS discovery index)
-    // `index[w] == DONE`      -> already assigned to a finished SCC
+    const UNVISITED: u32 = 0;
+    const DONE: u32 = u32::MAX;
+    // `index[w] == 0`    -> not visited yet (calloc/zero-page initialized)
+    // `0 < index[w] < DONE` -> currently on Tarjan's stack (1-based DFS discovery index)
+    // `index[w] == DONE` -> already assigned to a finished SCC
     let mut index = vec![UNVISITED; n];
-    let mut low = vec![0u32; n];
-    let mut comp = vec![UNVISITED; n];
+    let mut comp = vec![0u32; n];
     let mut sizes: Vec<u32> = vec![];
     let mut self_loop_nodes: Vec<u32> = vec![];
     let mut stack: Vec<u32> = Vec::with_capacity(n.min(4096));
-    let mut next_index = 0u32;
-    // (node, position within its out list)
-    let mut call: Vec<(u32, u32)> = Vec::with_capacity(n.min(4096));
+    let mut next_index = 1u32;
+    // (node, position within its out list, lowlink)
+    let mut call: Vec<(u32, u32, u32)> = Vec::with_capacity(n.min(4096));
 
     for root in 0..n as u32 {
         if index[root as usize] != UNVISITED {
             continue;
         }
-        call.push((root, 0));
-        while let Some(&(v, pos)) = call.last() {
-            let vi = v as usize;
-            if pos == 0 && index[vi] == UNVISITED {
-                index[vi] = next_index;
-                low[vi] = next_index;
-                next_index += 1;
-                stack.push(v);
-            }
+        let mut v = root;
+        let mut vi = root as usize;
+        let mut v_idx = next_index;
+        next_index += 1;
+        index[vi] = v_idx;
+        let mut v_low = v_idx;
+        stack.push(v);
+        let mut p = 0usize;
+
+        loop {
             let items = out(vi);
-            let mut v_low = low[vi];
-            let mut advanced = false;
-            let mut p = pos as usize;
+            let mut descended = false;
             while p < items.len() {
                 let item = &items[p];
                 p += 1;
@@ -101,27 +99,25 @@ fn tarjan<'a, T: 'a>(
                 }
                 let w_idx = index[w];
                 if w_idx == UNVISITED {
-                    low[vi] = v_low;
-                    call.last_mut().unwrap().1 = p as u32;
-                    call.push((w as u32, 0));
-                    advanced = true;
+                    call.push((v, p as u32, v_low));
+                    v = w as u32;
+                    vi = w;
+                    v_idx = next_index;
+                    next_index += 1;
+                    index[vi] = v_idx;
+                    v_low = v_idx;
+                    stack.push(v);
+                    p = 0;
+                    descended = true;
                     break;
-                } else if w_idx < DONE && w_idx < v_low {
+                } else if w_idx < v_low {
                     v_low = w_idx;
                 }
             }
-            if advanced {
+            if descended {
                 continue;
             }
-            low[vi] = v_low;
-            call.pop();
-            if let Some(&(parent, _)) = call.last() {
-                let pi = parent as usize;
-                if v_low < low[pi] {
-                    low[pi] = v_low;
-                }
-            }
-            if v_low == index[vi] {
+            if v_low == v_idx {
                 let id = sizes.len() as u32;
                 let mut size = 0;
                 loop {
@@ -135,6 +131,17 @@ fn tarjan<'a, T: 'a>(
                 }
                 sizes.push(size);
             }
+            let Some((pv, pp, mut p_low)) = call.pop() else {
+                break;
+            };
+            if v_low < p_low {
+                p_low = v_low;
+            }
+            v = pv;
+            vi = pv as usize;
+            v_idx = index[vi];
+            v_low = p_low;
+            p = pp as usize;
         }
     }
     let mut self_loops = vec![false; sizes.len()];
@@ -196,37 +203,35 @@ fn tarjan_compact(
     removed: Option<&BitSet>,
 ) -> (Components, Vec<bool>) {
     let n = g.module_count();
-    const UNVISITED: u32 = u32::MAX;
-    const DONE: u32 = u32::MAX - 1;
+    const UNVISITED: u32 = 0;
+    const DONE: u32 = u32::MAX;
     let mut index = vec![UNVISITED; n];
-    let mut low = vec![0u32; n];
-    let mut comp = vec![UNVISITED; n];
+    let mut comp = vec![0u32; n];
     let mut sizes: Vec<u32> = vec![];
     let mut self_loop_nodes: Vec<u32> = vec![];
     let mut stack: Vec<u32> = Vec::with_capacity(n.min(4096));
-    let mut next_index = 0u32;
-    let mut call: Vec<(u32, u32)> = Vec::with_capacity(n.min(4096));
+    let mut next_index = 1u32;
+    let mut call: Vec<(u32, u32, u32)> = Vec::with_capacity(n.min(4096));
 
     for root in 0..n as u32 {
         if index[root as usize] != UNVISITED {
             continue;
         }
-        call.push((root, 0));
-        while let Some(&(v, pos)) = call.last() {
-            let vi = v as usize;
-            if pos == 0 && index[vi] == UNVISITED {
-                index[vi] = next_index;
-                low[vi] = next_index;
-                next_index += 1;
-                stack.push(v);
-            }
-            let mut v_low = low[vi];
+        let mut v = root;
+        let mut vi = root as usize;
+        let mut v_idx = next_index;
+        next_index += 1;
+        index[vi] = v_idx;
+        let mut v_low = v_idx;
+        stack.push(v);
+        let mut p = 0usize;
+
+        loop {
             if removed.is_none_or(|r| !r.contains(vi)) {
                 let mid = ModuleId(v);
                 let targets = g.out_targets(mid);
                 let flags = g.out_flags(mid);
-                let mut advanced = false;
-                let mut p = pos as usize;
+                let mut descended = false;
                 while p < targets.len() {
                     let flag = flags[p];
                     let w = targets[p].idx();
@@ -241,28 +246,26 @@ fn tarjan_compact(
                     }
                     let w_idx = index[w];
                     if w_idx == UNVISITED {
-                        low[vi] = v_low;
-                        call.last_mut().unwrap().1 = p as u32;
-                        call.push((w as u32, 0));
-                        advanced = true;
+                        call.push((v, p as u32, v_low));
+                        v = w as u32;
+                        vi = w;
+                        v_idx = next_index;
+                        next_index += 1;
+                        index[vi] = v_idx;
+                        v_low = v_idx;
+                        stack.push(v);
+                        p = 0;
+                        descended = true;
                         break;
-                    } else if w_idx < DONE && w_idx < v_low {
+                    } else if w_idx < v_low {
                         v_low = w_idx;
                     }
                 }
-                if advanced {
+                if descended {
                     continue;
                 }
             }
-            low[vi] = v_low;
-            call.pop();
-            if let Some(&(parent, _)) = call.last() {
-                let pi = parent as usize;
-                if v_low < low[pi] {
-                    low[pi] = v_low;
-                }
-            }
-            if v_low == index[vi] {
+            if v_low == v_idx {
                 let id = sizes.len() as u32;
                 let mut size = 0;
                 loop {
@@ -276,6 +279,17 @@ fn tarjan_compact(
                 }
                 sizes.push(size);
             }
+            let Some((pv, pp, mut p_low)) = call.pop() else {
+                break;
+            };
+            if v_low < p_low {
+                p_low = v_low;
+            }
+            v = pv;
+            vi = pv as usize;
+            v_idx = index[vi];
+            v_low = p_low;
+            p = pp as usize;
         }
     }
     let mut self_loops = vec![false; sizes.len()];
@@ -313,7 +327,7 @@ struct Scratch {
     fwd_next: Vec<ModuleId>,
     bwd_queue: Vec<ModuleId>,
     bwd_next: Vec<ModuleId>,
-    path_buf: Vec<EdgeId>,
+    path_buf: Vec<(ModuleId, EdgeId)>,
 }
 
 impl Scratch {
@@ -421,17 +435,18 @@ pub fn shortest_cycle_compact(
         let mut cur = a;
         while cur != b {
             let id = sc.state[cur.idx()].1;
-            sc.path_buf.push(id);
-            cur = g.edge(id).from;
+            let from = g.edge(id).from;
+            sc.path_buf.push((from, id));
+            cur = from;
         }
         let mut steps = Vec::with_capacity(sc.path_buf.len() + 1);
         steps.push(CycleStep {
             module: a,
             edge: Some(edge),
         });
-        for &id in sc.path_buf.iter().rev() {
+        for &(from, id) in sc.path_buf.iter().rev() {
             steps.push(CycleStep {
-                module: g.edge(id).from,
+                module: from,
                 edge: Some(id),
             });
         }
@@ -439,7 +454,7 @@ pub fn shortest_cycle_compact(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn shortest_cycle_bidir(
     g: &Graph,
     scc: &Scc,
@@ -596,8 +611,9 @@ fn shortest_cycle_bidir(
     let mut cur = meet_u;
     while cur != b {
         let id = sc.state[cur.idx()].1;
-        sc.path_buf.push(id);
-        cur = g.edge(id).from;
+        let from = g.edge(id).from;
+        sc.path_buf.push((from, id));
+        cur = from;
     }
 
     let mut steps = Vec::with_capacity(sc.path_buf.len() + 4);
@@ -605,9 +621,9 @@ fn shortest_cycle_bidir(
         module: a,
         edge: Some(edge),
     });
-    for &id in sc.path_buf.iter().rev() {
+    for &(from, id) in sc.path_buf.iter().rev() {
         steps.push(CycleStep {
-            module: g.edge(id).from,
+            module: from,
             edge: Some(id),
         });
     }
@@ -622,7 +638,7 @@ fn shortest_cycle_bidir(
             module: cur,
             edge: Some(id),
         });
-        cur = g.edge(id).to;
+        cur = g.edge_target(id);
     }
     Some(steps)
 }
@@ -651,7 +667,8 @@ pub fn shortest_cycle(
     // BFS b -> a, staying inside the component.
     let comp = scc.component(a);
     SCRATCH.with(|cell| {
-        let mut sc = cell.borrow_mut();
+        let mut sc_guard = cell.borrow_mut();
+        let sc = &mut *sc_guard;
         sc.begin(g.module_count());
         let stamp = sc.stamp;
         sc.state[b.idx()].0 = stamp;
@@ -682,17 +699,18 @@ pub fn shortest_cycle(
         let mut cur = a;
         while cur != b {
             let id = sc.state[cur.idx()].1;
-            sc.path_buf.push(id);
-            cur = g.edge(id).from;
+            let from = g.edge(id).from;
+            sc.path_buf.push((from, id));
+            cur = from;
         }
         let mut steps = Vec::with_capacity(sc.path_buf.len() + 1);
         steps.push(CycleStep {
             module: a,
             edge: Some(edge),
         });
-        for &id in sc.path_buf.iter().rev() {
+        for &(from, id) in sc.path_buf.iter().rev() {
             steps.push(CycleStep {
-                module: g.edge(id).from,
+                module: from,
                 edge: Some(id),
             });
         }

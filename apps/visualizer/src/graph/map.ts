@@ -17,9 +17,9 @@ import { formatNumber } from "../ui/format";
 /** A map never draws more boxes than this: the rest is merged into a pseudo-box. */
 export const MAX_BOXES = 40;
 /** Ports shown on each side of the frame; the rest folds into `+N`. */
-export const PORT_LIMIT = 8;
+const PORT_LIMIT = 8;
 /** Packages named in the lane; the rest folds into `+N`. */
-export const PACKAGE_LIMIT = 14;
+const PACKAGE_LIMIT = 14;
 
 export interface MapOptions {
   /** Folders and modules (node ids) that are not drawn. */
@@ -104,7 +104,7 @@ export interface MapScope {
 }
 
 /** The `(external)` folder, or -1. */
-export function externalDir(model: Model): number {
+function externalDir(model: Model): number {
   for (const d of model.childDirs[0]) if (model.data.dirs.name[d] === "(external)") return d;
   return -1;
 }

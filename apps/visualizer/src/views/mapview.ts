@@ -397,13 +397,13 @@ export class MapView {
       ]
         .filter(Boolean)
         .join(" ");
-      const width = Math.min(8, 1 + Math.log2(l.count));
+      const strokeWidth = Math.min(8, 1 + Math.log2(l.count));
       const g = svgEl("g", { class: cls }, [
         svgEl("path", { class: "hit", d }),
         svgEl("path", {
           class: "line",
           d,
-          "stroke-width": width,
+          "stroke-width": strokeWidth,
           "marker-end": arrowFor(bad && !linkDiff, l.warn && !bad && !linkDiff, false, linkDiff),
         }),
       ]);

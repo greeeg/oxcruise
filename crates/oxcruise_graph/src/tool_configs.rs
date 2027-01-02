@@ -226,6 +226,7 @@ fn collect_extended_tsconfig_facts(
 /// Statically discover tool config facts in `dir` (and embedded keys in `pkg_json`).
 /// When `discover_entries` is false, entry-only sources such as Vite HTML `<script src>` files
 /// are skipped.
+#[cfg(test)]
 pub(crate) fn discover(
     root: &Path,
     dir: &Path,
@@ -236,6 +237,26 @@ pub(crate) fn discover(
     alloc: &mut Allocator,
 ) -> Vec<ToolConfigFact> {
     let canon_root = std::fs::canonicalize(root).ok();
+    discover_with_canon_root(
+        canon_root.as_deref(),
+        dir,
+        manifest,
+        pkg_json,
+        discover_entries,
+        overlay,
+        alloc,
+    )
+}
+
+pub(crate) fn discover_with_canon_root(
+    canon_root: Option<&Path>,
+    dir: &Path,
+    manifest: &DeclaredManifest,
+    pkg_json: Option<&Value>,
+    discover_entries: bool,
+    overlay: Option<&OverlayFs>,
+    alloc: &mut Allocator,
+) -> Vec<ToolConfigFact> {
     let canon_dir = std::fs::canonicalize(dir).ok();
     #[derive(Default)]
     struct ConvAcc {
@@ -271,8 +292,7 @@ pub(crate) fn discover(
             continue;
         };
         let path = dir.join(name);
-        let Ok(source) =
-            read_file_to_string(&path, canon_root.as_deref(), canon_dir.as_deref(), overlay)
+        let Ok(source) = read_file_to_string(&path, canon_root, canon_dir.as_deref(), overlay)
         else {
             continue;
         };
@@ -342,7 +362,7 @@ pub(crate) fn discover(
                 collect_extended_tsconfig_facts(
                     dir,
                     &eval.value,
-                    canon_root.as_deref(),
+                    canon_root,
                     canon_dir.as_deref(),
                     overlay,
                     &mut push_fact,
@@ -395,7 +415,7 @@ pub(crate) fn discover(
             if is_js_config_stem(name, "main") {
                 let path = sb_dir.join(name);
                 if let Ok(source) =
-                    read_file_to_string(&path, canon_root.as_deref(), canon_dir.as_deref(), overlay)
+                    read_file_to_string(&path, canon_root, canon_dir.as_deref(), overlay)
                 {
                     alloc.reset();
                     let eval = eval_js_config(&path, &source, alloc);
@@ -441,8 +461,7 @@ pub(crate) fn discover(
         let mut html_entries = vec![];
         for rel_html in html_sorted {
             let full = join_normalized(dir, &rel_html);
-            if let Ok(html) =
-                read_file_to_string(&full, canon_root.as_deref(), canon_dir.as_deref(), overlay)
+            if let Ok(html) = read_file_to_string(&full, canon_root, canon_dir.as_deref(), overlay)
             {
                 let html_rel_dir = rel_html.rsplit_once('/').map_or("", |(parent, _)| parent);
                 html_entries.extend(extract_html_script_entries(

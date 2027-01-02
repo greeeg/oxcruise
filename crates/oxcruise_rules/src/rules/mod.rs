@@ -17,24 +17,22 @@ mod unused_modules;
 mod unused_packages;
 mod visibility;
 
-pub use barrel_files::{BarrelFiles, BarrelFilesConfig};
-pub use circular_dependencies::{CircularDependencies, CircularDependenciesConfig};
-pub use coupling::{Coupling, CouplingConfig};
-pub use cross_package_relative_dependencies::CrossPackageRelativeDependencies;
-pub use dependencies_on_tests::DependenciesOnTests;
-pub use dependency_types::*;
-pub use dev_dependencies_in_production::{
-    DevDependenciesInProduction, DevDependenciesInProductionConfig,
-};
-pub use folder_structure::{FolderStructure, FolderStructureConfig};
-pub use layers::{Layers, LayersConfig, LayersInfo};
-pub use orphan_modules::{OrphanModules, OrphanModulesConfig};
-pub use package_exports::{PackageExports, PackageExportsConfig};
-pub use type_only_dependencies::{TypeOnlyDependencies, TypeOnlyDependenciesConfig};
-pub use unused_exports::{UnusedExports, UnusedExportsConfig};
-pub use unused_modules::{UnusedModules, UnusedModulesConfig};
-pub use unused_packages::{UnusedPackages, UnusedPackagesConfig};
-pub use visibility::{Visibility, VisibilityConfig};
+pub(crate) use barrel_files::BarrelFiles;
+pub(crate) use circular_dependencies::CircularDependencies;
+pub(crate) use coupling::Coupling;
+pub(crate) use cross_package_relative_dependencies::CrossPackageRelativeDependencies;
+pub(crate) use dependencies_on_tests::DependenciesOnTests;
+pub(crate) use dependency_types::*;
+pub(crate) use dev_dependencies_in_production::DevDependenciesInProduction;
+pub(crate) use folder_structure::FolderStructure;
+pub use layers::{Layers, LayersInfo};
+pub(crate) use orphan_modules::OrphanModules;
+pub(crate) use package_exports::PackageExports;
+pub(crate) use type_only_dependencies::TypeOnlyDependencies;
+pub(crate) use unused_exports::UnusedExports;
+pub(crate) use unused_modules::UnusedModules;
+pub(crate) use unused_packages::UnusedPackages;
+pub(crate) use visibility::Visibility;
 
 /// `foo.test.ts`, `foo.spec.tsx`, ... (any JS/TS extension)
 pub(crate) fn file_has_marker(path: &str, marker: &str) -> bool {

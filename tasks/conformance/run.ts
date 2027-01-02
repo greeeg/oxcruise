@@ -1,6 +1,6 @@
 // Diffs oxcruise against dependency-cruiser 18.9 on a set of targets.
 //
-//   node --experimental-strip-types tasks/conformance/run.ts [--only name] [--bin path] [--verbose]
+//   node tasks/conformance/run.ts [--only name] [--bin path] [--verbose]
 //
 // dependency-cruiser reads a generated dependency-cruiser config; oxcruise reads an equivalent
 // generated oxcruise config. oxcruise's native `json` output is mapped to dependency-cruiser's
@@ -155,7 +155,7 @@ function run(cmd: string, argv: string[], cwd: string): string {
     // both tools exit non-zero when there are errors; the JSON is still on stdout
     const { stdout, stderr } = e as { stdout?: Buffer; stderr?: Buffer };
     if (stdout?.length) return stdout.toString();
-    throw new Error(`${cmd} ${argv.join(" ")}\n${stderr?.toString() ?? e}`);
+    throw new Error(`${cmd} ${argv.join(" ")}\n${stderr?.toString() ?? e}`, { cause: e });
   }
 }
 
@@ -238,7 +238,7 @@ mkdirSync(join(cache, "configs"), { recursive: true });
 let unexplained = 0;
 const report: Record<string, unknown> = {};
 
-for (const t of targets.filter((t) => !only || t.name === only)) {
+for (const t of targets.filter((item) => !only || item.name === only)) {
   const missing = (t.needs ?? []).filter((p) => !existsSync(join(here, "node_modules", p)));
   if (missing.length) {
     console.log(

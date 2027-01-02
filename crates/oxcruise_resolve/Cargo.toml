@@ -3,6 +3,8 @@ name = "oxcruise_resolve"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Module resolution and dependency classification for oxcruise"
 
 [lints]

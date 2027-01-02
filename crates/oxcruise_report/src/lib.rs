@@ -7,9 +7,9 @@ mod reporters;
 
 pub use format::{OutputFormat, ParseFormatError};
 pub use model::{
-    CruiseResult, CycleHop, DepOut, ExportOut, ExportUsed, GraphReport, MetricsOut, ModuleOut,
-    NamesOut, RESULT_VERSION, RuleRef, Summary, Totals, ViolationKind, ViolationOut,
-    violation_outs,
+    CruiseResult, CycleHop, DepOut, EdgeAnnotations, ExportOut, ExportUsed, GraphReport,
+    MetricsOut, ModuleOut, NamesOut, RESULT_VERSION, RuleRef, Summary, Totals, ViolationKind,
+    ViolationOut, edge_annotations, violation_outs,
 };
 pub use reporters::{
     ExternalReporters, ReporterOptions, render, render_graph, render_graph_in_pool,

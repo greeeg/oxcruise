@@ -10,7 +10,7 @@ use oxcruise_config::Paths;
 use crate::pattern::{Captures, PathPatterns, Role, placeholder_names};
 
 #[derive(Debug)]
-pub struct FolderPath {
+pub(crate) struct FolderPath {
     patterns: PathPatterns,
     /// The names that the positive globs capture.
     names: Vec<String>,
@@ -58,7 +58,7 @@ fn fixed_slash_count(glob: &str) -> Option<usize> {
 
 impl FolderPath {
     /// `where_` names the entry in the error, for example `folders[2]`.
-    pub fn new(path: &Paths, where_: &str) -> Result<FolderPath, String> {
+    pub(crate) fn new(path: &Paths, where_: &str) -> Result<Self, String> {
         let globs = path.to_vec();
         if globs.is_empty() || globs.iter().any(String::is_empty) {
             return Err(format!("{where_}: `path` needs a glob"));
@@ -86,7 +86,7 @@ impl FolderPath {
             }
         }
         let exact_slashes = (has_positive && uniform).then_some(exact_slashes).flatten();
-        Ok(FolderPath {
+        Ok(Self {
             patterns,
             names,
             exact_slashes,
@@ -96,7 +96,12 @@ impl FolderPath {
     /// Does every `{name}` in `globs` (the value of option `key`) name a capture of `path`? A
     /// reference to a capture that does not exist can never match, so it is a mistake in the
     /// config. All the errors, not the first.
-    pub fn check_references(&self, globs: &[String], key: &str, where_: &str) -> Vec<String> {
+    pub(crate) fn check_references(
+        &self,
+        globs: &[String],
+        key: &str,
+        where_: &str,
+    ) -> Vec<String> {
         let mut errors = vec![];
         for glob in globs {
             for name in placeholder_names(glob.strip_prefix('!').unwrap_or(glob)) {
@@ -111,30 +116,36 @@ impl FolderPath {
     }
 
     /// The text that every matching path starts with. A filter for the paths to try.
-    pub fn prefix(&self) -> &str {
+    pub(crate) fn prefix(&self) -> &str {
         self.patterns.literal_prefix()
     }
 
     /// Whether any positive glob defines a `{name}` capture.
     #[inline]
-    pub fn has_captures(&self) -> bool {
+    pub(crate) fn has_captures(&self) -> bool {
         !self.names.is_empty()
     }
 
     /// Exact number of `/` separators in every matching path, when fixed across all positive globs.
     #[inline]
-    pub fn exact_slashes(&self) -> Option<usize> {
+    pub(crate) fn exact_slashes(&self) -> Option<usize> {
         self.exact_slashes
     }
 
     /// The captures if `path` matches. The root folder is `.`.
-    pub fn capture(&self, path: &str) -> Option<Captures> {
+    pub(crate) fn capture(&self, path: &str) -> Option<Captures> {
         self.patterns.capture(path)
+    }
+
+    /// Allocation-free match check when captured values are not needed.
+    #[inline]
+    pub(crate) fn is_match(&self, path: &str) -> bool {
+        self.patterns.matches_capturing(path)
     }
 }
 
 /// `folder/name`, where the root folder is `""`.
-pub fn join(folder: &str, name: &str) -> String {
+pub(crate) fn join(folder: &str, name: &str) -> String {
     if folder.is_empty() {
         name.to_string()
     } else {
@@ -143,7 +154,7 @@ pub fn join(folder: &str, name: &str) -> String {
 }
 
 /// The folder as a user reads it: the root folder is `.`.
-pub fn label(folder: &str) -> &str {
+pub(crate) fn label(folder: &str) -> &str {
     if folder.is_empty() { "." } else { folder }
 }
 
@@ -153,7 +164,7 @@ mod tests {
     use oxcruise_config::OneOrMany;
 
     fn path(globs: &[&str]) -> FolderPath {
-        let many = OneOrMany::Many(globs.iter().map(|g| g.to_string()).collect());
+        let many = OneOrMany::Many(globs.iter().map(std::string::ToString::to_string).collect());
         FolderPath::new(&many, "folders[0]").unwrap()
     }
 
@@ -192,7 +203,11 @@ mod tests {
     #[test]
     fn references_must_be_captured_by_the_path() {
         let p = path(&["src/pages/{page}", "!src/pages/{legacy}"]);
-        let globs = |g: &[&str]| g.iter().map(|g| g.to_string()).collect::<Vec<_>>();
+        let globs = |g: &[&str]| {
+            g.iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+        };
         assert!(
             p.check_references(
                 &globs(&["{page}.ts", "index.{ts,tsx}", "!{page}.old"]),

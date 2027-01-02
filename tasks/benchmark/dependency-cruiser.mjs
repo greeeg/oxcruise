@@ -23,11 +23,8 @@ const timeout = Number(arg("--timeout", "300"));
 const skipDepcruise = process.argv.includes("--skip-depcruise");
 
 const oxcruise = join(repo, "target/release/oxcruise");
-const depcruise = join(
-  repo,
-  "tasks/conformance/node_modules/dependency-cruiser/bin/dependency-cruiser.mjs",
-);
-const depcruisePkg = join(repo, "tasks/conformance/node_modules/dependency-cruiser/package.json");
+const depcruise = join(here, "node_modules/dependency-cruiser/bin/dependency-cruiser.mjs");
+const depcruisePkg = join(here, "node_modules/dependency-cruiser/package.json");
 if (!existsSync(oxcruise)) {
   console.error("build first: cargo build --release -p oxcruise");
   process.exit(2);
@@ -89,9 +86,9 @@ function measure(cmd, args, cwd) {
 }
 
 const rows = [];
-function bench(name, cwd, entries, modules) {
+function bench(name, cwd, entries, modules, cfgDir) {
   // the same rule set for both tools: circular-dependencies, plus the graph itself (JSON output)
-  const cfg = join(tmpdir(), "oxcruise-bench.dependency-cruiser.json");
+  const cfg = join(cfgDir, "dependency-cruiser.json");
   writeFileSync(
     cfg,
     JSON.stringify({
@@ -99,7 +96,7 @@ function bench(name, cwd, entries, modules) {
       options: { doNotFollow: { path: "node_modules" }, tsPreCompilationDeps: false },
     }),
   );
-  const oxCfg = join(tmpdir(), "oxcruise-bench.oxcruiserc.json");
+  const oxCfg = join(cfgDir, "oxcruiserc.json");
   writeFileSync(
     oxCfg,
     JSON.stringify({
@@ -120,7 +117,7 @@ try {
   for (const n of sizes) {
     const dir = join(tmp, `synthetic-${n}`);
     execFileSync("node", [join(here, "generate.mjs"), dir, String(n)], { stdio: "ignore" });
-    bench(`synthetic ${n.toLocaleString("en")} modules (JS)`, dir, ["."], n);
+    bench(`synthetic ${n.toLocaleString("en")} modules (JS)`, dir, ["."], n, tmp);
   }
 } finally {
   rmSync(tmp, { recursive: true, force: true });

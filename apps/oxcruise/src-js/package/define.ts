@@ -1,5 +1,6 @@
 import type { OxcruiseConfig } from "../config.generated.ts";
 import type {
+  FixKind,
   InferOptions,
   OptionsSchema,
   PluginDefinition,
@@ -26,7 +27,7 @@ export function definePlugin<const P extends PluginDefinition>(plugin: P): P {
 
 /** Type-check a plugin rule with strongly-inferred `ctx.options` from `meta.schema`. */
 export function defineRule<const S extends OptionsSchema = Record<string, never>>(rule: {
-  meta?: { docs?: string; fixable?: boolean; schema?: S };
+  meta?: { docs?: string; fixable?: boolean; fixKind?: FixKind; schema?: S };
   create(context: RuleContext<InferOptions<S>>): RuleVisitors;
 }): typeof rule {
   return rule;

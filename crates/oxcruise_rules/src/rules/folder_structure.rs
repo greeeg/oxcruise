@@ -29,10 +29,10 @@ pub enum Case {
 impl Case {
     fn as_str(self) -> &'static str {
         match self {
-            Case::Kebab => "kebab-case",
-            Case::Camel => "camel-case",
-            Case::Pascal => "pascal-case",
-            Case::Snake => "snake-case",
+            Self::Kebab => "kebab-case",
+            Self::Camel => "camel-case",
+            Self::Pascal => "pascal-case",
+            Self::Snake => "snake-case",
         }
     }
 
@@ -42,8 +42,8 @@ impl Case {
         if word.is_ascii() {
             let bytes = word.as_bytes();
             return match self {
-                Case::Kebab | Case::Snake => {
-                    let sep = if self == Case::Kebab { b'-' } else { b'_' };
+                Self::Kebab | Self::Snake => {
+                    let sep = if self == Self::Kebab { b'-' } else { b'_' };
                     let mut after_sep = true;
                     for &b in bytes {
                         if b == sep {
@@ -59,11 +59,11 @@ impl Case {
                     }
                     !after_sep
                 }
-                Case::Camel => {
+                Self::Camel => {
                     bytes.first().is_some_and(u8::is_ascii_lowercase)
                         && bytes.iter().all(u8::is_ascii_alphanumeric)
                 }
-                Case::Pascal => {
+                Self::Pascal => {
                     bytes.first().is_some_and(u8::is_ascii_uppercase)
                         && bytes.iter().all(u8::is_ascii_alphanumeric)
                 }
@@ -91,10 +91,10 @@ impl Case {
             word.chars().next().is_some_and(first) && word.chars().all(char::is_alphanumeric)
         };
         match self {
-            Case::Kebab => separated('-'),
-            Case::Snake => separated('_'),
-            Case::Camel => alphanumeric(lower),
-            Case::Pascal => alphanumeric(char::is_uppercase),
+            Self::Kebab => separated('-'),
+            Self::Snake => separated('_'),
+            Self::Camel => alphanumeric(lower),
+            Self::Pascal => alphanumeric(char::is_uppercase),
         }
     }
 }
@@ -160,12 +160,6 @@ declare_rule! {
     /// To make an exception for one folder, narrow `path` with a glob that starts with `!`.
     /// To switch the rule off for an area, use `overrides`.
     ///
-    /// ### Ignoring a violation
-    ///
-    /// A violation about a missing file, or about a file that is not a module, has no place for a comment.
-    /// Change the config file for these.
-    /// A `// oxcruise-ignore-file folder-structure` comment in a module silences the violations about that module.
-    ///
     /// ### Example
     ///
     /// Every page has an owner file, a module has no `utils` folder, and components have a test next to them:
@@ -178,6 +172,12 @@ declare_rule! {
     ///   { "path": ["src/components/**/{c}.tsx", "!**/*.{test,stories}.tsx"], "require": "{c}.test.tsx" }
     /// ] }
     /// ```
+    ///
+    /// ### Ignoring a violation
+    ///
+    /// A violation about a missing file, or about a file that is not a module, has no place for a comment.
+    /// Change the config file for these.
+    /// A `// oxcruise-ignore-file folder-structure` comment in a module silences the violations about that module.
     FolderStructure, category = style, version = "0.1.0", config = FolderStructureConfig
 }
 
@@ -211,7 +211,7 @@ pub struct FolderStructure {
 
 impl Entry {
     /// Every error of the entry, not the first.
-    fn from_config(c: FolderStructureFolder, where_: &str) -> Result<Entry, Vec<String>> {
+    fn from_config(c: FolderStructureFolder, where_: &str) -> Result<Self, Vec<String>> {
         let mut errors = vec![];
         if c.require.is_none() && c.allow.is_none() && c.case.is_none() {
             errors.push(format!(
@@ -272,7 +272,7 @@ impl Entry {
             None => None,
         };
         match (path, errors.is_empty()) {
-            (Some(path), true) => Ok(Entry {
+            (Some(path), true) => Ok(Self {
                 path,
                 require,
                 allow,
@@ -413,8 +413,20 @@ impl Rule for FolderStructure {
         }
     }
 
+    fn active_hooks(&self) -> Hooks {
+        if self.entries.is_empty() {
+            Hooks::empty()
+        } else {
+            Hooks::GRAPH
+        }
+    }
+
     fn requirements(&self) -> Analyses {
-        Analyses::FILE_TREE
+        if self.entries.is_empty() {
+            Analyses::empty()
+        } else {
+            Analyses::FILE_TREE
+        }
     }
 
     fn check_graph(&self, cx: &RuleCtx<'_>) {
@@ -458,57 +470,97 @@ impl Rule for FolderStructure {
             }
             targets.extend(folder_hits);
 
-            // a file that `path` matches stands for its folder; scan per folder so we can skip
-            // folders that already matched (when no captures) or whose depth cannot match.
-            let files = tree.files_with_prefix(prefix);
-            if !files.is_empty() {
-                if !has_captures {
-                    let already = matched_folders.as_ref().expect("set when !has_captures");
-                    let mut last_dir: Option<&str> = None;
-                    let mut skip_dir = false;
-                    let mut dir_folder: Option<FolderId> = None;
-                    for f in files {
-                        let dir = parent_path(f);
-                        if last_dir != Some(dir) {
-                            last_dir = Some(dir);
-                            dir_folder = tree.folder_id(dir);
-                            skip_dir = dir_folder.is_none_or(|fid| {
-                                !tree.is_listed(fid)
-                                    || already.contains(fid.idx())
-                                    || exact_slashes.is_some_and(|want| {
-                                        let file_slashes = if dir.is_empty() {
-                                            0
-                                        } else {
-                                            dir.bytes().filter(|&b| b == b'/').count() + 1
-                                        };
-                                        file_slashes != want
-                                    })
-                            });
-                        }
-                        if skip_dir {
+            // a file that `path` matches stands for its folder; iterate candidate parent folders
+            // (instead of scanning every file) so already-matched folders, unlisted folders, and
+            // folders whose child depth cannot match `exact_slashes` are skipped in O(folders).
+            let folder_file_slashes = |dir: &str| -> usize {
+                if dir.is_empty() {
+                    0
+                } else {
+                    dir.bytes().filter(|&b| b == b'/').count() + 1
+                }
+            };
+            let extra_parent = if prefix.is_empty() {
+                None
+            } else {
+                let p = if let Some(stripped) = prefix.strip_suffix('/') {
+                    stripped
+                } else {
+                    parent_path(prefix)
+                };
+                tree.folder_id(p)
+            };
+            let check_folder_files =
+                |fid: FolderId,
+                 need_prefix_check: bool,
+                 out: &mut Vec<(usize, FolderId, Captures)>| {
+                    if !tree.is_listed(fid) {
+                        return;
+                    }
+                    if let Some(ref already) = matched_folders
+                        && already.contains(fid.idx())
+                    {
+                        return;
+                    }
+                    let dir = tree.folder(fid);
+                    if exact_slashes.is_some_and(|want| folder_file_slashes(dir) != want) {
+                        return;
+                    }
+                    for &file_idx in tree.child_files(fid) {
+                        let f = tree.file(file_idx);
+                        if need_prefix_check && !f.starts_with(prefix) {
                             continue;
                         }
                         if let Some(caps) = entry.path.capture(f) {
-                            let fid = dir_folder.expect("checked above");
-                            targets.push((i, fid, caps));
-                            skip_dir = true;
+                            out.push((i, fid, caps));
+                            if !has_captures {
+                                break;
+                            }
                         }
                     }
-                } else {
-                    let file_hits: Vec<(usize, FolderId, Captures)> = files
-                        .par_iter()
-                        .filter(|f| {
-                            exact_slashes
-                                .is_none_or(|want| f.bytes().filter(|&b| b == b'/').count() == want)
-                        })
-                        .filter_map(|f| {
-                            let caps = entry.path.capture(f)?;
-                            let folder = tree.folder_id(parent_path(f))?;
-                            Some((i, folder, caps))
-                        })
-                        .collect();
-                    targets.extend(file_hits);
+                };
+            if let Some(pfid) = extra_parent {
+                check_folder_files(pfid, !prefix.ends_with('/'), &mut targets);
+            }
+            if !has_captures {
+                for k in 0..folders.len() {
+                    let fid = FolderId((first.idx() + k) as u32);
+                    if extra_parent == Some(fid) {
+                        continue;
+                    }
+                    check_folder_files(fid, false, &mut targets);
                 }
+            } else {
+                let matched_ref = &matched_folders;
+                let file_hits: Vec<(usize, FolderId, Captures)> = (0..folders.len())
+                    .into_par_iter()
+                    .fold(Vec::new, |mut local, k| {
+                        let fid = FolderId((first.idx() + k) as u32);
+                        if extra_parent == Some(fid) || !tree.is_listed(fid) {
+                            return local;
+                        }
+                        if let Some(already) = matched_ref
+                            && already.contains(fid.idx())
+                        {
+                            return local;
+                        }
+                        let dir = tree.folder(fid);
+                        if exact_slashes.is_some_and(|want| folder_file_slashes(dir) != want) {
+                            return local;
+                        }
+                        for &file_idx in tree.child_files(fid) {
+                            let f = tree.file(file_idx);
+                            if let Some(caps) = entry.path.capture(f) {
+                                local.push((i, fid, caps));
+                            }
+                        }
+                        local
+                    })
+                    .reduce(Vec::new, |mut a, mut b| {
+                        a.append(&mut b);
+                        a
+                    });
+                targets.extend(file_hits);
             }
         }
 

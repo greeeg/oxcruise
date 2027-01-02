@@ -57,10 +57,10 @@ fn affected_filters_to_changed_files_and_transitive_dependents() {
         assert_eq!(many.stdout, out.stdout, "threads={t}");
     }
 
-    // Commit the change and verify `--affected HEAD~1` still finds the same set.
+    // Commit the change and verify `--affected=HEAD~1` still finds the same set.
     git(d.path(), &["add", "."]);
     git(d.path(), &["commit", "-q", "-m", "edit leaf"]);
-    let head1 = run_in(d.path(), &["--affected", "HEAD~1", "-f", "json"]);
+    let head1 = run_in(d.path(), &["--affected=HEAD~1", "-f", "json"]);
     assert_eq!(head1.stdout, out.stdout);
 
     // Untracked file is included.
@@ -192,7 +192,7 @@ fn affected_exits_2_outside_git_or_on_invalid_ref() {
     assert_eq!(o.result, CliRunResult::InvalidOptions, "{}", o.stderr);
 
     init_git_repo(non_git.path());
-    let bad_ref = run_in(non_git.path(), &["--affected", "nonexistent-ref-xyz"]);
+    let bad_ref = run_in(non_git.path(), &["--affected=nonexistent-ref-xyz"]);
     assert_eq!(
         bad_ref.result,
         CliRunResult::InvalidOptions,

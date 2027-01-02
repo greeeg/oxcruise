@@ -106,7 +106,7 @@ export function linkEdges(model: Model, s: number, t: number, skipTypeOnly = fal
 }
 
 /** The node that stands for module `m` outside folder `d`: the sibling of `d` or of one of its ancestors. */
-export function outsideNode(model: Model, d: number, m: number): number {
+function outsideNode(model: Model, d: number, m: number): number {
   let x = model.nodeOfMod(m);
   while (!model.isUnder(d, model.parent(x))) x = model.parent(x);
   return x;

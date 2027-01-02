@@ -253,7 +253,7 @@ fn jsdoc_export_tags(body: &str, custom_wanted: &[String]) -> (ExportFlags, Vec<
     (flags, custom)
 }
 
-/// JSDoc `@import {X} from "y"` tags and `import("y")` type expressions.
+/// `JSDoc` `@import {X} from "y"` tags and `import("y")` type expressions.
 fn jsdoc(body: &str, content_start: u32, stmt_start: u32, b: &mut FactsBuilder<'_>) {
     let bytes = body.as_bytes();
     let mut search = 0;

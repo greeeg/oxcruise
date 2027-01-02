@@ -1,0 +1,31 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "import"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn"
+  },
+  "rules": {
+    "no-console": "off",
+    "no-underscore-dangle": "off",
+    "import/no-unassigned-import": "off",
+    "typescript/no-explicit-any": "warn",
+    "unicorn/consistent-function-scoping": "off",
+    "unicorn/no-array-reverse": "off",
+    "unicorn/no-array-sort": "off",
+    "unicorn/no-new-array": "off"
+  },
+  "ignorePatterns": [
+    "**/fixtures/**",
+    "**/*.generated.ts",
+    "website/src/pages.gen.ts",
+    "website/dist/**",
+    "apps/oxcruise/src-js/bindings.js",
+    "apps/oxcruise/src-js/bindings.d.ts",
+    "npm/oxcruise/dist/**",
+    "tasks/benchmark/.cache/**",
+    "tasks/conformance/.cache/**",
+    "crates/oxcruise_visualize/assets/**",
+    "apps/visualizer/dev-site/**"
+  ]
+}

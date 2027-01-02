@@ -1,0 +1,15 @@
+{
+  "$schema": "../../npm/oxcruise/configuration_schema.json",
+  "entries": ["src"],
+  "rules": {
+    "circular-dependencies": "error",
+    "dependencies-on-tests": "error",
+    "orphan-modules": "error",
+    "unused-exports": {
+      "level": "error",
+      "types": false
+    },
+    "unused-modules": "error",
+    "unused-packages": "error"
+  }
+}

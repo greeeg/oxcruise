@@ -77,7 +77,7 @@ pub trait ExternalRules: Send + Sync {
     /// Is there a plugin rule with this fully qualified name (`acme/max-fan-out`)?
     fn rule_exists(&self, name: &str) -> bool;
 
-    /// Custom JSDoc tag names (without leading `@`) requested by loaded plugins (`jsdocTags`).
+    /// Custom `JSDoc` tag names (without leading `@`) requested by loaded plugins (`jsdocTags`).
     fn custom_jsdoc_tags(&self) -> Vec<String> {
         vec![]
     }
@@ -87,10 +87,20 @@ pub trait ExternalRules: Send + Sync {
         None
     }
 
-    /// Set whether the host retains its last encoded graph buffer, returning the previous value.
-    /// Secondary runs such as `--diff` base evaluation temporarily disable retention so the head
-    /// graph buffer is preserved for `cruise()`.
-    fn swap_retain_encoded(&self, _retain: bool) -> bool {
+    /// Documentation string for a loaded plugin rule (`meta.docs`).
+    fn rule_docs(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Drain non-fatal warnings emitted via `ctx.warn()` during the last `run()` call.
+    fn take_warnings(&self) -> Vec<String> {
+        vec![]
+    }
+
+    /// Mark whether the current evaluation is a secondary run (such as `--diff` base evaluation),
+    /// returning the previous value. Secondary runs do not overwrite the cached head graph for
+    /// `cruise()` or custom plugin reporters.
+    fn swap_secondary_run(&self, _secondary: bool) -> bool {
         false
     }
 

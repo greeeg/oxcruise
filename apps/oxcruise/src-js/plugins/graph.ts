@@ -2,7 +2,7 @@
 // Sections are `Uint32Array` views over the buffer itself, so nothing is copied or decoded
 // until a rule asks for it; strings are decoded on demand and memoised.
 
-import { compileGlob } from "../glob.ts";
+import { compilePathFilter } from "../glob.ts";
 import { DEP_KINDS, type DepKind } from "./kinds.generated.ts";
 import type {
   Dependency,
@@ -28,7 +28,7 @@ const HEADER_WORDS = 31;
 const MODULE_STRIDE = 6;
 const NO_REF = 0xffffffff;
 const EXPORT_KINDS: ExportKind[] = ["local", "reexport", "star", "namespace"];
-const BUILTIN_EXPORT_TAGS = [
+export const BUILTIN_EXPORT_TAGS = [
   "public",
   "internal",
   "ignore",
@@ -83,6 +83,10 @@ export class GraphBuffer {
     if (h.length < HEADER_WORDS || h[0] !== MAGIC) throw new Error("not an oxcruise graph buffer");
     if (h[1] !== VERSION)
       throw new Error(`unsupported graph buffer version ${h[1]} (expected ${VERSION})`);
+    if (h[15]! > aligned.byteLength)
+      throw new Error(
+        `truncated oxcruise graph buffer (${aligned.byteLength} bytes, header declares ${h[15]})`,
+      );
     this.moduleCount = h[2]!;
     this.edgeCount = h[3]!;
     const stringCount = h[4]!;
@@ -641,6 +645,9 @@ export class GraphFacade implements Graph {
   cycles(opts?: TraversalOptions): Module[][] {
     const n = this.buf.moduleCount;
     if (n === 0) return [];
+    if (opts?.includeDynamic === false) {
+      return this.cyclesFiltered(opts);
+    }
     const scc = opts?.includeTypeOnly === false ? this.buf.sccRuntime : this.buf.scc;
     let maxId = 0;
     for (let m = 0; m < n; m++) {
@@ -667,6 +674,81 @@ export class GraphFacade implements Graph {
         out.push([this.module_(m)]);
       }
     }
+    return out;
+  }
+
+  /** Iterative Tarjan SCC over edges allowed by `opts` (used when `includeDynamic: false`). */
+  private cyclesFiltered(opts: TraversalOptions): Module[][] {
+    const n = this.buf.moduleCount;
+    const { outOffsets } = this.buf;
+    const index = new Int32Array(n).fill(-1);
+    const lowlink = new Int32Array(n);
+    const onStack = new Uint8Array(n);
+    const tarjanStack = new Int32Array(n);
+    let tsTop = 0;
+    let nextIndex = 0;
+
+    // Iterative DFS call stack: node and its current edge cursor.
+    const callNode = new Int32Array(n);
+    const callEdge = new Int32Array(n);
+    const out: Module[][] = [];
+
+    for (let start = 0; start < n; start++) {
+      if (index[start] !== -1) continue;
+      let depth = 0;
+      callNode[0] = start;
+      callEdge[0] = outOffsets[start]!;
+      index[start] = lowlink[start] = nextIndex++;
+      tarjanStack[tsTop++] = start;
+      onStack[start] = 1;
+
+      while (depth >= 0) {
+        const v = callNode[depth]!;
+        const end = outOffsets[v + 1]!;
+        let advanced = false;
+        while (callEdge[depth]! < end) {
+          const e = callEdge[depth]!;
+          callEdge[depth] = e + 1;
+          if (!this.edgeAllowed(e, opts)) continue;
+          const w = this.buf.edgeTo(e);
+          if (index[w] === -1) {
+            depth++;
+            callNode[depth] = w;
+            callEdge[depth] = outOffsets[w]!;
+            index[w] = lowlink[w] = nextIndex++;
+            tarjanStack[tsTop++] = w;
+            onStack[w] = 1;
+            advanced = true;
+            break;
+          } else if (onStack[w] === 1 && index[w]! < lowlink[v]!) {
+            lowlink[v] = index[w]!;
+          }
+        }
+        if (advanced) continue;
+
+        if (lowlink[v] === index[v]) {
+          const comp: number[] = [];
+          while (true) {
+            const w = tarjanStack[--tsTop]!;
+            onStack[w] = 0;
+            comp.push(w);
+            if (w === v) break;
+          }
+          if (comp.length > 1) {
+            comp.sort((a, b) => a - b);
+            out.push(comp.map((m) => this.module_(m)));
+          } else if (this.hasSelfLoop(v, opts)) {
+            out.push([this.module_(v)]);
+          }
+        }
+        depth--;
+        if (depth >= 0) {
+          const parent = callNode[depth]!;
+          if (lowlink[v]! < lowlink[parent]!) lowlink[parent] = lowlink[v]!;
+        }
+      }
+    }
+    out.sort((a, b) => a[0]!.index - b[0]!.index);
     return out;
   }
 
@@ -772,19 +854,10 @@ export class GraphFacade implements Graph {
   }
 
   affectedBy(paths: GlobPaths, opts?: TraversalOptions): Module[] {
-    const list = Array.isArray(paths) ? paths : [paths as string];
-    const positives: RegExp[] = [];
-    const negatives: RegExp[] = [];
-    for (const raw of list) {
-      if (raw.startsWith("!")) negatives.push(compileGlob(raw.slice(1)));
-      else positives.push(compileGlob(raw));
-    }
+    const matches = compilePathFilter(paths);
     const seeds: Module[] = [];
     for (let i = 0; i < this.buf.moduleCount; i++) {
-      const p = this.buf.modulePath(i);
-      const posOk = positives.length === 0 || positives.some((r) => r.test(p));
-      const negHit = negatives.some((r) => r.test(p));
-      if (posOk && !negHit) seeds.push(this.module_(i));
+      if (matches(this.buf.modulePath(i))) seeds.push(this.module_(i));
     }
     if (seeds.length === 0) return [];
     const dependents = this.dependentsTransitively(seeds, opts);

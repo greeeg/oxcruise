@@ -55,40 +55,64 @@ function toArr(v) {
   if (v == null) return [];
   return Array.isArray(v) ? v : [v];
 }
+function omitUndefined(obj) {
+  if (!obj) return {};
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
+}
 function layer(base, child) {
-  const out = { ...base, ...child };
-  if (base.entries || child.entries) out.entries = pickArr(toArr(base.entries), toArr(child.entries));
-  if (base.ignorePatterns || child.ignorePatterns) out.ignorePatterns = pickArr(toArr(base.ignorePatterns), toArr(child.ignorePatterns));
-  if (base.doNotFollow || child.doNotFollow) out.doNotFollow = pickArr(toArr(base.doNotFollow), toArr(child.doNotFollow));
-  if (base.categories || child.categories) out.categories = { ...base.categories, ...child.categories };
-  if (base.settings || child.settings) out.settings = { ...base.settings, ...child.settings };
-  if (base.rules || child.rules) out.rules = { ...base.rules, ...child.rules };
-  if (base.forbid || child.forbid) {
+  const out = { ...omitUndefined(base), ...omitUndefined(child) };
+  if (base.entries !== undefined || child.entries !== undefined) {
+    out.entries = pickArr(toArr(base.entries), toArr(child.entries));
+  }
+  if (base.ignorePatterns !== undefined || child.ignorePatterns !== undefined) {
+    out.ignorePatterns = pickArr(toArr(base.ignorePatterns), toArr(child.ignorePatterns));
+  }
+  if (base.doNotFollow !== undefined || child.doNotFollow !== undefined) {
+    out.doNotFollow = pickArr(toArr(base.doNotFollow), toArr(child.doNotFollow));
+  }
+  if (base.categories !== undefined || child.categories !== undefined) {
+    out.categories = { ...omitUndefined(base.categories), ...omitUndefined(child.categories) };
+  }
+  if (base.settings !== undefined || child.settings !== undefined) {
+    out.settings = { ...omitUndefined(base.settings), ...omitUndefined(child.settings) };
+  }
+  if (base.rules !== undefined || child.rules !== undefined) {
+    out.rules = { ...omitUndefined(base.rules), ...omitUndefined(child.rules) };
+  }
+  if (base.forbid !== undefined || child.forbid !== undefined) {
     const forbid = [...(base.forbid ?? [])];
     for (const c of child.forbid ?? []) {
-      const i = forbid.findIndex((r) => r.name === c.name);
+      const i = c.name !== undefined ? forbid.findIndex((r) => r.name === c.name) : -1;
       if (i >= 0) forbid[i] = c;
       else forbid.push(c);
     }
     out.forbid = forbid;
   }
-  if (base.overrides || child.overrides) out.overrides = concatUniq(base.overrides, child.overrides);
-  if (base.resolve || child.resolve) {
+  if (base.overrides !== undefined || child.overrides !== undefined) {
+    out.overrides = concatUniq(toArr(base.overrides), toArr(child.overrides));
+  }
+  if (base.resolve !== undefined || child.resolve !== undefined) {
+    const br = omitUndefined(base.resolve);
+    const cr = omitUndefined(child.resolve);
     out.resolve = {
-      ...(base.resolve ?? {}),
-      ...(child.resolve ?? {}),
-      conditions: pickArr(toArr(base.resolve?.conditions), toArr(child.resolve?.conditions)),
-      alias: { ...(base.resolve?.alias ?? {}), ...(child.resolve?.alias ?? {}) },
+      ...br,
+      ...cr,
+      conditions: pickArr(toArr(br.conditions), toArr(cr.conditions)),
+      alias: { ...omitUndefined(br.alias), ...omitUndefined(cr.alias) },
     };
   }
-  if (base.calls || child.calls) out.calls = concatUniq(toArr(base.calls), toArr(child.calls));
-  if (base.jsPlugins || child.jsPlugins) out.jsPlugins = concatUniq(base.jsPlugins, child.jsPlugins);
+  if (base.calls !== undefined || child.calls !== undefined) {
+    out.calls = concatUniq(toArr(base.calls), toArr(child.calls));
+  }
+  if (base.jsPlugins !== undefined || child.jsPlugins !== undefined) {
+    out.jsPlugins = concatUniq(toArr(base.jsPlugins), toArr(child.jsPlugins));
+  }
   if (child.symbols !== undefined) out.symbols = child.symbols;
   else if (base.symbols !== undefined) out.symbols = base.symbols;
   return out;
 }
 function flatten(c) {
-  if (!c || typeof c !== "object") return {};
+  if (!c || typeof c !== "object" || Array.isArray(c)) return c ?? {};
   const rawExt = c.extends;
   if (!rawExt) return c;
   const list = Array.isArray(rawExt) ? rawExt : [rawExt];
@@ -175,9 +199,9 @@ pub fn discover(dir: &Path) -> Result<Option<PathBuf>, ConfigError> {
             p.is_file().then_some((n, p))
         })
         .collect();
-    match found.len() {
-        0 => Ok(None),
-        1 => Ok(Some(found.into_iter().next().unwrap().1)),
+    match found.as_slice() {
+        [] => Ok(None),
+        [(_, path)] => Ok(Some(path.clone())),
         _ => Err(ConfigError::MultipleConfigs {
             dir: dir.to_path_buf(),
             files: found.into_iter().map(|(n, _)| n.to_string()).collect(),
@@ -468,5 +492,23 @@ mod tests {
         std::fs::write(&bad, "throw new Error('boom');\n").unwrap();
         let err = l.load(&bad).unwrap_err().to_string();
         assert!(err.contains("boom"), "{err}");
+
+        // Explicit `undefined` in child config must not erase inherited values from inline `extends`.
+        let layered = d.path().join("layered.config.mjs");
+        std::fs::write(
+            &layered,
+            "const base = { entries: ['src'], rules: { 'orphan-modules': 'error' } };\nexport default { extends: [base], rules: { 'orphan-modules': undefined } };\n",
+        )
+        .unwrap();
+        let cfg = l.load(&layered).unwrap().config;
+        assert_eq!(
+            cfg.rules["orphan-modules"].parts().0,
+            Some(crate::Level::Error)
+        );
+
+        // Primitive default exports must fail config deserialization instead of becoming `{}`.
+        let prim = d.path().join("prim.config.mjs");
+        std::fs::write(&prim, "export default 'invalid';\n").unwrap();
+        assert!(matches!(l.load(&prim), Err(ConfigError::Invalid { .. })));
     }
 }

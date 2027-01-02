@@ -1,7 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { cruise } from "../src-js/cruise.ts";
+import { cruise, OxcruiseError } from "../src-js/cruise.ts";
+import { defineRule } from "../src-js/package/define.ts";
 import { layeredPreset } from "../src-js/presets.ts";
 import { fixtures, initGitRepo, project, runCli } from "./helpers.ts";
 
@@ -479,5 +480,112 @@ describe("cruise() with symbols", () => {
     expect(db.exports!.find((x) => x.name === "dead")!.used).toBe(false);
     const api = result.modules.find((m) => m.path === "src/api.ts")!;
     expect(api.dependencies[0]!.names).toEqual(["Color.Red", "helper"]);
+  });
+
+  test("parity fixes: cycles(includeDynamic: false), empty glob lists, OxcruiseError, defineRule fixKind", async () => {
+    const dir = project({
+      "src/a.ts": "import './b';\nexport const a = 1;\n",
+      "src/b.ts": "export async function load() { return import('./a'); }\n",
+      "src/c.ts": "import './d';\n",
+      "src/d.ts": "import './c';\n",
+    });
+    const g = await cruise({ cwd: dir, entries: ["src"], config: false });
+
+    // cycles({ includeDynamic: false }) excludes the a <-> b dynamic cycle, keeps c <-> d.
+    expect(g.cycles()).toHaveLength(2);
+    const noDyn = g.cycles({ includeDynamic: false });
+    expect(noDyn).toHaveLength(1);
+    expect(noDyn[0]!.map((m) => m.path).sort()).toEqual(["src/c.ts", "src/d.ts"]);
+
+    // Empty glob list matches nothing (parity with Rust PathPatterns).
+    expect(g.modulesMatching([])).toEqual([]);
+    expect(g.affectedBy([])).toEqual([]);
+    expect(g.module("src/a.ts")!.dependsOn([])).toBe(false);
+    expect(g.module("src/a.ts")!.dependsOnTransitively([])).toBe(false);
+
+    // Invalid rule override throws OxcruiseError.
+    await expect(
+      cruise({ cwd: dir, entries: ["src"], rules: { "orphan-modules": {} as never } }),
+    ).rejects.toThrow(OxcruiseError);
+
+    // defineRule accepts meta.fixKind.
+    const rule = defineRule({
+      meta: { docs: "test", fixKind: "dangerous" },
+      create() {
+        return {};
+      },
+    });
+    expect(rule.meta?.fixKind).toBe("dangerous");
+  });
+
+  test("format() keeps annotations edge-specific and annotates every hop of a cycle", async () => {
+    const dir = project({
+      "src/a.ts": 'import "./b";\nexport function load() { return import("./b.ts"); }\n',
+      "src/b.ts": 'import "./a";\nexport const b = 1;\n',
+    });
+    const g = await cruise({
+      cwd: dir,
+      entries: ["src"],
+      config: {
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        rules: { "circular-dependencies": "error" },
+        forbid: [
+          {
+            name: "no-dynamic-b",
+            level: "warn",
+            from: "src/a.ts",
+            to: { path: "src/b.ts", depKinds: ["dynamic-import"] },
+          },
+        ],
+      },
+    });
+
+    const rendered = JSON.parse(await g.format((res) => JSON.stringify(res))) as {
+      modules: {
+        path: string;
+        dependencies: {
+          to: string;
+          specifier: string;
+          rules?: { name: string; level: string }[];
+          cycle?: { module: string }[];
+        }[];
+      }[];
+    };
+    const modA = rendered.modules.find((m) => m.path === "src/a.ts")!;
+    const staticDep = modA.dependencies.find((d) => d.specifier === "./b")!;
+    const dynamicDep = modA.dependencies.find((d) => d.specifier === "./b.ts")!;
+    // Only the dynamic edge gets `no-dynamic-b`; the static edge only gets `circular-dependencies`.
+    expect(staticDep.rules?.map((r) => r.name)).toEqual(["circular-dependencies"]);
+    expect(dynamicDep.rules?.map((r) => r.name)).toEqual(["no-dynamic-b"]);
+    expect(staticDep.cycle?.map((h) => h.module)).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(dynamicDep.cycle).toBeUndefined();
+
+    // The return hop b.ts -> a.ts also carries both the rule and its rotated cycle starting at b.ts.
+    const modB = rendered.modules.find((m) => m.path === "src/b.ts")!;
+    const returnDep = modB.dependencies.find((d) => d.to === "src/a.ts")!;
+    expect(returnDep.rules?.map((r) => r.name)).toEqual(["circular-dependencies"]);
+    expect(returnDep.cycle?.map((h) => h.module)).toEqual(["src/b.ts", "src/a.ts"]);
+
+    // Without `coupling` enabled, `format()` omits `metrics` just like Rust JSON output.
+    const parsedNoMetrics = JSON.parse(await g.format((res) => JSON.stringify(res))) as {
+      modules: { metrics?: unknown }[];
+    };
+    expect(parsedNoMetrics.modules.every((m) => m.metrics === undefined)).toBe(true);
+
+    // With `coupling` enabled, `format()` includes `metrics`.
+    const gWithMetrics = await cruise({
+      cwd: dir,
+      entries: ["src"],
+      config: {
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        rules: { coupling: { level: "warn", maxFanOut: 10 } },
+      },
+    });
+    const parsedWithMetrics = JSON.parse(
+      await gWithMetrics.format((res) => JSON.stringify(res)),
+    ) as { modules: { metrics?: { ca: number; ce: number; instability: number } }[] };
+    expect(parsedWithMetrics.modules.every((m) => m.metrics !== undefined)).toBe(true);
   });
 });

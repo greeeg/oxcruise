@@ -27,19 +27,19 @@
 //! ```
 //!
 //! Header: words 0-1 magic and version, 2-5 module, edge, string and package counts, 6-14 the byte
-//! offsets of strings, string bytes, modules, edges, out_off, in_off, in_edges, scc and packages,
-//! 15 the total size, 16-17 export and name counts, 18-21 the offsets of exp_off, exports,
-//! name_off and names. Word 22 is 1 when symbols were extracted, 23-24 are the offsets of mem_off and
-//! members, word 25 is cwd string index, 26-27 are offsets of scc_rt and pkg_dirs, 28 is feature
-//! flags, 29-30 are offsets of tag_off and tags.
+//! offsets of strings, string bytes, modules, edges, `out_off`, `in_off`, `in_edges`, scc and packages,
+//! 15 the total size, 16-17 export and name counts, 18-21 the offsets of `exp_off`, exports,
+//! `name_off` and names. Word 22 is 1 when symbols were extracted, 23-24 are the offsets of `mem_off` and
+//! members, word 25 is cwd string index, 26-27 are offsets of `scc_rt` and `pkg_dirs`, 28 is feature
+//! flags, 29-30 are offsets of `tag_off` and tags.
 //!
 //! Export flags: bits 0-1 kind (0 local, 1 re-export, 2 star, 3 namespace), bit 2 type, bit 3 used,
 //! bit 4 every member is used (`E.A` for any `A`; the export's member list is then empty),
-//! bits 5-10 built-in JSDoc `ExportFlags` (`public`, `internal`, `ignore`, `alpha`, `beta`, `deprecated`).
+//! bits 5-10 built-in `JSDoc` `ExportFlags` (`public`, `internal`, `ignore`, `alpha`, `beta`, `deprecated`).
 //! `from` is `NO_MODULE` and `imported` `NO_STRING` when they do not apply.
 //!
 //! Module flags: bits 0-3 kind (0 local, 1 package, 2 builtin, 3 unresolved), bit 4 not followed,
-//! bit 5 parse error. `parse error` is a string index or `NO_STRING`.
+//! bit 5 parse error, bit 6 `is_entry`, bit 7 `is_dev_entry`. `parse error` is a string index or `NO_STRING`.
 //! Edge flags: bit 0 type-only, bit 1 on a cycle, bit 2 unresolved target,
 //! bit 3 uses any name (`Dependency.names === "*"`; the edge's name list is then empty),
 //! bits 4-5 module system (0 esm, 1 cjs, 2 amd, 3 tsd).
@@ -53,11 +53,11 @@ use oxcruise_resolve::WorkspacePackage;
 use oxcruise_rules::AnalysisCache;
 use string_table::StringTable;
 
-pub const MAGIC: u32 = 0x5247_584F; // "OXGR" little-endian
-pub const VERSION: u32 = 7;
-pub const NO_PACKAGE: u32 = u32::MAX;
-pub const NO_MODULE: u32 = u32::MAX;
-pub const NO_STRING: u32 = u32::MAX;
+pub(crate) const MAGIC: u32 = 0x5247_584F; // "OXGR" little-endian
+pub(crate) const VERSION: u32 = 7;
+pub(crate) const NO_PACKAGE: u32 = u32::MAX;
+pub(crate) const NO_MODULE: u32 = u32::MAX;
+pub(crate) const NO_STRING: u32 = u32::MAX;
 const HEADER_WORDS: usize = 31;
 
 mod string_table {
@@ -65,13 +65,13 @@ mod string_table {
 
     /// Deduplicating string table borrowing directly from the graph and workspace.
     #[derive(Default)]
-    pub struct StringTable<'a> {
+    pub(super) struct StringTable<'a> {
         index: FxHashMap<&'a str, u32>,
         pub strings: Vec<&'a str>,
     }
 
     impl<'a> StringTable<'a> {
-        pub fn intern(&mut self, s: &'a str) -> u32 {
+        pub(super) fn intern(&mut self, s: &'a str) -> u32 {
             if let Some(&i) = self.index.get(s) {
                 return i;
             }
@@ -83,7 +83,8 @@ mod string_table {
     }
 }
 
-pub fn encode(
+#[cfg(test)]
+pub(crate) fn encode(
     graph: &Graph,
     workspace: &[WorkspacePackage],
     usage: Option<&ExportUsage>,
@@ -92,7 +93,8 @@ pub fn encode(
 }
 
 /// [`encode`], reusing the cycles and dependent counts that `analyses` already holds.
-pub fn encode_with(
+#[cfg(test)]
+pub(crate) fn encode_with(
     graph: &Graph,
     workspace: &[WorkspacePackage],
     usage: Option<&ExportUsage>,
@@ -101,8 +103,8 @@ pub fn encode_with(
     encode_with_cwd(graph, workspace, usage, analyses, None)
 }
 
-/// [`encode_with`], also embedding the project root (`cwd`) string in header word 25.
-pub fn encode_with_cwd(
+/// Encode the finished graph into a flat `u32` buffer, embedding `cwd` in header word 25.
+pub(crate) fn encode_with_cwd(
     graph: &Graph,
     workspace: &[WorkspacePackage],
     usage: Option<&ExportUsage>,
@@ -376,16 +378,16 @@ pub(crate) mod decode {
     //! A deliberately independent decoder, so the round-trip test checks the layout
     //! documented above rather than the encoder against itself.
 
-    pub struct Decoded<'a>(pub &'a [u8]);
+    pub(crate) struct Decoded<'a>(pub &'a [u8]);
 
     impl<'a> Decoded<'a> {
-        pub fn word(&self, byte_offset: usize) -> u32 {
+        pub(crate) fn word(&self, byte_offset: usize) -> u32 {
             u32::from_le_bytes(self.0[byte_offset..byte_offset + 4].try_into().unwrap())
         }
-        pub fn header(&self, i: usize) -> u32 {
+        pub(crate) fn header(&self, i: usize) -> u32 {
             self.word(i * 4)
         }
-        pub fn string(&self, i: usize) -> &'a str {
+        pub(crate) fn string(&self, i: usize) -> &'a str {
             let offs = self.header(6) as usize;
             let bytes = self.header(7) as usize;
             let (a, b) = (
@@ -394,7 +396,7 @@ pub(crate) mod decode {
             );
             std::str::from_utf8(&self.0[bytes + a..bytes + b]).unwrap()
         }
-        pub fn module(&self, i: usize) -> (&'a str, u32, u32, u32, Option<&'a str>) {
+        pub(crate) fn module(&self, i: usize) -> (&'a str, u32, u32, u32, Option<&'a str>) {
             let base = self.header(8) as usize + i * 24;
             let err = self.word(base + 16);
             (
@@ -406,7 +408,7 @@ pub(crate) mod decode {
             )
         }
         /// `(from, to, specifier, kinds, line, col, flags)`
-        pub fn edge(&self, i: usize) -> (u32, u32, &'a str, u64, u32, u32, u32) {
+        pub(crate) fn edge(&self, i: usize) -> (u32, u32, &'a str, u64, u32, u32, u32) {
             let base = self.header(9) as usize + i * 32;
             let kinds = u64::from(self.word(base + 12)) | u64::from(self.word(base + 16)) << 32;
             (
@@ -419,24 +421,27 @@ pub(crate) mod decode {
                 self.word(base + 28),
             )
         }
-        pub fn out_off(&self, i: usize) -> u32 {
+        pub(crate) fn out_off(&self, i: usize) -> u32 {
             self.word(self.header(10) as usize + i * 4)
         }
-        pub fn in_off(&self, i: usize) -> u32 {
+        pub(crate) fn in_off(&self, i: usize) -> u32 {
             self.word(self.header(11) as usize + i * 4)
         }
-        pub fn in_edge(&self, i: usize) -> u32 {
+        pub(crate) fn in_edge(&self, i: usize) -> u32 {
             self.word(self.header(12) as usize + i * 4)
         }
-        pub fn scc(&self, i: usize) -> u32 {
+        pub(crate) fn scc(&self, i: usize) -> u32 {
             self.word(self.header(13) as usize + i * 4)
         }
-        pub fn package(&self, i: usize) -> &'a str {
+        pub(crate) fn package(&self, i: usize) -> &'a str {
             self.string(self.word(self.header(14) as usize + i * 4) as usize)
         }
         /// `(name, flags, line, col, from, imported)` of the exports of module `m`.
-        #[allow(clippy::type_complexity)]
-        pub fn exports(&self, m: usize) -> Vec<(&'a str, u32, u32, u32, u32, Option<&'a str>)> {
+        #[expect(clippy::type_complexity)]
+        pub(crate) fn exports(
+            &self,
+            m: usize,
+        ) -> Vec<(&'a str, u32, u32, u32, u32, Option<&'a str>)> {
             let off = |i: usize| self.word(self.header(18) as usize + i * 4) as usize;
             (off(m)..off(m + 1))
                 .map(|i| {
@@ -455,21 +460,21 @@ pub(crate) mod decode {
         }
         /// The used members of the `i`-th export in the whole buffer (exports are grouped by
         /// module in order).
-        pub fn members(&self, i: usize) -> Vec<&'a str> {
+        pub(crate) fn members(&self, i: usize) -> Vec<&'a str> {
             let off = |i: usize| self.word(self.header(23) as usize + i * 4) as usize;
             (off(i)..off(i + 1))
                 .map(|j| self.string(self.word(self.header(24) as usize + j * 4) as usize))
                 .collect()
         }
-        /// The custom JSDoc tags of the `i`-th export in the whole buffer.
-        pub fn export_tags(&self, i: usize) -> Vec<&'a str> {
+        /// The custom `JSDoc` tags of the `i`-th export in the whole buffer.
+        pub(crate) fn export_tags(&self, i: usize) -> Vec<&'a str> {
             let off = |i: usize| self.word(self.header(29) as usize + i * 4) as usize;
             (off(i)..off(i + 1))
                 .map(|j| self.string(self.word(self.header(30) as usize + j * 4) as usize))
                 .collect()
         }
         /// The used names of edge `e`.
-        pub fn names(&self, e: usize) -> Vec<&'a str> {
+        pub(crate) fn names(&self, e: usize) -> Vec<&'a str> {
             let off = |i: usize| self.word(self.header(20) as usize + i * 4) as usize;
             (off(e)..off(e + 1))
                 .map(|i| self.string(self.word(self.header(21) as usize + i * 4) as usize))
@@ -635,7 +640,7 @@ mod tests {
         for (i, e) in g.edges().iter().enumerate() {
             let expected: Vec<String> = match &e.used {
                 UsedNames::All => vec![],
-                UsedNames::Names(n) => n.iter().map(|s| s.to_string()).collect(),
+                UsedNames::Names(n) => n.iter().map(std::string::ToString::to_string).collect(),
             };
             assert_eq!(d.names(i), expected);
             assert_eq!(d.edge(i).6 >> 3 & 1 == 1, e.used == UsedNames::All);

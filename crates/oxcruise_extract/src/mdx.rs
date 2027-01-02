@@ -1,7 +1,7 @@
 //! Extracts top-level ESM `import` and `export` statements (and top-level MDX
 //! `{/* oxcruise-ignore-* */}` suppression comments) from `.mdx` files.
 //!
-//! Skips YAML (`---`) and TOML (`+++`) frontmatter as well as CommonMark fenced
+//! Skips YAML (`---`) and TOML (`+++`) frontmatter as well as `CommonMark` fenced
 //! code blocks. All byte offsets map back to the original `.mdx` file.
 
 use oxc_allocator::Allocator;
@@ -26,7 +26,9 @@ pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBu
         let trimmed = trim_start_fast(line);
 
         if let Some((fence_ch, fence_len)) = fence {
-            if is_closing_fence(trimmed, fence_ch, fence_len) {
+            if trimmed.as_bytes().first() == Some(&fence_ch)
+                && is_closing_fence(trimmed, fence_ch, fence_len)
+            {
                 fence = None;
                 in_paragraph = false;
             }
@@ -34,41 +36,50 @@ pub(crate) fn extract(allocator: &Allocator, source: &str, builder: &mut FactsBu
             continue;
         }
 
-        if let Some(open) = parse_opening_fence(trimmed) {
-            fence = Some(open);
+        let Some(&first) = trimmed.as_bytes().first() else {
             in_paragraph = false;
             pos = next_pos;
             continue;
-        }
+        };
 
-        if trimmed.is_empty() {
-            in_paragraph = false;
-            pos = next_pos;
-            continue;
+        match first {
+            b'`' | b'~' => {
+                if let Some(open) = parse_opening_fence(trimmed) {
+                    fence = Some(open);
+                    in_paragraph = false;
+                    pos = next_pos;
+                    continue;
+                }
+                in_paragraph = true;
+                pos = next_pos;
+            }
+            b'{' if trimmed.starts_with("{/*") => {
+                pos = scan_mdx_comment(
+                    source,
+                    pos,
+                    line,
+                    trimmed,
+                    next_pos,
+                    &mut may_have_mdx_comment_close,
+                    builder,
+                );
+                in_paragraph = false;
+            }
+            b'i' | b'e'
+                if !in_paragraph && trimmed.len() == line.len() && starts_esm_statement(line) =>
+            {
+                pos = parse_esm_block(allocator, source, pos, next_pos, builder);
+                in_paragraph = false;
+            }
+            b'#' | b'-' | b'*' | b'_' | b'/' | b'<' => {
+                in_paragraph = !ends_without_paragraph(trimmed);
+                pos = next_pos;
+            }
+            _ => {
+                in_paragraph = true;
+                pos = next_pos;
+            }
         }
-
-        if trimmed.starts_with("{/*") {
-            pos = scan_mdx_comment(
-                source,
-                pos,
-                line,
-                trimmed,
-                next_pos,
-                &mut may_have_mdx_comment_close,
-                builder,
-            );
-            in_paragraph = false;
-            continue;
-        }
-
-        if !in_paragraph && starts_esm_statement(line) {
-            pos = parse_esm_block(allocator, source, pos, next_pos, builder);
-            in_paragraph = false;
-            continue;
-        }
-
-        in_paragraph = !ends_without_paragraph(trimmed);
-        pos = next_pos;
     }
 }
 
@@ -148,7 +159,7 @@ fn is_frontmatter_delim(line: &str, delim: &str) -> bool {
         .is_some_and(|rest| rest.bytes().all(|b| b == b' ' || b == b'\t'))
 }
 
-/// CommonMark fenced code block opener on `trimmed = line.trim_start()`.
+/// `CommonMark` fenced code block opener on `trimmed = line.trim_start()`.
 fn parse_opening_fence(trimmed: &str) -> Option<(u8, usize)> {
     let first = *trimmed.as_bytes().first()?;
     if first != b'`' && first != b'~' {
@@ -1021,10 +1032,11 @@ import c from './c' // oxcruise-ignore-line no-restricted-imports
 
     #[test]
     fn handles_many_blank_lines_unclosed_blocks_and_unclosed_mdx_comments() {
+        use std::fmt::Write as _;
         // Export spanning 40 blank lines with trailing `as const` and template literal.
         let mut long_export = String::from("export const meta = {\n  a: 1,\n");
         for i in 0..40 {
-            long_export.push_str(&format!("\n  k{i}: {i},\n"));
+            let _ = writeln!(long_export, "\n  k{i}: {i},");
         }
         long_export.push_str("} as const\n\nexport const x =\n\n1\n\nimport ok from './ok'\n");
         let f = run(&long_export);
@@ -1035,7 +1047,7 @@ import c from './c' // oxcruise-ignore-line no-restricted-imports
         // Unclosed export followed by many paragraphs and a valid import.
         let mut unclosed = String::from("import before from './before'\nexport const broken = {\n");
         for i in 0..50 {
-            unclosed.push_str(&format!("\nParagraph {i}.\n"));
+            let _ = writeln!(unclosed, "\nParagraph {i}.");
         }
         unclosed.push_str("\nimport after from './after'\n");
         let f = run(&unclosed);
@@ -1045,7 +1057,7 @@ import c from './c' // oxcruise-ignore-line no-restricted-imports
         // Many unclosed `{/*` lines do not degrade or skip following imports.
         let mut comments = String::new();
         for i in 0..200 {
-            comments.push_str(&format!("{{/* unclosed {i}\n"));
+            let _ = writeln!(comments, "{{/* unclosed {i}");
         }
         comments.push_str("import tail from './tail'\n");
         let f = run(&comments);

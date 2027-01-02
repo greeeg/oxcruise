@@ -16,12 +16,13 @@ import { join, resolve } from "node:path";
 import { runCaptured, runCruise } from "./bindings.js";
 import { flattenConfigExtends } from "./config.ts";
 import type { Rules } from "./config.generated.ts";
-import { compileGlob } from "./glob.ts";
+import { compilePathFilter } from "./glob.ts";
 import { createHost } from "./host.ts";
 import type { OxcruiseConfigInput } from "./package/define.ts";
 import { GraphFacade } from "./plugins/graph.ts";
 import type {
   CruiseResultJson,
+  CycleHopJson,
   Dependency,
   Export,
   GlobPaths,
@@ -30,6 +31,7 @@ import type {
   ModuleKind,
   ModuleMetrics,
   ReporterFunction,
+  RuleRefJson,
   TraversalOptions,
   ViolationJson,
 } from "./plugins/types.ts";
@@ -52,19 +54,7 @@ export class OxcruiseError extends Error {
   }
 }
 
-function compilePaths(paths: GlobPaths): (path: string) => boolean {
-  const list = Array.isArray(paths) ? paths : [paths as string];
-  const positives: RegExp[] = [];
-  const negatives: RegExp[] = [];
-  for (const raw of list) {
-    if (raw.startsWith("!")) negatives.push(compileGlob(raw.slice(1)));
-    else positives.push(compileGlob(raw));
-  }
-  return (p: string) => {
-    const posOk = positives.length === 0 || positives.some((r) => r.test(p));
-    return posOk && !negatives.some((r) => r.test(p));
-  };
-}
+const compilePaths = compilePathFilter;
 
 type AtLeastOne<T> = { [K in keyof T]-?: Pick<T, K> & Partial<Omit<T, K>> }[keyof T];
 type NonEmptyRuleOverride<V> = V extends string
@@ -133,6 +123,9 @@ interface Report {
   summary: CruiseResultJson["summary"];
   staleBaseline?: string[];
   warnings?: string[];
+  edgeRules?: Record<string, RuleRefJson[]>;
+  edgeCycles?: Record<string, CycleHopJson[]>;
+  hasMetrics?: boolean;
 }
 
 export class ModuleHandle {
@@ -264,6 +257,9 @@ export class CruiseResult {
   /** Config and engine warnings (dead `forbid` rules, no-entry warnings, etc.). */
   readonly warnings: readonly string[];
   private readonly handles: (ModuleHandle | undefined)[];
+  private readonly edgeRules: Record<string, RuleRefJson[]> | undefined;
+  private readonly edgeCycles: Record<string, CycleHopJson[]> | undefined;
+  private readonly hasMetrics: boolean;
   private all: readonly ModuleHandle[] | undefined;
   private byModule: Map<string, ViolationJson[]> | undefined;
 
@@ -273,6 +269,9 @@ export class CruiseResult {
     this.summary = report.summary;
     this.staleBaseline = report.staleBaseline ?? [];
     this.warnings = report.warnings ?? [];
+    this.edgeRules = report.edgeRules;
+    this.edgeCycles = report.edgeCycles;
+    this.hasMetrics = report.hasMetrics === true;
     this.handles = new Array(graph.moduleCount);
   }
 
@@ -344,18 +343,44 @@ export class CruiseResult {
         ...(m.package !== undefined ? { package: m.package } : {}),
         notFollowed: m.notFollowed,
         orphan: m.orphan,
-        dependencies: m.dependencies.map((d) => ({
-          to: d.to.path,
-          toKind: d.to.kind,
-          specifier: d.specifier,
-          kinds: [...d.kinds],
-          moduleSystem: d.moduleSystem,
-          ...(d.loc ? { line: d.loc.line, col: d.loc.col } : {}),
-          circular: d.circular,
-        })),
+        dependencies: m.dependencies.map((d) => {
+          const edgeKey = String(d.index);
+          const rules = this.edgeRules?.[edgeKey];
+          const cycle = this.edgeCycles?.[edgeKey];
+          const names = this.graph.symbols
+            ? d.names === "*"
+              ? ("*" as const)
+              : [...d.names]
+            : undefined;
+          return {
+            to: d.to.path,
+            toKind: d.to.kind,
+            specifier: d.specifier,
+            kinds: [...d.kinds],
+            moduleSystem: d.moduleSystem,
+            ...(d.loc ? { line: d.loc.line, col: d.loc.col } : {}),
+            circular: d.circular,
+            ...(cycle ? { cycle } : {}),
+            ...(rules ? { rules } : {}),
+            ...(names !== undefined ? { names } : {}),
+          };
+        }),
         dependents: m.dependents.map((d) => d.path),
         ...(m.parseError !== undefined ? { parseError: m.parseError } : {}),
-        metrics: m.metrics,
+        ...(this.graph.symbols && m.exports.length > 0
+          ? {
+              exports: m.exports.map((ex) => ({
+                name: ex.name,
+                kind: ex.kind,
+                ...(ex.isType ? { isType: true } : {}),
+                ...(ex.loc ? { line: ex.loc.line, col: ex.loc.col } : {}),
+                ...(ex.from ? { from: ex.from.path } : {}),
+                ...(ex.imported !== undefined ? { imported: ex.imported } : {}),
+                used: ex.used,
+              })),
+            }
+          : {}),
+        ...(this.hasMetrics ? { metrics: m.metrics } : {}),
       })),
       violations: [...this.violations],
       summary: this.summary,
@@ -423,69 +448,73 @@ function buildCliArgs(
   const flag = (name: string, values: readonly string[] | undefined) =>
     values?.forEach((v) => args.push(`${name}=${v}`));
   let tempDir: string | undefined;
-  if (options.cwd !== undefined) args.push(`--cwd=${options.cwd}`);
-  if (options.config === false) {
-    tempDir = mkdtempSync(join(tmpdir(), "oxcruise-cfg-"));
-    const cfgPath = join(tempDir, ".oxcruiserc.json");
-    writeFileSync(cfgPath, "{}");
-    args.push(`--config=${cfgPath}`, "--disable-nested-config");
-  } else if (typeof options.config === "string") {
-    args.push(`--config=${options.config}`);
-  } else if (options.config && typeof options.config === "object") {
-    tempDir = mkdtempSync(join(tmpdir(), "oxcruise-cfg-"));
-    const cfgPath = join(tempDir, ".oxcruiserc.json");
-    writeFileSync(cfgPath, JSON.stringify(flattenConfigExtends(options.config)));
-    args.push(`--config=${cfgPath}`);
-  }
-  if (typeof options.affected === "string") {
-    args.push(`--affected=${options.affected}`);
-  } else if (Array.isArray(options.affected)) {
-    for (const f of options.affected) args.push(`--affected-files=${f}`);
-  }
-  if (options.diff === true) args.push("--diff");
-  else if (typeof options.diff === "string") args.push(`--diff=${options.diff}`);
-  if (options.baseline !== undefined) args.push(`--baseline=${options.baseline}`);
-  if (options.maxDepth !== undefined) args.push(`--max-depth=${options.maxDepth}`);
-  if (options.threads !== undefined) args.push(`--threads=${options.threads}`);
-  if (options.symbols) args.push("--symbols");
-  if (options.production) args.push("--production");
-  if (options.rules) {
-    const ruleErrors: string[] = [];
-    for (const [name, entry] of Object.entries(options.rules)) {
-      if (entry === undefined) continue;
-      if (typeof entry === "string") {
-        args.push(`--rule=${name}=${entry}`);
-      } else if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
-        ruleErrors.push(
-          `invalid rule override for \`${name}\`: expected a level (\`off\`, \`warn\`, \`error\`) or an options object`,
-        );
-      } else {
-        const entries = Object.entries(entry).filter(([, value]) => value !== undefined);
-        if (entries.length === 0) {
+  try {
+    if (options.cwd !== undefined) args.push(`--cwd=${options.cwd}`);
+    if (options.config === false) {
+      tempDir = mkdtempSync(join(tmpdir(), "oxcruise-cfg-"));
+      const cfgPath = join(tempDir, ".oxcruiserc.json");
+      writeFileSync(cfgPath, "{}");
+      args.push(`--config=${cfgPath}`, "--disable-nested-config");
+    } else if (typeof options.config === "string") {
+      args.push(`--config=${options.config}`);
+    } else if (options.config && typeof options.config === "object") {
+      tempDir = mkdtempSync(join(tmpdir(), "oxcruise-cfg-"));
+      const cfgPath = join(tempDir, ".oxcruiserc.json");
+      writeFileSync(cfgPath, JSON.stringify(flattenConfigExtends(options.config)));
+      args.push(`--config=${cfgPath}`);
+    }
+    if (typeof options.affected === "string") {
+      args.push(`--affected=${options.affected}`);
+    } else if (Array.isArray(options.affected)) {
+      for (const f of options.affected) args.push(`--affected-files=${f}`);
+    }
+    if (options.diff === true) args.push("--diff");
+    else if (typeof options.diff === "string") args.push(`--diff=${options.diff}`);
+    if (options.baseline !== undefined) args.push(`--baseline=${options.baseline}`);
+    if (options.maxDepth !== undefined) args.push(`--max-depth=${options.maxDepth}`);
+    if (options.threads !== undefined) args.push(`--threads=${options.threads}`);
+    if (options.symbols) args.push("--symbols");
+    if (options.production) args.push("--production");
+    if (options.rules) {
+      const ruleErrors: string[] = [];
+      for (const [name, entry] of Object.entries(options.rules)) {
+        if (entry === undefined) continue;
+        if (typeof entry === "string") {
+          args.push(`--rule=${name}=${entry}`);
+        } else if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
           ruleErrors.push(
-            `empty rule override for \`${name}\`: pass a level (\`off\`, \`warn\`, \`error\`) or at least one option`,
+            `invalid rule override for \`${name}\`: expected a level (\`off\`, \`warn\`, \`error\`) or an options object`,
           );
-          continue;
-        }
-        for (const [key, value] of entries) {
-          if (key === "level") args.push(`--rule=${name}=${String(value)}`);
-          else args.push(`--rule=${name}:${key}=${JSON.stringify(value)}`);
+        } else {
+          const entries = Object.entries(entry).filter(([, value]) => value !== undefined);
+          if (entries.length === 0) {
+            ruleErrors.push(
+              `empty rule override for \`${name}\`: pass a level (\`off\`, \`warn\`, \`error\`) or at least one option`,
+            );
+            continue;
+          }
+          for (const [key, value] of entries) {
+            if (key === "level") args.push(`--rule=${name}=${String(value)}`);
+            else args.push(`--rule=${name}:${key}=${JSON.stringify(value)}`);
+          }
         }
       }
+      if (ruleErrors.length > 0) {
+        throw new OxcruiseError(ruleErrors.join("\n"), 2, ruleErrors);
+      }
     }
-    if (ruleErrors.length > 0) {
-      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
-      throw new Error(ruleErrors.join("\n"));
-    }
+    const toList = (v: string | readonly string[] | undefined): readonly string[] | undefined =>
+      typeof v === "string" ? [v] : v;
+    flag("--workspace", toList(options.workspace));
+    flag("--ignore-pattern", toList(options.ignorePatterns));
+    // after `--`, so that a path starting with a dash is not taken for a flag
+    const entries = toList(options.entries);
+    if (entries?.length) args.push("--", ...entries);
+    return { args, tempDir };
+  } catch (e) {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+    throw e;
   }
-  const toList = (v: string | readonly string[] | undefined): readonly string[] | undefined =>
-    typeof v === "string" ? [v] : v;
-  flag("--workspace", toList(options.workspace));
-  flag("--ignore-pattern", toList(options.ignorePatterns));
-  // after `--`, so that a path starting with a dash is not taken for a flag
-  const entries = toList(options.entries);
-  if (entries?.length) args.push("--", ...entries);
-  return { args, tempDir };
 }
 
 export async function cruise(options: CruiseOptions = {}): Promise<CruiseResult> {

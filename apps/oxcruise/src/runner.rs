@@ -244,7 +244,7 @@ impl CliRunner {
                 CliRunResult::Success
             }
             "default" => {
-                rules_list::table(out, config.as_ref());
+                rules_list::table(out, config.as_ref(), self.external_rules.as_deref());
                 CliRunResult::Success
             }
             other => fail(
@@ -374,6 +374,14 @@ impl CliRunner {
                 builtin_rules()
                     .into_iter()
                     .map(|r| (r.name.to_string(), r.docs.to_string()))
+                    .collect()
+            } else {
+                vec![]
+            },
+            builtin_rules: if format == OutputFormat::Sarif {
+                builtin_rules()
+                    .into_iter()
+                    .map(|r| r.name.to_string())
                     .collect()
             } else {
                 vec![]
@@ -549,7 +557,7 @@ impl CliRunner {
             if !applied.fixed.is_empty() {
                 let _ = writeln!(
                     err,
-                    "would fix {} problem(s) (dry run):",
+                    "would fix {} violation(s) (dry run):",
                     applied.fixed.len()
                 );
                 for v in &applied.fixed {
@@ -651,11 +659,11 @@ impl CliRunner {
         }
         if total_fixed > 0 {
             if converged {
-                let _ = writeln!(err, "fixed {total_fixed} problem(s)");
+                let _ = writeln!(err, "fixed {total_fixed} violation(s)");
             } else {
                 let _ = writeln!(
                     err,
-                    "fixed {total_fixed} problem(s); run again to see what that unlocked"
+                    "fixed {total_fixed} violation(s); run again to see what that unlocked"
                 );
             }
         }
@@ -1123,7 +1131,7 @@ impl CliRunner {
     }
 
     /// Execute one graph cruise + rule evaluation pass using a [`PreparedRun`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn run_prepared(
         &self,
         prep: &mut PreparedRun,
@@ -1316,24 +1324,20 @@ impl CliRunner {
                     base_opts.file_tree = prep.engine.wants_file_tree();
 
                     let t_base = Instant::now();
-                    let base_out = match cruise_base_in_pool(
-                        &base_opts,
-                        &prep.pool,
-                        Arc::clone(&git_in.overlay),
-                        cache,
-                    ) {
-                        Ok(o) => o,
-                        Err(e) => return Err(fail(err, e)),
-                    };
+                    let base_out =
+                        match cruise_base_in_pool(&base_opts, &prep.pool, &git_in.overlay, cache) {
+                            Ok(o) => o,
+                            Err(e) => return Err(fail(err, e)),
+                        };
                     diff_timings.base_cruise = t_base.elapsed();
 
                     let t_rules = Instant::now();
                     let plugins_need_symbols = prep.plugins_need_symbols;
                     let base_violations = if engine.has_active_rules() {
-                        let prev_retain = self
+                        let prev_secondary = self
                             .external_rules
                             .as_deref()
-                            .is_some_and(|r| r.swap_retain_encoded(false));
+                            .is_some_and(|r| r.swap_secondary_run(true));
                         let base_run = prep.pool.install(|| {
                             engine.run_with_needs(
                                 &base_out.graph,
@@ -1351,8 +1355,8 @@ impl CliRunner {
                                 },
                             )
                         });
-                        if prev_retain && let Some(r) = self.external_rules.as_deref() {
-                            r.swap_retain_encoded(true);
+                        if let Some(r) = self.external_rules.as_deref() {
+                            r.swap_secondary_run(prev_secondary);
                         }
                         if !base_run.fatal.is_empty() {
                             for f in &base_run.fatal {

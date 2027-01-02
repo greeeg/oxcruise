@@ -45,9 +45,13 @@ Or run individual checks as you iterate:
 |---|---|
 | `just fmt` | `cargo fmt` and `oxfmt` on JS/TS files |
 | `just lint` | `cargo clippy` (`-D warnings`), with and without the `napi` feature |
+| `just js-lint` | `oxlint` (`--deny-warnings`) and typecheck for `tasks/conformance` |
 | `just test` | `cargo test --workspace` |
 | `just node-test` | `tsc` and vitest for `apps/oxcruise` (run `just oxcruise-node-debug` first) |
 | `just visualizer-check` | Typecheck, test, rebuild the viewer, and verify committed assets are fresh |
+| `just website-typecheck` | Typecheck `website/` TypeScript files |
+| `just website-lint` | Check website prose and generated reference tables against [website/STYLE.md](website/STYLE.md) |
+| `just dogfood` | Run `oxcruise` on `apps/oxcruise` and `apps/visualizer` |
 | `just smoke` | Pack npm packages, install in a fresh project, and run `npx oxcruise` |
 | `just conformance` | Diff output against dependency-cruiser ([tasks/conformance](tasks/conformance/README.md)) |
 | `just bench` | Criterion benchmarks ([tasks/benchmark](tasks/benchmark/README.md)) |

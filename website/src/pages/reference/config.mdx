@@ -101,7 +101,7 @@ Shared defaults inherited by built-in rules unless overridden per rule.
 
 Type: `boolean`.
 
-Extract exports and the names that each import uses, for `json` output and plugins. Rules that need them enable this option.
+Extract exports and the names that each import uses, for `json` output, `--visualize` and plugins. Rules that need them enable this option.
 
 ## Types
 
@@ -144,7 +144,9 @@ One of:
 * `string`
 * list of `string`
 
-### DepSectionName
+### DepSection
+
+A dependency section in `package.json`.
 
 Allowed values: `"dependencies"` or `"devDependencies"` or `"peerDependencies"` or `"optionalDependencies"`.
 
@@ -188,7 +190,7 @@ Conditions on the importing module in a `forbid` rule.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `kind` | [`ModuleKind`](#modulekind) or a list |  | What kind of module the importer is (`local`, `package`, `core`, `unresolved`). |
+| `kind` | [`ModuleKind`](#modulekind) or a list |  | What kind of module the importer is (`local`, `package`, `builtin`, `unresolved`). |
 | `notFollowed` | `boolean` |  | Matches modules excluded by `doNotFollow` (`true`) or followed modules (`false`). |
 | `orphan` | `boolean` |  | Matches modules with no incoming and no outgoing dependencies (`true`) or non-orphans (`false`). |
 | `package` | `string` or a list |  | Workspace package name globs of the importing module. |
@@ -220,7 +222,7 @@ How the rule handles unlisted layers and unmatched local targets.
 |---|---|
 | `"allow"` | Unlisted layers and unmatched local targets are unrestricted (default). |
 | `"disallow"` | Unlisted layers cannot import other layers, and layers cannot import unmatched local modules. |
-| `"strict"` | Same edge restrictions as `"disallow"`, and also reports every local module that does not belong to any declared layer. |
+| `"strict"` | Same dependency restrictions as `"disallow"`, and also reports every local module that does not belong to any declared layer. |
 
 ### Level
 
@@ -263,6 +265,9 @@ Allowed values: `"esm"` or `"cjs"` or `"amd"` or `"tsd"`.
 
 ### OrderedLayers
 
+An ordered map of layer names to path globs. When layers overlap, the first declared layer wins.
+
+Type: object of `string` or a list, by name.
 
 ### Override
 
@@ -272,7 +277,7 @@ Changes the settings of rules for some modules.
 |---|---|---|---|
 | `categories` | `object` |  | Rule categories to change for matched modules. |
 | `files` (required) | `string` or a list |  | Globs of the importing modules that this override applies to. |
-| `rules` | [`Rules`](#rules) |  | The built-in and forbid rules to change, by name. Plugin rules cannot be changed in overrides. |
+| `rules` | [`Rules`](#rules) |  | The built-in, forbid and plugin rules to change, by name. |
 
 ### Relation
 
@@ -331,7 +336,7 @@ The built-in and plugin rules, by name. A rule listed here wins over its categor
 | [`unresolved-dependencies`](/reference/rules/unresolved-dependencies) | [`Level`](#level) or object | Reports an import that oxcruise cannot resolve to a file or a package. |
 | [`unused-exports`](/reference/rules/unused-exports) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter), [`DuplicateExports`](#duplicateexports), [`MemberFilter`](#memberfilter)) | Reports exports that no other module imports. |
 | [`unused-modules`](/reference/rules/unused-modules) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter)) | Reports source modules that no path from an entry point reaches. |
-| [`unused-packages`](/reference/rules/unused-packages) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter), [`DepSectionName`](#depsectionname)) | Reports a package that a `package.json` declares and that nothing uses. |
+| [`unused-packages`](/reference/rules/unused-packages) | [`Level`](#level) or object ([`ConventionFilter`](#conventionfilter), [`DepSection`](#depsection)) | Reports a package that a `package.json` declares and that nothing uses. |
 | [`visibility`](/reference/rules/visibility) | [`Level`](#level) or object ([`VisibilityFolder`](#visibilityfolder)) | Restricts what a folder shows to the code outside it. |
 
 ### Settings
@@ -342,7 +347,15 @@ Shared defaults inherited by built-in rules unless overridden per rule.
 |---|---|---|---|
 | `conventions` | [`ConventionFilter`](#conventionfilter) |  | Active tool conventions filter (inherited by `unused-*` rules and `type-only-dependencies`). |
 | `devEntries` | `string` or a list |  | Dev/support entry globs skipped in `--production` (inherited by `unused-*` rules and `type-only-dependencies`). |
-| `test` | `string` or a list |  | Globs of test files (inherited by `dependencies-on-tests`, `dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`, `unused-modules`, `unused-packages`). |
+| `test` | `string` or a list |  | Globs of test modules (inherited by `dependencies-on-tests`, `dev-dependencies-in-production`, `type-only-dependencies`, `unused-exports`, `unused-modules`, `unused-packages`). |
+
+### StableDependenciesConfig
+
+Options for Robert Martin's Stable Dependencies Principle check.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `minDelta` | `number` | `0` | Minimum instability delta (`to.instability - from.instability > minDelta`) required to report. |
 
 ### StableDependenciesOption
 
@@ -351,7 +364,7 @@ Configuration for Robert Martin's Stable Dependencies Principle check.
 One of:
 
 * `boolean`
-* `object`
+* [`StableDependenciesConfig`](#stabledependenciesconfig)
 
 ### ToCondition
 
@@ -359,16 +372,16 @@ Conditions on the dependency and the module it points to.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `depKinds` | `"core"` or `"local"` or `"npm"` or `"npm-dev"` or `"npm-optional"` or `"npm-peer"` or `"npm-bundled"` or `"npm-no-pkg"` or `"npm-unknown"` or `"deprecated"` or `"unknown"` or `"aliased"` or `"aliased-subpath-import"` or `"aliased-tsconfig"` or `"aliased-tsconfig-base-url"` or `"aliased-tsconfig-paths"` or `"aliased-config"` or `"aliased-workspace"` or `"type-only"` or `"import"` or `"export"` or `"require"` or `"dynamic-import"` or `"import-equals"` or `"type-import"` or `"triple-slash-directive"` or `"triple-slash-file-reference"` or `"triple-slash-type-reference"` or `"triple-slash-amd-dependency"` or `"amd-define"` or `"amd-require"` or `"jsdoc"` or `"jsdoc-import-tag"` or `"jsdoc-bracket-import"` or `"url"` or `"worker"` or `"call"` or list of `"core"` or `"local"` or `"npm"` or `"npm-dev"` or `"npm-optional"` or `"npm-peer"` or `"npm-bundled"` or `"npm-no-pkg"` or `"npm-unknown"` or `"deprecated"` or `"unknown"` or `"aliased"` or `"aliased-subpath-import"` or `"aliased-tsconfig"` or `"aliased-tsconfig-base-url"` or `"aliased-tsconfig-paths"` or `"aliased-config"` or `"aliased-workspace"` or `"type-only"` or `"import"` or `"export"` or `"require"` or `"dynamic-import"` or `"import-equals"` or `"type-import"` or `"triple-slash-directive"` or `"triple-slash-file-reference"` or `"triple-slash-type-reference"` or `"triple-slash-amd-dependency"` or `"amd-define"` or `"amd-require"` or `"jsdoc"` or `"jsdoc-import-tag"` or `"jsdoc-bracket-import"` or `"url"` or `"worker"` or `"call"` |  | Dependency kind flags (e.g. `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`). A dependency matches when it has any of these flags. |
-| `dynamic` | `boolean` |  | The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` edges. |
+| `depKinds` | `"core"` or `"local"` or `"npm"` or `"npm-dev"` or `"npm-optional"` or `"npm-peer"` or `"npm-bundled"` or `"npm-no-pkg"` or `"npm-unknown"` or `"deprecated"` or `"unknown"` or `"aliased"` or `"aliased-subpath-import"` or `"aliased-tsconfig"` or `"aliased-tsconfig-base-url"` or `"aliased-tsconfig-paths"` or `"aliased-config"` or `"aliased-workspace"` or `"type-only"` or `"import"` or `"export"` or `"require"` or `"dynamic-import"` or `"import-equals"` or `"type-import"` or `"triple-slash-directive"` or `"triple-slash-file-reference"` or `"triple-slash-type-reference"` or `"triple-slash-amd-dependency"` or `"amd-define"` or `"amd-require"` or `"jsdoc"` or `"jsdoc-import-tag"` or `"jsdoc-bracket-import"` or `"url"` or `"worker"` or `"call"` or a list |  | Dependency kind flags (for example `require`, `aliased-config`, `url`, `worker`, `jsdoc`, `call`). A dependency matches when it has any of these flags. |
+| `dynamic` | `boolean` |  | The dependency is a dynamic `import()`. With `reachable: true`, `dynamic: false` excludes lazy `import()` dependencies. |
 | `kind` | [`ModuleKind`](#modulekind) or a list |  | What the dependency points to. A dependency matches when it has any of these kinds. By default, every kind matches, except for `reachable` rules, which check only `local` and `package` modules. |
 | `moduleSystem` | [`ModuleSystem`](#modulesystem) or a list |  | Module syntax of the dependency (`esm`, `cjs`, `amd`, `tsd`). |
 | `notFollowed` | `boolean` |  | Matches targets excluded by `doNotFollow` (`true`) or followed targets (`false`). |
 | `package` | `string` or a list |  | Workspace or npm package name globs of the target module. |
 | `path` | `string` or a list |  | Globs that the target of the dependency must match. |
-| `reachable` | `boolean` |  | `to` is reachable from `from` through other modules (`false`, the default, checks direct edges only). |
+| `reachable` | `boolean` |  | `to` is reachable from `from` through other modules (`false`, the default, checks direct dependencies only). |
 | `relation` | [`Relation`](#relation) or a list |  | How `to` relates to `from`. A dependency matches when it has any of these relations. |
-| `specifier` | `string` or a list |  | Globs matched against the raw import specifier as written in source (e.g. `"lodash/*"`). |
+| `specifier` | `string` or a list |  | Globs matched against the raw import specifier as written in source (for example `"lodash/*"`). |
 | `typeOnly` | `boolean` |  | The dependency is only `import type` or `export type`. With `reachable: true`, `typeOnly: false` follows only non-type-only dependencies and `typeOnly: true` follows only type-only dependencies. |
 | `via` | `string` or a list |  | For `reachable: true`: paths from `from` to `to` must pass through at least one intermediate module matching these globs. |
 | `viaNot` | `string` or a list |  | For `reachable: true`: forbid paths from `from` to `to` that avoid all modules matching these globs. |

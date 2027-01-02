@@ -36,6 +36,6 @@ One concept has one name and one shape in the Rust types, the JSON result, the T
 
 ## Conventions
 
-- Match the surrounding code: comment density, naming, errors (`thiserror` in libraries, `anyhow` in the app).
+- Match the surrounding code: comment density, naming, errors (`thiserror` for structured error types, `Result<_, String>` / `Vec<String>` for user-facing diagnostic collections).
 - Format JS/TS with `pnpm exec oxfmt <files>`. Never run `oxfmt` without file arguments.
 - Add tests with the change: rule cases, insta snapshots, vitest for `src-js`.

@@ -65,7 +65,7 @@ impl Rule for UndeclaredPackages {
         {
             cx.report_edge(
                 e,
-                format!("`{}` is not declared in package.json", edge.specifier),
+                format!("`{}` is not declared in `package.json`", edge.specifier),
             );
         }
     }
@@ -102,7 +102,10 @@ impl Rule for UnresolvedDependencies {
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: UnresolvedDependenciesConfig = parse_options(Self::NAME, value)?;
         Ok(Self {
-            ignore: Some(PathPatterns::new(&c.ignore, Role::Referencing)?),
+            ignore: Some(
+                PathPatterns::new(&c.ignore, Role::Referencing)
+                    .map_err(|e| format!("invalid options for `{}`: {e}", Self::NAME))?,
+            ),
         })
     }
 
@@ -134,7 +137,7 @@ declare_rule! {
     ///
     /// Reports a package that more than one `package.json` section declares,
     /// for example both `dependencies` and `devDependencies`.
-    /// The rule ignores type-only imports.
+    /// The rule ignores type-only imports and the `peerDependencies` + `devDependencies` pair (common in libraries that test against their peer dependencies).
     DuplicatePackages, category = suspicious, version = "0.1.0"
 }
 #[derive(Debug, Default)]
@@ -149,11 +152,26 @@ impl Rule for DuplicatePackages {
             && sections.bits().count_ones() > 1
             && sections != (DepKinds::NPM_PEER | DepKinds::NPM_DEV)
         {
-            let names: Vec<_> = sections.names().collect();
+            let mut names: Vec<&'static str> = Vec::with_capacity(5);
+            if sections.contains(DepKinds::NPM) {
+                names.push("`dependencies`");
+            }
+            if sections.contains(DepKinds::NPM_DEV) {
+                names.push("`devDependencies`");
+            }
+            if sections.contains(DepKinds::NPM_PEER) {
+                names.push("`peerDependencies`");
+            }
+            if sections.contains(DepKinds::NPM_OPTIONAL) {
+                names.push("`optionalDependencies`");
+            }
+            if sections.contains(DepKinds::NPM_BUNDLED) {
+                names.push("`bundledDependencies`");
+            }
             cx.report_edge(
                 e,
                 format!(
-                    "`{}` is declared as {}",
+                    "`{}` is declared in {}",
                     edge.specifier,
                     names.join(" and ")
                 ),

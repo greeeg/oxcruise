@@ -15,7 +15,7 @@ use serde::Serialize;
 pub const VIZ_VERSION: u32 = 4;
 
 /// Folder that holds npm packages and Node built-ins, so they do not mix with project folders.
-pub const EXTERNAL_DIR: &str = "(external)";
+pub(crate) const EXTERNAL_DIR: &str = "(external)";
 
 /// `modules.kind`
 const KIND_LOCAL: u8 = 0;
@@ -340,18 +340,18 @@ pub struct VizDiff {
 
 impl VizData {
     /// Build the payload from a standalone `CruiseResult` using wall-clock time.
-    pub fn from_result(result: &CruiseResult) -> VizData {
+    pub fn from_result(result: &CruiseResult) -> Self {
         Self::from_result_with(result, &VizContext::default())
     }
 
     /// Build the payload from a `CruiseResult` and extra analysis context using wall-clock time.
-    pub fn from_result_with(result: &CruiseResult, ctx: &VizContext<'_>) -> VizData {
+    pub fn from_result_with(result: &CruiseResult, ctx: &VizContext<'_>) -> Self {
         Self::build(result, ctx, now_ms())
     }
 
     /// Build the payload directly from a borrowed [`GraphReport`] without materialising an owned
     /// [`CruiseResult`], using wall-clock time.
-    pub fn from_graph(report: &GraphReport<'_>, ctx: &VizContext<'_>) -> VizData {
+    pub fn from_graph(report: &GraphReport<'_>, ctx: &VizContext<'_>) -> Self {
         Self::build_from_graph(report, ctx, now_ms())
     }
 
@@ -360,7 +360,7 @@ impl VizData {
         report: &GraphReport<'_>,
         ctx: &VizContext<'_>,
         generated_at: u64,
-    ) -> VizData {
+    ) -> Self {
         let graph = report.graph;
         let n_graph = graph.module_count();
 
@@ -553,8 +553,7 @@ impl VizData {
             }
         }
 
-        let mut exports = if has_symbols {
-            let used = report.symbols.unwrap();
+        let mut exports = if has_symbols && let Some(used) = report.symbols {
             let mut out = Vec::with_capacity(viz_to_graph.len() + extra_mods);
             for &gi in &viz_to_graph {
                 let m = oxcruise_core::ModuleId(gi as u32);
@@ -721,7 +720,7 @@ impl VizData {
             .collect();
         workspace_packages.sort_by(|a, b| a.dir.cmp(&b.dir).then_with(|| a.name.cmp(&b.name)));
 
-        VizData {
+        Self {
             version: VIZ_VERSION,
             root: report.root.to_string_lossy().into_owned(),
             generated_at,
@@ -746,7 +745,7 @@ impl VizData {
 
     /// Build the payload from an owned `CruiseResult` with a chosen timestamp (tests pass `0` for
     /// stable snapshots).
-    pub fn build(result: &CruiseResult, ctx: &VizContext<'_>, generated_at: u64) -> VizData {
+    pub fn build(result: &CruiseResult, ctx: &VizContext<'_>, generated_at: u64) -> Self {
         let mut dirs = Dirs {
             parent: vec![0],
             name: vec![String::new()],
@@ -784,7 +783,7 @@ impl VizData {
                         graph_cursor += 1;
                         idx
                     } else {
-                        g.find(&m.path).map_or(i, |id| id.idx())
+                        g.find(&m.path).map_or(i, oxcruise_core::ModuleId::idx)
                     }
                 }
                 None => i,
@@ -1119,7 +1118,7 @@ impl VizData {
             .collect();
         workspace_packages.sort_by(|a, b| a.dir.cmp(&b.dir).then_with(|| a.name.cmp(&b.name)));
 
-        VizData {
+        Self {
             version: VIZ_VERSION,
             root: result.root.to_string_lossy().into_owned(),
             generated_at,
@@ -1149,7 +1148,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn push_module<'a>(
     path: &'a str,
     kind: ModuleKind,
@@ -1205,7 +1204,7 @@ fn push_module<'a>(
     modules.package.push(package);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_viz_diff(
     diff_in: &VizDiffInput,
     removed_mod_start: u32,

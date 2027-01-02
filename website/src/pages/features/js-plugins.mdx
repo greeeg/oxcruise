@@ -225,7 +225,8 @@ A schema cannot list `level`. The config reserves this name for the level of the
 
 A reporter is a function that receives `(result, context?)` and returns a `string` or `Promise<string>`.
 `result` is the `json` output of the run (`CruiseResultJson`), including `metrics` on modules when computed.
-`context` (`{ graph?, cwd?, color? }`) is present when called from `result.format()` in the [programmatic API](/features/programmatic-api), and omitted by the CLI.
+Both the CLI and `result.format()` in the [programmatic API](/features/programmatic-api) pass `context` (`{ graph?, cwd?, color? }`).
+On the CLI, `context.graph` is present when at least one JS plugin rule runs.
 
 Select a plugin reporter on the CLI with `-f acme/summary`.
 

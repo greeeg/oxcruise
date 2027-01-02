@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { importModule, tsImportHint } from "../import.ts";
+import { BUILTIN_EXPORT_TAGS } from "./graph.ts";
 import type { PluginDefinition } from "./types.ts";
 
 export interface LoadedPlugin {
@@ -77,7 +78,7 @@ export function resolveSpecifier(specifier: string, cwd: string): string {
 
 const NAME = /^[a-z0-9][a-z0-9._-]*$/;
 const JSDOC_TAG = /^@?[a-zA-Z][a-zA-Z0-9_-]*$/;
-const BUILTIN_JSDOC_TAGS = new Set(["public", "internal", "ignore", "alpha", "beta", "deprecated"]);
+const BUILTIN_JSDOC_TAGS: ReadonlySet<string> = new Set(BUILTIN_EXPORT_TAGS);
 
 /** Throws with a message naming the plugin and exactly what is wrong. */
 export function validatePlugin(value: unknown, source: string): PluginDefinition {
@@ -118,6 +119,12 @@ export function validatePlugin(value: unknown, source: string): PluginDefinition
       throw new Error(`${where}: \`jsdocTags\` must be an array of valid JSDoc tag names`);
     }
   }
+  if (
+    p.rules !== undefined &&
+    (typeof p.rules !== "object" || p.rules === null || Array.isArray(p.rules))
+  ) {
+    throw new Error(`${where}: \`rules\` must be an object mapping rule names to rule definitions`);
+  }
   for (const [name, rule] of Object.entries((p.rules ?? {}) as Record<string, unknown>)) {
     if (!NAME.test(name)) throw new Error(`${where}: invalid rule name \`${name}\``);
     if (typeof (rule as { create?: unknown } | null)?.create !== "function") {
@@ -141,6 +148,14 @@ export function validatePlugin(value: unknown, source: string): PluginDefinition
         `${where}: rule \`${name}\` declares the option \`level\` in \`meta.schema\`; \`level\` is the level of the rule`,
       );
     }
+  }
+  if (
+    p.reporters !== undefined &&
+    (typeof p.reporters !== "object" || p.reporters === null || Array.isArray(p.reporters))
+  ) {
+    throw new Error(
+      `${where}: \`reporters\` must be an object mapping reporter names to reporter functions`,
+    );
   }
   for (const [name, fn] of Object.entries((p.reporters ?? {}) as Record<string, unknown>)) {
     if (!NAME.test(name)) throw new Error(`${where}: invalid reporter name \`${name}\``);
@@ -171,6 +186,8 @@ export interface LoadedMetadata {
   jsdocTags: string[];
   /** Per-rule fix kind (`"safe"` or `"dangerous"`), populated from `meta.fixable` / `meta.fixKind`. */
   ruleFixKinds: Record<string, "safe" | "dangerous">;
+  /** Per-rule docs string from `meta.docs`. */
+  ruleDocs: Record<string, string>;
 }
 
 export async function loadPlugin(
@@ -185,6 +202,7 @@ export async function loadPlugin(
     const hint = tsImportHint(source, "plugin");
     throw new Error(
       `failed to import ${source}: ${e instanceof Error ? e.message : String(e)}${hint}`,
+      { cause: e },
     );
   }
   const def = validatePlugin(mod.default, source);
@@ -211,9 +229,13 @@ export async function loadPlugin(
     ),
   ].sort();
   const ruleFixKinds: Record<string, "safe" | "dangerous"> = {};
+  const ruleDocs: Record<string, string> = {};
   for (const [ruleName, rule] of Object.entries(def.rules ?? {})) {
     if (rule.meta?.fixKind) ruleFixKinds[ruleName] = rule.meta.fixKind;
     else if (rule.meta?.fixable) ruleFixKinds[ruleName] = "safe";
+    if (typeof rule.meta?.docs === "string" && rule.meta.docs.length > 0) {
+      ruleDocs[ruleName] = rule.meta.docs;
+    }
   }
   return {
     name,
@@ -224,5 +246,6 @@ export async function loadPlugin(
     symbols: (def.needs ?? []).includes("symbols"),
     jsdocTags,
     ruleFixKinds,
+    ruleDocs,
   };
 }

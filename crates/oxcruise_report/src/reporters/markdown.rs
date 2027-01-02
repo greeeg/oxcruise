@@ -28,7 +28,7 @@ fn escape_code_content(s: &str) -> String {
     out
 }
 
-/// Return true if `rest` contains a backtick run of exact length `ticks` (CommonMark code span
+/// Return true if `rest` contains a backtick run of exact length `ticks` (`CommonMark` code span
 /// closing delimiter).
 fn has_closing_backticks(rest: &str, ticks: usize) -> bool {
     let bytes = rest.as_bytes();
@@ -63,7 +63,7 @@ fn strip_cr_and_bidi(s: &str) -> Cow<'_, str> {
 /// Escape untrusted message text for a Markdown table cell:
 /// - strips Unicode bidi control characters and carriage returns before delimiter analysis
 /// - escapes `|` and collapses newlines everywhere
-/// - outside inline backtick code spans (tracking CommonMark delimiter run lengths and backslash
+/// - outside inline backtick code spans (tracking `CommonMark` delimiter run lengths and backslash
 ///   escapes), escapes `<`, `>`, `[`, `]` and breaks `@mentions` / `#123` with a zero-width space
 ///   so PR comments cannot trigger unintended pings or HTML/link injection.
 fn escape_cell(s: &str) -> String {
@@ -180,11 +180,11 @@ fn code_cell(s: &str) -> String {
 }
 
 /// Concise Markdown summary and table for GitHub/GitLab PR comments.
-pub fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
+pub(super) fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
     render_violations(&result.violations, &result.summary, out)
 }
 
-pub fn render_violations(
+pub(super) fn render_violations(
     violations: &[ViolationOut],
     summary: &Summary,
     out: &mut dyn Write,

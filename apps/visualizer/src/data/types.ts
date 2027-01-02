@@ -138,13 +138,11 @@ export const DIFF_REMOVED = 2;
 export const DIFF_MODIFIED = 3;
 export const DIFF_IMPACTED = 4;
 
-/** Decoded edge diff status */
-export const EDGE_DIFF_UNCHANGED = 0;
+/** Decoded edge diff status (0 = unchanged) */
 export const EDGE_DIFF_ADDED = 1;
 export const EDGE_DIFF_REMOVED = 2;
 
-/** Decoded violation diff status */
-export const VIOL_DIFF_PREEXISTING = 0;
+/** Decoded violation diff status (0 = pre-existing) */
 export const VIOL_DIFF_ADDED = 1;
 export const VIOL_DIFF_RESOLVED = 2;
 

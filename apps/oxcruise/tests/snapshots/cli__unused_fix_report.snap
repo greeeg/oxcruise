@@ -1,10 +1,10 @@
 ---
-source: apps/oxcruise/tests/cli.rs
-expression: report(&first)
+source: apps/oxcruise/tests/cli/common.rs
+expression: value.as_ref()
 ---
 exit: 1
 --- stdout
 ::error file=src/orphan.ts,title=unused-modules::this module cannot be reached from any entry point
 ::warning file=src/util.ts,line=8,col=3,title=unused-exports::unused member `Color.Green`
 --- stderr
-fixed 5 problem(s)
+fixed 5 violation(s)

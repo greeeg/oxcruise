@@ -103,8 +103,8 @@ pub enum NamesOut {
 impl Serialize for NamesOut {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            NamesOut::Any => s.serialize_str("*"),
-            NamesOut::Some(names) => names.serialize(s),
+            Self::Any => s.serialize_str("*"),
+            Self::Some(names) => names.serialize(s),
         }
     }
 }
@@ -124,8 +124,8 @@ impl<'de> Deserialize<'de> for NamesOut {
             List(Vec<String>),
         }
         Ok(match Raw::deserialize(d)? {
-            Raw::Star(Star::Any) => NamesOut::Any,
-            Raw::List(names) => NamesOut::Some(names),
+            Raw::Star(Star::Any) => Self::Any,
+            Raw::List(names) => Self::Some(names),
         })
     }
 }
@@ -165,6 +165,7 @@ pub struct CycleHop {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RuleRef {
     pub name: String,
     pub level: ViolationLevel,
@@ -227,9 +228,9 @@ pub struct Totals {
 }
 
 impl Totals {
-    pub fn of(violations: &[Violation], suppressed: usize) -> Totals {
+    pub fn of(violations: &[Violation], suppressed: usize) -> Self {
         let count = |s| violations.iter().filter(|v| v.level == s).count();
-        Totals {
+        Self {
             error: count(ViolationLevel::Error),
             warn: count(ViolationLevel::Warn),
             suppressed,
@@ -253,12 +254,12 @@ pub struct GraphReport<'a> {
     pub symbols: Option<&'a ExportUsed<'a>>,
 }
 
-pub(crate) struct EdgeAnnotations {
-    pub(crate) rules: FxHashMap<u32, Vec<RuleRef>>,
-    pub(crate) cycles: FxHashMap<u32, Vec<CycleHop>>,
+pub struct EdgeAnnotations {
+    pub rules: FxHashMap<u32, Vec<RuleRef>>,
+    pub cycles: FxHashMap<u32, Vec<CycleHop>>,
 }
 
-pub(crate) fn edge_annotations(graph: &Graph, violations: &[Violation]) -> EdgeAnnotations {
+pub fn edge_annotations(graph: &Graph, violations: &[Violation]) -> EdgeAnnotations {
     let mut rules: FxHashMap<u32, Vec<RuleRef>> = FxHashMap::default();
     let mut cycles: FxHashMap<u32, Vec<CycleHop>> = FxHashMap::default();
     for v in violations {
@@ -305,14 +306,14 @@ impl CruiseResult {
         warnings: Vec<String>,
         // `Some` when symbols were extracted: whether `(module, export name)` is used
         symbols: Option<&ExportUsed<'_>>,
-    ) -> CruiseResult {
+    ) -> Self {
         Self::build_with_scc(
             graph, workspace, root, violations, totals, warnings, None, symbols,
         )
     }
 
     /// Like [`CruiseResult::build`], reusing an already-computed all-edges [`Scc`] when available.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn build_with_scc(
         graph: &Graph,
         workspace: &[WorkspacePackage],
@@ -322,7 +323,25 @@ impl CruiseResult {
         warnings: Vec<String>,
         scc_all: Option<&Scc>,
         symbols: Option<&ExportUsed<'_>>,
-    ) -> CruiseResult {
+    ) -> Self {
+        Self::build_with_analyses(
+            graph, workspace, root, violations, totals, warnings, scc_all, None, symbols,
+        )
+    }
+
+    /// Like [`CruiseResult::build_with_scc`], also attaching opt-in coupling [`Metrics`] when computed.
+    #[expect(clippy::too_many_arguments)]
+    pub fn build_with_analyses(
+        graph: &Graph,
+        workspace: &[WorkspacePackage],
+        root: PathBuf,
+        violations: &[Violation],
+        totals: Totals,
+        warnings: Vec<String>,
+        scc_all: Option<&Scc>,
+        metrics: Option<&[Metrics]>,
+        symbols: Option<&ExportUsed<'_>>,
+    ) -> Self {
         let name = |m| graph.module(m).path.clone();
 
         let mut ann = edge_annotations(graph, violations);
@@ -369,7 +388,7 @@ impl CruiseResult {
                     names: symbols.map(|_| match &e.used {
                         UsedNames::All => NamesOut::Any,
                         UsedNames::Names(n) => {
-                            NamesOut::Some(n.iter().map(|s| s.to_string()).collect())
+                            NamesOut::Some(n.iter().map(std::string::ToString::to_string).collect())
                         }
                     }),
                 });
@@ -406,13 +425,19 @@ impl CruiseResult {
                         })
                         .collect()
                 }),
-                metrics: None,
+                metrics: metrics
+                    .and_then(|slice| slice.get(m.idx()))
+                    .map(|mt| MetricsOut {
+                        ca: mt.ca,
+                        ce: mt.ce,
+                        instability: mt.instability,
+                    }),
             });
         }
 
         let out = violation_outs(graph, violations);
 
-        CruiseResult {
+        Self {
             version: RESULT_VERSION,
             root,
             summary: Summary::new(graph, totals),
@@ -777,8 +802,11 @@ pub fn violation_outs(graph: &Graph, violations: &[Violation]) -> Vec<ViolationO
                 col: v.loc.map(|l| l.col),
                 end_line: v.loc.map(|l| l.line),
                 end_col: v.edge.and_then(|e| {
-                    v.loc
-                        .map(|l| l.col + graph.edge(e).specifier.len() as u32 + 2)
+                    v.loc.map(|l| {
+                        l.col
+                            .saturating_add(graph.edge(e).specifier.chars().count() as u32)
+                            .saturating_add(2)
+                    })
                 }),
                 message: v.message.clone(),
                 path: if kind == ViolationKind::Cycle || kind == ViolationKind::Reachability {
@@ -792,8 +820,8 @@ pub fn violation_outs(graph: &Graph, violations: &[Violation]) -> Vec<ViolationO
 }
 
 impl Summary {
-    pub fn new(graph: &Graph, totals: Totals) -> Summary {
-        Summary {
+    pub fn new(graph: &Graph, totals: Totals) -> Self {
+        Self {
             error: totals.error,
             warn: totals.warn,
             suppressed: totals.suppressed,

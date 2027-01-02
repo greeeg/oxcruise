@@ -699,7 +699,7 @@ expression: "rendered(\"json\", &plain())"
       "col": 21,
       "endLine": 8,
       "endCol": 31,
-      "message": "`left-pad` is not declared in package.json"
+      "message": "`left-pad` is not declared in `package.json`"
     },
     {
       "rule": "unresolved-dependencies",

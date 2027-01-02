@@ -3,7 +3,7 @@ use oxcruise_core::{DepKinds, ExportFlags, ExportMember, LineIndex, Loc, ModuleS
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
-/// What to look for beyond the syntax every file has. JSDoc imports, triple-slash directives
+/// What to look for beyond the syntax every file has. `JSDoc` imports, triple-slash directives
 /// and `new URL("./x", import.meta.url)` are always extracted.
 #[derive(Debug, Clone, Default)]
 pub struct ExtractOptions {
@@ -15,7 +15,7 @@ pub struct ExtractOptions {
     /// Skip building `FileFacts::imports` and `FileFacts::exports` when `symbols` is false.
     /// Used by graph discovery, which discards those lists unless `symbols` is enabled.
     pub skip_bindings: bool,
-    /// Custom JSDoc tag names (without leading `@`) to collect on exports in addition to the
+    /// Custom `JSDoc` tag names (without leading `@`) to collect on exports in addition to the
     /// built-in `ExportFlags` tags. Empty by default so zero allocations happen on the hot path.
     pub custom_jsdoc_tags: Vec<String>,
 }
@@ -108,9 +108,9 @@ pub struct ExportFact {
     pub duplicate_of: Option<String>,
     /// Byte range to delete to remove this export from the file; set when that is safe.
     pub fix: Option<(u32, u32)>,
-    /// Built-in JSDoc tags (`@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`).
+    /// Built-in `JSDoc` tags (`@public`, `@internal`, `@ignore`, `@alpha`, `@beta`, `@deprecated`).
     pub flags: ExportFlags,
-    /// Custom JSDoc tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
+    /// Custom `JSDoc` tags (without leading `@`) matched from `ExtractOptions::custom_jsdoc_tags`.
     /// Boxed behind `Option` so projects without custom tags pay only 8 bytes per export.
     pub tags: Option<Box<Vec<String>>>,
 }
@@ -221,7 +221,7 @@ pub enum UsedRefs {
 
 impl UsedRefs {
     pub(crate) fn is_opaque(&self) -> bool {
-        matches!(self, UsedRefs::Opaque)
+        matches!(self, Self::Opaque)
     }
 }
 
@@ -300,13 +300,13 @@ pub(crate) enum SuppressionKind {
 
 pub(crate) struct FactsBuilder<'s> {
     pub source: &'s str,
-    line_index: std::cell::OnceCell<LineIndex>,
+    line_index: std::cell::OnceCell<LineIndex<'s>>,
     pub opts: &'s ExtractOptions,
     pub deps: Vec<PendingDep>,
     pub suppressions: Vec<PendingSuppression>,
-    /// Built-in JSDoc export tags: `(comment_end_offset, flags)` (8 bytes/entry).
+    /// Built-in `JSDoc` export tags: `(comment_end_offset, flags)` (8 bytes/entry).
     pub jsdoc_tags: Vec<(u32, ExportFlags)>,
-    /// Custom JSDoc export tags: `(comment_end_offset, tags)`; empty when no custom tags are requested.
+    /// Custom `JSDoc` export tags: `(comment_end_offset, tags)`; empty when no custom tags are requested.
     pub jsdoc_custom_tags: Vec<(u32, Vec<String>)>,
     pub exports: Vec<ExportFact>,
     /// `(name start, specifier start, statement start)` of each export, in step with `exports`.
@@ -317,7 +317,7 @@ pub(crate) struct FactsBuilder<'s> {
 }
 
 impl<'s> FactsBuilder<'s> {
-    pub fn new(source: &'s str, opts: &'s ExtractOptions) -> Self {
+    pub(crate) fn new(source: &'s str, opts: &'s ExtractOptions) -> Self {
         Self {
             source,
             line_index: std::cell::OnceCell::new(),
@@ -334,11 +334,11 @@ impl<'s> FactsBuilder<'s> {
         }
     }
 
-    pub fn line_index(&self) -> &LineIndex {
+    pub(crate) fn line_index(&self) -> &LineIndex<'s> {
         self.line_index.get_or_init(|| LineIndex::new(self.source))
     }
 
-    pub fn push_dep(
+    pub(crate) fn push_dep(
         &mut self,
         specifier: &str,
         kinds: DepKinds,
@@ -356,7 +356,7 @@ impl<'s> FactsBuilder<'s> {
         );
     }
 
-    pub fn push_dep_with_context(
+    pub(crate) fn push_dep_with_context(
         &mut self,
         specifier: &str,
         kinds: DepKinds,
@@ -378,7 +378,7 @@ impl<'s> FactsBuilder<'s> {
         });
     }
 
-    pub fn finish(mut self) -> FileFacts {
+    pub(crate) fn finish(mut self) -> FileFacts {
         let has_suppressions = !self.suppressions.is_empty();
         let mut file_suppressions = vec![];
         let mut supp_end_lines: Vec<u32> = vec![];
@@ -806,7 +806,7 @@ struct LineCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
     line: u32,
-    line_start: usize,
+    col: u32,
 }
 
 impl<'a> LineCursor<'a> {
@@ -815,32 +815,37 @@ impl<'a> LineCursor<'a> {
             bytes,
             pos: 0,
             line: 1,
-            line_start: 0,
+            col: 1,
         }
     }
 
     fn loc(&mut self, offset: u32) -> Loc {
         let target = (offset as usize).min(self.bytes.len());
+        debug_assert!(
+            target >= self.pos,
+            "LineCursor requires monotonically non-decreasing offsets"
+        );
         while self.pos < target {
             match memchr::memchr(b'\n', &self.bytes[self.pos..target]) {
                 Some(rel) => {
                     self.line += 1;
                     self.pos += rel + 1;
-                    self.line_start = self.pos;
+                    self.col = 1;
                 }
                 None => {
+                    self.col += oxcruise_core::utf8_col(&self.bytes[self.pos..target]) - 1;
                     self.pos = target;
                 }
             }
         }
         Loc {
             line: self.line,
-            col: (target - self.line_start) as u32 + 1,
+            col: self.col,
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn jsdoc_attaches_to_export(
     source: &str,
     end: u32,
@@ -969,7 +974,7 @@ mod tests {
     use super::intersect_suppressions;
 
     fn v(s: &[&str]) -> Vec<String> {
-        s.iter().map(|s| s.to_string()).collect()
+        s.iter().map(std::string::ToString::to_string).collect()
     }
 
     #[test]
@@ -1114,6 +1119,10 @@ export { /** @public */ aliasSrc
             "export * from './star';\r\nexport { foo as bar } from './reexp';\r\nexport const localA = 1;\r\nexport type LocalT = string;\r\n",
             // Mixed import/re-export/local with multiple specifiers on separate lines.
             "import { m } from './m';\nexport {\n  alpha,\n  beta as gamma,\n} from './ab';\nexport const z = m;\n",
+            // Non-ASCII characters (2-byte and 4-byte UTF-8) before imports and exports.
+            "/* é */ import { a } from './é';\n/* 🚀 */ export const x = a;\n",
+            // Multiple Unicode-containing imports and exports on a single line.
+            "/* é */ import { a } from './é'; /* 中 */ import { b } from './🚀'; export const x = a, y = b;\n",
         ];
 
         let opts = ExtractOptions {
@@ -1139,6 +1148,41 @@ export { /** @public */ aliasSrc
                 assert_eq!(a.name, b.name);
                 assert_eq!(a.loc, b.loc, "export loc mismatch for {}:\n{src}", a.name);
             }
+        }
+    }
+
+    #[test]
+    fn line_cursor_matches_line_index_across_unicode_newlines_and_repeated_offsets() {
+        use oxcruise_core::LineIndex;
+
+        use super::LineCursor;
+
+        let src = "/* é */ a; /* 中 */ b; /* 🚀 */ c\r\n\n/* αβγ */ d; e\n";
+        let li = LineIndex::new(src);
+
+        // Step through every byte offset (including mid-UTF-8-char and past-EOF offsets)
+        // and repeat each offset twice to exercise the no-op path.
+        let mut cursor = LineCursor::new(src.as_bytes());
+        for offset in 0..=(src.len() as u32 + 2) {
+            let expected = li.loc(offset);
+            assert_eq!(cursor.loc(offset), expected, "offset {offset}");
+            assert_eq!(cursor.loc(offset), expected, "repeated offset {offset}");
+        }
+
+        // Also test jumping across multiple lines and directly into a Unicode-containing line.
+        let mut jump_cursor = LineCursor::new(src.as_bytes());
+        for offset in [
+            0u32,
+            src.find("b;").unwrap() as u32,
+            src.find("d;").unwrap() as u32,
+            src.find("e\n").unwrap() as u32,
+            src.len() as u32,
+        ] {
+            assert_eq!(
+                jump_cursor.loc(offset),
+                li.loc(offset),
+                "jump offset {offset}"
+            );
         }
     }
 

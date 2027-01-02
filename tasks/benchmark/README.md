@@ -30,7 +30,7 @@ node tasks/benchmark/real-world.mjs --suite dead-code --runs 3     # dead-code o
 node tasks/benchmark/real-world.mjs --suite cycles --runs 3        # circular dependencies only
 node tasks/benchmark/real-world.mjs --setup --force                # re-fetch after bumping real-world/target.json
 
-# vs dependency-cruiser (uses tasks/conformance/node_modules/dependency-cruiser)
+# vs dependency-cruiser (uses tasks/benchmark/node_modules/dependency-cruiser)
 node tasks/benchmark/dependency-cruiser.mjs                        # sizes 1000,5000,20000, best of 3
 node tasks/benchmark/dependency-cruiser.mjs --sizes 50000,100000 --runs 1 --skip-depcruise
 

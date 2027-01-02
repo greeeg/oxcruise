@@ -64,10 +64,10 @@ The \`--write-baseline\` flag accepts input flags (except \`--diff\`), \`--rule\
 
 :::warning
 Run \`--prune-baseline\` with the same config file, rule levels, and graph scope used to create the baseline.
-Remove \`--affected\` and \`--affected-files\`, and keep the same paths, \`--ignore-pattern\`, \`--max-depth\`, and \`--rule\` flags, or \`--prune-baseline\` can delete live baseline entries.
+Keep the same paths, \`--ignore-pattern\`, \`--max-depth\`, and \`--rule\` flags, or \`--prune-baseline\` can delete live baseline entries.
 :::
 
-The \`--prune-baseline\` flag removes stale entries and refuses \`--diff\`, \`--workspace\`, \`--fix\`, \`--fix-dry-run\` and \`--fix-dangerously\`.
+The \`--prune-baseline\` flag removes stale entries and refuses \`--affected\`, \`--affected-files\`, \`--diff\`, \`--workspace\`, \`--fix\`, \`--fix-dry-run\` and \`--fix-dangerously\`.
 
 The exit code is:
 

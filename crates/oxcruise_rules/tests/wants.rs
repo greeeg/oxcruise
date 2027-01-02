@@ -1,9 +1,12 @@
+#![expect(clippy::unwrap_used)]
+
 //! What a configuration makes `cruise` collect.
 
 use oxcruise_config::OxcruiseConfig;
 use oxcruise_rules::Engine;
 use serde_json::{Value, json};
 
+#[expect(clippy::needless_pass_by_value)]
 fn engine(rules: Value) -> Engine {
     let config: OxcruiseConfig = serde_json::from_value(json!({
         "categories": { "correctness": "off", "suspicious": "off" },
@@ -178,9 +181,18 @@ fn cli_level_overrides_update_wanted_analyses() {
     use oxcruise_config::Level;
     use oxcruise_rules::RuleOverride;
 
-    let mut e = engine(json!({}));
+    let mut e = engine(json!({
+        "folder-structure": {
+            "level": "off",
+            "folders": [{ "path": "src", "case": "kebab-case" }]
+        }
+    }));
     assert!(!e.wants_symbols());
     assert!(!e.wants_file_tree());
+
+    // Empty `folder-structure` does not request FILE_TREE.
+    let empty_fs = engine(json!({ "folder-structure": "warn" }));
+    assert!(!empty_fs.wants_file_tree());
 
     e.apply_cli_overrides(
         false,

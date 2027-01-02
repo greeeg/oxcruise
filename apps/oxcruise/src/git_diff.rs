@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 
 /// Everything resolved from git before running Head and Base cruises.
-pub struct GitDiffInput {
+pub(crate) struct GitDiffInput {
     pub base_ref: String,
     pub base_sha: String,
     pub head_label: String,
@@ -31,7 +31,7 @@ pub struct GitDiffInput {
 impl GitDiffInput {
     /// True when base and head are identical for all graph, manifest, and file-tree inputs,
     /// allowing the caller to skip capturing `CruiseReuseCache`, Base discovery, and Base rules.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.overlay.files.is_empty()
             && self.overlay.absent.is_empty()
             && self.overlay.deleted.is_empty()
@@ -42,7 +42,7 @@ impl GitDiffInput {
     }
 
     /// Build an empty [`VizDiffInput`] when [`Self::is_empty`] holds.
-    pub fn empty_viz_diff(&self, head_graph: &Graph) -> VizDiffInput {
+    pub(crate) fn empty_viz_diff(&self, head_graph: &Graph) -> VizDiffInput {
         VizDiffInput {
             base_ref: self.base_ref.clone(),
             base_sha: self.base_sha.clone(),
@@ -68,7 +68,7 @@ impl GitDiffInput {
 /// merge base with `HEAD` so commits landing on the base branch after the fork do not cause false
 /// positives, falling back to the ref itself if no common ancestor exists (for example in a
 /// shallow clone).
-pub fn resolve_git_diff(
+pub(crate) fn resolve_git_diff(
     cwd: &Path,
     git_ref: &str,
     ignore: &PathMatcher,
@@ -1053,7 +1053,7 @@ fn load_base_symlink_blobs(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn claim_deferred_tsconfig(
     target: &Path,
     plain_cwd: &Path,
@@ -1731,7 +1731,7 @@ struct PkgVersionDoc {
 
 /// Diff `package.json` versions and declared dependency specifiers, inspecting ONLY manifests
 /// present in `overlay.files` or `overlay.absent` (zero I/O for unchanged packages).
-pub fn collect_package_changes(
+pub(crate) fn collect_package_changes(
     cwd: &Path,
     base_ws: &[WorkspacePackage],
     head_ws: &[WorkspacePackage],
@@ -1922,8 +1922,7 @@ fn parse_semver_core(spec: &str) -> Option<(u64, u64, u64)> {
 
 /// Compute the complete structural diff & blast radius between `base_graph` and `head_graph` in
 /// O(V + E) time using sorted merges and integer IDs.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_graph_diff(
+pub(crate) fn compute_graph_diff(
     base_graph: &Graph,
     base_ws: &[WorkspacePackage],
     head_graph: &Graph,
@@ -2287,7 +2286,7 @@ fn violation_key<'a>(graph: &'a Graph, v: &'a Violation) -> ViolKey<'a> {
 
 /// Filter `head_violations` down to only those newly introduced relative to `base_violations`,
 /// preserving the original deterministic order of `head_violations`.
-pub fn filter_added_violations(
+pub(crate) fn filter_added_violations(
     base_graph: &Graph,
     head_graph: &Graph,
     base_violations: &[Violation],

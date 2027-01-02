@@ -25,36 +25,44 @@ use serde::Deserialize;
 use super::graph_buffer;
 
 /// `(string) -> Promise<string>`
-pub type StringCb = ThreadsafeFunction<String, Promise<String>, String, Status, false>;
+pub(crate) type StringCb = ThreadsafeFunction<String, Promise<String>, String, Status, false>;
 /// `({ graph, rules }) -> Promise<string>`
-pub type GraphCb =
+pub(crate) type GraphCb =
     ThreadsafeFunction<RunRulesRequest, Promise<String>, RunRulesRequest, Status, false>;
 /// `({ name, resultJson }) -> Promise<string>`
-pub type PairCb = ThreadsafeFunction<RenderRequest, Promise<String>, RenderRequest, Status, false>;
+pub(crate) type PairCb =
+    ThreadsafeFunction<RenderRequest, Promise<String>, RenderRequest, Status, false>;
 
 /// Everything the plugin rules need, sent once per run.
+#[expect(unreachable_pub)]
 #[napi_derive::napi(object)]
 pub struct RunRulesRequest {
     /// The graph in the layout of `graph_buffer`.
     pub graph: Buffer,
     /// JSON `[{ id, name, level, options }]`.
     pub rules: String,
+    /// Whether the host should cache this graph as the primary run's graph for custom reporters.
+    /// `false` during secondary runs such as `--diff` base evaluation.
+    pub retain_graph: bool,
 }
 
+#[expect(unreachable_pub)]
 #[napi_derive::napi(object)]
 pub struct RenderRequest {
     /// `plugin/reporter`
     pub name: String,
     /// The native `json` result.
     pub result_json: String,
+    /// Whether ANSI colors are enabled for this CLI run.
+    pub color: bool,
 }
 
 /// The four functions `src-js/cli.ts` hands to `run()`.
-pub struct Callbacks {
-    pub load_plugin: StringCb,
-    pub run_rules: GraphCb,
-    pub render_report: PairCb,
-    pub load_js_config: StringCb,
+pub(crate) struct Callbacks {
+    pub(crate) load_plugin: StringCb,
+    pub(crate) run_rules: GraphCb,
+    pub(crate) render_report: PairCb,
+    pub(crate) load_js_config: StringCb,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,18 +82,21 @@ struct LoadedPlugin {
     /// The plugin reads exports and used names (`needs: ["symbols"]`).
     #[serde(default)]
     symbols: bool,
-    /// Custom JSDoc tag names (without leading `@`) requested by the plugin (`jsdocTags`).
+    /// Custom `JSDoc` tag names (without leading `@`) requested by the plugin (`jsdocTags`).
     #[serde(default)]
     jsdoc_tags: Vec<String>,
     /// Per-rule fix kind (`"safe"` or `"dangerous"`), populated from `meta.fixable` / `meta.fixKind`.
     #[serde(default)]
     rule_fix_kinds: rustc_hash::FxHashMap<String, oxcruise_core::FixKind>,
+    /// Per-rule documentation string from `meta.docs`.
+    #[serde(default)]
+    rule_docs: rustc_hash::FxHashMap<String, String>,
 }
 
 /// A graph buffer with the `(modules, edges)` of the graph it encodes.
 type Encoded = ((usize, usize), Vec<u8>);
 
-pub struct Host {
+pub(crate) struct Host {
     cb: Callbacks,
     plugins: Mutex<Vec<LoadedPlugin>>,
     cwd: Mutex<Option<String>>,
@@ -94,33 +105,40 @@ pub struct Host {
     encoded: Mutex<Option<Encoded>>,
     /// Keep a copy of the buffer in `encoded`; only `cruise()` reuses it.
     keep_encoded: AtomicBool,
+    /// True during secondary runs (such as `--diff` base evaluation) so neither `encoded` nor the
+    /// JS reporter's cached head graph is overwritten by the base revision.
+    secondary_run: AtomicBool,
+    /// Warnings emitted via `ctx.warn()` during the last `run()` call.
+    warnings: Mutex<Vec<String>>,
 }
 
 impl Host {
-    pub fn new(cb: Callbacks) -> Self {
+    pub(crate) fn new(cb: Callbacks) -> Self {
         Self {
             cb,
             plugins: Mutex::new(vec![]),
             cwd: Mutex::new(None),
             encoded: Mutex::new(None),
             keep_encoded: AtomicBool::new(false),
+            secondary_run: AtomicBool::new(false),
+            warnings: Mutex::new(vec![]),
         }
     }
 
     /// Remember the buffer sent to plugin rules, for `take_encoded`.
-    pub fn keep_encoded_graph(&self) {
+    pub(crate) fn keep_encoded_graph(&self) {
         self.keep_encoded.store(true, Ordering::Relaxed);
     }
 
     /// The buffer of `graph` that plugin rules were given, if they ran on this graph.
-    pub fn take_encoded(&self, graph: &Graph) -> Option<Vec<u8>> {
+    pub(crate) fn take_encoded(&self, graph: &Graph) -> Option<Vec<u8>> {
         let (shape, bytes) = self.encoded.lock().expect("poisoned").take()?;
         (shape == (graph.module_count(), graph.edge_count())).then_some(bytes)
     }
 }
 
 fn js_err(e: napi::Error) -> String {
-    e.reason.clone()
+    e.reason
 }
 
 impl ExternalRules for Host {
@@ -228,8 +246,26 @@ impl ExternalRules for Host {
         None
     }
 
-    fn swap_retain_encoded(&self, retain: bool) -> bool {
-        self.keep_encoded.swap(retain, Ordering::Relaxed)
+    fn rule_docs(&self, name: &str) -> Option<String> {
+        let plugins = self.plugins.lock().expect("poisoned");
+        for p in plugins.iter() {
+            if let Some(local) = name
+                .strip_prefix(&p.name)
+                .and_then(|rest| rest.strip_prefix('/'))
+                && let Some(docs) = p.rule_docs.get(local)
+            {
+                return Some(docs.clone());
+            }
+        }
+        None
+    }
+
+    fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.warnings.lock().expect("poisoned"))
+    }
+
+    fn swap_secondary_run(&self, secondary: bool) -> bool {
+        self.secondary_run.swap(secondary, Ordering::Relaxed)
     }
 
     fn run(
@@ -244,7 +280,8 @@ impl ExternalRules for Host {
         let bytes =
             graph_buffer::encode_with_cwd(graph, workspace, usage, analyses, cwd.as_deref());
         let shape = (graph.module_count(), graph.edge_count());
-        if self.keep_encoded.load(Ordering::Relaxed) {
+        let retain_graph = !self.secondary_run.load(Ordering::Relaxed);
+        if retain_graph && self.keep_encoded.load(Ordering::Relaxed) {
             *self.encoded.lock().expect("poisoned") = Some((shape, bytes.clone()));
         }
         let buffer = Buffer::from(bytes);
@@ -266,12 +303,17 @@ impl ExternalRules for Host {
                 .call_async(RunRulesRequest {
                     graph: buffer,
                     rules: serde_json::Value::Array(specs).to_string(),
+                    retain_graph,
                 })
                 .await?;
             promise.await
         })
         .map_err(js_err)?;
-        parse_violations(&reply, rules, graph)
+        let (violations, warnings) = parse_run_output(&reply, rules, graph)?;
+        if !warnings.is_empty() {
+            self.warnings.lock().expect("poisoned").extend(warnings);
+        }
+        Ok(violations)
     }
 }
 
@@ -314,6 +356,7 @@ struct RawFix {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawViolation {
     id: u32,
     module: Option<u32>,
@@ -329,16 +372,36 @@ struct RawViolation {
     fix: Option<RawFix>,
 }
 
-/// `null` (no violations) or `[{ id, module | edge | file | path_target, message, ... }]`.
-fn parse_violations(
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawRunOutput {
+    WithWarnings {
+        #[serde(default)]
+        violations: Vec<RawViolation>,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    List(Vec<RawViolation>),
+}
+
+/// `null`, `[{ ... }]`, or `{ violations: [...], warnings: [...] }`.
+fn parse_run_output(
     reply: &str,
     rules: &[ExternalRuleSpec],
     graph: &Graph,
-) -> Result<Vec<ExternalViolation>, String> {
-    let raw: Option<Vec<RawViolation>> = serde_json::from_str(reply)
+) -> Result<(Vec<ExternalViolation>, Vec<String>), String> {
+    let parsed: Option<RawRunOutput> = serde_json::from_str(reply)
         .map_err(|e| format!("plugin host returned invalid violations: {e}"))?;
+    let (raw, warnings) = match parsed {
+        None => (vec![], vec![]),
+        Some(RawRunOutput::List(v)) => (v, vec![]),
+        Some(RawRunOutput::WithWarnings {
+            violations,
+            warnings,
+        }) => (violations, warnings),
+    };
     let mut out = vec![];
-    for v in raw.unwrap_or_default() {
+    for v in raw {
         if !rules.iter().any(|r| r.id.0 == v.id) {
             return Err(format!(
                 "plugin host reported a violation for unknown rule id {}",
@@ -445,7 +508,7 @@ fn parse_violations(
             fix,
         });
     }
-    Ok(out)
+    Ok((out, warnings))
 }
 
 impl ExternalReporters for Host {
@@ -457,7 +520,7 @@ impl ExternalReporters for Host {
             .any(|p| p.reporters.iter().any(|r| is_qualified(name, &p.name, r)))
     }
 
-    fn render(&self, name: &str, result_json: &str) -> Result<String, String> {
+    fn render(&self, name: &str, result_json: &str, color: bool) -> Result<String, String> {
         if !self.reporter_exists(name) {
             return Err(format!(
                 "no loaded plugin provides the reporter `{name}`; is its plugin listed in `jsPlugins`?"
@@ -470,6 +533,7 @@ impl ExternalReporters for Host {
                 .call_async(RenderRequest {
                     name: name.to_string(),
                     result_json: result_json.to_string(),
+                    color,
                 })
                 .await?;
             promise.await
@@ -480,7 +544,7 @@ impl ExternalReporters for Host {
 
 /// Evaluates JS/TS configs inside the host Node process, so `import { defineConfig } from "oxcruise"`
 /// and TS syntax work without spawning a second Node.
-pub struct HostConfigLoader<'a>(pub &'a Host);
+pub(crate) struct HostConfigLoader<'a>(pub(crate) &'a Host);
 
 impl JsConfigLoader for HostConfigLoader<'_> {
     fn load(&self, path: &Path) -> Result<serde_json::Value, ConfigError> {

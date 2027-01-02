@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -55,7 +55,7 @@ pub struct Expanded {
 /// per entry folder. If no entry is a folder, or an entry is a glob, the tree comes from one walk
 /// of the root. Otherwise the folders above the entry folders are listed one level deep: their
 /// own files are in the tree, and their other folders are `unlisted`.
-pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
+pub(crate) fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
     let mut out = Expanded {
         has_complete_walk: true,
         ..Expanded::default()
@@ -171,7 +171,7 @@ pub fn expand_entries(opts: &CruiseOptions) -> Result<Expanded, String> {
 
 /// Patch Head's [`Expanded`] walk result for a base-commit [`oxcruise_resolve::OverlayFs`],
 /// avoiding a second filesystem traversal.
-pub fn patch_expanded_for_overlay(
+pub(crate) fn patch_expanded_for_overlay(
     head: &Expanded,
     opts: &CruiseOptions,
     overlay: &oxcruise_resolve::OverlayFs,
@@ -560,7 +560,11 @@ struct GitignoreChain {
 }
 
 impl GitignoreChain {
+    #[inline]
     fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        if self.files.is_empty() && self.exclude.is_none() {
+            return false;
+        }
         for gi in &self.files {
             match gi.matched(path, is_dir) {
                 ignore::Match::Ignore(_) => return true,
@@ -578,15 +582,15 @@ impl GitignoreChain {
         false
     }
 
-    fn with_dir_gitignore(&self, dir: &Path) -> Arc<Self> {
+    fn with_dir_gitignore(self: &Arc<Self>, dir: &Path) -> Arc<Self> {
         let mut builder = GitignoreBuilder::new(dir);
         let _ = builder.add(dir.join(".gitignore"));
         let Ok(gi) = builder.build() else {
-            return Arc::new(Self {
-                files: self.files.clone(),
-                exclude: self.exclude.clone(),
-            });
+            return Arc::clone(self);
         };
+        if gi.is_empty() {
+            return Arc::clone(self);
+        }
         let mut files = Vec::with_capacity(self.files.len() + 1);
         files.push(Arc::new(gi));
         files.extend(self.files.iter().cloned());
@@ -603,7 +607,9 @@ impl GitignoreChain {
         if has_local_gitignore {
             let mut builder = GitignoreBuilder::new(dir);
             let _ = builder.add(dir.join(".gitignore"));
-            if let Ok(gi) = builder.build() {
+            if let Ok(gi) = builder.build()
+                && !gi.is_empty()
+            {
                 files.push(Arc::new(gi));
             }
         }
@@ -611,7 +617,7 @@ impl GitignoreChain {
         let exclude = if ex_path.is_file() {
             let mut b = GitignoreBuilder::new(dir);
             let _ = b.add(&ex_path);
-            b.build().ok().map(Arc::new)
+            b.build().ok().filter(|gi| !gi.is_empty()).map(Arc::new)
         } else {
             None
         };
@@ -630,7 +636,9 @@ fn build_initial_gitignore_chain(dir: &Path, in_git: bool) -> Option<Arc<Gitigno
             if gi_path.is_file() {
                 let mut b = GitignoreBuilder::new(ancestor);
                 let _ = b.add(&gi_path);
-                if let Ok(gi) = b.build() {
+                if let Ok(gi) = b.build()
+                    && !gi.is_empty()
+                {
                     files.push(Arc::new(gi));
                 }
             }
@@ -646,7 +654,9 @@ fn build_initial_gitignore_chain(dir: &Path, in_git: bool) -> Option<Arc<Gitigno
                 if ex_path.is_file() {
                     let mut b = GitignoreBuilder::new(ancestor);
                     let _ = b.add(&ex_path);
-                    if let Ok(gi) = b.build() {
+                    if let Ok(gi) = b.build()
+                        && !gi.is_empty()
+                    {
                         exclude = Some(Arc::new(gi));
                     }
                 }
@@ -657,7 +667,7 @@ fn build_initial_gitignore_chain(dir: &Path, in_git: bool) -> Option<Arc<Gitigno
     Some(Arc::new(GitignoreChain { files, exclude }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn read_fast_dir(
     cur_dir: &Path,
     opts: &CruiseOptions,
@@ -680,6 +690,7 @@ fn read_fast_dir(
     };
     walked_dirs_exact.push(cur_dir.to_path_buf());
     let has_ignore = !opts.ignore.is_empty();
+    let check_file_ignore = has_ignore && !opts.ignore.only_dir_globstars();
     let tree = opts.file_tree;
     for entry in rd {
         let Ok(entry) = entry else {
@@ -722,8 +733,13 @@ fn read_fast_dir(
             if name == "package.json" {
                 pkg_json_dirs.push(cur_dir.to_path_buf());
             }
-            let ignored = has_ignore && !is_path_allowed(&path, false, &opts.root, &opts.ignore);
             let source = oxcruise_extract::is_source_path(&path);
+            if !source && !tree {
+                non_source_files.push(path);
+                continue;
+            }
+            let ignored =
+                check_file_ignore && !is_path_allowed(&path, false, &opts.root, &opts.ignore);
             if ignored {
                 if source {
                     ignored_source_files.push(path);
@@ -735,18 +751,16 @@ fn read_fast_dir(
                 sources.push(path);
             } else if source {
                 sources.push(path);
-            } else if tree {
+            } else {
                 non_source_files.push(path.clone());
                 files.push(path);
-            } else {
-                non_source_files.push(path);
             }
         }
     }
     true
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn read_git_dir(
     cur_dir: &Path,
     walk_root: &Path,
@@ -804,15 +818,20 @@ fn read_git_dir(
         raw_entries.push((path, ft));
     }
 
-    let active_chain = if has_nested_git_dir {
-        GitignoreChain::for_nested_repo(cur_dir, has_local_gitignore)
+    let owned_chain = if has_nested_git_dir {
+        Some(GitignoreChain::for_nested_repo(
+            cur_dir,
+            has_local_gitignore,
+        ))
     } else if has_local_gitignore {
-        chain.with_dir_gitignore(cur_dir)
+        Some(chain.with_dir_gitignore(cur_dir))
     } else {
-        Arc::clone(chain)
+        None
     };
+    let active_chain: &Arc<GitignoreChain> = owned_chain.as_ref().unwrap_or(chain);
 
     let has_ignore = !opts.ignore.is_empty();
+    let check_file_ignore = has_ignore && !opts.ignore.only_dir_globstars();
     let tree = opts.file_tree;
     for (path, ft) in raw_entries.drain(..) {
         let Some(name) = path.file_name() else {
@@ -843,7 +862,7 @@ fn read_git_dir(
                 pruned_dirs.push(path);
                 continue;
             }
-            subdirs.push((path, Arc::clone(&active_chain)));
+            subdirs.push((path, Arc::clone(active_chain)));
         } else if ft.is_file() {
             if !*saw_tsconfig && is_tsconfig_name(name) {
                 *saw_tsconfig = true;
@@ -851,9 +870,14 @@ fn read_git_dir(
             if name == "package.json" {
                 pkg_json_dirs.push(cur_dir.to_path_buf());
             }
-            let ignored = (has_ignore && !is_path_allowed(&path, false, &opts.root, &opts.ignore))
-                || active_chain.is_ignored(&path, false);
             let source = oxcruise_extract::is_source_path(&path);
+            if !source && !tree {
+                non_source_files.push(path);
+                continue;
+            }
+            let ignored = (check_file_ignore
+                && !is_path_allowed(&path, false, &opts.root, &opts.ignore))
+                || active_chain.is_ignored(&path, false);
             if ignored {
                 if source {
                     ignored_source_files.push(path);
@@ -865,11 +889,9 @@ fn read_git_dir(
                 sources.push(path);
             } else if source {
                 sources.push(path);
-            } else if tree {
+            } else {
                 non_source_files.push(path.clone());
                 files.push(path);
-            } else {
-                non_source_files.push(path);
             }
         }
     }
@@ -971,6 +993,7 @@ fn fast_walk_dir_with_gitignore(
         }),
         cond: Condvar::new(),
     };
+    let waiting = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
     let shared = Mutex::new(WalkDirResult {
         saw_gitignore: true,
@@ -991,23 +1014,49 @@ fn fast_walk_dir_with_gitignore(
         let mut local_saw_symlink = false;
         let mut local_saw_read_error = false;
         let mut raw_entries = Vec::new();
-        let mut subdirs = Vec::new();
-        let mut current: Option<(PathBuf, Arc<GitignoreChain>)> = None;
+        let mut local_stack: Vec<(PathBuf, Arc<GitignoreChain>)> = Vec::new();
+        let mut is_active = false;
 
         'outer: loop {
             if abort.load(Ordering::Relaxed) {
+                if is_active {
+                    let mut st = queue.state.lock().expect("poisoned");
+                    st.active -= 1;
+                    if st.active == 0 {
+                        st.done = true;
+                        queue.cond.notify_all();
+                    }
+                }
                 break 'outer;
             }
-            let (cur_dir, chain) = match current.take() {
+            if local_stack.len() > 1 && waiting.load(Ordering::Acquire) > 0 {
+                let donate = local_stack.len() / 2;
+                let mut st = queue.state.lock().expect("poisoned");
+                st.dirs.extend(local_stack.drain(..donate));
+                if donate == 1 {
+                    queue.cond.notify_one();
+                } else {
+                    queue.cond.notify_all();
+                }
+            }
+            let (cur_dir, chain) = match local_stack.pop() {
                 Some(item) => item,
                 None => {
                     let mut st = queue.state.lock().expect("poisoned");
+                    if is_active {
+                        st.active -= 1;
+                    }
                     loop {
                         if st.done || abort.load(Ordering::Relaxed) {
+                            if st.active == 0 {
+                                st.done = true;
+                                queue.cond.notify_all();
+                            }
                             break 'outer;
                         }
                         if let Some(item) = st.dirs.pop() {
                             st.active += 1;
+                            is_active = true;
                             break item;
                         }
                         if st.active == 0 {
@@ -1015,12 +1064,13 @@ fn fast_walk_dir_with_gitignore(
                             queue.cond.notify_all();
                             break 'outer;
                         }
+                        waiting.fetch_add(1, Ordering::Release);
                         st = queue.cond.wait(st).expect("poisoned");
+                        waiting.fetch_sub(1, Ordering::Relaxed);
                     }
                 }
             };
 
-            subdirs.clear();
             if !read_git_dir(
                 &cur_dir,
                 dir,
@@ -1038,46 +1088,16 @@ fn fast_walk_dir_with_gitignore(
                 &mut local_saw_tsconfig,
                 &mut local_saw_symlink,
                 &mut local_saw_read_error,
-                &mut subdirs,
+                &mut local_stack,
             ) {
                 abort.store(true, Ordering::Relaxed);
                 let mut st = queue.state.lock().expect("poisoned");
+                if is_active {
+                    st.active -= 1;
+                }
                 st.done = true;
                 queue.cond.notify_all();
                 return;
-            }
-
-            if let Some(next) = subdirs.pop() {
-                current = Some(next);
-                if !subdirs.is_empty() {
-                    let mut st = queue.state.lock().expect("poisoned");
-                    st.dirs.append(&mut subdirs);
-                    if st.dirs.len() == 1 {
-                        queue.cond.notify_one();
-                    } else {
-                        queue.cond.notify_all();
-                    }
-                }
-            } else {
-                let mut st = queue.state.lock().expect("poisoned");
-                if st.done || abort.load(Ordering::Relaxed) {
-                    st.active -= 1;
-                    if st.active == 0 {
-                        st.done = true;
-                        queue.cond.notify_all();
-                    }
-                    break 'outer;
-                }
-                if let Some(item) = st.dirs.pop() {
-                    current = Some(item);
-                } else {
-                    st.active -= 1;
-                    if st.active == 0 {
-                        st.done = true;
-                        queue.cond.notify_all();
-                        break 'outer;
-                    }
-                }
             }
         }
 
@@ -1202,6 +1222,7 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
         }),
         cond: Condvar::new(),
     };
+    let waiting = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
     let shared = Mutex::new(WalkDirResult {
         complete_walk: true,
@@ -1220,23 +1241,49 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
         let mut local_saw_tsconfig = false;
         let mut local_saw_symlink = false;
         let mut local_saw_read_error = false;
-        let mut subdirs = Vec::new();
-        let mut current: Option<PathBuf> = None;
+        let mut local_stack: Vec<PathBuf> = Vec::new();
+        let mut is_active = false;
 
         'outer: loop {
             if abort.load(Ordering::Relaxed) {
+                if is_active {
+                    let mut st = queue.state.lock().expect("poisoned");
+                    st.active -= 1;
+                    if st.active == 0 {
+                        st.done = true;
+                        queue.cond.notify_all();
+                    }
+                }
                 break 'outer;
             }
-            let cur_dir = match current.take() {
+            if local_stack.len() > 1 && waiting.load(Ordering::Acquire) > 0 {
+                let donate = local_stack.len() / 2;
+                let mut st = queue.state.lock().expect("poisoned");
+                st.dirs.extend(local_stack.drain(..donate));
+                if donate == 1 {
+                    queue.cond.notify_one();
+                } else {
+                    queue.cond.notify_all();
+                }
+            }
+            let cur_dir = match local_stack.pop() {
                 Some(d) => d,
                 None => {
                     let mut st = queue.state.lock().expect("poisoned");
+                    if is_active {
+                        st.active -= 1;
+                    }
                     loop {
                         if st.done || abort.load(Ordering::Relaxed) {
+                            if st.active == 0 {
+                                st.done = true;
+                                queue.cond.notify_all();
+                            }
                             break 'outer;
                         }
                         if let Some(d) = st.dirs.pop() {
                             st.active += 1;
+                            is_active = true;
                             break d;
                         }
                         if st.active == 0 {
@@ -1244,12 +1291,13 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
                             queue.cond.notify_all();
                             break 'outer;
                         }
+                        waiting.fetch_add(1, Ordering::Release);
                         st = queue.cond.wait(st).expect("poisoned");
+                        waiting.fetch_sub(1, Ordering::Relaxed);
                     }
                 }
             };
 
-            subdirs.clear();
             if !read_fast_dir(
                 &cur_dir,
                 opts,
@@ -1264,46 +1312,16 @@ fn fast_walk_dir(dir: &Path, opts: &CruiseOptions) -> Option<WalkDirResult> {
                 &mut local_saw_tsconfig,
                 &mut local_saw_symlink,
                 &mut local_saw_read_error,
-                &mut subdirs,
+                &mut local_stack,
             ) {
                 abort.store(true, Ordering::Relaxed);
                 let mut st = queue.state.lock().expect("poisoned");
+                if is_active {
+                    st.active -= 1;
+                }
                 st.done = true;
                 queue.cond.notify_all();
                 return;
-            }
-
-            if let Some(next) = subdirs.pop() {
-                current = Some(next);
-                if !subdirs.is_empty() {
-                    let mut st = queue.state.lock().expect("poisoned");
-                    st.dirs.append(&mut subdirs);
-                    if st.dirs.len() == 1 {
-                        queue.cond.notify_one();
-                    } else {
-                        queue.cond.notify_all();
-                    }
-                }
-            } else {
-                let mut st = queue.state.lock().expect("poisoned");
-                if st.done || abort.load(Ordering::Relaxed) {
-                    st.active -= 1;
-                    if st.active == 0 {
-                        st.done = true;
-                        queue.cond.notify_all();
-                    }
-                    break 'outer;
-                }
-                if let Some(d) = st.dirs.pop() {
-                    current = Some(d);
-                } else {
-                    st.active -= 1;
-                    if st.active == 0 {
-                        st.done = true;
-                        queue.cond.notify_all();
-                        break 'outer;
-                    }
-                }
             }
         }
 

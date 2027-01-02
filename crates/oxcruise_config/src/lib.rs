@@ -4,7 +4,11 @@ mod config;
 mod loader;
 mod merge;
 
-pub use config::*;
+pub use config::{
+    AliasedPlugin, Category, ConventionFilter, ForbidRule, FromCondition, FromSpec, JsPlugin, Kind,
+    Level, ModuleSystem, OneOrMany, Override, OxcruiseConfig, Paths, Relation, ResolveSection,
+    RuleEntry, Settings, ToCondition, ToSpec, deserialize_paths, json_schema,
+};
 pub use loader::{
     ConfigError, ConfigLoader, JsConfigLoader, LoadedConfig, NodeSubprocessLoader, discover,
 };

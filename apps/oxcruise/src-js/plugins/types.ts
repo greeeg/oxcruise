@@ -14,7 +14,7 @@ export type ModuleKind = "local" | "package" | "builtin" | "unresolved";
 export interface Loc {
   /** 1-based. */
   line: number;
-  /** 1-based, in bytes. */
+  /** 1-based, in Unicode code points. */
   col: number;
 }
 
@@ -211,13 +211,12 @@ export type Report = {
   message: string;
   detail?: string;
   loc?: Loc;
-  path?: readonly ReportPathHop[];
   fix?: PluginFix;
 } & (
-  | { module: Module }
-  | { dependency: Dependency }
-  | { export: Export }
-  | { file: string }
+  | { module: Module; path?: readonly ReportPathHop[] }
+  | { dependency: Dependency; path?: readonly ReportPathHop[] }
+  | { export: Export; path?: readonly ReportPathHop[] }
+  | { file: string; path?: readonly ReportPathHop[] }
   | { path: string }
 );
 
@@ -260,6 +259,12 @@ export interface OptionPropertySchema {
  */
 export type OptionsSchema = Record<string, OptionPropertySchema>;
 
+type RequiredKeys<P> = P extends { required: readonly (infer R extends string)[] }
+  ? string extends R
+    ? never
+    : R
+  : never;
+
 type InferSchemaType<P extends OptionPropertySchema> = P extends { enum: readonly (infer E)[] }
   ? E
   : P["type"] extends "string"
@@ -274,7 +279,15 @@ type InferSchemaType<P extends OptionPropertySchema> = P extends { enum: readonl
             : readonly unknown[]
           : P["type"] extends "object"
             ? P["properties"] extends Record<string, OptionPropertySchema>
-              ? { [K in keyof P["properties"]]?: InferSchemaType<P["properties"][K]> }
+              ? {
+                  [K in Extract<keyof P["properties"], RequiredKeys<P>>]: InferSchemaType<
+                    P["properties"][K]
+                  >;
+                } & {
+                  [K in Exclude<keyof P["properties"], RequiredKeys<P>>]?: InferSchemaType<
+                    P["properties"][K]
+                  >;
+                }
               : Record<string, unknown>
             : unknown;
 
@@ -402,6 +415,7 @@ export type ReporterFunction = (
 
 export interface PluginDefinition {
   meta: { name: string };
+  // oxlint-disable-next-line typescript/no-explicit-any -- RuleContext<Options> is contravariant in Options
   rules?: Record<string, RuleDefinition<any>>;
   reporters?: Record<string, ReporterFunction>;
   /**

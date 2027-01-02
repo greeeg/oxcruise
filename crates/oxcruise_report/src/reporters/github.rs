@@ -46,11 +46,15 @@ fn property(s: &str) -> String {
 }
 
 /// GitHub Actions workflow commands: `::error file=..,line=..,col=..,title=..::message`.
-pub fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
+pub(super) fn render(result: &CruiseResult, out: &mut dyn Write) -> io::Result<()> {
     render_violations(&result.violations, out)
 }
 
-pub fn render_violations(violations: &[ViolationOut], out: &mut dyn Write) -> io::Result<()> {
+pub(super) fn render_violations(
+    violations: &[ViolationOut],
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    use std::fmt::Write as _;
     for v in violations {
         let level = match v.level {
             ViolationLevel::Error => "error",
@@ -58,12 +62,12 @@ pub fn render_violations(violations: &[ViolationOut], out: &mut dyn Write) -> io
         };
         let mut props = format!("file={}", property(&v.from));
         if let Some(l) = v.line {
-            props.push_str(&format!(",line={l}"));
+            let _ = write!(props, ",line={l}");
         }
         if let Some(c) = v.col {
-            props.push_str(&format!(",col={c}"));
+            let _ = write!(props, ",col={c}");
         }
-        props.push_str(&format!(",title={}", property(&v.rule)));
+        let _ = write!(props, ",title={}", property(&v.rule));
         writeln!(out, "::{level} {props}::{}", data(&v.message))?;
     }
     Ok(())

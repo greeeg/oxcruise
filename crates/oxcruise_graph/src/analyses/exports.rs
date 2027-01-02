@@ -36,23 +36,23 @@ impl SlotMembers {
     #[inline]
     fn as_slice(&self) -> &[u32] {
         match self {
-            SlotMembers::Single(id) => std::slice::from_ref(id),
-            SlotMembers::Many(ids) => ids.as_slice(),
+            Self::Single(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids.as_slice(),
         }
     }
 
     #[inline]
     fn add_member(&mut self, member_id: u32, has_nested: bool) -> bool {
         match self {
-            SlotMembers::Single(existing) => {
+            Self::Single(existing) => {
                 if *existing == member_id {
                     has_nested
                 } else {
-                    *self = SlotMembers::Many(vec![*existing, member_id]);
+                    *self = Self::Many(vec![*existing, member_id]);
                     true
                 }
             }
-            SlotMembers::Many(set) => {
+            Self::Many(set) => {
                 if !set.contains(&member_id) {
                     set.push(member_id);
                     true
@@ -232,6 +232,26 @@ fn find_export_range(exports: &[Export], name: &str) -> Option<(usize, usize)> {
 }
 
 #[inline]
+fn split_dot(s: &str) -> Option<(&str, &str)> {
+    let pos = s.as_bytes().iter().position(|&b| b == b'.')?;
+    Some((&s[..pos], &s[pos + 1..]))
+}
+
+#[inline]
+fn name_slot_32(s: &str) -> usize {
+    let b = s.as_bytes();
+    let len = b.len();
+    if len == 0 {
+        return 0;
+    }
+    let h = len.wrapping_mul(31)
+        ^ (b[0] as usize)
+        ^ ((b[len - 1] as usize) << 2)
+        ^ ((b[len >> 1] as usize) << 4);
+    (h ^ (h >> 5)) & 31
+}
+
+#[inline]
 fn atomic_bit_set(words: &[AtomicU64], idx: usize) -> bool {
     let word = &words[idx / 64];
     let mask = 1u64 << (idx % 64);
@@ -260,7 +280,7 @@ pub struct ExportUsage {
 impl ExportUsage {
     /// Nothing is used (for graphs without symbols that still need an answer).
     pub fn empty(modules: usize) -> Self {
-        ExportUsage {
+        Self {
             all: BitSet::new(modules),
             export_offsets: vec![0; modules + 1],
             used_whole: BitSet::new(0),
@@ -346,6 +366,7 @@ impl ExportUsage {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Mark {
     All(ModuleId),
     /// Expand a single declared export `export_idx` of `m` (whose `from.is_some()`).
@@ -433,7 +454,7 @@ impl Walk<'_> {
         }
         let flags = self.mod_flags[m.idx()];
         if let Some((start, end)) = find_export_range(&module.exports, head) {
-            let (member, has_nested) = match rest.split_once('.') {
+            let (member, has_nested) = match split_dot(rest) {
                 Some((mem, _)) => (mem, true),
                 None => (rest, false),
             };
@@ -485,7 +506,7 @@ impl Walk<'_> {
     /// Mark `name` (`export` or `export.member`) of `m` as used.
     #[inline]
     fn mark_name(&mut self, m: ModuleId, name: &str) {
-        match name.split_once('.') {
+        match split_dot(name) {
             None => self.mark_simple(m, name),
             Some((head, rest)) => self.mark_dotted(m, name, head, rest),
         }
@@ -536,7 +557,7 @@ impl Walk<'_> {
                 let mut scratch = std::mem::take(&mut self.scratch);
                 scratch.clear();
                 scratch.push_str(self.forward_names.resolve(id));
-                let (head, rest) = scratch.split_once('.').unwrap_or((&scratch, ""));
+                let (head, rest) = split_dot(&scratch).unwrap_or((&scratch, ""));
                 let module = g.module(m);
                 let Some((start, end)) = find_export_range(&module.exports, head) else {
                     // not declared here: `export *` may supply it, except `default`
@@ -700,6 +721,7 @@ fn export_usage_with_threshold(
             let mut local_marks: Vec<PendingMark<'_>> = vec![];
             let mut mod_members: Vec<(u32, &str)> = vec![];
             let mut mod_members_set: FxHashSet<(u32, &str)> = FxHashSet::default();
+            let mut seen_names: [&str; 32] = [""; 32];
             for idx in start_m..end_m {
                 let m = ModuleId(idx as u32);
                 let module = g.module(m);
@@ -716,16 +738,20 @@ fn export_usage_with_threshold(
                     continue;
                 }
                 let base = export_offsets[idx] as usize;
+                let in_eids = g.in_edge_ids(m);
+                let in_srcs = g.in_sources(m);
+                let use_seen = in_eids.len() >= 2;
+                let mut seen_mask = 0u32;
                 let mut is_all = false;
                 mod_members.clear();
                 if !mod_members_set.is_empty() {
                     mod_members_set.clear();
                 }
-                for &eid in g.in_edge_ids(m) {
-                    let e = g.edge(eid);
-                    if ignore_importer(e.from) {
+                for (&eid, &from) in in_eids.iter().zip(in_srcs) {
+                    if ignore_importer(from) {
                         continue;
                     }
+                    let e = g.edge(eid);
                     match &e.used {
                         UsedNames::All => {
                             is_all = true;
@@ -734,7 +760,16 @@ fn export_usage_with_threshold(
                         UsedNames::Names(used_names) => {
                             for raw in used_names.iter() {
                                 let name: &str = raw;
-                                match name.split_once('.') {
+                                if use_seen {
+                                    let slot = name_slot_32(name);
+                                    let bit = 1u32 << slot;
+                                    if (seen_mask & bit) != 0 && seen_names[slot] == name {
+                                        continue;
+                                    }
+                                    seen_mask |= bit;
+                                    seen_names[slot] = name;
+                                }
+                                match split_dot(name) {
                                     None => {
                                         if let Some((start, end)) =
                                             find_export_range(&module.exports, name)
@@ -756,7 +791,7 @@ fn export_usage_with_threshold(
                                                                 .imported
                                                                 .as_deref()
                                                                 .unwrap_or(&x.name);
-                                                            if !imp.contains('.') {
+                                                            if !imp.as_bytes().contains(&b'.') {
                                                                 let tm = g.module(t);
                                                                 if tm.kind == ModuleKind::Local {
                                                                     if let Some((ts, te)) =
@@ -833,7 +868,7 @@ fn export_usage_with_threshold(
                                             find_export_range(&module.exports, head)
                                         {
                                             let member =
-                                                rest.split_once('.').map_or(rest, |(mem, _)| mem);
+                                                split_dot(rest).map_or(rest, |(mem, _)| mem);
                                             let mut needs_reexport_forward = false;
                                             for (offset, x) in
                                                 module.exports[start..end].iter().enumerate()
@@ -1005,7 +1040,7 @@ mod tests {
 
     impl Fixture {
         fn new(paths: &[&str]) -> Self {
-            Fixture {
+            Self {
                 modules: paths
                     .iter()
                     .map(|p| Module::new(*p, ModuleKind::Local))

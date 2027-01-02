@@ -80,14 +80,15 @@ impl Rule for TypeOnlyDependencies {
 
     fn from_configuration(value: serde_json::Value) -> Result<Self, String> {
         let c: TypeOnlyDependenciesConfig = parse_options(Self::NAME, value)?;
-        crate::conventions::validate_filter(&c.conventions)?;
+        let wrap = |e: String| format!("invalid options for `{}`: {e}", Self::NAME);
+        crate::conventions::validate_filter(&c.conventions).map_err(wrap)?;
         let ignore = if c.ignore.is_empty() {
             None
         } else {
-            Some(PathPatterns::new(&c.ignore, Role::Referencing)?)
+            Some(PathPatterns::new(&c.ignore, Role::Referencing).map_err(wrap)?)
         };
-        let test_compiled = PathPatterns::new(&c.test, Role::Referencing)?;
-        let dev_compiled = PathPatterns::new(&c.dev_entries, Role::Referencing)?;
+        let test_compiled = PathPatterns::new(&c.test, Role::Referencing).map_err(wrap)?;
+        let dev_compiled = PathPatterns::new(&c.dev_entries, Role::Referencing).map_err(wrap)?;
         Ok(Self {
             ignore,
             conventions: c.conventions,

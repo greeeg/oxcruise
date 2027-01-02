@@ -29,7 +29,7 @@ interface Violation {
   export?: number;
   edge?: number;
   file?: string;
-  path_target?: string;
+  pathTarget?: string;
   message: string;
   detail?: string;
   loc?: Loc;
@@ -117,13 +117,20 @@ interface Active {
 }
 
 /**
- * Returns JSON: `null` when no rule reported anything, otherwise `[{ id, module | module + export | edge | file | path_target, message, ... }]`.
+ * Returns JSON: `{ violations, warnings }` (or `null` when both are empty).
  * One call per run, with the finished graph.
  */
-export function runRules(buffer: Uint8Array, specsJson: string, registry: PluginRegistry): string {
+export function runRules(
+  buffer: Uint8Array,
+  specsJson: string,
+  registry: PluginRegistry,
+  onGraph?: (graph: Graph) => void,
+): string {
   const graph: Graph = new GraphFacade(buffer);
+  onGraph?.(graph);
   const specs = JSON.parse(specsJson) as RuleSpec[];
   const violations: Violation[] = [];
+  const warnings: string[] = [];
 
   const active: Active[] = specs.map((spec) => {
     const { rule } = registry.rule(spec.name);
@@ -134,7 +141,7 @@ export function runRules(buffer: Uint8Array, specsJson: string, registry: Plugin
       ruleName: spec.name,
       level: spec.level,
       warn(message: string) {
-        process.stderr.write(`warning: ${spec.name}: ${message}\n`);
+        warnings.push(`${spec.name}: ${message}`);
       },
       report(report: Report) {
         const r = report as {
@@ -193,7 +200,7 @@ export function runRules(buffer: Uint8Array, specsJson: string, registry: Plugin
         } else if ("file" in report && report.file !== undefined) {
           violations.push({ id: spec.id, file: report.file, message, ...extra });
         } else if (hasPathTarget) {
-          violations.push({ id: spec.id, path_target: r.path as string, message, ...extra });
+          violations.push({ id: spec.id, pathTarget: r.path as string, message, ...extra });
         } else {
           violations.push({
             id: spec.id,
@@ -235,7 +242,8 @@ export function runRules(buffer: Uint8Array, specsJson: string, registry: Plugin
   }
   for (const a of each("graph")) guard(a.spec.name, () => a.visitors.graph!(graph));
 
-  return JSON.stringify(violations.length ? violations : null);
+  if (violations.length === 0 && warnings.length === 0) return "null";
+  return JSON.stringify({ violations, warnings });
 }
 
 function guard<T>(rule: string, fn: () => T): T {

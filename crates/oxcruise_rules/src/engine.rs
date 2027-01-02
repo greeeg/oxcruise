@@ -245,7 +245,7 @@ impl Engine {
     pub fn new(
         config: &OxcruiseConfig,
         external: Option<Arc<dyn ExternalRules>>,
-    ) -> Result<Engine, Vec<String>> {
+    ) -> Result<Self, Vec<String>> {
         let mut errors = vec![];
         let mut plans: Vec<Plan> = vec![];
         let mut next_external = 0u32;
@@ -488,7 +488,7 @@ impl Engine {
         }
 
         if errors.is_empty() {
-            Ok(Engine {
+            Ok(Self {
                 plans,
                 override_files,
                 settings,
@@ -511,7 +511,7 @@ impl Engine {
     /// Set option `key` of built-in rule `rule` to `value`, in the rule's configuration and in
     /// every override of it, so a command-line flag wins over the config file. Rules that are
     /// off stay off.
-    pub fn set_option(&mut self, rule: &str, key: &str, value: serde_json::Value) {
+    pub fn set_option(&mut self, rule: &str, key: &str, value: &serde_json::Value) {
         self.wanted = OnceLock::new();
         let patch = |options: &mut serde_json::Value| {
             if options.is_null() {
@@ -554,7 +554,7 @@ impl Engine {
             .map(|p| p.name.clone())
             .collect();
         for name in names {
-            self.set_option(&name, "production", serde_json::json!(true));
+            self.set_option(&name, "production", &serde_json::json!(true));
         }
     }
 
@@ -764,7 +764,7 @@ impl Engine {
         self.wanted().contains(Analyses::SYMBOLS)
     }
 
-    /// Custom JSDoc tag names (without leading `@`) configured in any active `unused-exports` rule.
+    /// Custom `JSDoc` tag names (without leading `@`) configured in any active `unused-exports` rule.
     pub fn custom_jsdoc_tags(&self) -> Vec<String> {
         let mut tags: Vec<String> = vec![];
         for plan in &self.plans {
@@ -785,8 +785,13 @@ impl Engine {
 
     /// Whether `cruise` must read the `package.json` of every module.
     pub fn wants_manifests(&self) -> bool {
-        self.wanted()
-            .intersects(Analyses::MANIFESTS | Analyses::ENTRIES | Analyses::DEP_PEERS)
+        self.wanted().intersects(
+            Analyses::MANIFESTS
+                | Analyses::ENTRIES
+                | Analyses::DEP_PEERS
+                | Analyses::TOOL_CONFIGS
+                | Analyses::TOOL_CONFIG_ENTRIES,
+        )
     }
 
     /// Whether `cruise` must record every file of the project, not only the source files.
@@ -802,7 +807,8 @@ impl Engine {
 
     /// Whether `cruise` must inspect tool configuration files beside each `package.json`.
     pub fn wants_tool_configs(&self) -> bool {
-        self.wanted().contains(Analyses::TOOL_CONFIGS)
+        self.wanted()
+            .intersects(Analyses::TOOL_CONFIGS | Analyses::TOOL_CONFIG_ENTRIES)
     }
 
     /// Whether `cruise` must also inspect entry-only tool sources (such as Vite `index.html`).
@@ -829,7 +835,7 @@ impl Engine {
 
     /// Like [`Engine::run`], letting callers omit the shared `ExportUsage` pass when the report
     /// does not need it and no plain `unused-exports` rule will reuse it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn run_for_report(
         &self,
         graph: &Graph,
@@ -859,7 +865,6 @@ impl Engine {
 
     /// Like [`Engine::run_for_report`], additionally returning opt-in visualization metadata
     /// (`entries` and active `layers` summary).
-    #[allow(clippy::too_many_arguments)]
     pub fn run_for_visualize(
         &self,
         graph: &Graph,
@@ -888,7 +893,7 @@ impl Engine {
 
     /// Like [`Engine::run`], allowing callers to specify exactly which report metadata and
     /// violation fixes to compute.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn run_with_needs(
         &self,
         graph: &Graph,
@@ -1038,10 +1043,22 @@ impl Engine {
             let cx = RuleCtx::new(&shared, &r.name, r.level);
             r.rule.prepare(&cx);
         });
-        let mut violations: Vec<Violation> = resolved
-            .par_iter()
-            .flat_map_iter(|r| run_rule(r, &shared))
-            .collect();
+        let rule_outputs: Vec<(Vec<Violation>, bool)> =
+            resolved.par_iter().map(|r| run_rule(r, &shared)).collect();
+        let all_cycles_pre_deduped =
+            rule_outputs.len() == 1 && externals.is_empty() && rule_outputs[0].1;
+        let mut iter = rule_outputs.into_iter();
+        let mut violations: Vec<Violation> = match (iter.next(), iter.next()) {
+            (Some((v, _)), None) => v,
+            (Some((mut v, _)), Some((v2, _))) => {
+                v.extend(v2);
+                for (more, _) in iter {
+                    v.extend(more);
+                }
+                v
+            }
+            _ => vec![],
+        };
         let rules_elapsed = t_rules.elapsed();
 
         let mut notes = shared.warnings.into_inner().expect("poisoned");
@@ -1050,11 +1067,33 @@ impl Engine {
         warnings.extend(notes);
         let usage = analyses.usage.take();
 
+        // Merge `settings.devEntries` into `default_entries` after built-in rules finish (so rules
+        // with per-rule `devEntries` overrides keep their own set) and before JS plugins run (so
+        // both plugins and `cruise()` see `isDevEntry` consistently).
+        if let Some(entry_set) = analyses.default_entries.as_mut() {
+            let dev_pat = self.dev_entries_pat.get_or_init(|| {
+                self.settings
+                    .dev_entries
+                    .as_ref()
+                    .and_then(|p| PathPatterns::new(&p.to_vec(), Role::Referencing).ok())
+            });
+            if let Some(pat) = dev_pat.as_ref() {
+                let none = Captures::default();
+                for m in graph.module_ids() {
+                    let module = graph.module(m);
+                    if module.kind == ModuleKind::Local && pat.is_match(&module.path, &none) {
+                        entry_set.dev_declared.insert(m.idx());
+                    }
+                }
+            }
+        }
+
         let t_plugins = std::time::Instant::now();
         if !externals.is_empty() {
             match &self.external {
                 Some(x) => match x.run(graph, workspace, &externals, usage.as_ref(), &analyses) {
                     Ok(found) => {
+                        warnings.extend(x.take_warnings());
                         let specs: BTreeMap<ExternalRuleId, &ExternalRuleSpec> =
                             externals.iter().map(|s| (s.id, s)).collect();
                         let plans_by_ext: BTreeMap<ExternalRuleId, &Plan> = self
@@ -1177,23 +1216,7 @@ impl Engine {
         let scc_all = analyses.scc_all.take();
         let metrics = analyses.metrics.take();
         let entries = if needs.entries || analyses.default_entries.is_some() {
-            let mut set = analyses.default_entries.take();
-            let dev_pat = self.dev_entries_pat.get_or_init(|| {
-                self.settings
-                    .dev_entries
-                    .as_ref()
-                    .and_then(|p| PathPatterns::new(&p.to_vec(), Role::Referencing).ok())
-            });
-            if let (Some(entry_set), Some(pat)) = (&mut set, dev_pat.as_ref()) {
-                let none = Captures::default();
-                for m in graph.module_ids() {
-                    let module = graph.module(m);
-                    if module.kind == ModuleKind::Local && pat.is_match(&module.path, &none) {
-                        entry_set.dev_declared.insert(m.idx());
-                    }
-                }
-            }
-            set
+            analyses.default_entries.take()
         } else {
             None
         };
@@ -1215,19 +1238,28 @@ impl Engine {
             .report_unused_disable_directives
             .to_violation_level()
             .map(|_| UsedDirectives::default());
-        if violations.iter().any(is_cycle_violation) {
-            let (cycle_violations, mut non_cycles): (Vec<_>, Vec<_>) =
-                violations.into_iter().partition(is_cycle_violation);
-            non_cycles.retain(|v| {
-                let hidden = is_suppressed(graph, v, used_directives.as_mut());
-                suppressed += usize::from(hidden);
-                !hidden
-            });
-            let (cycles, suppressed_cycles) =
-                dedupe_cycles(graph, cycle_violations, used_directives.as_mut());
-            suppressed += suppressed_cycles;
-            non_cycles.extend(cycles);
-            violations = non_cycles;
+        if all_cycles_pre_deduped && used_directives.is_none() {
+            // Single rule already deduplicated and verified zero suppressions on every emitted cycle.
+        } else if violations.iter().any(is_cycle_violation) {
+            if violations.iter().all(is_cycle_violation) {
+                let (cycles, suppressed_cycles) =
+                    dedupe_cycles(graph, violations, used_directives.as_mut());
+                suppressed += suppressed_cycles;
+                violations = cycles;
+            } else {
+                let (cycle_violations, mut non_cycles): (Vec<_>, Vec<_>) =
+                    violations.into_iter().partition(is_cycle_violation);
+                non_cycles.retain(|v| {
+                    let hidden = is_suppressed(graph, v, used_directives.as_mut());
+                    suppressed += usize::from(hidden);
+                    !hidden
+                });
+                let (cycles, suppressed_cycles) =
+                    dedupe_cycles(graph, cycle_violations, used_directives.as_mut());
+                suppressed += suppressed_cycles;
+                non_cycles.extend(cycles);
+                violations = non_cycles;
+            }
         } else {
             violations.retain(|v| {
                 let hidden = is_suppressed(graph, v, used_directives.as_mut());
@@ -1320,8 +1352,9 @@ impl Engine {
             }
         }
         // A rule that checks paths needs a variant for every setting a path can have, also those
-        // that no module has: a folder can match an override that no module matches. Whether the
-        // rule checks paths is read from a compiled rule of one of the settings.
+        // that no module has: a folder can match an override that no module matches. Check every
+        // compiled setting because an empty base (e.g. `folder-structure` with no `folders`) may
+        // report empty requirements while an override enables path checks.
         let path_rule = plan
             .base
             .iter()
@@ -1331,8 +1364,7 @@ impl Engine {
                     .iter()
                     .filter_map(|(_, o)| o.compiled.as_deref()),
             )
-            .next()
-            .is_some_and(|r| r.requirements().contains(Analyses::FILE_TREE));
+            .any(|r| r.requirements().contains(Analyses::FILE_TREE));
         if path_rule {
             for slot in 0..=plan.overrides.len() {
                 let levels: Vec<ViolationLevel> = match slot {
@@ -1512,7 +1544,7 @@ struct Resolved<'e> {
     paths: Option<PathScope<'e>>,
 }
 
-fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> Vec<Violation> {
+fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> (Vec<Violation>, bool) {
     let g = shared.graph;
     let in_scope = |m: ModuleId| r.modules.as_ref().is_none_or(|s| s.contains(m.idx()));
     let new_cx = || RuleCtx::new(shared, &r.name, r.level);
@@ -1552,24 +1584,27 @@ fn run_rule(r: &Resolved<'_>, shared: &Shared<'_>) -> Vec<Violation> {
         out.extend(edges);
     }
 
+    let mut cycles_pre_deduped = false;
     if hooks.contains(Hooks::GRAPH) {
         // Whole-graph findings belong to the module they are reported on.
         let cx = new_cx().with_module_scope(r.modules.is_some());
         r.rule.check_graph(&cx);
-        out.extend(
-            cx.into_violations()
-                .into_iter()
-                .filter(|v| match &v.subject {
-                    // a path belongs to the setting its own path has
-                    Subject::Path(path) => r.paths.as_ref().is_none_or(|p| p.contains(path)),
-                    _ => in_scope(v.from),
-                }),
-        );
+        let pre_deduped = cx.cycles_pre_deduped.get() && out.is_empty() && r.modules.is_none();
+        let graph_viols = cx.into_violations();
+        if pre_deduped {
+            out = graph_viols;
+            cycles_pre_deduped = true;
+        } else {
+            out.extend(graph_viols.into_iter().filter(|v| match &v.subject {
+                // a path belongs to the setting its own path has
+                Subject::Path(path) => r.paths.as_ref().is_none_or(|p| p.contains(path)),
+                _ => in_scope(v.from),
+            }));
+        }
     }
-    out
+    (out, cycles_pre_deduped)
 }
 
-#[allow(clippy::type_complexity)]
 fn sort_key(v: &Violation) -> (u8, ModuleId, Option<Loc>, Option<ModuleId>, &str, &str) {
     (
         rank(v.level),
@@ -1632,7 +1667,7 @@ impl Engine {
         used: &UsedDirectives,
         out: &mut Vec<Violation>,
     ) {
-        let make = |m: ModuleId, loc: Option<Loc>, msg: String| Violation {
+        let make = |m: ModuleId, loc: Option<Loc>, msg: String, detail: String| Violation {
             rule: "unused-disable-directive".to_string(),
             level,
             from: m,
@@ -1642,7 +1677,7 @@ impl Engine {
             loc,
             path: vec![],
             subject: Subject::Module,
-            detail: None,
+            detail: Some(std::borrow::Cow::Owned(detail)),
             fix: None,
         };
 
@@ -1654,6 +1689,7 @@ impl Engine {
                         m,
                         None,
                         self.unknown_directive_message(rule, "oxcruise-ignore-file"),
+                        format!("file:{rule}"),
                     ));
                 } else if !used.file.contains(&(m, idx)) {
                     let msg = if rule == "*" {
@@ -1661,7 +1697,7 @@ impl Engine {
                     } else {
                         format!("unused `oxcruise-ignore-file` directive for `{rule}`")
                     };
-                    out.push(make(m, None, msg));
+                    out.push(make(m, None, msg, format!("file:{rule}")));
                 }
             }
             for (ei, exp) in module.exports.iter().enumerate() {
@@ -1672,6 +1708,7 @@ impl Engine {
                             m,
                             exp_loc,
                             self.unknown_directive_message(rule, "oxcruise-ignore"),
+                            format!("export:{}:{rule}", exp.name),
                         ));
                     } else if !used.export.contains(&(m, ei as u32, idx)) {
                         let msg = if rule == "*" {
@@ -1679,7 +1716,7 @@ impl Engine {
                         } else {
                             format!("unused `oxcruise-ignore` directive for `{rule}`")
                         };
-                        out.push(make(m, exp_loc, msg));
+                        out.push(make(m, exp_loc, msg, format!("export:{}:{rule}", exp.name)));
                     }
                 }
                 for (mem_i, mem) in exp.members.iter().enumerate() {
@@ -1690,6 +1727,7 @@ impl Engine {
                                 m,
                                 mem_loc,
                                 self.unknown_directive_message(rule, "oxcruise-ignore"),
+                                format!("member:{}.{}:{rule}", exp.name, mem.name),
                             ));
                         } else if !used.member.contains(&(m, ei as u32, mem_i, idx)) {
                             let msg = if rule == "*" {
@@ -1697,7 +1735,12 @@ impl Engine {
                             } else {
                                 format!("unused `oxcruise-ignore` directive for `{rule}`")
                             };
-                            out.push(make(m, mem_loc, msg));
+                            out.push(make(
+                                m,
+                                mem_loc,
+                                msg,
+                                format!("member:{}.{}:{rule}", exp.name, mem.name),
+                            ));
                         }
                     }
                 }
@@ -1706,12 +1749,19 @@ impl Engine {
 
         for (ei, edge) in g.edges().iter().enumerate() {
             let e = oxcruise_core::EdgeId(ei as u32);
+            let to_mod = g.module(edge.to);
+            let to_target = if to_mod.kind == ModuleKind::Package {
+                edge.specifier.as_str()
+            } else {
+                to_mod.path.as_str()
+            };
             for (idx, rule) in edge.suppressed.iter().enumerate() {
                 if !self.is_known_rule(rule) {
                     out.push(make(
                         edge.from,
                         edge.loc,
                         self.unknown_directive_message(rule, "oxcruise-ignore"),
+                        format!("edge:{to_target}:{rule}"),
                     ));
                 } else if !used.edge.contains(&(e, idx)) {
                     let msg = if rule == "*" {
@@ -1719,7 +1769,12 @@ impl Engine {
                     } else {
                         format!("unused `oxcruise-ignore` directive for `{rule}`")
                     };
-                    out.push(make(edge.from, edge.loc, msg));
+                    out.push(make(
+                        edge.from,
+                        edge.loc,
+                        msg,
+                        format!("edge:{to_target}:{rule}"),
+                    ));
                 }
             }
         }
@@ -1814,6 +1869,8 @@ fn dedupe_cycles(
         return (vec![], 0);
     }
 
+    type CycleKey = (u32, bool, CycleIds, Option<std::borrow::Cow<'static, str>>);
+
     // Fast parallel sharded deduplication when there are many cycle violations and we don't need
     // to record per-directive usage in `UsedDirectives`.
     if violations.len() >= 2048 && used.is_none() {
@@ -1831,8 +1888,7 @@ fn dedupe_cycles(
         let rule_id_of =
             |name: &str| -> u32 { rule_names.iter().position(|r| r == name).unwrap_or(0) as u32 };
 
-        type Key = (u32, bool, CycleIds);
-        type ShardItem = (Key, bool, Violation);
+        type ShardItem = (CycleKey, bool, Violation);
 
         // Parallel pass 1: canonicalize each cycle and check suppression into per-thread sharded
         // buckets so the main thread never hashes/canonicalizes all violations sequentially.
@@ -1847,9 +1903,10 @@ fn dedupe_cycles(
                 |mut buckets, v| {
                     let rule_id = rule_id_of(&v.rule);
                     let is_folder = v.to.is_none();
+                    let detail = is_folder.then(|| v.detail.clone()).flatten();
                     let ids = CycleIds::from_path(&v.path);
                     let sup = is_cycle_violation_suppressed(g, &v, None);
-                    let key: Key = (rule_id, is_folder, ids);
+                    let key: CycleKey = (rule_id, is_folder, ids, detail);
                     let mut h = rustc_hash::FxHasher::default();
                     key.hash(&mut h);
                     let shard = ((h.finish() >> 32) as usize) & SHARD_MASK;
@@ -1875,7 +1932,7 @@ fn dedupe_cycles(
             .into_par_iter()
             .map(|batches| {
                 let cap: usize = batches.iter().map(Vec::len).sum();
-                let mut map: rustc_hash::FxHashMap<Key, (bool, Violation)> =
+                let mut map: rustc_hash::FxHashMap<CycleKey, (bool, Violation)> =
                     rustc_hash::FxHashMap::with_capacity_and_hasher(cap / 2, Default::default());
                 for batch in batches {
                     for (key, sup, v) in batch {
@@ -1922,7 +1979,7 @@ fn dedupe_cycles(
     // Sequential path (small counts or when tracking `UsedDirectives`): zero `Vec<Violation>` per
     // group, inline `CycleIds`, interned `rule_id`.
     let mut rule_names: Vec<String> = Vec::new();
-    let mut groups: rustc_hash::FxHashMap<(u32, bool, CycleIds), (bool, Violation)> =
+    let mut groups: rustc_hash::FxHashMap<CycleKey, (bool, Violation)> =
         rustc_hash::FxHashMap::with_capacity_and_hasher(violations.len(), Default::default());
     for v in violations {
         let rule_id = match rule_names.iter().position(|r| r == &v.rule) {
@@ -1933,9 +1990,11 @@ fn dedupe_cycles(
                 i
             }
         };
+        let is_folder = v.to.is_none();
+        let detail = is_folder.then(|| v.detail.clone()).flatten();
         let ids = CycleIds::from_path(&v.path);
         let sup = is_cycle_violation_suppressed(g, &v, used.as_deref_mut());
-        let key = (rule_id, v.to.is_none(), ids);
+        let key = (rule_id, is_folder, ids, detail);
         match groups.entry(key) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert((sup, v));

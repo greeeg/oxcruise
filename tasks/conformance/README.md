@@ -9,7 +9,7 @@ npm install                                   # dependency-cruiser 18.9.1 and aj
 git clone --depth 1 --branch v18.9.1 https://github.com/sverweij/dependency-cruiser.git .cache/dependency-cruiser
 cd ../..
 cargo build -p oxcruise
-node --experimental-strip-types tasks/conformance/run.ts [--only es6] [--verbose] [--bin target/release/oxcruise]
+node tasks/conformance/run.ts [--only es6] [--verbose] [--bin target/release/oxcruise]
 ```
 
 * `targets.json`: what to run (`dir` is relative to the dependency-cruiser checkout). A target with `needs` is skipped

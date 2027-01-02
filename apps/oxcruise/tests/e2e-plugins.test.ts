@@ -653,4 +653,96 @@ describe("plugin entries, devEntries, baselines, jsdocTags, and fixes", () => {
     expect(delRes.code).toBe(2);
     expect(delRes.stderr).toContain("deleteFile");
   });
+
+  test("custom plugin reporter receives the head graph (not base) under --diff", async () => {
+    const dir = project({
+      "plugin.mjs": `export default {
+        meta: { name: "diffrep" },
+        rules: {
+          flag: {
+            create(ctx) {
+              return {
+                module(m) {
+                  if (m.path === "src/new.ts") {
+                    ctx.report({ module: m, message: "flagged new" });
+                  }
+                },
+              };
+            },
+          },
+        },
+        reporters: {
+          dump(result, ctx) {
+            return JSON.stringify({
+              reportModules: result.modules.map((m) => m.path).sort(),
+              graphModules: ctx?.graph?.modules.map((m) => m.path).sort() ?? null,
+            });
+          },
+        },
+      };\n`,
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./plugin.mjs"],
+        rules: { "diffrep/flag": "error" },
+      }),
+      "src/base.ts": "export const base = 1;\n",
+    });
+    initGitRepo(dir);
+    writeFileSync(join(dir, "src/new.ts"), 'import "./base";\nexport const added = 2;\n');
+
+    const out = await runCli(dir, ["--diff=HEAD", "-f", "diffrep/dump"]);
+    expect(out.code).toBe(1);
+    const parsed = JSON.parse(out.stdout) as {
+      reportModules: string[];
+      graphModules: string[] | null;
+    };
+    expect(parsed.reportModules).toContain("src/new.ts");
+    expect(parsed.graphModules).toEqual(parsed.reportModules);
+  });
+
+  test("settings.devEntries sets isDevEntry in JS plugins and --rules table shows plugin docs", async () => {
+    const dir = project({
+      "plugin.mjs": `export default {
+        meta: { name: "devcheck" },
+        rules: {
+          "report-dev": {
+            meta: { docs: "Flags dev entry modules for testing." },
+            create(ctx) {
+              return {
+                module(m) {
+                  if (m.isDevEntry) {
+                    ctx.report({ module: m, message: "seen dev entry" });
+                  }
+                },
+              };
+            },
+          },
+        },
+      };\n`,
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        settings: { devEntries: ["src/dev-script.ts"] },
+        jsPlugins: ["./plugin.mjs"],
+        rules: {
+          "unused-modules": "warn",
+          "devcheck/report-dev": "error",
+        },
+      }),
+      "src/dev-script.ts": "export const run = () => {};\n",
+      "src/leaf.ts": "export const leaf = 1;\n",
+    });
+
+    const out = await runCli(dir, ["-f", "json"]);
+    expect(out.code).toBe(1);
+    const parsed = JSON.parse(out.stdout) as { violations: { rule: string; from: string }[] };
+    expect(parsed.violations.filter((v) => v.rule === "devcheck/report-dev")).toEqual([
+      expect.objectContaining({ from: "src/dev-script.ts" }),
+    ]);
+
+    const rulesOut = await runCli(dir, ["--rules", "-c", ".oxcruiserc.json"]);
+    expect(rulesOut.code).toBe(0);
+    expect(rulesOut.stdout).toContain("Flags dev entry modules for testing.");
+  });
 });

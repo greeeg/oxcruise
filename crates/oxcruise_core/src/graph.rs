@@ -172,7 +172,7 @@ impl Graph {
         out_off: Vec<u32>,
         out_to: Vec<ModuleId>,
         out_flags: Vec<u8>,
-    ) -> Graph {
+    ) -> Self {
         let n = modules.len();
         let e_len = edges.len();
         debug_assert!(modules.windows(2).all(|w| w[0].path <= w[1].path));
@@ -232,7 +232,7 @@ impl Graph {
             }
         }
 
-        Graph {
+        Self {
             modules,
             edges,
             out_off,
@@ -248,7 +248,7 @@ impl Graph {
 
     /// Build a graph from unordered parts. `edges` reference `modules` by the
     /// index they have in the input; this function sorts both and remaps.
-    pub fn build(mut modules: Vec<Module>, mut edges: Vec<Edge>) -> Graph {
+    pub fn build(mut modules: Vec<Module>, mut edges: Vec<Edge>) -> Self {
         let n = modules.len();
         fn mod_key(m: &Module) -> (&str, u8) {
             (m.path.as_str(), m.kind as u8)
@@ -362,7 +362,7 @@ impl Graph {
                 *slot += 1;
             }
         }
-        Graph {
+        Self {
             modules,
             edges,
             out_off,
@@ -397,6 +397,11 @@ impl Graph {
     }
     pub fn edge(&self, id: EdgeId) -> &Edge {
         &self.edges[id.idx()]
+    }
+    /// Target module of `id` from the compact 4-byte CSR table (avoids loading the full `Edge`).
+    #[inline]
+    pub fn edge_target(&self, id: EdgeId) -> ModuleId {
+        self.out_to[id.idx()]
     }
     pub fn module_ids(&self) -> impl Iterator<Item = ModuleId> + use<> {
         (0..self.modules.len() as u32).map(ModuleId)
