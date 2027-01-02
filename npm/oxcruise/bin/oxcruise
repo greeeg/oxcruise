@@ -1,20 +1,20 @@
 #!/usr/bin/env node
-const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
+const [major = 0, minor = 0, patch = 0] = process.versions.node.split(".").map(Number);
 
 if (major < 20 || (major === 20 && minor < 6)) {
   process.stderr.write(
-    `error: oxcruise requires Node.js >= 22.18 (detected Node v${process.versions.node}).\n` +
-      "Upgrade Node.js to v22.18 or later and try again.\n",
+    `error: oxcruise requires Node.js >= 22.22.2 (detected Node v${process.versions.node}).\n` +
+      "Upgrade Node.js to v22.22.2 or later and try again.\n",
   );
   process.exit(2);
 }
 
 import("../dist/cli.js").catch((err) => {
-  if (major < 22 || (major === 22 && minor < 18)) {
+  if (major < 22 || (major === 22 && (minor < 22 || (minor === 22 && patch < 2)))) {
     process.stderr.write(
-      `error: oxcruise requires Node.js >= 22.18 (detected Node v${process.versions.node}).\n` +
+      `error: oxcruise requires Node.js >= 22.22.2 (detected Node v${process.versions.node}).\n` +
         `Failed to start: ${err instanceof Error ? err.message : String(err)}\n` +
-        "Upgrade Node.js to v22.18 or later and try again.\n",
+        "Upgrade Node.js to v22.22.2 or later and try again.\n",
     );
     process.exit(2);
   }

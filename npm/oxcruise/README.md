@@ -39,7 +39,7 @@ error[circular-dependencies]: circular dependency: src/a.ts → src/b.ts → src
 
 ## Quick start
 
-Requires Node.js 22.18+.
+Requires Node.js 22.22.2+.
 
 ```sh
 npm install --save-dev oxcruise

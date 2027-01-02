@@ -21,6 +21,6 @@
   ],
   "main": "oxcruise.darwin-arm64.node",
   "engines": {
-    "node": ">=22.18"
+    "node": ">=22.22.2"
   }
 }
