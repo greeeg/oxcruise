@@ -1254,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "clap",
  "insta",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise_config"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "oxc_resolver",
  "oxcruise_core",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise_core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "bitflags",
  "memchr",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise_extract"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "criterion",
  "insta",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise_graph"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "criterion",
  "globset",
@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise_macros"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise_report"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "insta",
  "oxcruise_config",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise_resolve"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "globset",
  "ignore",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise_rules"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "bitflags",
  "criterion",
@@ -1401,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "oxcruise_visualize"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "insta",
  "memchr",

@@ -1,6 +1,6 @@
 {
   "name": "@oxcruise/binding-linux-x64-musl",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Zero-config architecture rules, unused code detection, and graph visualization. Built on oxc.",
   "homepage": "https://oxcruise.dev",
   "bugs": "https://github.com/greeeg/oxcruise/issues",
