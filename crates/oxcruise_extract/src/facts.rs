@@ -806,7 +806,7 @@ struct LineCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
     line: u32,
-    line_start: usize,
+    col: u32,
 }
 
 impl<'a> LineCursor<'a> {
@@ -815,27 +815,32 @@ impl<'a> LineCursor<'a> {
             bytes,
             pos: 0,
             line: 1,
-            line_start: 0,
+            col: 1,
         }
     }
 
     fn loc(&mut self, offset: u32) -> Loc {
         let target = (offset as usize).min(self.bytes.len());
+        debug_assert!(
+            target >= self.pos,
+            "LineCursor requires monotonically non-decreasing offsets"
+        );
         while self.pos < target {
             match memchr::memchr(b'\n', &self.bytes[self.pos..target]) {
                 Some(rel) => {
                     self.line += 1;
                     self.pos += rel + 1;
-                    self.line_start = self.pos;
+                    self.col = 1;
                 }
                 None => {
+                    self.col += oxcruise_core::utf8_col(&self.bytes[self.pos..target]) - 1;
                     self.pos = target;
                 }
             }
         }
         Loc {
             line: self.line,
-            col: oxcruise_core::utf8_col(&self.bytes[self.line_start..target]),
+            col: self.col,
         }
     }
 }
@@ -1116,6 +1121,8 @@ export { /** @public */ aliasSrc
             "import { m } from './m';\nexport {\n  alpha,\n  beta as gamma,\n} from './ab';\nexport const z = m;\n",
             // Non-ASCII characters (2-byte and 4-byte UTF-8) before imports and exports.
             "/* é */ import { a } from './é';\n/* 🚀 */ export const x = a;\n",
+            // Multiple Unicode-containing imports and exports on a single line.
+            "/* é */ import { a } from './é'; /* 中 */ import { b } from './🚀'; export const x = a, y = b;\n",
         ];
 
         let opts = ExtractOptions {
@@ -1141,6 +1148,41 @@ export { /** @public */ aliasSrc
                 assert_eq!(a.name, b.name);
                 assert_eq!(a.loc, b.loc, "export loc mismatch for {}:\n{src}", a.name);
             }
+        }
+    }
+
+    #[test]
+    fn line_cursor_matches_line_index_across_unicode_newlines_and_repeated_offsets() {
+        use oxcruise_core::LineIndex;
+
+        use super::LineCursor;
+
+        let src = "/* é */ a; /* 中 */ b; /* 🚀 */ c\r\n\n/* αβγ */ d; e\n";
+        let li = LineIndex::new(src);
+
+        // Step through every byte offset (including mid-UTF-8-char and past-EOF offsets)
+        // and repeat each offset twice to exercise the no-op path.
+        let mut cursor = LineCursor::new(src.as_bytes());
+        for offset in 0..=(src.len() as u32 + 2) {
+            let expected = li.loc(offset);
+            assert_eq!(cursor.loc(offset), expected, "offset {offset}");
+            assert_eq!(cursor.loc(offset), expected, "repeated offset {offset}");
+        }
+
+        // Also test jumping across multiple lines and directly into a Unicode-containing line.
+        let mut jump_cursor = LineCursor::new(src.as_bytes());
+        for offset in [
+            0u32,
+            src.find("b;").unwrap() as u32,
+            src.find("d;").unwrap() as u32,
+            src.find("e\n").unwrap() as u32,
+            src.len() as u32,
+        ] {
+            assert_eq!(
+                jump_cursor.loc(offset),
+                li.loc(offset),
+                "jump offset {offset}"
+            );
         }
     }
 
