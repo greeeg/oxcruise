@@ -51,7 +51,7 @@ export default defineConfig({
                   url: "https://oxcruise.dev",
                   image: "https://oxcruise.dev/og.jpg",
                   description,
-                  softwareRequirements: "Node.js 22.18 or later",
+                  softwareRequirements: "Node.js 22.22.2 or later",
                   license: "https://opensource.org/licenses/MIT",
                   sameAs: [
                     "https://github.com/greeeg/oxcruise",

@@ -29,12 +29,12 @@ Values show the best wall time of 3 runs (1 run at 50,000 modules and above) and
 
 | Target | Oxcruise (time / peak RSS) | dependency-cruiser 18.9.1 | Speedup |
 | --- | --- | --- | --- |
-| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.24 s / 229 MB | 43.61 s / 1594 MB | 185.4x |
-| 1,000 modules (synthetic JS) | 0.01 s / 19 MB | 0.51 s / 191 MB | 35x |
-| 5,000 modules (synthetic JS) | 0.05 s / 48 MB | 1.26 s / 380 MB | 28x |
-| 20,000 modules (synthetic JS) | 0.17 s / 103 MB | 4.11 s / 1011 MB | 24x |
-| 50,000 modules (synthetic JS, 1 run) | 0.52 s / 203 MB | not run | |
-| 100,000 modules (synthetic JS, 1 run) | 1.19 s / 353 MB | not run | |
+| `twentyhq/twenty` `v2.9.0` (20,437 modules, TS) | 0.24 s / 176 MB | 34.17 s / 1775 MB | 141.2x |
+| 1,000 modules (synthetic JS) | 0.02 s / 20 MB | 0.51 s / 191 MB | 33x |
+| 5,000 modules (synthetic JS) | 0.05 s / 48 MB | 1.26 s / 381 MB | 27x |
+| 20,000 modules (synthetic JS) | 0.18 s / 91 MB | 4.12 s / 1014 MB | 23x |
+| 50,000 modules (synthetic JS, 1 run) | 0.53 s / 176 MB | not run | |
+| 100,000 modules (synthetic JS, 1 run) | 1.19 s / 313 MB | not run | |
 
 See [Performance](/features/performance) for architecture details and micro-benchmarks.
 

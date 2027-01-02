@@ -230,53 +230,71 @@ impl Manifest {
         declared.dedup();
 
         let json_text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-        let (entry_files, browser_entries, mut script_uses, extra_pkgs, doc) = if need_doc {
-            let doc = serde_json::from_str::<serde_json::Value>(json_text).ok();
-            let (entry_files, browser_entries) = doc
-                .as_ref()
-                .map(manifest_entries_from_doc)
-                .unwrap_or_default();
-            let extra_pkgs = if peers {
-                doc.as_ref()
-                    .map(install_override_packages_from_doc)
-                    .unwrap_or_default()
-            } else {
-                vec![]
-            };
-            let script_uses = if peers {
-                doc.as_ref()
-                    .map(scripts_from_doc)
-                    .map(|s| crate::scripts::extract_script_uses(&s))
-                    .unwrap_or_default()
-            } else {
-                Default::default()
-            };
-            (entry_files, browser_entries, script_uses, extra_pkgs, doc)
-        } else if peers {
-            let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
-            let (entry_files, browser_entries, extra_pkgs) = extras.into_entries_and_packages();
-            let script_uses = {
-                let pkg_scripts = serde_json::from_str::<PkgScripts>(json_text).unwrap_or_default();
-                let mut scripts = pkg_scripts.scripts.0;
-                append_wireit_commands(&mut scripts, pkg_scripts.wireit.as_ref());
-                if scripts.is_empty() {
-                    Default::default()
+        let (entry_files, browser_entries, has_ts_runtime_entry, mut script_uses, extra_pkgs, doc) =
+            if need_doc {
+                let doc = serde_json::from_str::<serde_json::Value>(json_text).ok();
+                let (entry_files, browser_entries, has_ts_runtime_entry) = doc
+                    .as_ref()
+                    .map(manifest_entries_from_doc)
+                    .unwrap_or_default();
+                let extra_pkgs = if peers {
+                    doc.as_ref()
+                        .map(install_override_packages_from_doc)
+                        .unwrap_or_default()
                 } else {
-                    crate::scripts::extract_script_uses(&scripts)
-                }
+                    vec![]
+                };
+                let script_uses = if peers {
+                    doc.as_ref()
+                        .map(scripts_from_doc)
+                        .map(|s| crate::scripts::extract_script_uses(&s))
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                (
+                    entry_files,
+                    browser_entries,
+                    has_ts_runtime_entry,
+                    script_uses,
+                    extra_pkgs,
+                    doc,
+                )
+            } else if peers {
+                let extras = serde_json::from_str::<PkgExtras>(json_text).unwrap_or_default();
+                let (entry_files, browser_entries, has_ts_runtime_entry, extra_pkgs) =
+                    extras.into_entries_and_packages();
+                let script_uses = {
+                    let pkg_scripts =
+                        serde_json::from_str::<PkgScripts>(json_text).unwrap_or_default();
+                    let mut scripts = pkg_scripts.scripts.0;
+                    append_wireit_commands(&mut scripts, pkg_scripts.wireit.as_ref());
+                    if scripts.is_empty() {
+                        Default::default()
+                    } else {
+                        crate::scripts::extract_script_uses(&scripts)
+                    }
+                };
+                (
+                    entry_files,
+                    browser_entries,
+                    has_ts_runtime_entry,
+                    script_uses,
+                    extra_pkgs,
+                    None,
+                )
+            } else {
+                let entries = serde_json::from_str::<PkgEntries>(json_text).unwrap_or_default();
+                let (entry_files, browser_entries, has_ts_runtime_entry) = entries.into_entries();
+                (
+                    entry_files,
+                    browser_entries,
+                    has_ts_runtime_entry,
+                    Default::default(),
+                    vec![],
+                    None,
+                )
             };
-            (entry_files, browser_entries, script_uses, extra_pkgs, None)
-        } else {
-            let entries = serde_json::from_str::<PkgEntries>(json_text).unwrap_or_default();
-            let (entry_files, browser_entries) = entries.into_entries();
-            (
-                entry_files,
-                browser_entries,
-                Default::default(),
-                vec![],
-                None,
-            )
-        };
         if peers {
             if !extra_pkgs.is_empty() {
                 script_uses.packages.extend(extra_pkgs);
@@ -337,6 +355,7 @@ impl Manifest {
             declared,
             entry_files,
             browser_entries,
+            has_ts_runtime_entry,
             out_dir,
             root_dir,
             script_bins: script_uses.bins,
@@ -829,6 +848,82 @@ impl<'de> Deserialize<'de> for BrowserField {
     }
 }
 
+/// Deserializes `package.json`'s `"exports"` field without building a `serde_json::Value` tree,
+/// collecting all entry string leaves while ignoring `"types"` condition branches when computing
+/// `has_ts_runtime` (matching [`manifest_entries_from_doc`]).
+#[derive(Default)]
+struct ExportsField {
+    entries: Vec<String>,
+    has_ts_runtime: bool,
+}
+
+impl<'de> Deserialize<'de> for ExportsField {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ExportsField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string, array, or object of export paths")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ExportsField {
+                    has_ts_runtime: is_ts_runtime_path(v),
+                    entries: vec![v.to_string()],
+                })
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ExportsField {
+                    has_ts_runtime: is_ts_runtime_path(&v),
+                    entries: vec![v],
+                })
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = ExportsField::default();
+                while let Some(part) = seq.next_element::<ExportsField>()? {
+                    out.has_ts_runtime |= part.has_ts_runtime;
+                    out.entries.extend(part.entries);
+                }
+                Ok(out)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = ExportsField::default();
+                while let Some((key, part)) = map.next_entry::<String, ExportsField>()? {
+                    if key != "types" {
+                        out.has_ts_runtime |= part.has_ts_runtime;
+                    }
+                    out.entries.extend(part.entries);
+                }
+                Ok(out)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ExportsField::default())
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct PkgEntries {
     #[serde(default)]
@@ -846,7 +941,7 @@ struct PkgEntries {
     #[serde(default)]
     bin: EntryStrings,
     #[serde(default)]
-    exports: EntryStrings,
+    exports: ExportsField,
 }
 
 fn normalize_manifest_entries(raw: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -860,8 +955,23 @@ fn normalize_manifest_entries(raw: impl IntoIterator<Item = String>) -> Vec<Stri
     out
 }
 
+fn is_ts_runtime_path(p: &str) -> bool {
+    !p.ends_with(".d.ts")
+        && !p.ends_with(".d.mts")
+        && !p.ends_with(".d.cts")
+        && (p.ends_with(".ts") || p.ends_with(".tsx") || p.ends_with(".mts") || p.ends_with(".cts"))
+}
+
 impl PkgEntries {
-    fn into_entries(self) -> (Vec<String>, Vec<String>) {
+    fn into_entries(self) -> (Vec<String>, Vec<String>, bool) {
+        let has_ts_runtime_entry = self.exports.has_ts_runtime
+            || self
+                .main
+                .0
+                .iter()
+                .chain(self.module.0.iter())
+                .chain(self.browser.scalar_entry.iter())
+                .any(|p| is_ts_runtime_path(p));
         let entry_files = normalize_manifest_entries(
             self.main
                 .0
@@ -872,10 +982,10 @@ impl PkgEntries {
                 .chain(self.typings.0)
                 .chain(self.source.0)
                 .chain(self.bin.0)
-                .chain(self.exports.0),
+                .chain(self.exports.entries),
         );
         let browser_entries = normalize_manifest_entries(self.browser.map_entries);
-        (entry_files, browser_entries)
+        (entry_files, browser_entries, has_ts_runtime_entry)
     }
 }
 
@@ -892,7 +1002,7 @@ struct PkgExtras {
 }
 
 impl PkgExtras {
-    fn into_entries_and_packages(mut self) -> (Vec<String>, Vec<String>, Vec<String>) {
+    fn into_entries_and_packages(mut self) -> (Vec<String>, Vec<String>, bool, Vec<String>) {
         let mut pkgs = std::mem::take(&mut self.entries.browser.packages);
         if let Some(ref ov) = self.overrides {
             collect_override_packages(ov, &mut pkgs);
@@ -908,10 +1018,10 @@ impl PkgExtras {
                 collect_override_packages(patched, &mut pkgs);
             }
         }
-        let (entry_files, browser_entries) = self.entries.into_entries();
+        let (entry_files, browser_entries, has_ts_runtime_entry) = self.entries.into_entries();
         pkgs.sort();
         pkgs.dedup();
-        (entry_files, browser_entries, pkgs)
+        (entry_files, browser_entries, has_ts_runtime_entry, pkgs)
     }
 }
 
@@ -1198,7 +1308,7 @@ struct PkgScripts {
 
 /// The files a package.json publishes (`main`, `module`, scalar `browser`, `types`, `bin`,
 /// `exports`) separated from local replacement targets in an object `"browser"` map.
-fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<String>, bool) {
     fn collect(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) => out.push(s.clone()),
@@ -1207,18 +1317,37 @@ fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<Strin
             _ => {}
         }
     }
+    fn has_ts_runtime_export(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => is_ts_runtime_path(s),
+            serde_json::Value::Array(a) => a.iter().any(has_ts_runtime_export),
+            serde_json::Value::Object(o) => o
+                .iter()
+                .any(|(k, val)| k != "types" && has_ts_runtime_export(val)),
+            _ => false,
+        }
+    }
     let mut raw = vec![];
     let mut raw_browser = vec![];
+    let mut has_ts_runtime_entry = false;
     for key in [
         "main", "module", "types", "typings", "source", "bin", "exports",
     ] {
         if let Some(v) = doc.get(key) {
+            if matches!(key, "main" | "module" | "exports") && has_ts_runtime_export(v) {
+                has_ts_runtime_entry = true;
+            }
             collect(v, &mut raw);
         }
     }
     if let Some(browser) = doc.get("browser") {
         match browser {
-            serde_json::Value::String(s) => raw.push(s.clone()),
+            serde_json::Value::String(s) => {
+                if is_ts_runtime_path(s) {
+                    has_ts_runtime_entry = true;
+                }
+                raw.push(s.clone());
+            }
             serde_json::Value::Object(o) => {
                 for v in o.values() {
                     if let Some(s) = v.as_str()
@@ -1234,6 +1363,7 @@ fn manifest_entries_from_doc(doc: &serde_json::Value) -> (Vec<String>, Vec<Strin
     (
         normalize_manifest_entries(raw),
         normalize_manifest_entries(raw_browser),
+        has_ts_runtime_entry,
     )
 }
 
@@ -1563,6 +1693,11 @@ fn read_installed_meta(
 
 fn parse_installed_meta(text: &str, name: &str) -> InstalledMeta {
     #[derive(Deserialize, Default)]
+    struct PeerDepMeta {
+        #[serde(default)]
+        optional: bool,
+    }
+    #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase")]
     struct InstalledPkg {
         #[serde(default)]
@@ -1570,11 +1705,26 @@ fn parse_installed_meta(text: &str, name: &str) -> InstalledMeta {
         #[serde(default)]
         peer_dependencies: DepNameSet,
         #[serde(default)]
+        peer_dependencies_meta: rustc_hash::FxHashMap<String, PeerDepMeta>,
+        #[serde(default)]
         bin: Option<serde_json::Value>,
     }
     let clean = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let parsed = serde_json::from_str::<InstalledPkg>(clean).unwrap_or_default();
-    let peers = parsed.peer_dependencies.into_sorted_vec();
+    let mut peers = parsed.peer_dependencies.into_sorted_vec();
+    if !parsed.peer_dependencies_meta.is_empty() {
+        let mut added = false;
+        for (peer, meta) in parsed.peer_dependencies_meta {
+            if meta.optional && !peer.is_empty() {
+                peers.push(peer);
+                added = true;
+            }
+        }
+        if added {
+            peers.sort();
+            peers.dedup();
+        }
+    }
     let mut bins = vec![];
     match parsed.bin {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
@@ -2467,5 +2617,69 @@ mod tests {
         );
         let (_, meta) = PreloadedInstalled::read_candidate(ws_pkg, "tool", Some(&ov));
         assert_eq!(meta.unwrap().bins, vec!["base-bin"]);
+    }
+
+    #[test]
+    fn installed_meta_credits_optional_peer_dependencies_meta_and_global_store_symlinks() {
+        let meta = parse_installed_meta(
+            r#"{
+                "name": "knex",
+                "peerDependencies": { "react": "^18.0.0" },
+                "peerDependenciesMeta": {
+                    "pg": { "optional": true },
+                    "mysql2": { "optional": true },
+                    "ignored": { "optional": false }
+                }
+            }"#,
+            "knex",
+        );
+        assert_eq!(meta.peers, vec!["mysql2", "pg", "react"]);
+
+        #[cfg(unix)]
+        {
+            let store = tempfile::tempdir().unwrap();
+            let repo = tempfile::tempdir().unwrap();
+            let store_pkg = store.path().join("knex@3.0.0/node_modules/knex");
+            std::fs::create_dir_all(&store_pkg).unwrap();
+            std::fs::write(
+                store_pkg.join("package.json"),
+                r#"{ "name": "knex", "peerDependenciesMeta": { "pg": { "optional": true } } }"#,
+            )
+            .unwrap();
+            let nm = repo.path().join("node_modules");
+            std::fs::create_dir_all(&nm).unwrap();
+            std::os::unix::fs::symlink(&store_pkg, nm.join("knex")).unwrap();
+
+            let info = installed_package_info(repo.path(), "knex", repo.path(), None, None);
+            assert!(info.found);
+            assert_eq!(info.peers, vec!["pg"]);
+        }
+    }
+
+    #[test]
+    fn lightweight_and_doc_entry_parsers_exclude_types_export_branch_for_ts_runtime() {
+        for (raw, expected_ts_runtime) in [
+            (
+                r#"{ "exports": { "types": "./src/api.ts", "default": "./dist/api.js" } }"#,
+                false,
+            ),
+            (
+                r#"{ "exports": { ".": { "types": { "import": "./src/api.ts" }, "default": "./dist/api.js" } } }"#,
+                false,
+            ),
+            (
+                r#"{ "exports": { "types": "./dist/api.d.ts", "import": "./src/api.ts" } }"#,
+                true,
+            ),
+            (r#"{ "exports": "./src/api.ts" }"#, true),
+        ] {
+            let light = serde_json::from_str::<PkgEntries>(raw)
+                .unwrap()
+                .into_entries();
+            let doc_val: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let doc = manifest_entries_from_doc(&doc_val);
+            assert_eq!(light, doc, "lightweight and doc parsers disagreed on {raw}");
+            assert_eq!(light.2, expected_ts_runtime, "for {raw}");
+        }
     }
 }

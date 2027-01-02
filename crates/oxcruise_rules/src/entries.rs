@@ -635,10 +635,14 @@ fn is_prod_tool_config(convention: &str) -> bool {
             | "webpack"
             | "rspack"
             | "next"
+            | "astro"
             | "rollup"
             | "rolldown"
             | "tsup"
             | "tsdown"
+            | "esbuild"
+            | "angular"
+            | "oclif"
             | "drizzle"
             | "wrangler"
     )
@@ -711,6 +715,7 @@ mod tests {
                 .map(std::string::ToString::to_string)
                 .collect(),
             browser_entries: vec![],
+            has_ts_runtime_entry: false,
             out_dir: dirs.0.map(Into::into),
             root_dir: dirs.1.map(Into::into),
             script_bins: vec![],

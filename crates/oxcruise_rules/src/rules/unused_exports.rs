@@ -602,49 +602,15 @@ impl Rule for UnusedExports {
         // actually export one binding under multiple names.
         let has_duplicate = self.config.duplicates != DuplicateExports::Off
             && module.exports.iter().any(|e| e.duplicate_of.is_some());
-        let candidate_convs: &[&crate::conventions::Convention] =
-            if self.config.include_entry_exports || has_duplicate {
-                let convs_by_manifest = self.framework_convs_by_manifest(cx);
-                module
-                    .manifest
-                    .and_then(|idx| convs_by_manifest.get(idx as usize))
-                    .map_or(&[], Vec::as_slice)
-            } else {
-                &[]
-            };
-        let matching_conv_mask: u64 = if candidate_convs.is_empty() {
-            0
+        let convs_by_manifest = if self.config.include_entry_exports || has_duplicate {
+            Some(self.framework_convs_by_manifest(cx))
         } else {
-            let rel = module
-                .manifest
-                .and_then(|idx| cx.manifests().get(idx as usize))
-                .map_or(module.path.as_str(), |manifest| {
-                    if manifest.rel_dir.is_empty() {
-                        module.path.as_str()
-                    } else {
-                        module
-                            .path
-                            .strip_prefix(manifest.rel_dir.as_str())
-                            .and_then(|s| s.strip_prefix('/'))
-                            .unwrap_or(module.path.as_str())
-                    }
-                });
-            let mut mask = 0u64;
-            for (ci, c) in candidate_convs.iter().enumerate().take(64) {
-                if c.matches_entry(rel) || c.matches_dev_entry(rel) {
-                    // SvelteKit only consumes route exports (`load`, `actions`, ...) from
-                    // `+`-prefixed files under `src/routes/`, not colocated helper modules.
-                    if c.name == "sveltekit"
-                        && rel.starts_with("src/routes/")
-                        && !rel.rsplit('/').next().is_some_and(|f| f.starts_with('+'))
-                    {
-                        continue;
-                    }
-                    mask |= 1u64 << ci;
-                }
-            }
-            mask
+            None
         };
+        let candidate_convs: &[&crate::conventions::Convention] = convs_by_manifest
+            .and_then(|by_m| module.manifest.and_then(|idx| by_m.get(idx as usize)))
+            .map_or(&[], Vec::as_slice);
+        let matching_conv_mask = module_conv_mask(cx, module, candidate_convs);
         let is_framework_export =
             |name: &str| -> bool {
                 matching_conv_mask != 0
@@ -653,10 +619,17 @@ impl Rule for UnusedExports {
                     })
             };
         let is_framework_duplicate_pair = |a: &str, b: &str| -> bool {
-            matching_conv_mask != 0
+            if matching_conv_mask != 0
                 && candidate_convs.iter().enumerate().take(64).any(|(ci, c)| {
                     (matching_conv_mask & (1u64 << ci)) != 0 && c.has_export(a) && c.has_export(b)
                 })
+            {
+                return true;
+            }
+            let Some(by_m) = convs_by_manifest else {
+                return false;
+            };
+            is_reexported_framework_duplicate_pair(cx, m, a, b, by_m)
         };
         for (i, x) in module.exports.iter().enumerate() {
             if x.kind == ExportKind::Star {
@@ -741,4 +714,117 @@ impl Rule for UnusedExports {
             }
         }
     }
+}
+
+fn module_conv_mask(
+    cx: &RuleCtx<'_>,
+    module: &oxcruise_core::Module,
+    candidate_convs: &[&crate::conventions::Convention],
+) -> u64 {
+    if candidate_convs.is_empty() {
+        return 0;
+    }
+    let rel = module
+        .manifest
+        .and_then(|idx| cx.manifests().get(idx as usize))
+        .map_or(module.path.as_str(), |manifest| {
+            if manifest.rel_dir.is_empty() {
+                module.path.as_str()
+            } else {
+                module
+                    .path
+                    .strip_prefix(manifest.rel_dir.as_str())
+                    .and_then(|s| s.strip_prefix('/'))
+                    .unwrap_or(module.path.as_str())
+            }
+        });
+    let mut mask = 0u64;
+    for (ci, c) in candidate_convs.iter().enumerate().take(64) {
+        if c.matches_entry(rel) || c.matches_dev_entry(rel) {
+            // SvelteKit only consumes route exports (`load`, `actions`, ...) from
+            // `+`-prefixed files under `src/routes/`, not colocated helper modules.
+            if c.name == "sveltekit"
+                && rel.starts_with("src/routes/")
+                && !rel.rsplit('/').next().is_some_and(|f| f.starts_with('+'))
+            {
+                continue;
+            }
+            mask |= 1u64 << ci;
+        }
+    }
+    mask
+}
+
+/// Whether a downstream framework entry (e.g. a Next.js route file) re-exports both `a` and `b`
+/// from `m` under names that the framework consumes.
+fn is_reexported_framework_duplicate_pair(
+    cx: &RuleCtx<'_>,
+    m: ModuleId,
+    a: &str,
+    b: &str,
+    convs_by_manifest: &[Vec<&crate::conventions::Convention>],
+) -> bool {
+    let g = cx.graph();
+    for &importer in g.in_sources(m) {
+        let imp_mod = g.module(importer);
+        if imp_mod.kind != ModuleKind::Local || imp_mod.exports.is_empty() {
+            continue;
+        }
+        let Some(cands) = imp_mod
+            .manifest
+            .and_then(|idx| convs_by_manifest.get(idx as usize))
+        else {
+            continue;
+        };
+        let mask = module_conv_mask(cx, imp_mod, cands);
+        if mask == 0 {
+            continue;
+        }
+        let mut has_star = false;
+        let mut reexp_a: Option<&str> = None;
+        let mut reexp_b: Option<&str> = None;
+        let mut shadowed_a = false;
+        let mut shadowed_b = false;
+        for ex in &imp_mod.exports {
+            if ex.is_type {
+                continue;
+            }
+            if ex.kind != ExportKind::Star {
+                if ex.name == a {
+                    shadowed_a = true;
+                }
+                if ex.name == b {
+                    shadowed_b = true;
+                }
+            }
+            if ex.from != Some(m) {
+                continue;
+            }
+            match ex.kind {
+                ExportKind::Star => has_star = true,
+                ExportKind::Reexport => {
+                    let orig = ex.imported.as_deref().unwrap_or(ex.name.as_str());
+                    if orig == a {
+                        reexp_a = Some(ex.name.as_str());
+                    }
+                    if orig == b {
+                        reexp_b = Some(ex.name.as_str());
+                    }
+                }
+                ExportKind::Local | ExportKind::Namespace => {}
+            }
+        }
+        let name_a = reexp_a.or_else(|| (has_star && !shadowed_a && a != "default").then_some(a));
+        let name_b = reexp_b.or_else(|| (has_star && !shadowed_b && b != "default").then_some(b));
+        if let (Some(na), Some(nb)) = (name_a, name_b)
+            && cands
+                .iter()
+                .enumerate()
+                .take(64)
+                .any(|(ci, c)| (mask & (1u64 << ci)) != 0 && c.has_export(na) && c.has_export(nb))
+        {
+            return true;
+        }
+    }
+    false
 }

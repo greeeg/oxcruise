@@ -9,7 +9,7 @@ For performance and API-consistency guidelines, see [AGENTS.md](AGENTS.md) — t
 ### Prerequisites
 
 - **Rust** (stable toolchain — `rust-toolchain.toml` installs `clippy` and `rustfmt`)
-- **Node.js** 22.18+ (CI uses 24) and **[pnpm](https://pnpm.io)**
+- **Node.js** 22.22.2+ (CI uses 24) and **[pnpm](https://pnpm.io)**
 - **[just](https://github.com/casey/just)** for running workspace recipes
 
 ### Setup and first run

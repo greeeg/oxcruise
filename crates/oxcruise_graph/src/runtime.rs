@@ -2459,15 +2459,36 @@ fn used_names_for_deps(deps: &[RawDependency], imports: Vec<ImportFact>) -> Vec<
             .collect();
     }
 
-    let accumulate = |slot: &mut Option<Vec<Box<str>>>, imported: String, refs: UsedRefs| {
-        let Some(list) = slot else { return };
+    #[derive(Default)]
+    enum AccSlot {
+        #[default]
+        Empty,
+        Names(Vec<Box<str>>),
+        All,
+    }
+
+    let accumulate = |slot: &mut AccSlot, imported: String, refs: UsedRefs| {
+        if matches!(slot, AccSlot::All) {
+            return;
+        }
+        let list = match slot {
+            AccSlot::Empty => {
+                *slot = AccSlot::Names(Vec::new());
+                match slot {
+                    AccSlot::Names(v) => v,
+                    _ => unreachable!(),
+                }
+            }
+            AccSlot::Names(v) => v,
+            AccSlot::All => unreachable!(),
+        };
         let members = match refs {
             UsedRefs::Members(m) if !m.is_empty() => Some(m),
             _ => None,
         };
         match (imported.as_str(), members) {
             // a namespace nobody narrowed, or never mentioned: any export may be read
-            ("*", None) => *slot = None,
+            ("*", None) => *slot = AccSlot::All,
             ("*", Some(m)) => list.extend(m.into_iter().map(String::into_boxed_str)),
             (_, None) => {
                 list.push(imported.into_boxed_str());
@@ -2479,99 +2500,122 @@ fn used_names_for_deps(deps: &[RawDependency], imports: Vec<ImportFact>) -> Vec<
         }
     };
 
-    let finish = |list: Option<Vec<Box<str>>>| -> UsedNames {
-        match list {
-            None => UsedNames::All,
-            Some(mut list) => {
+    let finish = |slot: AccSlot| -> Option<UsedNames> {
+        match slot {
+            AccSlot::Empty => None,
+            AccSlot::All => Some(UsedNames::All),
+            AccSlot::Names(mut list) => {
                 if list.len() > 1 {
                     list.sort_unstable();
                     list.dedup();
                 }
-                UsedNames::Names(list.into_boxed_slice())
+                Some(UsedNames::Names(list.into_boxed_slice()))
             }
         }
     };
 
     if imports.len() <= 16 {
-        let mut acc: Vec<(String, Option<Vec<Box<str>>>)> = Vec::with_capacity(imports.len());
+        let mut acc: Vec<(String, ModuleSystem, AccSlot)> = Vec::with_capacity(imports.len());
         for i in imports {
-            let slot = if let Some((_, s)) = acc.iter_mut().find(|(k, _)| *k == i.specifier) {
+            let slot = if let Some((_, _, s)) = acc
+                .iter_mut()
+                .find(|(k, ms, _)| *ms == i.module_system && *k == i.specifier)
+            {
                 s
             } else {
                 let idx = acc.len();
-                acc.push((i.specifier, Some(Vec::new())));
-                &mut acc[idx].1
+                acc.push((i.specifier, i.module_system, AccSlot::Empty));
+                &mut acc[idx].2
             };
             accumulate(slot, i.imported, i.refs);
         }
-        let mut finalized: Vec<(String, Option<UsedNames>, u32)> = acc
+        let mut finalized: Vec<(String, ModuleSystem, Option<UsedNames>, u32)> = acc
             .into_iter()
-            .map(|(spec, list)| (spec, Some(finish(list)), 0))
+            .map(|(spec, ms, slot)| (spec, ms, finish(slot), 0))
             .collect();
         for d in deps {
-            if is_static_es(d)
-                && let Some((_, _, count)) = finalized
-                    .iter_mut()
-                    .find(|(k, _, _)| k.as_str() == d.specifier.as_str())
+            if (is_static_es(d) || is_tracked_require(d))
+                && let Some((_, _, _, count)) = finalized.iter_mut().find(|(k, ms, _, _)| {
+                    *ms == d.module_system && k.as_str() == d.specifier.as_str()
+                })
             {
                 *count += 1;
             }
         }
         deps.iter()
             .map(|d| {
-                if !is_static_es(d) {
+                let static_es = is_static_es(d);
+                if !static_es && !is_tracked_require(d) {
                     return UsedNames::All;
                 }
-                if let Some((_, used, rem)) = finalized
-                    .iter_mut()
-                    .find(|(k, _, _)| k.as_str() == d.specifier.as_str())
-                {
+                let fallback = || {
+                    if static_es {
+                        UsedNames::none()
+                    } else {
+                        UsedNames::All
+                    }
+                };
+                if let Some((_, _, used, rem)) = finalized.iter_mut().find(|(k, ms, _, _)| {
+                    *ms == d.module_system && k.as_str() == d.specifier.as_str()
+                }) {
                     *rem -= 1;
                     if *rem == 0 {
-                        used.take().unwrap_or_else(UsedNames::none)
+                        used.take().unwrap_or_else(fallback)
                     } else {
-                        used.as_ref().cloned().unwrap_or_else(UsedNames::none)
+                        used.as_ref().cloned().unwrap_or_else(fallback)
                     }
                 } else {
-                    UsedNames::none()
+                    fallback()
                 }
             })
             .collect()
     } else {
-        let mut acc: FxHashMap<String, Option<Vec<Box<str>>>> = FxHashMap::default();
+        let ms_idx = |ms: ModuleSystem| usize::from(ms == ModuleSystem::Cjs);
+        let mut acc: FxHashMap<String, [AccSlot; 2]> = FxHashMap::default();
         for i in imports {
-            let slot = if let Some(s) = acc.get_mut(i.specifier.as_str()) {
+            let idx = ms_idx(i.module_system);
+            let slots = if let Some(s) = acc.get_mut(i.specifier.as_str()) {
                 s
             } else {
-                acc.entry(i.specifier).or_insert_with(|| Some(Vec::new()))
+                acc.entry(i.specifier)
+                    .or_insert_with(|| [AccSlot::Empty, AccSlot::Empty])
             };
-            accumulate(slot, i.imported, i.refs);
+            accumulate(&mut slots[idx], i.imported, i.refs);
         }
-        let mut finalized: FxHashMap<String, (Option<UsedNames>, u32)> = acc
+        let mut finalized: FxHashMap<String, [(Option<UsedNames>, u32); 2]> = acc
             .into_iter()
-            .map(|(spec, list)| (spec, (Some(finish(list)), 0)))
+            .map(|(spec, [esm, cjs])| (spec, [(finish(esm), 0), (finish(cjs), 0)]))
             .collect();
         for d in deps {
-            if is_static_es(d)
-                && let Some((_, count)) = finalized.get_mut(d.specifier.as_str())
+            if (is_static_es(d) || is_tracked_require(d))
+                && let Some(slots) = finalized.get_mut(d.specifier.as_str())
             {
-                *count += 1;
+                slots[ms_idx(d.module_system)].1 += 1;
             }
         }
         deps.iter()
             .map(|d| {
-                if !is_static_es(d) {
+                let static_es = is_static_es(d);
+                if !static_es && !is_tracked_require(d) {
                     return UsedNames::All;
                 }
-                if let Some((used, rem)) = finalized.get_mut(d.specifier.as_str()) {
+                let fallback = || {
+                    if static_es {
+                        UsedNames::none()
+                    } else {
+                        UsedNames::All
+                    }
+                };
+                if let Some(slots) = finalized.get_mut(d.specifier.as_str()) {
+                    let (used, rem) = &mut slots[ms_idx(d.module_system)];
                     *rem -= 1;
                     if *rem == 0 {
-                        used.take().unwrap_or_else(UsedNames::none)
+                        used.take().unwrap_or_else(fallback)
                     } else {
-                        used.as_ref().cloned().unwrap_or_else(UsedNames::none)
+                        used.as_ref().cloned().unwrap_or_else(fallback)
                     }
                 } else {
-                    UsedNames::none()
+                    fallback()
                 }
             })
             .collect()
@@ -2589,6 +2633,19 @@ fn is_static_es(dep: &RawDependency) -> bool {
         .union(DepKinds::JSDOC_IMPORT_TAG);
     dep.module_system == ModuleSystem::Esm
         && dep.kinds.intersects(tracked)
+        && !dep.kinds.intersects(other)
+}
+
+/// Whether a dependency is a plain CJS `require(...)` whose binding/member usage can be narrowed
+/// when `ImportFact`s were collected for its specifier.
+fn is_tracked_require(dep: &RawDependency) -> bool {
+    let other = DepKinds::SYNTAX_ANY
+        .difference(DepKinds::REQUIRE)
+        .union(DepKinds::JSDOC)
+        .union(DepKinds::JSDOC_BRACKET_IMPORT)
+        .union(DepKinds::JSDOC_IMPORT_TAG);
+    dep.module_system == ModuleSystem::Cjs
+        && dep.kinds.contains(DepKinds::REQUIRE)
         && !dep.kinds.intersects(other)
 }
 
@@ -5190,5 +5247,56 @@ mod local_index_tests {
             special_targets.contains(&"parent/x.ts"),
             "{special_targets:?}"
         );
+    }
+
+    #[test]
+    fn used_names_for_deps_keeps_esm_and_cjs_separate_for_same_specifier() {
+        use oxcruise_core::{DepKinds, Loc, ModuleSystem, Span};
+
+        let make_dep = |spec: &str, kinds: DepKinds, ms: ModuleSystem| RawDependency {
+            specifier: spec.to_string(),
+            kinds,
+            module_system: ms,
+            span: Span::new(0, 0),
+            loc: Loc::default(),
+            suppressed: vec![],
+            stylesheet_ctx: StylesheetContext::Default,
+        };
+        let make_imp = |spec: &str, imported: &str, ms: ModuleSystem| ImportFact {
+            specifier: spec.to_string(),
+            imported: imported.to_string(),
+            local: None,
+            is_type: false,
+            module_system: ms,
+            refs: UsedRefs::Opaque,
+        };
+
+        // Test both the small-Vec path (<= 16 imports) and the FxHashMap path (> 16 imports).
+        for extra in [0usize, 18] {
+            let mut deps = vec![
+                make_dep("dual", DepKinds::IMPORT, ModuleSystem::Esm),
+                make_dep("dual", DepKinds::REQUIRE, ModuleSystem::Cjs),
+            ];
+            let mut imports = vec![
+                make_imp("dual", "esmUsed", ModuleSystem::Esm),
+                make_imp("dual", "cjsUsed", ModuleSystem::Cjs),
+            ];
+            for idx in 0..extra {
+                let s = format!("extra-{idx}");
+                deps.push(make_dep(&s, DepKinds::IMPORT, ModuleSystem::Esm));
+                imports.push(make_imp(&s, "x", ModuleSystem::Esm));
+            }
+            let used = used_names_for_deps(&deps, imports);
+            assert_eq!(
+                used[0],
+                UsedNames::Names(vec!["esmUsed".into()].into_boxed_slice()),
+                "extra={extra}"
+            );
+            assert_eq!(
+                used[1],
+                UsedNames::Names(vec!["cjsUsed".into()].into_boxed_slice()),
+                "extra={extra}"
+            );
+        }
     }
 }

@@ -10,10 +10,12 @@ use std::path::{Component, Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxcruise_core::{DeclaredManifest, ToolConfigFact, strip_jsonc};
 use oxcruise_extract::tool_config::{
-    JsConfigEval, eval_js_config, extract_babel_config, extract_cypress_config,
-    extract_eslint_config, extract_generic_config, extract_html_script_entries,
-    extract_jest_config, extract_next_config, extract_playwright_config, extract_rollup_config,
-    extract_storybook_config, extract_tsconfig, extract_vercel_scripts, extract_vite_config,
+    JsConfigEval, eval_js_config, extract_angular_json, extract_astro_config, extract_babel_config,
+    extract_cypress_config, extract_esbuild_config, extract_eslint_config, extract_generic_config,
+    extract_html_script_entries, extract_jest_config, extract_next_config, extract_ng_package_json,
+    extract_nx_project_json, extract_oclif_config, extract_playwright_config,
+    extract_rollup_config, extract_semantic_release_config, extract_storybook_config,
+    extract_tsconfig, extract_tsdown_config, extract_vercel_scripts, extract_vite_config,
     extract_vitest_config, extract_webpack_config, extract_wrangler_json, extract_wrangler_toml,
     vite_root,
 };
@@ -213,7 +215,29 @@ fn collect_extended_tsconfig_facts(
                 let Ok(ext_val) = serde_json::from_str::<Value>(&strip_jsonc(&source)) else {
                     break;
                 };
-                push_fact(extract_tsconfig(&ext_val));
+                let mut fact = extract_tsconfig(&ext_val);
+                if let Some(parent) = cand.parent()
+                    && parent != start_dir
+                    && !fact.entries.is_empty()
+                {
+                    let base = oxcruise_resolve::simplify_path(start_dir);
+                    fact.entries = fact
+                        .entries
+                        .into_iter()
+                        .map(|entry| {
+                            if Path::new(&entry).is_absolute() {
+                                entry
+                            } else {
+                                let abs = oxcruise_resolve::simplify_path(&parent.join(&entry));
+                                oxcruise_resolve::relative_to(&base, &abs)
+                            }
+                        })
+                        .filter(|e| !e.is_empty() && e != ".")
+                        .collect();
+                    fact.entries.sort();
+                    fact.entries.dedup();
+                }
+                push_fact(fact);
                 if let Some(parent) = cand.parent() {
                     queue.push_back((parent.to_path_buf(), ext_val, depth + 1));
                 }
@@ -289,6 +313,26 @@ pub(crate) fn discover_with_canon_root(
             continue;
         }
         let Some(kind) = classify_config_file(name) else {
+            // Shared TypeScript configs not named `tsconfig*.json` (e.g. `node.json`, `base.json`).
+            if is_candidate_shared_tsconfig_name(name) {
+                let path = dir.join(name);
+                if let Ok(source) =
+                    read_file_to_string(&path, canon_root, canon_dir.as_deref(), overlay)
+                    && (source.contains("\"compilerOptions\"") || source.contains("\"extends\""))
+                    && let Ok(val) = serde_json::from_str::<Value>(&strip_jsonc(&source))
+                    && is_tsconfig_shape(&val)
+                {
+                    push_fact(extract_tsconfig(&val));
+                    collect_extended_tsconfig_facts(
+                        dir,
+                        &val,
+                        canon_root,
+                        canon_dir.as_deref(),
+                        overlay,
+                        &mut push_fact,
+                    );
+                }
+            }
             continue;
         };
         let path = dir.join(name);
@@ -305,6 +349,7 @@ pub(crate) fn discover_with_canon_root(
             JsConfigEval {
                 value,
                 imports: vec![],
+                extra_entries: vec![],
             }
         } else {
             alloc.reset();
@@ -389,7 +434,49 @@ pub(crate) fn discover_with_canon_root(
                 push_fact(extract_cypress_config(&eval.value, &eval.imports));
             }
             ConfigKind::Next => {
-                push_fact(extract_next_config(&eval.value, &eval.imports));
+                let mut fact = extract_next_config(&eval.value, &eval.imports);
+                fact.entries.extend(eval.extra_entries);
+                push_fact(fact);
+            }
+            ConfigKind::Astro => {
+                push_fact(extract_astro_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::Tsdown => {
+                push_fact(extract_tsdown_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::Esbuild => {
+                push_fact(extract_esbuild_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::SemanticRelease => {
+                push_fact(extract_semantic_release_config(&eval.value, &eval.imports));
+            }
+            ConfigKind::AngularJson => {
+                push_fact(extract_angular_json(&eval.value));
+            }
+            ConfigKind::NgPackageJson => {
+                push_fact(extract_ng_package_json(&eval.value));
+            }
+            ConfigKind::NxProjectJson => {
+                let (mut fact, cmds) = extract_nx_project_json(&eval.value);
+                if !cmds.is_empty() {
+                    let scripts: Vec<(String, String)> =
+                        cmds.into_iter().map(|c| (String::new(), c)).collect();
+                    let pkg_scripts = pkg_json
+                        .and_then(|v| v.get("scripts"))
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(|m| m.keys().map(String::as_str));
+                    let uses = oxcruise_resolve::extract_script_uses_with_own_scripts(
+                        &scripts,
+                        pkg_scripts,
+                    );
+                    fact.packages.extend(uses.packages);
+                    fact.bins.extend(uses.bins);
+                }
+                push_fact(fact);
+            }
+            ConfigKind::Oclif => {
+                push_fact(extract_oclif_config(&eval.value));
             }
             ConfigKind::Generic {
                 convention,
@@ -425,13 +512,19 @@ pub(crate) fn discover_with_canon_root(
         }
     }
 
-    // Embedded `package.json` keys (`jest`, `babel`).
+    // Embedded `package.json` keys (`jest`, `babel`, `release`, `oclif`).
     if let Some(pkg) = pkg_json {
         if let Some(jest) = pkg.get("jest").filter(|v| v.is_object()) {
             push_fact(extract_jest_config(jest, &[]));
         }
         if let Some(babel) = pkg.get("babel").filter(|v| v.is_object()) {
             push_fact(extract_babel_config(babel, &[]));
+        }
+        if let Some(release) = pkg.get("release").filter(|v| v.is_object()) {
+            push_fact(extract_semantic_release_config(release, &[]));
+        }
+        if let Some(oclif) = pkg.get("oclif").filter(|v| v.is_object()) {
+            push_fact(extract_oclif_config(oclif));
         }
     }
 
@@ -518,6 +611,14 @@ enum ConfigKind {
     Eslint,
     Cypress,
     Next,
+    Astro,
+    Tsdown,
+    Esbuild,
+    SemanticRelease,
+    AngularJson,
+    NgPackageJson,
+    NxProjectJson,
+    Oclif,
     WranglerJson,
     WranglerToml,
     Vercel,
@@ -557,11 +658,7 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
     } else if is_js_config_stem(name, "cypress.config") {
         Some(ConfigKind::Cypress)
     } else if is_js_config_stem(name, "astro.config") {
-        Some(ConfigKind::Generic {
-            convention: "astro",
-            entry_keys: &[],
-            pkg_keys: &[],
-        })
+        Some(ConfigKind::Astro)
     } else if is_js_config_stem(name, "nuxt.config") {
         Some(ConfigKind::Generic {
             convention: "nuxt",
@@ -598,16 +695,29 @@ fn classify_config_file(name: &str) -> Option<ConfigKind> {
                 "rollup"
             },
         })
-    } else if is_js_config_stem(name, "tsup.config") || is_js_config_stem(name, "tsdown.config") {
+    } else if is_js_config_stem(name, "tsup.config") {
         Some(ConfigKind::Generic {
-            convention: if name.starts_with("tsdown") {
-                "tsdown"
-            } else {
-                "tsup"
-            },
-            entry_keys: &["entry"],
+            convention: "tsup",
+            entry_keys: &["entry", "inject"],
             pkg_keys: &[],
         })
+    } else if is_js_config_stem(name, "tsdown.config") {
+        Some(ConfigKind::Tsdown)
+    } else if is_js_config_stem(name, "esbuild.config") {
+        Some(ConfigKind::Esbuild)
+    } else if is_js_or_json_config_stem(name, "release.config")
+        || name == ".releaserc"
+        || is_js_or_json_config_stem(name, ".releaserc")
+    {
+        Some(ConfigKind::SemanticRelease)
+    } else if name == "angular.json" {
+        Some(ConfigKind::AngularJson)
+    } else if name == "ng-package.json" {
+        Some(ConfigKind::NgPackageJson)
+    } else if name == "project.json" {
+        Some(ConfigKind::NxProjectJson)
+    } else if name == ".oclifrc" || is_js_or_json_config_stem(name, "oclif.config") {
+        Some(ConfigKind::Oclif)
     } else if is_js_or_json_config_stem(name, "postcss.config") {
         Some(ConfigKind::Generic {
             convention: "postcss",
@@ -681,9 +791,87 @@ fn is_js_or_json_config_stem(name: &str, stem: &str) -> bool {
 fn is_json_config(name: &str) -> bool {
     matches!(
         name,
-        ".babelrc" | ".eslintrc" | ".prettierrc" | ".stylelintrc" | ".commitlintrc"
+        ".babelrc"
+            | ".eslintrc"
+            | ".prettierrc"
+            | ".stylelintrc"
+            | ".commitlintrc"
+            | ".releaserc"
+            | ".oclifrc"
     ) || name.ends_with(".json")
         || name.ends_with(".jsonc")
+}
+
+/// Whether `path` is a known static tool config file inspected by [`discover`] (excluding
+/// `tsconfig*.json` / `jsconfig*.json`, which are handled as resolve configs).
+pub fn is_known_tool_config_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        == Some(".storybook")
+        && is_js_config_stem(name, "main")
+    {
+        return true;
+    }
+    matches!(
+        classify_config_file(name),
+        Some(kind) if !matches!(kind, ConfigKind::Tsconfig)
+    )
+}
+
+/// Whether `name` is a non-standard `.json` file next to `package.json` that could be a shared
+/// TypeScript config (e.g. `node.json`, `base.json`, `react-library.json`).
+pub fn is_candidate_shared_tsconfig_name(name: &str) -> bool {
+    if !name.ends_with(".json") {
+        return false;
+    }
+    !matches!(
+        name,
+        "package.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "composer.json"
+            | "turbo.json"
+            | "lerna.json"
+            | "nx.json"
+            | "biome.json"
+            | "deno.json"
+            | "components.json"
+            | "manifest.json"
+            | "renovate.json"
+            | "jsconfig.json"
+            | ".oxcruiserc.json"
+            | ".oxlintrc.json"
+            | ".oxfmtrc.json"
+    )
+}
+
+/// Whether `source` is JSONC with a TypeScript config shape (`compilerOptions` object or
+/// tsconfig-style `extends`).
+pub fn is_tsconfig_source(source: &str) -> bool {
+    (source.contains("\"compilerOptions\"") || source.contains("\"extends\""))
+        && serde_json::from_str::<Value>(&strip_jsonc(source))
+            .ok()
+            .is_some_and(|val| is_tsconfig_shape(&val))
+}
+
+fn is_tsconfig_shape(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get("compilerOptions").is_some_and(Value::is_object) {
+        return true;
+    }
+    if obj.get("extends").is_some() {
+        // Avoid matching unrelated configs (e.g. custom ESLint/Prettier JSON) that have `extends`.
+        const NON_TSCONFIG_KEYS: &[&str] = &["rules", "plugins", "parser", "tasks", "pipeline"];
+        return !NON_TSCONFIG_KEYS.iter().any(|k| obj.contains_key(*k));
+    }
+    false
 }
 
 #[cfg(test)]
@@ -699,6 +887,7 @@ mod tests {
             declared: vec![],
             entry_files: vec![],
             browser_entries: vec![],
+            has_ts_runtime_entry: false,
             out_dir: None,
             root_dir: None,
             script_bins: vec![],
@@ -935,5 +1124,59 @@ mod tests {
                     .unwrap_err();
             assert_eq!(canon_err.kind(), std::io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn inherited_tsconfig_rebases_ts_node_entries_and_shared_tsconfig_follows_extends() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("config/internal")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "./config/base.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/base.json"),
+            r#"{
+                "ts-node": {
+                    "require": ["./register.ts"],
+                    "compiler": "./custom-compiler.ts"
+                }
+            }"#,
+        )
+        .unwrap();
+        // Shared non-standard tsconfig file (`node.json`) extending a nested local config.
+        std::fs::write(
+            root.join("node.json"),
+            r#"{ "extends": "./config/internal/shared.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/internal/shared.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "preact" } }"#,
+        )
+        .unwrap();
+
+        let mut alloc = Allocator::default();
+        let facts = discover(root, root, &empty_manifest(), None, true, None, &mut alloc);
+        let ts = facts.iter().find(|f| f.convention == "typescript").unwrap();
+        assert!(
+            ts.entries.contains(&"config/register.ts".to_string()),
+            "ts-node.require must be rebased to config/: {ts:?}"
+        );
+        assert!(
+            ts.entries
+                .contains(&"config/custom-compiler.ts".to_string()),
+            "ts-node.compiler must be rebased to config/: {ts:?}"
+        );
+        assert!(
+            !ts.entries.contains(&"register.ts".to_string()),
+            "unrebased entry must not be emitted: {ts:?}"
+        );
+        assert!(
+            ts.packages.contains(&"preact".to_string()),
+            "shared tsconfig must follow local extends: {ts:?}"
+        );
     }
 }

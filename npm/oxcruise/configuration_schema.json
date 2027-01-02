@@ -1461,7 +1461,7 @@
                     }
                   ],
                   "default": [],
-                  "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/*.config.*`)."
+                  "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/*.d.mts`, `**/*.d.cts`, `**/*.config.*`)."
                 },
                 "level": {
                   "$ref": "#/$defs/Level"
@@ -2115,7 +2115,10 @@
     },
     "categories": {
       "additionalProperties": false,
-      "default": {},
+      "default": {
+        "correctness": "error",
+        "suspicious": "warn"
+      },
       "description": "The level of each category of built-in rules. The categories are `correctness`, `suspicious`,\n`style` and `restriction`. The default is `correctness: error, suspicious: warn`.",
       "properties": {
         "correctness": {
@@ -2160,7 +2163,9 @@
           "type": "array"
         }
       ],
-      "default": [],
+      "default": [
+        "."
+      ],
       "description": "Files, directories or globs where the graph starts. The default is `[\".\"]`."
     },
     "extends": {

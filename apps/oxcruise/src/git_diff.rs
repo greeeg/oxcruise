@@ -618,63 +618,7 @@ pub(crate) fn is_resolve_config_path(path: &Path) -> bool {
 
 /// Static tool configs read by `oxcruise_graph::tool_configs::discover`.
 pub(crate) fn is_tool_config_path(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    if path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        == Some(".storybook")
-        && name.starts_with("main.")
-    {
-        return true;
-    }
-    matches!(
-        name,
-        ".babelrc"
-            | ".eslintrc"
-            | ".prettierrc"
-            | ".stylelintrc"
-            | ".commitlintrc"
-            | "vercel.json"
-            | "wrangler.json"
-            | "wrangler.jsonc"
-            | "wrangler.toml"
-    ) || [
-        "vite.config.",
-        "vitest.config.",
-        "vitest.workspace.",
-        "jest.config.",
-        "playwright.config.",
-        "cypress.config.",
-        "babel.config.",
-        ".babelrc.",
-        "eslint.config.",
-        ".eslintrc.",
-        "next.config.",
-        "nuxt.config.",
-        "astro.config.",
-        "svelte.config.",
-        "webpack.config.",
-        "rspack.config.",
-        "rsbuild.config.",
-        "rollup.config.",
-        "rolldown.config.",
-        "tsup.config.",
-        "tsdown.config.",
-        "postcss.config.",
-        "tailwind.config.",
-        "prettier.config.",
-        ".prettierrc.",
-        "stylelint.config.",
-        ".stylelintrc.",
-        "commitlint.config.",
-        ".commitlintrc.",
-        "drizzle.config.",
-    ]
-    .iter()
-    .any(|prefix| name.starts_with(prefix))
+    oxcruise_graph::is_known_tool_config_path(path)
 }
 
 /// Maximum tsconfig/jsconfig size read when tracing `extends` targets during `--diff` (2 MiB).
@@ -1132,10 +1076,137 @@ fn track_extended_tsconfig_blobs(
         }
     }
 
-    // If a seed tsconfig itself is a symlink (including dangling in Head) to a changed deferred
-    // target, load its Base blob before reading Base contents.
+    let dir_has_package_json = |dir: &Path, ov: &OverlayFs| -> bool {
+        let pkg = dir.join("package.json");
+        pkg.is_file() || ov.deleted.contains(&pkg) || ov.files.contains_key(&pkg)
+    };
+
+    // Detect newly added, modified, or deleted shared TypeScript JSON files next to
+    // `package.json` (e.g. `node.json`, `base.json`) that do not have a `tsconfig*.json` name.
     let mut seed_blobs: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut seed_symlinks: Vec<(String, PathBuf, bool)> = Vec::new();
+
+    let shared_untracked_candidates: Vec<PathBuf> = deferred_untracked
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(oxcruise_graph::is_candidate_shared_tsconfig_name)
+                && p.parent()
+                    .is_some_and(|dir| dir_has_package_json(dir, overlay))
+        })
+        .cloned()
+        .collect();
+    for cand in shared_untracked_candidates {
+        if read_contained_tsconfig(&cand, canon_repo_root.as_deref())
+            .as_deref()
+            .is_some_and(oxcruise_graph::is_tsconfig_source)
+            && claim_deferred_tsconfig(
+                &cand,
+                plain_cwd,
+                overlay,
+                git_modified_rel,
+                deferred_diff_entries,
+                deferred_untracked,
+                &mut seed_blobs,
+                &mut seed_symlinks,
+            )
+        {
+            seed_configs.insert(cand);
+        }
+    }
+
+    let shared_diff_candidates: Vec<(PathBuf, u8, String, bool)> = deferred_diff_entries
+        .iter()
+        .filter(|(p, _)| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(oxcruise_graph::is_candidate_shared_tsconfig_name)
+                && p.parent()
+                    .is_some_and(|dir| dir_has_package_json(dir, overlay))
+        })
+        .map(|(p, (code, git_rel, old_is_symlink))| {
+            (p.clone(), *code, git_rel.clone(), *old_is_symlink)
+        })
+        .collect();
+    for (cand, code, git_rel, old_is_symlink) in shared_diff_candidates {
+        let head_matches = code != b'D'
+            && read_contained_tsconfig(&cand, canon_repo_root.as_deref())
+                .as_deref()
+                .is_some_and(oxcruise_graph::is_tsconfig_source);
+        let base_matches = if head_matches || code == b'A' || old_is_symlink {
+            false
+        } else {
+            read_base_blob_limited(
+                repo_root,
+                base_sha_full,
+                &git_rel,
+                MAX_TSCONFIG_BYTES,
+                false,
+            )?
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .as_deref()
+            .is_some_and(oxcruise_graph::is_tsconfig_source)
+        };
+        if (head_matches || base_matches)
+            && claim_deferred_tsconfig(
+                &cand,
+                plain_cwd,
+                overlay,
+                git_modified_rel,
+                deferred_diff_entries,
+                deferred_untracked,
+                &mut seed_blobs,
+                &mut seed_symlinks,
+            )
+        {
+            seed_configs.insert(cand);
+        }
+    }
+
+    // Seed existing shared TypeScript JSON files next to `package.json` so changes to their
+    // local `extends` targets are also tracked.
+    if !deferred_diff_entries.is_empty() || !deferred_untracked.is_empty() {
+        let mut pkg_dirs: FxHashSet<PathBuf> = FxHashSet::default();
+        if let Ok(pkg_bytes) = run_git_bytes(repo_root, &["ls-files", "-z", "--", "*package.json"])
+        {
+            for raw in pkg_bytes.split(|&b| b == 0) {
+                if raw.is_empty() {
+                    continue;
+                }
+                if let Ok(rel) = std::str::from_utf8(raw) {
+                    let abs = repo_root.join(rel);
+                    if abs.file_name().and_then(|s| s.to_str()) == Some("package.json")
+                        && let Some(dir) = abs.parent()
+                    {
+                        pkg_dirs.insert(dir.to_path_buf());
+                    }
+                }
+            }
+        }
+        for dir in pkg_dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(oxcruise_graph::is_candidate_shared_tsconfig_name)
+                    && !seed_configs.contains(&path)
+                    && read_contained_tsconfig(&path, canon_repo_root.as_deref())
+                        .as_deref()
+                        .is_some_and(oxcruise_graph::is_tsconfig_source)
+                {
+                    seed_configs.insert(path);
+                }
+            }
+        }
+    }
+
+    // If a seed tsconfig itself is a symlink (including dangling in Head) to a changed deferred
+    // target, load its Base blob before reading Base contents.
     for cfg in &seed_configs {
         if let Some(target) =
             resolve_contained_head_target(cfg, repo_root, canon_repo_root.as_deref())
@@ -2440,6 +2511,14 @@ mod tests {
         assert!(is_tool_config_path(Path::new("/repo/wrangler.json")));
         assert!(is_tool_config_path(Path::new("/repo/wrangler.jsonc")));
         assert!(is_tool_config_path(Path::new("/repo/wrangler.toml")));
+        assert!(is_tool_config_path(Path::new("/repo/esbuild.config.mjs")));
+        assert!(is_tool_config_path(Path::new("/repo/.releaserc")));
+        assert!(is_tool_config_path(Path::new("/repo/release.config.js")));
+        assert!(is_tool_config_path(Path::new("/repo/angular.json")));
+        assert!(is_tool_config_path(Path::new("/repo/ng-package.json")));
+        assert!(is_tool_config_path(Path::new("/repo/project.json")));
+        assert!(is_tool_config_path(Path::new("/repo/.oclifrc")));
+        assert!(is_tool_config_path(Path::new("/repo/oclif.config.ts")));
         // Non-HTML tool configs stay tracked even when `in_cwd` is false due to graph ignore.
         assert!(is_tool_config_for_cwd(
             Path::new("/repo/packages/app/.prettierrc"),
@@ -2722,6 +2801,78 @@ mod tests {
             diff.overlay
                 .absent
                 .contains(&root.join("config/shared.base"))
+        );
+    }
+
+    #[test]
+    fn resolve_git_diff_tracks_new_tool_configs_and_shared_tsconfig_json() {
+        use super::resolve_git_diff;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = oxcruise_resolve::simplify_path(&std::fs::canonicalize(dir.path()).unwrap());
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&st.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        std::fs::write(root.join("package.json"), r#"{ "name": "demo" }"#).unwrap();
+        std::fs::write(
+            root.join("node.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "preact" } }"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(".releaserc"), r#"{ "preset": "angular" }"#).unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "base"]);
+
+        // 1. Modifying `.releaserc` sets `tool_config_changed` and loads its Base blob.
+        std::fs::write(
+            root.join(".releaserc"),
+            r#"{ "preset": "conventionalcommits" }"#,
+        )
+        .unwrap();
+        let ignore = oxcruise_graph::PathMatcher::default();
+        let diff_sr = resolve_git_diff(&root, "HEAD", &ignore, true, true).unwrap();
+        assert!(diff_sr.overlay.tool_config_changed);
+        assert!(
+            diff_sr
+                .overlay
+                .read_str(&root.join(".releaserc"))
+                .unwrap()
+                .unwrap()
+                .contains("angular")
+        );
+        std::fs::write(root.join(".releaserc"), r#"{ "preset": "angular" }"#).unwrap();
+
+        // 2. Modifying a shared TypeScript JSON config (`node.json`) sets `tool_config_changed`
+        //    and loads its Base blob.
+        std::fs::write(
+            root.join("node.json"),
+            r#"{ "compilerOptions": { "jsxImportSource": "solid-js" } }"#,
+        )
+        .unwrap();
+        let diff_ts = resolve_git_diff(&root, "HEAD", &ignore, true, true).unwrap();
+        assert!(diff_ts.overlay.tool_config_changed);
+        assert!(
+            diff_ts
+                .overlay
+                .read_str(&root.join("node.json"))
+                .unwrap()
+                .unwrap()
+                .contains("preact")
         );
     }
 }

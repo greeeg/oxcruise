@@ -8,10 +8,11 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget,
-    BinaryOperator, BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression,
-    FormalParameters, Function, FunctionBody, MemberExpression, ObjectPropertyKind, PropertyKey,
-    Statement, VariableDeclaration,
+    Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
+    AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern, Declaration,
+    ExportDefaultDeclarationKind, Expression, FormalParameters, Function, FunctionBody,
+    LogicalOperator, MemberExpression, ObjectPropertyKind, PropertyKey, Statement,
+    VariableDeclaration,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -34,13 +35,21 @@ const MAX_EVAL_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum expression nodes visited while scanning `require(...)` calls.
 const MAX_REQUIRE_SCAN_NODES: usize = 65_536;
 
+#[derive(Clone, Copy)]
+enum LocalFn<'a> {
+    Function(&'a Function<'a>),
+    Arrow(&'a ArrowFunctionExpression<'a>),
+}
+
 /// Local identifier bindings imported from specific tool packages that carry semantic options.
 struct ConfigEvalCtx<'a> {
-    fns: FxHashMap<&'a str, &'a Function<'a>>,
+    fns: FxHashMap<&'a str, LocalFn<'a>>,
     rollup_babel_fns: FxHashSet<&'a str>,
     import_x_bindings: FxHashSet<&'a str>,
     import_x_flat_configs: FxHashSet<&'a str>,
+    next_intl_fns: FxHashSet<&'a str>,
     extra_imports: FxHashSet<String>,
+    extra_entries: Vec<String>,
     /// Variable bindings whose evaluated value came from a resolved-local path expression
     /// (`path.resolve`, `path.join`, `new URL`, `__dirname`, `require.resolve("./...")`).
     local_path_vars: FxHashSet<String>,
@@ -57,7 +66,9 @@ impl Default for ConfigEvalCtx<'_> {
             rollup_babel_fns: FxHashSet::default(),
             import_x_bindings: FxHashSet::default(),
             import_x_flat_configs: FxHashSet::default(),
+            next_intl_fns: FxHashSet::default(),
             extra_imports: FxHashSet::default(),
+            extra_entries: Vec::new(),
             local_path_vars: FxHashSet::default(),
             saw_local_path: false,
             remaining_nodes: MAX_EVAL_NODES,
@@ -203,6 +214,8 @@ pub struct JsConfigEval {
     pub value: Value,
     /// Bare npm package names imported via static `import`/`export` or `require(...)`.
     pub imports: Vec<String>,
+    /// Extra relative entry paths discovered from plugin factory calls (e.g. `createNextIntlPlugin`).
+    pub extra_entries: Vec<String>,
 }
 
 /// Parse a JS/TS configuration file and statically evaluate its exported config value.
@@ -254,6 +267,10 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                     }
                     _ => {}
                 }
+            } else if spec == "next-intl/plugin"
+                && matches!(entry.import_name, ImportImportName::Default(_))
+            {
+                ctx.next_intl_fns.insert(local);
             }
         }
     }
@@ -264,7 +281,8 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                 if let Some(id) = &f.id
                     && f.body.is_some()
                 {
-                    ctx.fns.insert(id.name.as_str(), f.as_ref());
+                    ctx.fns
+                        .insert(id.name.as_str(), LocalFn::Function(f.as_ref()));
                 }
             }
             Statement::ExportDeclaration(exp) => {
@@ -272,7 +290,8 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                     && let Some(id) = &f.id
                     && f.body.is_some()
                 {
-                    ctx.fns.insert(id.name.as_str(), f.as_ref());
+                    ctx.fns
+                        .insert(id.name.as_str(), LocalFn::Function(f.as_ref()));
                 }
             }
             _ => {}
@@ -283,7 +302,7 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
     let mut exported: Option<Value> = None;
 
     fn eval_top_var_decl<'a>(
-        decl: &VariableDeclaration<'a>,
+        decl: &'a VariableDeclaration<'a>,
         env: &mut FxHashMap<String, Value>,
         import_set: &mut FxHashSet<String>,
         ctx: &mut ConfigEvalCtx<'a>,
@@ -293,6 +312,16 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
                 collect_requires(init, import_set);
                 record_cjs_plugin_binding(&d.id, init, ctx);
                 if let Some(id) = d.id.get_binding_identifier() {
+                    match init.without_parentheses() {
+                        Expression::ArrowFunctionExpression(f) => {
+                            ctx.fns.insert(id.name.as_str(), LocalFn::Arrow(f.as_ref()));
+                        }
+                        Expression::FunctionExpression(f) if f.body.is_some() => {
+                            ctx.fns
+                                .insert(id.name.as_str(), LocalFn::Function(f.as_ref()));
+                        }
+                        _ => {}
+                    }
                     let prev_local = std::mem::replace(&mut ctx.saw_local_path, false);
                     let val = eval_expr(init, EvalEnv::root(env), ctx, 0);
                     let was_local = std::mem::replace(&mut ctx.saw_local_path, prev_local);
@@ -364,8 +393,8 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
             Statement::ExpressionStatement(expr_stmt) => {
                 collect_requires(&expr_stmt.expression, &mut import_set);
                 if let Expression::AssignmentExpression(assign) = &expr_stmt.expression {
-                    if is_cjs_export_target(&assign.left) {
-                        exported = Some(eval_expr(&assign.right, EvalEnv::root(&env), &mut ctx, 0));
+                    if let Some(rhs) = cjs_export_rhs(assign) {
+                        exported = Some(eval_expr(rhs, EvalEnv::root(&env), &mut ctx, 0));
                     } else if assign.operator == AssignmentOperator::Assign
                         && let Some((root, path)) = static_assignment_path(&assign.left)
                     {
@@ -391,9 +420,11 @@ pub fn eval_js_config(path: &Path, source: &str, allocator: &Allocator) -> JsCon
     import_set.extend(ctx.extra_imports);
     let mut imports: Vec<String> = import_set.into_iter().collect();
     imports.sort();
+    let extra_entries = normalize_and_dedup_entries(ctx.extra_entries);
     JsConfigEval {
         value: exported.unwrap_or(Value::Null),
         imports,
+        extra_entries,
     }
 }
 
@@ -414,7 +445,16 @@ fn record_cjs_plugin_binding<'a>(
     let Some(Argument::StringLiteral(s)) = call.arguments.first() else {
         return;
     };
-    let Some(pkg) = s.value.as_str().and_then(bare_package_name) else {
+    let Some(raw_spec) = s.value.as_str() else {
+        return;
+    };
+    if raw_spec == "next-intl/plugin"
+        && let Some(bind) = id.get_binding_identifier()
+    {
+        ctx.next_intl_fns.insert(bind.name.as_str());
+        return;
+    }
+    let Some(pkg) = bare_package_name(raw_spec) else {
         return;
     };
     if pkg == "@rollup/plugin-babel" || pkg == "rollup-plugin-babel" {
@@ -490,6 +530,27 @@ fn set_nested_property(target: &mut Value, path: &[String], val: Value) {
         }
         set_nested_property(entry, rest, val);
     }
+}
+
+/// Return the RHS of `module.exports = rhs`, `exports.default = rhs`, or chained
+/// `exports = module.exports = rhs`.
+fn cjs_export_rhs<'a>(
+    assign: &'a oxc_ast::ast::AssignmentExpression<'a>,
+) -> Option<&'a Expression<'a>> {
+    if is_cjs_export_target(&assign.left) {
+        return Some(&assign.right);
+    }
+    if assign.operator == AssignmentOperator::Assign
+        && matches!(
+            &assign.left,
+            AssignmentTarget::AssignmentTargetIdentifier(id) if id.name == "exports"
+        )
+        && let Expression::AssignmentExpression(inner) = assign.right.without_parentheses()
+        && is_cjs_export_target(&inner.left)
+    {
+        return Some(&inner.right);
+    }
+    None
 }
 
 fn is_cjs_export_target(target: &AssignmentTarget<'_>) -> bool {
@@ -866,8 +927,53 @@ fn eval_expr(
                 _ => Value::Null,
             }
         }
+        Expression::ConditionalExpression(cond) => {
+            let cons = eval_expr(&cond.consequent, env, ctx, depth + 1);
+            let alt = eval_expr(&cond.alternate, env, ctx, depth + 1);
+            combine_branch_values(cons, alt)
+        }
+        Expression::LogicalExpression(log) => match log.operator {
+            LogicalOperator::And => eval_expr(&log.right, env, ctx, depth + 1),
+            LogicalOperator::Or | LogicalOperator::Coalesce => {
+                let left = eval_expr(&log.left, env, ctx, depth + 1);
+                let right = eval_expr(&log.right, env, ctx, depth + 1);
+                combine_branch_values(left, right)
+            }
+        },
         Expression::CallExpression(call) => eval_call(call, env, ctx, depth + 1),
         _ => Value::Null,
+    }
+}
+
+/// Merge two static conditional/fallback branches so extractors inspect both possibilities
+/// (e.g. `process.env.CI ? 'github' : 'list'` or conditional plugin arrays).
+fn combine_branch_values(a: Value, b: Value) -> Value {
+    match (a, b) {
+        (Value::Null, v) | (v, Value::Null) => v,
+        (Value::Array(mut xs), Value::Array(ys)) => {
+            xs.extend(ys);
+            Value::Array(xs)
+        }
+        (Value::Array(mut xs), other) => {
+            xs.push(other);
+            Value::Array(xs)
+        }
+        (other, Value::Array(mut ys)) => {
+            ys.insert(0, other);
+            Value::Array(ys)
+        }
+        (Value::Object(mut ma), Value::Object(mb)) => {
+            for (k, vb) in mb {
+                if let Some(va) = ma.remove(&k) {
+                    ma.insert(k, combine_branch_values(va, vb));
+                } else {
+                    ma.insert(k, vb);
+                }
+            }
+            Value::Object(ma)
+        }
+        (va, vb) if va == vb => va,
+        (va, vb) => Value::Array(vec![va, vb]),
     }
 }
 
@@ -1104,20 +1210,63 @@ fn eval_call(
         }
     }
 
-    // Call to a local function declaration in the same config file (e.g. `export default buildConfig()`)
+    // `createNextIntlPlugin("./src/i18n/request.ts")`
     if let Expression::Identifier(id) = call.callee.without_parentheses()
         && !env.locals.is_some_and(|l| l.contains_key(id.name.as_str()))
-        && let Some(&func) = ctx.fns.get(id.name.as_str())
-        && let Some(body) = func.body.as_deref()
+        && ctx.next_intl_fns.contains(id.name.as_str())
     {
-        let (call_locals, has_unbound_param) =
-            bind_function_params(func, &call.arguments, env, ctx, depth + 1);
-        let fn_env = match &call_locals {
-            Some(locals) => EvalEnv::with_locals(env.top, locals),
-            None => EvalEnv::root(env.top),
+        if let Some(first) = call.arguments.first().and_then(Argument::as_expression)
+            && let Value::String(path) = eval_expr(first, env, ctx, depth + 1)
+        {
+            let norm = normalize_rel_path(&path);
+            if !norm.is_empty() && !norm.starts_with("..") {
+                ctx.extra_entries.push(norm);
+            }
+        }
+        return Value::Null;
+    }
+
+    // Call to a local function/arrow declaration in the same config file (e.g. `export default buildConfig()`)
+    if let Expression::Identifier(id) = call.callee.without_parentheses()
+        && !env.locals.is_some_and(|l| l.contains_key(id.name.as_str()))
+        && let Some(&local_fn) = ctx.fns.get(id.name.as_str())
+    {
+        let (params, res) = match local_fn {
+            LocalFn::Function(func) => {
+                let Some(body) = func.body.as_deref() else {
+                    return Value::Null;
+                };
+                let (call_locals, has_unbound_param) =
+                    bind_function_params(&func.params, &call.arguments, env, ctx, depth + 1);
+                let fn_env = match &call_locals {
+                    Some(locals) => EvalEnv::with_locals(env.top, locals),
+                    None => EvalEnv::root(env.top),
+                };
+                (
+                    has_unbound_param,
+                    eval_function_body(body, fn_env, ctx, depth + 1),
+                )
+            }
+            LocalFn::Arrow(arrow) => {
+                let (call_locals, has_unbound_param) =
+                    bind_function_params(&arrow.params, &call.arguments, env, ctx, depth + 1);
+                let fn_env = match &call_locals {
+                    Some(locals) => EvalEnv::with_locals(env.top, locals),
+                    None => EvalEnv::root(env.top),
+                };
+                let val = match &arrow.body {
+                    ArrowFunctionBody::FunctionBody(body) => {
+                        eval_function_body(body, fn_env, ctx, depth + 1)
+                    }
+                    other => other
+                        .as_expression()
+                        .map(|e| eval_expr(e, fn_env, ctx, depth + 1))
+                        .unwrap_or(Value::Null),
+                };
+                (has_unbound_param, val)
+            }
         };
-        let res = eval_function_body(body, fn_env, ctx, depth + 1);
-        let empty_with_unbound = has_unbound_param
+        let empty_with_unbound = params
             && match &res {
                 Value::Object(m) => m.is_empty(),
                 Value::Array(a) => a.is_empty(),
@@ -1322,18 +1471,18 @@ fn shadow_pattern_names(pattern: &BindingPattern<'_>, local_env: &mut FxHashMap<
 /// shadows same-named top-level bindings with `Null`.
 /// Returns `(Option<call_locals>, has_unbound_param)`.
 fn bind_function_params(
-    func: &Function<'_>,
+    params: &FormalParameters<'_>,
     args: &[Argument<'_>],
     caller_env: EvalEnv<'_>,
     ctx: &mut ConfigEvalCtx<'_>,
     depth: u8,
 ) -> (Option<FxHashMap<String, Value>>, bool) {
-    if func.params.items.is_empty() && func.params.rest.is_none() {
+    if params.items.is_empty() && params.rest.is_none() {
         return (None, false);
     }
     let mut local_env: FxHashMap<String, Value> = FxHashMap::default();
-    let mut has_unbound = func.params.rest.is_some();
-    for (idx, param) in func.params.items.iter().enumerate() {
+    let mut has_unbound = params.rest.is_some();
+    for (idx, param) in params.items.iter().enumerate() {
         let arg_val = args
             .get(idx)
             .and_then(Argument::as_expression)
@@ -1350,7 +1499,7 @@ fn bind_function_params(
             has_unbound = true;
         }
     }
-    if let Some(rest) = &func.params.rest {
+    if let Some(rest) = &params.rest {
         shadow_pattern_names(&rest.rest.argument, &mut local_env);
     }
     (Some(local_env), has_unbound)
@@ -1514,7 +1663,7 @@ fn extract_jest_object(
         return;
     };
 
-    // Single string fields (path or package)
+    // Single string fields (path or package, or conditional string alternatives)
     for key in [
         "globalSetup",
         "globalTeardown",
@@ -1527,18 +1676,18 @@ fn extract_jest_object(
         "prettierPath",
         "preset",
     ] {
-        if let Some(s) = obj.get(key).and_then(Value::as_str) {
-            classify_jest_ref(s, entries, packages);
+        if let Some(val) = obj.get(key) {
+            for_each_str_value(val, |s| classify_jest_ref(s, entries, packages));
         }
     }
 
     // `testEnvironment`
-    if let Some(env) = obj.get("testEnvironment").and_then(Value::as_str) {
-        match env {
+    if let Some(env_val) = obj.get("testEnvironment") {
+        for_each_str_value(env_val, |env| match env {
             "node" => {}
             "jsdom" => packages.push("jest-environment-jsdom".to_string()),
             other => classify_jest_ref(other, entries, packages),
-        }
+        });
     }
 
     // String array fields
@@ -1552,35 +1701,75 @@ fn extract_jest_object(
         }
     }
 
-    // `reporters` and `watchPlugins`: string or `[string, options]`
+    // `reporters` and `watchPlugins`: string or `[string, options]` (and conditional alternatives)
     for key in ["reporters", "watchPlugins"] {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
             for item in arr {
-                let s = item.as_str().or_else(|| {
-                    item.as_array()
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                });
-                if let Some(s) = s {
+                let mut push_ref = |s: &str| {
                     if key == "reporters" && matches!(s, "default" | "summary" | "github-actions") {
-                        continue;
+                        return;
                     }
                     classify_jest_ref(s, entries, packages);
+                };
+                match item {
+                    Value::String(s) => push_ref(s),
+                    Value::Array(a) => {
+                        for el in a {
+                            if let Some(s) = el.as_str() {
+                                push_ref(s);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    // `transform`: `{ pattern: string | [string, options] }`
+    // `transform`: `{ pattern: string | [string, options] }` (and conditional alternatives)
     if let Some(map) = obj.get("transform").and_then(Value::as_object) {
-        for v in map.values() {
-            let s = v
-                .as_str()
-                .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str));
-            if let Some(s) = s {
-                classify_jest_ref(s, entries, packages);
+        let mut handle_transform = |v: &Value| match v {
+            Value::String(s) => classify_jest_ref(s, entries, packages),
+            Value::Array(a) => {
+                // `combine_branch_values` concatenates conditional `[transformer, options]`
+                // tuples into one flat array (e.g. `[t1, opts1, t2, opts2]`), so walk every
+                // element and pair each string transformer with an immediately following options
+                // object.
+                let mut i = 0;
+                while i < a.len() {
+                    match &a[i] {
+                        Value::String(s) => {
+                            classify_jest_ref(s, entries, packages);
+                            if let Some(opts) = a.get(i + 1).filter(|v| v.is_object()) {
+                                extract_jest_transformer_options(s, opts, entries, packages);
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        Value::Array(inner) => {
+                            if let Some(s) = inner.first().and_then(Value::as_str) {
+                                classify_jest_ref(s, entries, packages);
+                                if let Some(opts) = inner.get(1) {
+                                    extract_jest_transformer_options(s, opts, entries, packages);
+                                }
+                            }
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
             }
+            _ => {}
+        };
+        for v in map.values() {
+            handle_transform(v);
         }
+    }
+
+    // Legacy `globals["ts-jest"]` transformer options.
+    if let Some(ts_jest) = obj.get("globals").and_then(|g| g.get("ts-jest")) {
+        extract_jest_transformer_options("ts-jest", ts_jest, entries, packages);
     }
 
     // `moduleNameMapper`: `{ pattern: string | string[] }` (skip `$1`..`$9` regex backrefs)
@@ -1604,6 +1793,69 @@ fn extract_jest_object(
                 extract_jest_object(proj, entries, packages, depth + 1);
             }
         }
+    }
+}
+
+fn extract_jest_transformer_options(
+    transformer: &str,
+    opts: &Value,
+    entries: &mut Vec<String>,
+    packages: &mut Vec<String>,
+) {
+    let pkg = bare_package_name(transformer);
+    match pkg.as_deref() {
+        Some("babel-jest") => {
+            extract_babel_object(opts, entries, packages, 0);
+        }
+        Some("@swc/jest") => {
+            if let Some(jsc) = opts.get("jsc") {
+                if jsc.get("externalHelpers").and_then(Value::as_bool) == Some(true) {
+                    packages.push("@swc/helpers".to_string());
+                }
+                if let Some(plugins) = jsc
+                    .get("experimental")
+                    .and_then(|e| e.get("plugins"))
+                    .and_then(Value::as_array)
+                {
+                    for item in plugins {
+                        let raw = item.as_str().or_else(|| {
+                            item.as_array()
+                                .and_then(|a| a.first())
+                                .and_then(Value::as_str)
+                        });
+                        if let Some(s) = raw {
+                            classify_jest_ref(s, entries, packages);
+                        }
+                    }
+                }
+            }
+        }
+        Some("ts-jest" | "jest-preset-angular") => {
+            if let Some(babel) = opts.get("babelConfig") {
+                match babel {
+                    Value::Object(_) => extract_babel_object(babel, entries, packages, 0),
+                    Value::String(s) => classify_jest_ref(s, entries, packages),
+                    _ => {}
+                }
+            }
+            if let Some(ast_t) = opts.get("astTransformers").and_then(Value::as_object) {
+                for phase in ["before", "after", "afterDeclarations"] {
+                    if let Some(arr) = ast_t.get(phase).and_then(Value::as_array) {
+                        for item in arr {
+                            let raw = item.as_str().or_else(|| {
+                                item.as_object()
+                                    .and_then(|o| o.get("path"))
+                                    .and_then(Value::as_str)
+                            });
+                            if let Some(s) = raw {
+                                classify_jest_ref(s, entries, packages);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1702,14 +1954,14 @@ fn extract_vitest_test_block(
         }
     }
 
-    if let Some(env) = obj.get("environment").and_then(Value::as_str) {
-        match env {
+    if let Some(env_val) = obj.get("environment") {
+        for_each_str_value(env_val, |env| match env {
             "node" | "threads" | "forks" | "vmThreads" | "vmForks" => {}
             "jsdom" => packages.push("jsdom".to_string()),
             "happy-dom" => packages.push("happy-dom".to_string()),
             "edge-runtime" => packages.push("@edge-runtime/vm".to_string()),
             other => classify_rel_or_pkg(other, entries, packages),
-        }
+        });
     }
 
     if let Some(reporters) = obj.get("reporters") {
@@ -1752,21 +2004,17 @@ fn extract_vitest_test_block(
         }
     }
 
-    if let Some(runner) = obj.get("runner").and_then(Value::as_str) {
-        classify_rel_or_pkg(runner, entries, packages);
+    if let Some(runner) = obj.get("runner") {
+        for_each_str_value(runner, |r| classify_rel_or_pkg(r, entries, packages));
     }
 
-    if let Some(seq) = obj
-        .get("sequence")
-        .and_then(|s| s.get("sequencer"))
-        .and_then(Value::as_str)
-    {
-        classify_rel_or_pkg(seq, entries, packages);
+    if let Some(seq) = obj.get("sequence").and_then(|s| s.get("sequencer")) {
+        for_each_str_value(seq, |s| classify_rel_or_pkg(s, entries, packages));
     }
 
     if let Some(cov) = obj.get("coverage") {
-        if let Some(provider) = cov.get("provider").and_then(Value::as_str) {
-            match provider {
+        if let Some(provider_val) = cov.get("provider") {
+            for_each_str_value(provider_val, |provider| match provider {
                 "v8" => packages.push("@vitest/coverage-v8".to_string()),
                 "istanbul" => packages.push("@vitest/coverage-istanbul".to_string()),
                 "custom" => {}
@@ -1775,24 +2023,39 @@ fn extract_vitest_test_block(
                         packages.push(pkg);
                     }
                 }
-            }
+            });
         }
-        if let Some(custom) = cov.get("customProviderModule").and_then(Value::as_str) {
-            classify_rel_or_pkg(custom, entries, packages);
+        if let Some(custom) = cov.get("customProviderModule") {
+            for_each_str_value(custom, |c| classify_rel_or_pkg(c, entries, packages));
         }
     }
 
-    if let Some(provider) = obj
-        .get("browser")
-        .and_then(|b| b.get("provider"))
-        .and_then(Value::as_str)
-    {
-        match provider {
-            "playwright" => packages.push("playwright".to_string()),
-            "webdriverio" => packages.push("webdriverio".to_string()),
-            other => {
-                if let Some(pkg) = bare_package_name(other) {
-                    packages.push(pkg);
+    if let Some(browser) = obj.get("browser") {
+        if let Some(provider_val) = browser.get("provider") {
+            for_each_str_value(provider_val, |provider| match provider {
+                "playwright" => packages.push("playwright".to_string()),
+                "webdriverio" => packages.push("webdriverio".to_string()),
+                other => {
+                    if let Some(pkg) = bare_package_name(other) {
+                        packages.push(pkg);
+                    }
+                }
+            });
+        }
+        if let Some(instances) = browser.get("instances").and_then(Value::as_array) {
+            for inst in instances {
+                extract_vitest_test_block(inst, entries, packages, depth + 1);
+                for key in ["include", "testMatch"] {
+                    if let Some(v) = inst.get(key) {
+                        let mut items = vec![];
+                        collect_string_leaves(v, &mut items);
+                        for s in items {
+                            let norm = normalize_rel_path(&s);
+                            if !norm.is_empty() && !norm.starts_with("..") {
+                                entries.push(norm);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1813,7 +2076,7 @@ pub fn extract_playwright_config(val: &Value, imports: &[String]) -> ToolConfigF
     let mut packages: Vec<String> = imports.to_vec();
 
     if let Some(obj) = val.as_object() {
-        for key in ["globalSetup", "globalTeardown"] {
+        for key in ["globalSetup", "globalTeardown", "stylePath"] {
             if let Some(v) = obj.get(key) {
                 let mut items = vec![];
                 collect_string_leaves(v, &mut items);
@@ -1825,14 +2088,28 @@ pub fn extract_playwright_config(val: &Value, imports: &[String]) -> ToolConfigF
                 }
             }
         }
+        if let Some(style_path) = obj
+            .get("expect")
+            .and_then(|e| e.get("toHaveScreenshot"))
+            .and_then(|t| t.get("stylePath"))
+        {
+            let mut items = vec![];
+            collect_string_leaves(style_path, &mut items);
+            for s in items {
+                let norm = normalize_rel_path(&s);
+                if !norm.is_empty() && norm != "." {
+                    entries.push(norm);
+                }
+            }
+        }
 
-        if let Some(dir) = obj.get("testDir").and_then(Value::as_str) {
-            push_playwright_test_dir(dir, &mut entries);
+        if let Some(dir) = obj.get("testDir") {
+            for_each_str_value(dir, |d| push_playwright_test_dir(d, &mut entries));
         }
         if let Some(projects) = obj.get("projects").and_then(Value::as_array) {
             for proj in projects {
-                if let Some(dir) = proj.get("testDir").and_then(Value::as_str) {
-                    push_playwright_test_dir(dir, &mut entries);
+                if let Some(dir) = proj.get("testDir") {
+                    for_each_str_value(dir, |d| push_playwright_test_dir(d, &mut entries));
                 }
             }
         }
@@ -1903,7 +2180,17 @@ pub fn extract_storybook_config(val: &Value, imports: &[String]) -> ToolConfigFa
             for item in stories {
                 match item {
                     Value::String(s) => {
-                        let resolved = resolve_from_storybook_dir(&convert_extglob(s));
+                        let expanded = if !s.contains(['*', '?', '{', '['])
+                            && !s.rsplit('/').next().is_some_and(|seg| seg.contains('.'))
+                        {
+                            format!(
+                                "{}/**/*.stories.@(mdx|tsx|ts|jsx|js)",
+                                s.trim_end_matches('/')
+                            )
+                        } else {
+                            s.clone()
+                        };
+                        let resolved = resolve_from_storybook_dir(&convert_extglob(&expanded));
                         if !resolved.is_empty() {
                             entries.push(resolved);
                         }
@@ -2287,10 +2574,43 @@ pub fn extract_tsconfig(val: &Value) -> ToolConfigFact {
                 if let Some(name) = p.get("name").and_then(Value::as_str) {
                     push_pkg(&mut packages, name);
                 }
+                if let Some(transform) = p.get("transform").and_then(Value::as_str) {
+                    push_pkg(&mut packages, transform);
+                }
             }
         }
         if let Some(jsx) = co.get("jsxImportSource").and_then(Value::as_str) {
             push_pkg(&mut packages, jsx);
+        }
+        if co.get("importHelpers").and_then(Value::as_bool) == Some(true) {
+            packages.push("tslib".to_string());
+        }
+    }
+
+    let mut entries: Vec<String> = Vec::new();
+    if let Some(ts_node) = val.get("ts-node").and_then(Value::as_object) {
+        if let Some(req) = ts_node.get("require") {
+            let mut items = vec![];
+            collect_string_leaves(req, &mut items);
+            for s in items {
+                classify_rel_or_pkg(&s, &mut entries, &mut packages);
+            }
+        }
+        for key in ["compiler", "transpiler"] {
+            if let Some(s) = ts_node.get(key).and_then(Value::as_str) {
+                classify_rel_or_pkg(s, &mut entries, &mut packages);
+                if key == "transpiler" && s.contains("swc") {
+                    packages.push("@swc/helpers".to_string());
+                }
+            }
+        }
+        if ts_node
+            .get("compilerOptions")
+            .and_then(|co| co.get("importHelpers"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            packages.push("tslib".to_string());
         }
     }
 
@@ -2298,7 +2618,7 @@ pub fn extract_tsconfig(val: &Value) -> ToolConfigFact {
     packages.dedup();
     ToolConfigFact {
         convention: "typescript".to_string(),
-        entries: vec![],
+        entries: normalize_and_dedup_entries(entries),
         packages,
         bins: vec![],
     }
@@ -2799,25 +3119,523 @@ pub fn extract_next_config(val: &Value, imports: &[String]) -> ToolConfigFact {
                 entries.push(norm);
             }
         }
-        if let Some(Value::Array(swc_plugins)) =
-            obj.get("experimental").and_then(|e| e.get("swcPlugins"))
-        {
-            for item in swc_plugins {
-                let raw = item.as_str().or_else(|| {
-                    item.as_array()
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                });
-                if let Some(s) = raw
-                    && let Some(pkg) = bare_package_name(s)
-                {
-                    packages.push(pkg);
+        if let Some(exp) = obj.get("experimental") {
+            if let Some(Value::Array(arr)) = exp.get("serverComponentsExternalPackages") {
+                for item in arr {
+                    if let Some(s) = item.as_str()
+                        && let Some(pkg) = bare_package_name(s)
+                    {
+                        packages.push(pkg);
+                    }
                 }
             }
+            if let Some(Value::Array(swc_plugins)) = exp.get("swcPlugins") {
+                for item in swc_plugins {
+                    let raw = item.as_str().or_else(|| {
+                        item.as_array()
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                    });
+                    if let Some(s) = raw
+                        && let Some(pkg) = bare_package_name(s)
+                    {
+                        packages.push(pkg);
+                    }
+                }
+            }
+        }
+        if let Some(wp) = obj.get("webpack") {
+            let wp_fact = extract_webpack_config("next", wp, &[]);
+            entries.extend(wp_fact.entries);
+            packages.extend(wp_fact.packages);
         }
     }
 
     finish_fact("next", entries, packages)
+}
+
+/// Extract entries (`entry`) and optional `publint`/`attw` packages from `tsdown.config.*`.
+pub fn extract_tsdown_config(val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut fact = extract_generic_config("tsdown", val, imports, &["entry"], &[]);
+    let mut check_obj = |obj: &Map<String, Value>| {
+        if obj
+            .get("publint")
+            .is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null))
+        {
+            fact.packages.push("publint".to_string());
+        }
+        if obj
+            .get("attw")
+            .is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null))
+        {
+            fact.packages.push("@arethetypeswrong/core".to_string());
+        }
+    };
+    match val {
+        Value::Object(obj) => check_obj(obj),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Value::Object(obj) = item {
+                    check_obj(obj);
+                }
+            }
+        }
+        _ => {}
+    }
+    finish_fact("tsdown", fact.entries, fact.packages)
+}
+
+/// Extract `entryPoints` (string, string[], object map, or `{ in, out }[]`) from `esbuild.config.*`.
+pub fn extract_esbuild_config(val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut entries = Vec::new();
+    let packages = imports.to_vec();
+    let mut collect_ep = |ep: &Value| match ep {
+        Value::String(s) => {
+            let norm = normalize_rel_path(s);
+            if !norm.is_empty() && !norm.starts_with("..") {
+                entries.push(norm);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let raw = item.as_str().or_else(|| {
+                    item.as_object()
+                        .and_then(|o| o.get("in"))
+                        .and_then(Value::as_str)
+                });
+                if let Some(s) = raw {
+                    let norm = normalize_rel_path(s);
+                    if !norm.is_empty() && !norm.starts_with("..") {
+                        entries.push(norm);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                if let Some(s) = v.as_str() {
+                    let norm = normalize_rel_path(s);
+                    if !norm.is_empty() && !norm.starts_with("..") {
+                        entries.push(norm);
+                    }
+                }
+            }
+        }
+        _ => {}
+    };
+    match val {
+        Value::Object(obj) => {
+            if let Some(ep) = obj.get("entryPoints") {
+                collect_ep(ep);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(ep) = item.get("entryPoints") {
+                    collect_ep(ep);
+                }
+            }
+        }
+        _ => {}
+    }
+    finish_fact("esbuild", entries, packages)
+}
+
+/// Extract plugins and `conventional-changelog-<preset>` packages from semantic-release configs.
+pub fn extract_semantic_release_config(val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut entries = Vec::new();
+    let mut packages: Vec<String> = imports.to_vec();
+    let push_preset = |preset: &str, packages: &mut Vec<String>| {
+        let trimmed = preset.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(pkg) = bare_package_name(trimmed) {
+            if pkg.starts_with("conventional-changelog-") {
+                packages.push(pkg);
+            } else {
+                packages.push(format!("conventional-changelog-{pkg}"));
+            }
+        }
+    };
+    if let Some(obj) = val.as_object() {
+        if let Some(ext) = obj.get("extends") {
+            let mut items = vec![];
+            collect_string_leaves(ext, &mut items);
+            for s in items {
+                classify_rel_or_pkg(&s, &mut entries, &mut packages);
+            }
+        }
+        if let Some(preset) = obj.get("preset") {
+            for_each_str_value(preset, |p| push_preset(p, &mut packages));
+        }
+        if let Some(plugins) = obj.get("plugins").and_then(Value::as_array) {
+            for item in plugins {
+                let (name, opts) = match item {
+                    Value::String(s) => (Some(s.as_str()), None),
+                    Value::Array(a) => (a.first().and_then(Value::as_str), a.get(1)),
+                    _ => (None, None),
+                };
+                if let Some(s) = name {
+                    classify_rel_or_pkg(s, &mut entries, &mut packages);
+                }
+                if let Some(preset) = opts.and_then(|o| o.get("preset")).and_then(Value::as_str) {
+                    push_preset(preset, &mut packages);
+                }
+            }
+        }
+    }
+    finish_fact("semantic-release", entries, packages)
+}
+
+/// Extract builder packages, asset/style packages, and custom webpack configs from `angular.json`.
+pub fn extract_angular_json(val: &Value) -> ToolConfigFact {
+    let mut entries = Vec::new();
+    let mut packages = Vec::new();
+    let push_nm_or_pkg = |raw: &str, packages: &mut Vec<String>| {
+        let stripped = raw.trim().strip_prefix("./").unwrap_or(raw.trim());
+        if let Some(rest) = stripped.strip_prefix("node_modules/") {
+            if let Some(pkg) = bare_package_name(rest) {
+                packages.push(pkg);
+            }
+        } else if !stripped.starts_with('/')
+            && !stripped.starts_with('.')
+            && let Some(pkg) = bare_package_name(stripped)
+        {
+            packages.push(pkg);
+        }
+    };
+    let inspect_options =
+        |opts: &Map<String, Value>, entries: &mut Vec<String>, packages: &mut Vec<String>| {
+            for key in ["main", "browser", "server", "tsConfig"] {
+                if let Some(s) = opts.get(key).and_then(Value::as_str) {
+                    let norm = normalize_rel_path(s);
+                    if !norm.is_empty() && !norm.starts_with("..") {
+                        entries.push(norm);
+                    }
+                }
+            }
+            if let Some(cw) = opts
+                .get("customWebpackConfig")
+                .and_then(|c| c.get("path"))
+                .and_then(Value::as_str)
+            {
+                let norm = normalize_rel_path(cw);
+                if !norm.is_empty() && !norm.starts_with("..") {
+                    entries.push(norm);
+                }
+            }
+            for key in ["styles", "scripts", "polyfills"] {
+                if let Some(v) = opts.get(key) {
+                    let items: Vec<&str> = match v {
+                        Value::String(s) => vec![s.as_str()],
+                        Value::Array(arr) => arr
+                            .iter()
+                            .filter_map(|item| {
+                                item.as_str().or_else(|| {
+                                    item.as_object()
+                                        .and_then(|o| o.get("input"))
+                                        .and_then(Value::as_str)
+                                })
+                            })
+                            .collect(),
+                        _ => vec![],
+                    };
+                    for s in items {
+                        let trimmed = s.trim();
+                        if let Some(rest) = trimmed
+                            .strip_prefix("./")
+                            .unwrap_or(trimmed)
+                            .strip_prefix("node_modules/")
+                        {
+                            if let Some(pkg) = bare_package_name(rest) {
+                                packages.push(pkg);
+                            }
+                        } else if trimmed.contains('/') && !trimmed.starts_with('@') {
+                            // Workspace file path (e.g. `src/styles.scss`) — credit as entry, not pkg.
+                            let norm = normalize_rel_path(trimmed);
+                            if !norm.is_empty() && !norm.starts_with("..") {
+                                entries.push(norm);
+                            }
+                        } else {
+                            push_nm_or_pkg(trimmed, packages);
+                        }
+                    }
+                }
+            }
+            if let Some(assets) = opts.get("assets").and_then(Value::as_array) {
+                for item in assets {
+                    let raw = item.as_str().or_else(|| {
+                        item.as_object()
+                            .and_then(|o| o.get("input"))
+                            .and_then(Value::as_str)
+                    });
+                    if let Some(s) = raw
+                        && let Some(rest) = s
+                            .trim()
+                            .strip_prefix("./")
+                            .unwrap_or(s.trim())
+                            .strip_prefix("node_modules/")
+                        && let Some(pkg) = bare_package_name(rest)
+                    {
+                        packages.push(pkg);
+                    }
+                }
+            }
+            if let Some(inc) = opts
+                .get("stylePreprocessorOptions")
+                .and_then(|s| s.get("includePaths"))
+                .and_then(Value::as_array)
+            {
+                for item in inc {
+                    if let Some(s) = item.as_str()
+                        && let Some(rest) = s
+                            .trim()
+                            .strip_prefix("./")
+                            .unwrap_or(s.trim())
+                            .strip_prefix("node_modules/")
+                        && let Some(pkg) = bare_package_name(rest)
+                    {
+                        packages.push(pkg);
+                    }
+                }
+            }
+        };
+
+    if let Some(projects) = val.get("projects").and_then(Value::as_object) {
+        for proj in projects.values() {
+            if let Some(arch) = proj.get("architect").and_then(Value::as_object) {
+                for target in arch.values() {
+                    if let Some(builder) = target.get("builder").and_then(Value::as_str)
+                        && let Some((pkg_part, _)) = builder.split_once(':')
+                    {
+                        if is_relative_path(pkg_part) {
+                            let norm = normalize_rel_path(pkg_part);
+                            if !norm.is_empty() && !norm.starts_with("..") {
+                                entries.push(norm);
+                            }
+                        } else if let Some(pkg) = bare_package_name(pkg_part) {
+                            packages.push(pkg);
+                        }
+                    }
+                    if let Some(opts) = target.get("options").and_then(Value::as_object) {
+                        inspect_options(opts, &mut entries, &mut packages);
+                    }
+                    if let Some(confs) = target.get("configurations").and_then(Value::as_object) {
+                        for c in confs.values() {
+                            if let Some(opts) = c.as_object() {
+                                inspect_options(opts, &mut entries, &mut packages);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    finish_fact("angular", entries, packages)
+}
+
+/// Extract `lib.entryFile` and `assets` from `ng-package.json`.
+pub fn extract_ng_package_json(val: &Value) -> ToolConfigFact {
+    let mut entries = Vec::new();
+    let mut packages = Vec::new();
+    if let Some(obj) = val.as_object() {
+        if let Some(entry_file) = obj
+            .get("lib")
+            .and_then(|l| l.get("entryFile"))
+            .and_then(Value::as_str)
+        {
+            let norm = normalize_rel_path(entry_file);
+            if !norm.is_empty() && !norm.starts_with("..") {
+                entries.push(norm);
+            }
+        }
+        if let Some(assets) = obj.get("assets").and_then(Value::as_array) {
+            for item in assets {
+                let raw = item.as_str().or_else(|| {
+                    item.as_object()
+                        .and_then(|o| o.get("input"))
+                        .and_then(Value::as_str)
+                });
+                if let Some(s) = raw {
+                    let trimmed = s.trim();
+                    if let Some(rest) = trimmed
+                        .strip_prefix("./")
+                        .unwrap_or(trimmed)
+                        .strip_prefix("node_modules/")
+                        && let Some(pkg) = bare_package_name(rest)
+                    {
+                        packages.push(pkg);
+                    }
+                }
+            }
+        }
+    }
+    finish_fact("angular", entries, packages)
+}
+
+/// Extract executor packages, webpack configs, and run-commands scripts from Nx `project.json`.
+pub fn extract_nx_project_json(val: &Value) -> (ToolConfigFact, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut packages = Vec::new();
+    let mut commands = Vec::new();
+    let collect_cmds = |opts: &Map<String, Value>, commands: &mut Vec<String>| {
+        for key in ["command", "commands"] {
+            if let Some(v) = opts.get(key) {
+                match v {
+                    Value::String(s) => commands.push(s.clone()),
+                    Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                commands.push(s.to_string());
+                            } else if let Some(s) = item.get("command").and_then(Value::as_str) {
+                                commands.push(s.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    let collect_webpack = |opts: &Map<String, Value>, entries: &mut Vec<String>| {
+        if let Some(p) = opts
+            .get("customWebpackConfig")
+            .and_then(|c| c.get("path"))
+            .and_then(Value::as_str)
+            .or_else(|| opts.get("extraWebpackConfig").and_then(Value::as_str))
+        {
+            let norm = normalize_rel_path(p);
+            if !norm.is_empty() && !norm.starts_with("..") {
+                entries.push(norm);
+            }
+        }
+    };
+    if let Some(targets) = val.get("targets").and_then(Value::as_object) {
+        for target in targets.values() {
+            if let Some(exec) = target.get("executor").and_then(Value::as_str)
+                && let Some((pkg_part, _)) = exec.split_once(':')
+                && let Some(pkg) = bare_package_name(pkg_part)
+            {
+                packages.push(pkg);
+            }
+            if let Some(obj) = target.as_object() {
+                collect_cmds(obj, &mut commands);
+                if let Some(opts) = obj.get("options").and_then(Value::as_object) {
+                    collect_cmds(opts, &mut commands);
+                    collect_webpack(opts, &mut entries);
+                }
+                if let Some(confs) = obj.get("configurations").and_then(Value::as_object) {
+                    for c in confs.values() {
+                        if let Some(opts) = c.as_object() {
+                            collect_cmds(opts, &mut commands);
+                            collect_webpack(opts, &mut entries);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (finish_fact("nx", entries, packages), commands)
+}
+
+/// Extract font packages from Astro config (`fonts` / `experimental.fonts`).
+pub fn extract_astro_config(val: &Value, imports: &[String]) -> ToolConfigFact {
+    let mut entries = Vec::new();
+    let mut packages: Vec<String> = imports.to_vec();
+    let fonts = val
+        .get("fonts")
+        .or_else(|| val.get("experimental").and_then(|e| e.get("fonts")));
+    if let Some(arr) = fonts.and_then(Value::as_array) {
+        for font in arr {
+            let Some(obj) = font.as_object() else {
+                continue;
+            };
+            if let Some(opts) = obj.get("options").and_then(Value::as_object) {
+                if let Some(pkg) = opts
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .and_then(bare_package_name)
+                {
+                    packages.push(pkg);
+                }
+                if let Some(variants) = opts.get("variants").and_then(Value::as_array) {
+                    for var in variants {
+                        if let Some(src) = var.get("src") {
+                            let mut items = vec![];
+                            collect_string_leaves(src, &mut items);
+                            for s in items {
+                                classify_rel_or_pkg(&s, &mut entries, &mut packages);
+                            }
+                        }
+                    }
+                }
+                // `fontProviders.npm({ remote: false })` loads `@fontsource/<kebab-name>`.
+                if opts.get("remote").and_then(Value::as_bool) == Some(false)
+                    && let Some(name) = obj.get("name").and_then(Value::as_str)
+                {
+                    let kebab: String = name
+                        .trim()
+                        .to_ascii_lowercase()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                        .collect();
+                    let kebab = kebab.trim_matches('-');
+                    if !kebab.is_empty() {
+                        packages.push(format!("@fontsource/{kebab}"));
+                    }
+                }
+            }
+        }
+    }
+    finish_fact("astro", entries, packages)
+}
+
+/// Extract plugins, commands, hooks, and helpClass from `package.json#oclif` or `.oclifrc`.
+pub fn extract_oclif_config(val: &Value) -> ToolConfigFact {
+    let mut entries = Vec::new();
+    let mut packages = Vec::new();
+    if let Some(obj) = val.as_object() {
+        for key in ["plugins", "devPlugins"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str()
+                        && let Some(pkg) = bare_package_name(s)
+                    {
+                        packages.push(pkg);
+                    }
+                }
+            }
+        }
+        if let Some(commands) = obj.get("commands") {
+            let mut items = vec![];
+            collect_string_leaves(commands, &mut items);
+            for s in items {
+                let norm = normalize_rel_path(&s);
+                if !norm.is_empty() && !norm.starts_with("..") {
+                    entries.push(format!("{norm}/**/*.{{js,ts,mjs,cjs,mts,cts}}"));
+                }
+            }
+        }
+        if let Some(hooks) = obj.get("hooks").and_then(Value::as_object) {
+            for v in hooks.values() {
+                let mut items = vec![];
+                collect_string_leaves(v, &mut items);
+                for s in items {
+                    let norm = normalize_rel_path(&s);
+                    if !norm.is_empty() && !norm.starts_with("..") {
+                        entries.push(norm);
+                    }
+                }
+            }
+        }
+        if let Some(help) = obj.get("helpClass") {
+            for_each_str_value(help, |h| {
+                classify_rel_or_pkg(h, &mut entries, &mut packages);
+            });
+        }
+    }
+    finish_fact("oclif", entries, packages)
 }
 
 /// Extract entry points (`main` and `env.*.main`) from `wrangler.json` / `wrangler.jsonc`.
@@ -3160,6 +3978,22 @@ fn collect_string_leaves(v: &Value, out: &mut Vec<String>) {
         Value::String(s) if !s.is_empty() => out.push(s.clone()),
         Value::Array(a) => a.iter().for_each(|x| collect_string_leaves(x, out)),
         Value::Object(o) => o.values().for_each(|x| collect_string_leaves(x, out)),
+        _ => {}
+    }
+}
+
+/// Visit a single string value or an array of string alternatives produced by
+/// `combine_branch_values` (e.g. `process.env.CI ? "./a.ts" : "./b.ts"`).
+fn for_each_str_value(val: &Value, mut f: impl FnMut(&str)) {
+    match val {
+        Value::String(s) => f(s),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    f(s);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -4122,5 +4956,247 @@ main = "src/not-a-prod-entry.ts"
         "#;
         let wrangler_fact = extract_wrangler_toml(toml);
         assert_eq!(wrangler_fact.entries, ["src/prod.ts", "src/root.ts"]);
+    }
+
+    #[test]
+    fn extracts_new_export_forms_branches_and_tool_config_fields() {
+        let alloc = Allocator::default();
+        let eval = |name: &str, src: &str| eval_js_config(Path::new(name), src, &alloc);
+
+        // Chained `exports = module.exports = ...`, arrow factory, and conditional reporter branches.
+        let pw_src = r#"
+            const makeConfig = (dir) => ({
+                testDir: dir,
+                expect: { toHaveScreenshot: { stylePath: './e2e/snap.css' } },
+                reporter: process.env.CI ? [['github'], ['playwright-slack-reporter']] : 'playwright-custom-reporter',
+            });
+            exports = module.exports = makeConfig('./e2e');
+        "#;
+        let pw_eval = eval("playwright.config.js", pw_src);
+        let pw_fact = extract_playwright_config(&pw_eval.value, &pw_eval.imports);
+        assert!(
+            pw_fact.entries.iter().any(|e| e == "e2e/snap.css"),
+            "{pw_fact:?}"
+        );
+        assert!(
+            pw_fact
+                .packages
+                .contains(&"playwright-slack-reporter".to_string())
+                && pw_fact
+                    .packages
+                    .contains(&"playwright-custom-reporter".to_string()),
+            "{pw_fact:?}"
+        );
+
+        // Jest transformer options (`babel-jest`, `@swc/jest`, `ts-jest`).
+        let jest_val: Value = serde_json::json!({
+            "transform": {
+                "^.+\\.jsx$": ["babel-jest", { "presets": ["@babel/preset-react"] }],
+                "^.+\\.mjs$": ["@swc/jest", { "jsc": { "externalHelpers": true, "experimental": { "plugins": [["swc-plugin-foo", {}]] } } }],
+                "^.+\\.tsx?$": ["ts-jest", { "astTransformers": { "before": [{ "path": "<rootDir>/tools/ast.js" }] } }]
+            }
+        });
+        let jest_fact = extract_jest_config(&jest_val, &[]);
+        for pkg in [
+            "babel-jest",
+            "@babel/preset-react",
+            "@swc/jest",
+            "@swc/helpers",
+            "swc-plugin-foo",
+            "ts-jest",
+        ] {
+            assert!(
+                jest_fact.packages.contains(&pkg.to_string()),
+                "missing {pkg} in {jest_fact:?}"
+            );
+        }
+        assert!(
+            jest_fact.entries.contains(&"tools/ast.js".to_string()),
+            "{jest_fact:?}"
+        );
+
+        // Vitest `browser.instances`, Storybook bare directory, Next.js `serverComponentsExternalPackages` & `createNextIntlPlugin`.
+        let vitest_val: Value = serde_json::json!({
+            "test": { "browser": { "provider": "playwright", "instances": [{ "setupFiles": ["fake-indexeddb/auto"], "include": ["src/**/*.browser.test.ts"] }] } }
+        });
+        let vitest_fact = extract_vitest_config(&vitest_val, &[]);
+        assert!(
+            vitest_fact.packages.contains(&"fake-indexeddb".to_string()),
+            "{vitest_fact:?}"
+        );
+        assert!(
+            vitest_fact
+                .entries
+                .contains(&"src/**/*.browser.test.ts".to_string()),
+            "{vitest_fact:?}"
+        );
+
+        let sb_val: Value = serde_json::json!({ "stories": ["../src/components"] });
+        let sb_fact = extract_storybook_config(&sb_val, &[]);
+        assert!(
+            sb_fact
+                .entries
+                .iter()
+                .any(|e| e.starts_with("src/components/**/*.stories.")),
+            "{sb_fact:?}"
+        );
+
+        let next_src = r#"
+            import createNextIntlPlugin from 'next-intl/plugin';
+            const withNextIntl = createNextIntlPlugin('./src/i18n/request.ts');
+            export default withNextIntl({
+                experimental: { serverComponentsExternalPackages: ['sharp'] },
+            });
+        "#;
+        let next_eval = eval("next.config.mjs", next_src);
+        let next_fact = extract_next_config(&next_eval.value, &next_eval.imports);
+        assert!(
+            next_fact.packages.contains(&"sharp".to_string()),
+            "{next_fact:?}"
+        );
+        assert_eq!(next_eval.extra_entries, ["src/i18n/request.ts"]);
+
+        // tsconfig `plugins[].transform` & `ts-node`, tsdown `publint`/`attw`, esbuild entryPoints.
+        let ts_val: Value = serde_json::json!({
+            "compilerOptions": { "plugins": [{ "transform": "typia/lib/transform" }], "importHelpers": true },
+            "ts-node": { "require": ["tsconfig-paths/register"], "transpiler": "ts-node/transpilers/swc" }
+        });
+        let ts_fact = extract_tsconfig(&ts_val);
+        for pkg in [
+            "typia",
+            "tslib",
+            "tsconfig-paths",
+            "ts-node",
+            "@swc/helpers",
+        ] {
+            assert!(
+                ts_fact.packages.contains(&pkg.to_string()),
+                "missing {pkg} in {ts_fact:?}"
+            );
+        }
+
+        let tsdown_fact = extract_tsdown_config(
+            &serde_json::json!({ "entry": ["src/cli.ts"], "publint": true, "attw": { "profile": "esm-only" } }),
+            &[],
+        );
+        assert_eq!(tsdown_fact.entries, ["src/cli.ts"]);
+        assert_eq!(tsdown_fact.packages, ["@arethetypeswrong/core", "publint"]);
+
+        let esbuild_fact = extract_esbuild_config(
+            &serde_json::json!({ "entryPoints": [{ "in": "src/a.ts", "out": "a" }] }),
+            &[],
+        );
+        assert_eq!(esbuild_fact.entries, ["src/a.ts"]);
+
+        // semantic-release preset, Angular, ng-package, Nx project.json, Astro fonts, oclif.
+        let sr_fact = extract_semantic_release_config(
+            &serde_json::json!({
+                "preset": "conventionalcommits",
+                "plugins": [["@semantic-release/commit-analyzer", { "preset": "angular" }]]
+            }),
+            &[],
+        );
+        for pkg in [
+            "conventional-changelog-conventionalcommits",
+            "@semantic-release/commit-analyzer",
+            "conventional-changelog-angular",
+        ] {
+            assert!(
+                sr_fact.packages.contains(&pkg.to_string()),
+                "missing {pkg} in {sr_fact:?}"
+            );
+        }
+
+        let ng_fact = extract_angular_json(&serde_json::json!({
+            "projects": { "app": { "architect": { "build": {
+                "builder": "@angular-builders/custom-webpack:browser",
+                "options": {
+                    "customWebpackConfig": { "path": "extra-webpack.config.js" },
+                    "styles": ["node_modules/bootstrap/dist/css/bootstrap.css", "src/styles.scss"]
+                }
+            }}}}
+        }));
+        assert!(
+            ng_fact
+                .packages
+                .contains(&"@angular-builders/custom-webpack".to_string())
+        );
+        assert!(ng_fact.packages.contains(&"bootstrap".to_string()));
+        assert!(
+            ng_fact
+                .entries
+                .contains(&"extra-webpack.config.js".to_string())
+        );
+
+        let ng_pkg_fact = extract_ng_package_json(
+            &serde_json::json!({ "lib": { "entryFile": "src/public-api.ts" }, "assets": ["node_modules/pkg-assets/a.css"] }),
+        );
+        assert_eq!(ng_pkg_fact.entries, ["src/public-api.ts"]);
+        assert_eq!(ng_pkg_fact.packages, ["pkg-assets"]);
+
+        let (nx_fact, nx_cmds) = extract_nx_project_json(&serde_json::json!({
+            "targets": { "build": { "executor": "nx:run-commands", "options": { "commands": ["vite build"] } } }
+        }));
+        assert_eq!(nx_fact.packages, ["nx"]);
+        assert_eq!(nx_cmds, ["vite build"]);
+
+        let astro_fact = extract_astro_config(
+            &serde_json::json!({
+                "experimental": { "fonts": [{ "name": "Inter", "options": { "remote": false } }] }
+            }),
+            &[],
+        );
+        assert_eq!(astro_fact.packages, ["@fontsource/inter"]);
+
+        let oclif_fact = extract_oclif_config(
+            &serde_json::json!({ "plugins": ["@oclif/plugin-help"], "commands": "./dist/commands" }),
+        );
+        assert_eq!(oclif_fact.packages, ["@oclif/plugin-help"]);
+        assert!(!oclif_fact.entries.is_empty());
+
+        // Conditional scalar alternatives and transformer tuples in Jest/Vitest preserve both branches.
+        let cond_jest = eval(
+            "jest.config.js",
+            r#"
+            module.exports = {
+                resolver: process.env.CI ? "./tools/resolve-ci.ts" : "./tools/resolve-dev.ts",
+                testEnvironment: process.env.BROWSER ? "jsdom" : "./tools/custom-env.ts",
+                reporters: [
+                    process.env.CI ? ["jest-junit", {}] : ["jest-sonar", {}],
+                ],
+                transform: {
+                    "^.+\\.tsx?$": process.env.SWC ? "@swc/jest" : "ts-jest",
+                    ".*": process.env.CI
+                        ? ["./tools/a.cjs", { plugins: ["babel-plugin-a"] }]
+                        : ["./tools/b.cjs", {}],
+                },
+            };
+            "#,
+        );
+        let cond_jest_fact = extract_jest_config(&cond_jest.value, &cond_jest.imports);
+        for entry in [
+            "tools/resolve-ci.ts",
+            "tools/resolve-dev.ts",
+            "tools/custom-env.ts",
+            "tools/a.cjs",
+            "tools/b.cjs",
+        ] {
+            assert!(
+                cond_jest_fact.entries.contains(&entry.to_string()),
+                "missing conditional entry {entry} in {cond_jest_fact:?}"
+            );
+        }
+        for pkg in [
+            "jest-environment-jsdom",
+            "jest-junit",
+            "jest-sonar",
+            "@swc/jest",
+            "ts-jest",
+        ] {
+            assert!(
+                cond_jest_fact.packages.contains(&pkg.to_string()),
+                "missing conditional pkg {pkg} in {cond_jest_fact:?}"
+            );
+        }
     }
 }

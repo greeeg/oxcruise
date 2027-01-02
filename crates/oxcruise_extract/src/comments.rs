@@ -4,10 +4,12 @@ use oxc_ast::ast::Program;
 use oxc_span::GetSpan;
 use oxcruise_core::{DepKinds, ExportFlags, ModuleSystem, Span};
 
-use crate::facts::{FactsBuilder, PendingSuppression, SuppressionKind};
+use crate::facts::{FactsBuilder, ImportFact, PendingSuppression, SuppressionKind, UsedRefs};
 
 static FIND_IMPORT: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"import"));
+static FIND_JSX_IMPORT_SOURCE: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"@jsxImportSource"));
 
 pub(crate) fn collect(program: &Program<'_>, text: &str, offset: u32, b: &mut FactsBuilder<'_>) {
     collect_within(program, text, u32::MAX, offset, b);
@@ -38,8 +40,11 @@ pub(crate) fn collect_within(
             continue;
         }
 
-        if c.is_line() && first_stmt.is_none_or(|s| c.span.start < s) {
-            triple_slash(body, content.start + offset, c.span.start + offset, b);
+        if first_stmt.is_none_or(|s| c.span.start < s) {
+            if c.is_line() {
+                triple_slash(body, content.start + offset, c.span.start + offset, b);
+            }
+            jsx_import_source(body, content.start + offset, c.span.start + offset, b);
         }
 
         if c.is_jsdoc() {
@@ -298,6 +303,75 @@ fn jsdoc(body: &str, content_start: u32, stmt_start: u32, b: &mut FactsBuilder<'
                 }
             }
         }
+    }
+}
+
+/// `@jsxImportSource <pkg>` pragma at the start of a comment line (ignoring mentions inside prose).
+fn jsx_import_source(body: &str, content_start: u32, stmt_start: u32, b: &mut FactsBuilder<'_>) {
+    if FIND_JSX_IMPORT_SOURCE.find(body.as_bytes()).is_none() {
+        return;
+    }
+    let mut line_start = 0usize;
+    for raw_line in body.split('\n') {
+        let trimmed_start = raw_line
+            .bytes()
+            .take_while(|&ch| ch.is_ascii_whitespace())
+            .count();
+        let after_ws = &raw_line[trimmed_start..];
+        let star_len = after_ws.bytes().take_while(|&ch| ch == b'*').count();
+        let after_stars = &after_ws[star_len..];
+        let after_stars_ws = after_stars
+            .bytes()
+            .take_while(|&ch| ch.is_ascii_whitespace())
+            .count();
+        let line_body = &after_stars[after_stars_ws..];
+        if let Some(after_tag) = line_body.strip_prefix("@jsxImportSource")
+            && let Some(first_ch) = after_tag.as_bytes().first()
+            && first_ch.is_ascii_whitespace()
+        {
+            let ws_after_tag = after_tag
+                .bytes()
+                .take_while(|&ch| ch.is_ascii_whitespace())
+                .count();
+            let val_rest = &after_tag[ws_after_tag..];
+            let val_len = val_rest
+                .bytes()
+                .take_while(|&ch| !ch.is_ascii_whitespace())
+                .count();
+            let spec = &val_rest[..val_len];
+            let base = spec.trim_end_matches('/');
+            if !base.is_empty()
+                && !base.starts_with(['"', '\'', '`', '(', '{', '['])
+                && !base.contains('*')
+            {
+                let spec_offset = line_start
+                    + trimmed_start
+                    + star_len
+                    + after_stars_ws
+                    + "@jsxImportSource".len()
+                    + ws_after_tag;
+                let span_start = content_start + spec_offset as u32;
+                let runtime_spec = format!("{base}/jsx-runtime");
+                b.push_dep(
+                    &runtime_spec,
+                    DepKinds::IMPORT,
+                    ModuleSystem::Esm,
+                    Span::new(span_start, span_start + val_len as u32),
+                    stmt_start,
+                );
+                if b.opts.symbols {
+                    b.imports.push(ImportFact {
+                        specifier: runtime_spec,
+                        imported: "*".to_string(),
+                        local: None,
+                        is_type: false,
+                        module_system: ModuleSystem::Esm,
+                        refs: UsedRefs::Opaque,
+                    });
+                }
+            }
+        }
+        line_start += raw_line.len() + 1;
     }
 }
 

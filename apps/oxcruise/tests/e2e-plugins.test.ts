@@ -745,4 +745,49 @@ describe("plugin entries, devEntries, baselines, jsdocTags, and fixes", () => {
     expect(rulesOut.code).toBe(0);
     expect(rulesOut.stdout).toContain("Flags dev entry modules for testing.");
   });
+
+  test("--fix stops before subsequent passes if a plugin fix introduces a parse error", async () => {
+    const dir = project({
+      "package.json": '{ "name": "parse-abort", "main": "src/index.ts" }',
+      "src/index.ts": "import { used } from './lib';\nconsole.log(used);\n",
+      "src/lib.ts": "export const used = 1;\n",
+      "corrupt-plugin.mjs": `export default {
+        meta: { name: "corrupt" },
+        rules: {
+          "break-syntax": {
+            create(ctx) {
+              return {
+                module(m) {
+                  if (m.path === "src/index.ts") {
+                    ctx.report({
+                      module: m,
+                      message: "corrupt entry",
+                      fix: {
+                        file: m.path,
+                        edits: [{ start: 0, end: 49, text: "export const broken = (;\\n" }],
+                      },
+                    });
+                  }
+                },
+              };
+            },
+          },
+        },
+      };`,
+      ".oxcruiserc.json": JSON.stringify({
+        entries: ["src"],
+        categories: { correctness: "off", suspicious: "off" },
+        jsPlugins: ["./corrupt-plugin.mjs"],
+        rules: {
+          "unused-exports": "error",
+          "corrupt/break-syntax": "error",
+        },
+      }),
+    });
+
+    const res = await runCli(dir, ["--fix", "-f", "json"]);
+    expect(res.stderr).toContain("stopping --fix because 1 file(s) failed to parse");
+    expect(res.stderr).toContain("fixed 1 violation(s); run again");
+    expect(readFileSync(join(dir, "src/lib.ts"), "utf8")).toBe("export const used = 1;\n");
+  });
 });

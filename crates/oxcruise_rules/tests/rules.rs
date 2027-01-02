@@ -1441,6 +1441,7 @@ fn root_tool_config_glob_matches_workspace_subpackage_modules() {
         declared: vec![],
         entry_files: vec![],
         browser_entries: vec![],
+        has_ts_runtime_entry: false,
         out_dir: None,
         root_dir: None,
         script_bins: vec![],

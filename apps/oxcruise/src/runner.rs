@@ -548,6 +548,13 @@ impl CliRunner {
         };
         if fix_opts.dry_run {
             let mut pass = self.run_prepared(&mut prep, args, true, false, false, None, err)?;
+            if let Some((count, first)) = first_parse_error(&pass.graph) {
+                let _ = writeln!(
+                    err,
+                    "oxcruise: skipping --fix-dry-run because {count} file(s) failed to parse (first: {first})"
+                );
+                return Ok(prep.into_analysis(pass));
+            }
             let ws_scope = prep
                 .workspace_matcher
                 .as_ref()
@@ -609,7 +616,21 @@ impl CliRunner {
         let mut total_diff = pass.diff_timings;
         let mut total_fixed = 0usize;
         let mut converged = false;
+        let mut aborted_on_parse_error = false;
         for _ in 0..crate::fix::MAX_FIX_PASSES {
+            if let Some((count, first)) = first_parse_error(&pass.graph) {
+                let action = if total_fixed == 0 {
+                    "skipping"
+                } else {
+                    "stopping"
+                };
+                let _ = writeln!(
+                    err,
+                    "oxcruise: {action} --fix because {count} file(s) failed to parse (first: {first})"
+                );
+                aborted_on_parse_error = true;
+                break;
+            }
             let ws_scope = prep
                 .workspace_matcher
                 .as_ref()
@@ -645,12 +666,19 @@ impl CliRunner {
         pass.cruise_timings = total_cruise;
         pass.run_timings = total_run;
         pass.diff_timings = total_diff;
-        if !converged {
-            let ws_scope = prep
-                .workspace_matcher
-                .as_ref()
-                .map(|m| WorkspaceScope::new(&pass.workspace, m));
-            converged = !has_eligible_fix(ws_scope.as_ref(), &pass.violations, fix_opts);
+        if !converged && !aborted_on_parse_error {
+            if let Some((count, first)) = first_parse_error(&pass.graph) {
+                let _ = writeln!(
+                    err,
+                    "oxcruise: stopping --fix because {count} file(s) failed to parse (first: {first})"
+                );
+            } else {
+                let ws_scope = prep
+                    .workspace_matcher
+                    .as_ref()
+                    .map(|m| WorkspaceScope::new(&pass.workspace, m));
+                converged = !has_eligible_fix(ws_scope.as_ref(), &pass.violations, fix_opts);
+            }
         }
         if !args.quiet {
             for w in &pass.pass_warnings {
@@ -1676,6 +1704,20 @@ impl<'a> WorkspaceScope<'a> {
             })
             .collect()
     }
+}
+
+fn first_parse_error(graph: &oxcruise_core::Graph) -> Option<(usize, &str)> {
+    let mut count = 0usize;
+    let mut first: Option<&str> = None;
+    for m in graph.modules() {
+        if m.kind == oxcruise_core::ModuleKind::Local && m.parse_error.is_some() {
+            count += 1;
+            if first.is_none() {
+                first = Some(m.path.as_str());
+            }
+        }
+    }
+    first.map(|path| (count, path))
 }
 
 fn apply_fixes_for_pass(

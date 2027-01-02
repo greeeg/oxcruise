@@ -11,7 +11,13 @@ use crate::meta::{Analyses, Hooks, Rule, RuleCtx, RuleMeta, parse_options};
 use crate::pattern::{Captures, PathPatterns, Role};
 
 /// Files that are legitimately not imported: dotfiles, declarations, and tool configuration.
-const DEFAULT_IGNORE: &[&str] = &["**/.*", "**/*.d.ts", "**/*.config.*"];
+const DEFAULT_IGNORE: &[&str] = &[
+    "**/.*",
+    "**/*.d.ts",
+    "**/*.d.mts",
+    "**/*.d.cts",
+    "**/*.config.*",
+];
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
@@ -27,7 +33,7 @@ pub struct UnusedModulesConfig {
     #[schemars(with = "oxcruise_config::Paths")]
     pub dev_entries: Vec<String>,
     /// Globs of modules that are never reported, on top of the defaults
-    /// (`**/.*`, `**/*.d.ts`, `**/*.config.*`).
+    /// (`**/.*`, `**/*.d.ts`, `**/*.d.mts`, `**/*.d.cts`, `**/*.config.*`).
     #[serde(deserialize_with = "oxcruise_config::deserialize_paths")]
     #[schemars(with = "oxcruise_config::Paths")]
     pub ignore: Vec<String>,
@@ -334,7 +340,10 @@ impl Rule for UnusedModules {
         let Some(reached) = self.reached(cx) else {
             return;
         };
-        if reached.contains(m.idx()) || (self.production && self.non_prod(cx).contains(m.idx())) {
+        if reached.contains(m.idx())
+            || (self.production && self.non_prod(cx).contains(m.idx()))
+            || is_declaration_of_reached(cx.graph(), &module.path, reached)
+        {
             return;
         }
         if let Some(ignore) = &self.ignore
@@ -352,4 +361,31 @@ impl Rule for UnusedModules {
             cx.report_module(m, "this module cannot be reached from any entry point");
         }
     }
+}
+
+/// Whether `path` is a TypeScript declaration file (`.d.ts`, `.d.mts`, `.d.cts`) sitting beside
+/// a reached JavaScript sibling (`.js`/`.jsx`, `.mjs`, `.cjs`).
+fn is_declaration_of_reached(g: &oxcruise_core::Graph, path: &str, reached: &BitSet) -> bool {
+    let candidates: (&str, &[&str]) = if let Some(stem) = path.strip_suffix(".d.ts") {
+        (stem, &[".js", ".jsx"])
+    } else if let Some(stem) = path.strip_suffix(".d.mts") {
+        (stem, &[".mjs"])
+    } else if let Some(stem) = path.strip_suffix(".d.cts") {
+        (stem, &[".cjs"])
+    } else {
+        return false;
+    };
+    let (stem, exts) = candidates;
+    let mut buf = String::with_capacity(stem.len() + 4);
+    for ext in exts {
+        buf.clear();
+        buf.push_str(stem);
+        buf.push_str(ext);
+        if let Some(id) = g.find(&buf)
+            && reached.contains(id.idx())
+        {
+            return true;
+        }
+    }
+    false
 }

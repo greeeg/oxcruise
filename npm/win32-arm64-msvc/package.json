@@ -21,6 +21,6 @@
   ],
   "main": "oxcruise.win32-arm64-msvc.node",
   "engines": {
-    "node": ">=22.18"
+    "node": ">=22.22.2"
   }
 }

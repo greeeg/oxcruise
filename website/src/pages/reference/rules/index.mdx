@@ -195,7 +195,7 @@ When a convention lists no packages, it is always active.
 | nextra | `nextra` | `pages/**`<br />`src/pages/**`<br />`app/**`<br />`content/**`<br />`theme.config.*` | – | `nextra-*` |
 | fumadocs | `fumadocs-core`<br />`fumadocs-mdx` | `content/**`<br />`source.config.*` | – | `fumadocs-*` |
 | vocs | `vocs` | `docs/pages/**`<br />`src/pages/**` | `vocs.config.*` | – |
-| vitepress | `vitepress` | `.vitepress/theme/**`<br />`docs/.vitepress/theme/**` | `.vitepress/config.*`<br />`docs/.vitepress/config.*` | – |
+| vitepress | `vitepress` | `.vitepress/theme/**`<br />`docs/.vitepress/theme/**`<br />`**/*.data.{js,ts,mjs,mts}` | `.vitepress/config.*`<br />`docs/.vitepress/config.*` | – |
 | expo | `expo` | `app/**` | `app.config.*`<br />`metro.config.*` | `expo-*`<br />`@expo/*` |
 | wxt | `wxt` | `entrypoints/**`<br />`src/entrypoints/**` | `wxt.config.*` | `@wxt-dev/*` |
 | tailwindcss | `tailwindcss` | – | `tailwind.config.*` | `@tailwindcss/*`<br />`autoprefixer`<br />`postcss` |
@@ -206,6 +206,12 @@ When a convention lists no packages, it is always active.
 | starlight | `@astrojs/starlight` | `src/routeData.*` | `ec.config.*` | `@astrojs/starlight`<br />`@astrojs/starlight-*`<br />`starlight-*` |
 | vue-cli | `@vue/cli-service` | – | `vue.config.*` | `@vue/cli-plugin-*`<br />`vue-cli-plugin-*` |
 | yarn | – | – | `yarn.config.cjs` | – |
+| steiger | `steiger` | – | `steiger.config.*`<br />`.steigerrc*`<br />`.config/steigerrc*` | – |
+| oclif | `@oclif/core` | `src/commands/**`<br />`src/hooks/**` | `.oclifrc*`<br />`oclif.config.*` | `@oclif/*` |
+| opennext | `@opennextjs/cloudflare`<br />`@opennextjs/aws`<br />`open-next` | – | `open-next.config.*` | – |
+| slidev | `@slidev/cli` | `setup/**`<br />`components/**`<br />`layouts/**` | `uno.config.*`<br />`vite.config.*` | `@slidev/*` |
+| knex | `knex` | `migrations/**`<br />`seeds/**` | `knexfile.*` | – |
+| cspell | `cspell` | – | `cspell.config.*`<br />`.cspell.json`<br />`cspell.json` | `@cspell/*` |
 
 ### Tool configuration files
 

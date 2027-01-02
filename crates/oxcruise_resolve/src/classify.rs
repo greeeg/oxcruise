@@ -95,6 +95,26 @@ pub(crate) enum ManifestLookup<'a> {
     Lazy(&'a mut Option<Option<std::sync::Arc<Manifest>>>),
 }
 
+/// Like [`resolved`], but skips alias classification (used when a `tsconfig.paths` pattern
+/// matched the specifier without resolving a target, so fallback probes do not mark the result
+/// as aliased while still preserving `Target::Npm` classification for `node_modules` paths).
+pub(crate) fn resolved_without_alias(
+    r: &Resolver,
+    from_file: &Path,
+    from_manifest: ManifestLookup<'_>,
+    spec: &str,
+    path: PathBuf,
+) -> Resolved {
+    if let Some((package, pkg_dir)) = npm_package_and_dir(&path) {
+        let from_dir = from_file.parent().unwrap_or(from_file);
+        return npm(r, from_dir, from_manifest, spec, path, package, &pkg_dir);
+    }
+    Resolved {
+        target: Target::Local(path),
+        kinds: DepKinds::LOCAL,
+    }
+}
+
 pub(crate) fn resolved(
     r: &Resolver,
     from_file: &Path,
@@ -111,6 +131,8 @@ pub(crate) fn resolved(
     let mut kinds = DepKinds::LOCAL;
     if !is_relative_or_absolute(spec) {
         kinds |= aliased_kind(r, from_file, from_tsconfig, spec);
+    } else if spec.starts_with('/') {
+        kinds |= explicit_aliased_kind(r, from_file, from_tsconfig, spec);
     }
     Resolved {
         target: Target::Local(path),
@@ -186,7 +208,7 @@ fn types_counterpart(name: &str) -> String {
 
 /// `a/b/node_modules/@scope/pkg/x.js` -> `("@scope/pkg", "a/b/node_modules/@scope/pkg")`
 /// (last `node_modules` wins, which handles pnpm stores). Zero allocations for local paths.
-fn npm_package_and_dir(path: &Path) -> Option<(String, PathBuf)> {
+pub(crate) fn npm_package_and_dir(path: &Path) -> Option<(String, PathBuf)> {
     let mut prev1: Option<&str> = None;
     let mut prev2: Option<&str> = None;
     let mut cur = path;
@@ -266,6 +288,41 @@ fn aliased_kind(
         }
     }
     base
+}
+
+/// Which explicit alias mechanism (`config.alias` or `tsconfig.paths`) matched `spec`, or empty
+/// when `spec` is a plain path (used for leading-slash aliases like `/@/utils`).
+fn explicit_aliased_kind(
+    r: &Resolver,
+    from_file: &Path,
+    from_tsconfig: Option<Option<&TsConfig>>,
+    spec: &str,
+) -> DepKinds {
+    if r.config().alias.iter().any(|(k, _)| alias_matches(k, spec)) {
+        return DepKinds::ALIASED | DepKinds::ALIASED_CONFIG;
+    }
+    if !matches!(r.config().tsconfig, crate::TsconfigMode::None) {
+        let owned_ts;
+        let ts = match from_tsconfig {
+            Some(ts) => ts,
+            None => {
+                owned_ts = r
+                    .oxc(crate::ResolveMode::Esm)
+                    .find_tsconfig(from_file)
+                    .ok()
+                    .flatten();
+                owned_ts.as_deref()
+            }
+        };
+        if let Some(ts) = ts
+            && tsconfig_paths_match(ts, spec)
+        {
+            return DepKinds::ALIASED
+                | DepKinds::ALIASED_TSCONFIG
+                | DepKinds::ALIASED_TSCONFIG_PATHS;
+        }
+    }
+    DepKinds::empty()
 }
 
 pub(crate) fn alias_matches(key: &str, spec: &str) -> bool {

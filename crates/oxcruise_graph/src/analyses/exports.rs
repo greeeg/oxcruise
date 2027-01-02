@@ -200,6 +200,16 @@ impl NameTable {
 /// Find the contiguous index range `start..end` of exports matching `name` in a sorted
 /// `Module::exports` slice, trimming any `ExportKind::Star` entries at the ends and returning
 /// `None` if no non-star export matches.
+/// Whether `path` is a single-file component or MDX page that implicitly exports a component as
+/// `default` even when its script block has no `export default`.
+#[inline]
+fn is_implicit_default_component(path: &str) -> bool {
+    matches!(
+        path.rsplit_once('.').map(|(_, ext)| ext),
+        Some("vue" | "svelte" | "astro" | "mdx")
+    )
+}
+
 #[inline]
 fn find_export_range(exports: &[Export], name: &str) -> Option<(usize, usize)> {
     if exports.is_empty() {
@@ -495,7 +505,13 @@ impl Walk<'_> {
                     self.queue.push(Mark::Dotted(m, id));
                 }
             }
-        } else if head != "default" && (flags & FLAG_STAR) != 0 {
+        } else if head == "default" {
+            // Default import of a module without a default export (e.g. CJS interop
+            // `import lib from './lib.cjs'; lib.foo()`): credit the accessed member directly.
+            if !is_implicit_default_component(&module.path) {
+                self.mark_name(m, rest);
+            }
+        } else if (flags & FLAG_STAR) != 0 {
             let id = self.forward_names.intern(full);
             if self.seen_forward.insert((m.0, id)) {
                 self.queue.push(Mark::Dotted(m, id));
@@ -905,7 +921,11 @@ fn export_usage_with_threshold(
                                             if needs_reexport_forward {
                                                 local_marks.push(PendingMark::Dotted(m, name));
                                             }
-                                        } else if head != "default" && (flags & FLAG_STAR) != 0 {
+                                        } else if head == "default" {
+                                            if !is_implicit_default_component(&module.path) {
+                                                local_marks.push(PendingMark::Dotted(m, rest));
+                                            }
+                                        } else if (flags & FLAG_STAR) != 0 {
                                             local_marks.push(PendingMark::Dotted(m, name));
                                         }
                                     }

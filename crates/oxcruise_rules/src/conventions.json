@@ -881,7 +881,11 @@
   {
     "name": "vitepress",
     "when": ["vitepress"],
-    "entries": [".vitepress/theme/**", "docs/.vitepress/theme/**"],
+    "entries": [
+      ".vitepress/theme/**",
+      "docs/.vitepress/theme/**",
+      "**/*.data.{js,ts,mjs,mts}"
+    ],
     "devEntries": [".vitepress/config.*", "docs/.vitepress/config.*"],
     "uses": []
   },
@@ -963,5 +967,47 @@
     "entries": [],
     "devEntries": ["yarn.config.cjs"],
     "uses": []
+  },
+  {
+    "name": "steiger",
+    "when": ["steiger"],
+    "entries": [],
+    "devEntries": ["steiger.config.*", ".steigerrc*", ".config/steigerrc*"],
+    "uses": []
+  },
+  {
+    "name": "oclif",
+    "when": ["@oclif/core"],
+    "entries": ["src/commands/**", "src/hooks/**"],
+    "devEntries": [".oclifrc*", "oclif.config.*"],
+    "uses": ["@oclif/*"]
+  },
+  {
+    "name": "opennext",
+    "when": ["@opennextjs/cloudflare", "@opennextjs/aws", "open-next"],
+    "entries": [],
+    "devEntries": ["open-next.config.*"],
+    "uses": []
+  },
+  {
+    "name": "slidev",
+    "when": ["@slidev/cli"],
+    "entries": ["setup/**", "components/**", "layouts/**"],
+    "devEntries": ["uno.config.*", "vite.config.*"],
+    "uses": ["@slidev/*"]
+  },
+  {
+    "name": "knex",
+    "when": ["knex"],
+    "entries": ["migrations/**", "seeds/**"],
+    "devEntries": ["knexfile.*"],
+    "uses": []
+  },
+  {
+    "name": "cspell",
+    "when": ["cspell"],
+    "entries": [],
+    "devEntries": ["cspell.config.*", ".cspell.json", "cspell.json"],
+    "uses": ["@cspell/*"]
   }
 ]

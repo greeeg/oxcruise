@@ -5,7 +5,7 @@
   "description": "Isolated benchmark dependencies for oxcruise vs dependency-cruiser, Knip, and Fallow",
   "dependencies": {
     "dependency-cruiser": "18.9.1",
-    "fallow": "4.2.0",
+    "fallow": "4.3.0",
     "knip": "6.59.0",
     "typescript": "5.8.3"
   }

@@ -24,6 +24,6 @@
   ],
   "main": "oxcruise.linux-arm64-musl.node",
   "engines": {
-    "node": ">=22.18"
+    "node": ">=22.22.2"
   }
 }

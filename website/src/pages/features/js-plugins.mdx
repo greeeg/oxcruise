@@ -444,6 +444,6 @@ export function markdownSummary(result: CruiseResultJson, context?: ReporterCont
 ## Limits
 
 * The standalone binary has no JS runtime. With `jsPlugins` it stops with a message to use the npm package.
-* Oxcruise runs TypeScript plugins and configs with the native type stripping of Node.js. This needs Node.js 22.18 or later.
+* Oxcruise runs TypeScript plugins and configs with the native type stripping of Node.js. This needs Node.js 22.22.2 or later.
 * A plugin that throws, or that reports a malformed result, stops the run with exit code `2`.
 * [Ignore comments](/features/ignore#ignore-violations) apply to plugin rules.
