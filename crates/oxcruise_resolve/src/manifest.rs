@@ -1563,6 +1563,11 @@ fn read_installed_meta(
 
 fn parse_installed_meta(text: &str, name: &str) -> InstalledMeta {
     #[derive(Deserialize, Default)]
+    struct PeerDepMeta {
+        #[serde(default)]
+        optional: bool,
+    }
+    #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase")]
     struct InstalledPkg {
         #[serde(default)]
@@ -1570,11 +1575,26 @@ fn parse_installed_meta(text: &str, name: &str) -> InstalledMeta {
         #[serde(default)]
         peer_dependencies: DepNameSet,
         #[serde(default)]
+        peer_dependencies_meta: rustc_hash::FxHashMap<String, PeerDepMeta>,
+        #[serde(default)]
         bin: Option<serde_json::Value>,
     }
     let clean = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let parsed = serde_json::from_str::<InstalledPkg>(clean).unwrap_or_default();
-    let peers = parsed.peer_dependencies.into_sorted_vec();
+    let mut peers = parsed.peer_dependencies.into_sorted_vec();
+    if !parsed.peer_dependencies_meta.is_empty() {
+        let mut added = false;
+        for (peer, meta) in parsed.peer_dependencies_meta {
+            if meta.optional && !peer.is_empty() {
+                peers.push(peer);
+                added = true;
+            }
+        }
+        if added {
+            peers.sort();
+            peers.dedup();
+        }
+    }
     let mut bins = vec![];
     match parsed.bin {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
@@ -2467,5 +2487,42 @@ mod tests {
         );
         let (_, meta) = PreloadedInstalled::read_candidate(ws_pkg, "tool", Some(&ov));
         assert_eq!(meta.unwrap().bins, vec!["base-bin"]);
+    }
+
+    #[test]
+    fn installed_meta_credits_optional_peer_dependencies_meta_and_global_store_symlinks() {
+        let meta = parse_installed_meta(
+            r#"{
+                "name": "knex",
+                "peerDependencies": { "react": "^18.0.0" },
+                "peerDependenciesMeta": {
+                    "pg": { "optional": true },
+                    "mysql2": { "optional": true },
+                    "ignored": { "optional": false }
+                }
+            }"#,
+            "knex",
+        );
+        assert_eq!(meta.peers, vec!["mysql2", "pg", "react"]);
+
+        #[cfg(unix)]
+        {
+            let store = tempfile::tempdir().unwrap();
+            let repo = tempfile::tempdir().unwrap();
+            let store_pkg = store.path().join("knex@3.0.0/node_modules/knex");
+            std::fs::create_dir_all(&store_pkg).unwrap();
+            std::fs::write(
+                store_pkg.join("package.json"),
+                r#"{ "name": "knex", "peerDependenciesMeta": { "pg": { "optional": true } } }"#,
+            )
+            .unwrap();
+            let nm = repo.path().join("node_modules");
+            std::fs::create_dir_all(&nm).unwrap();
+            std::os::unix::fs::symlink(&store_pkg, nm.join("knex")).unwrap();
+
+            let info = installed_package_info(repo.path(), "knex", repo.path(), None, None);
+            assert!(info.found);
+            assert_eq!(info.peers, vec!["pg"]);
+        }
     }
 }

@@ -111,6 +111,8 @@ pub(crate) fn resolved(
     let mut kinds = DepKinds::LOCAL;
     if !is_relative_or_absolute(spec) {
         kinds |= aliased_kind(r, from_file, from_tsconfig, spec);
+    } else if spec.starts_with('/') {
+        kinds |= explicit_aliased_kind(r, from_file, from_tsconfig, spec);
     }
     Resolved {
         target: Target::Local(path),
@@ -266,6 +268,41 @@ fn aliased_kind(
         }
     }
     base
+}
+
+/// Which explicit alias mechanism (`config.alias` or `tsconfig.paths`) matched `spec`, or empty
+/// when `spec` is a plain path (used for leading-slash aliases like `/@/utils`).
+fn explicit_aliased_kind(
+    r: &Resolver,
+    from_file: &Path,
+    from_tsconfig: Option<Option<&TsConfig>>,
+    spec: &str,
+) -> DepKinds {
+    if r.config().alias.iter().any(|(k, _)| alias_matches(k, spec)) {
+        return DepKinds::ALIASED | DepKinds::ALIASED_CONFIG;
+    }
+    if !matches!(r.config().tsconfig, crate::TsconfigMode::None) {
+        let owned_ts;
+        let ts = match from_tsconfig {
+            Some(ts) => ts,
+            None => {
+                owned_ts = r
+                    .oxc(crate::ResolveMode::Esm)
+                    .find_tsconfig(from_file)
+                    .ok()
+                    .flatten();
+                owned_ts.as_deref()
+            }
+        };
+        if let Some(ts) = ts
+            && tsconfig_paths_match(ts, spec)
+        {
+            return DepKinds::ALIASED
+                | DepKinds::ALIASED_TSCONFIG
+                | DepKinds::ALIASED_TSCONFIG_PATHS;
+        }
+    }
+    DepKinds::empty()
 }
 
 pub(crate) fn alias_matches(key: &str, spec: &str) -> bool {

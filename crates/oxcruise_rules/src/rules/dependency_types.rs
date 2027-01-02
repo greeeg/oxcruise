@@ -63,6 +63,15 @@ impl Rule for UndeclaredPackages {
             .kinds
             .intersects(DepKinds::NPM_NO_PKG | DepKinds::NPM_UNKNOWN)
         {
+            // Packages referenced solely in JSDoc type comments (`@type`, `@param`, `@import`,
+            // etc.) are credited by `unused-packages` when declared, but do not require a runtime
+            // `package.json` entry.
+            let non_jsdoc_syntax = DepKinds::SYNTAX_ANY.difference(
+                DepKinds::JSDOC | DepKinds::JSDOC_BRACKET_IMPORT | DepKinds::JSDOC_IMPORT_TAG,
+            );
+            if edge.kinds.contains(DepKinds::JSDOC) && !edge.kinds.intersects(non_jsdoc_syntax) {
+                return;
+            }
             cx.report_edge(
                 e,
                 format!("`{}` is not declared in `package.json`", edge.specifier),

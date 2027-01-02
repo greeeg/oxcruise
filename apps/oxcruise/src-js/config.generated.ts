@@ -779,7 +779,7 @@ export interface Rules {
         entries?: string | readonly string[];
         /**
          * Globs of modules that are never reported, on top of the defaults
-         * (`** /.*`, `** /*.d.ts`, `** /*.config.*`).
+         * (`** /.*`, `** /*.d.ts`, `** /*.d.mts`, `** /*.d.cts`, `** /*.config.*`).
          */
         ignore?: string | readonly string[];
         level?: Level;

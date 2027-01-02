@@ -781,3 +781,142 @@ export const r2 = import.meta.resolve('./local-resolved.js');
         split_q.deps
     );
 }
+
+#[test]
+fn enum_whole_local_read_vs_member_and_type_refs() {
+    let f = facts(
+        "enums.ts",
+        r#"
+        export enum WholeUsed { A, B }
+        export const all = Object.values(WholeUsed);
+
+        export enum MemberOnly { X, Y }
+        export const one = MemberOnly.X;
+
+        export enum TypeOnly { P, Q }
+        export function accept(v: TypeOnly) { return v; }
+        "#,
+    );
+    let members_of = |name: &str| -> Vec<&str> {
+        f.exports
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .members
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect()
+    };
+    assert!(
+        members_of("WholeUsed").is_empty(),
+        "whole-enum local read marks all members used"
+    );
+    assert_eq!(members_of("MemberOnly"), vec!["X", "Y"]);
+    assert_eq!(members_of("TypeOnly"), vec!["P", "Q"]);
+}
+
+#[test]
+fn require_bindings_jsx_members_url_consts_resolve_helpers_and_pragmas() {
+    let alloc = Allocator::default();
+    let opts = ExtractOptions {
+        symbols: true,
+        ..Default::default()
+    };
+
+    // `@jsxImportSource` at start of comment line (and NOT mid-sentence prose).
+    let jsx_src = "// Mentioning @jsxImportSource fake-pkg in prose must not match\n/**\n * @jsxImportSource preact\n */\nimport * as Icons from './icons';\nimport * as Passed from './passed';\nexport const App = () => <><Icons.Home /><Widget ns={Passed} /></>;\n";
+    let jsx = extract(Path::new("a.tsx"), jsx_src, &opts, &alloc);
+    assert!(
+        jsx.deps
+            .iter()
+            .any(|d| d.specifier == "preact" && d.kinds.contains(oxcruise_core::DepKinds::JSDOC)),
+        "{:?}",
+        jsx.deps
+    );
+    assert!(
+        !jsx.deps.iter().any(|d| d.specifier == "fake-pkg"),
+        "{:?}",
+        jsx.deps
+    );
+    let icons_imp = jsx
+        .imports
+        .iter()
+        .find(|i| i.specifier == "./icons")
+        .unwrap();
+    assert_eq!(icons_imp.refs, UsedRefs::Members(vec!["Home".to_string()]));
+    let passed_imp = jsx
+        .imports
+        .iter()
+        .find(|i| i.specifier == "./passed")
+        .unwrap();
+    assert_eq!(passed_imp.refs, UsedRefs::Opaque);
+
+    // `require()` member narrowing vs unbound `require()`, `vi.importActual`, `jest.requireActual`,
+    // `const url = new URL(...)`, and local `import.meta.resolve` / `require.resolve` wrappers.
+    let src = r#"
+        const { a, b: localB } = require('./destructured');
+        const mod = require('./member');
+        mod.readOnly();
+        const usedDirect = require('./inline').picked;
+        require('./side-effect');
+        const actual1 = vi.importActual('./vitest-mod');
+        const actual2 = jest.requireActual('./jest-mod');
+        const targetUrl = new URL('./lazy.js', import.meta.url);
+        const loadLazy = () => import(targetUrl.href);
+        const resolveEsm = (p) => import.meta.resolve(p);
+        function resolveCjs(p) { return require.resolve(p); }
+        resolveEsm('pkg-esm');
+        resolveCjs('pkg-cjs');
+    "#;
+    let f = extract(Path::new("b.js"), src, &opts, &alloc);
+    let dep_specs: Vec<&str> = f.deps.iter().map(|d| d.specifier.as_str()).collect();
+    for expected in [
+        "./destructured",
+        "./member",
+        "./inline",
+        "./side-effect",
+        "./vitest-mod",
+        "./jest-mod",
+        "./lazy.js",
+        "pkg-esm",
+        "pkg-cjs",
+    ] {
+        assert!(
+            dep_specs.contains(&expected),
+            "missing dep {expected} in {dep_specs:?}"
+        );
+    }
+    assert!(f.deps.iter().any(|d| {
+        d.specifier == "./lazy.js" && d.kinds.contains(oxcruise_core::DepKinds::DYNAMIC_IMPORT)
+    }));
+    let member_imp = f
+        .imports
+        .iter()
+        .find(|i| i.specifier == "./member")
+        .unwrap();
+    assert_eq!(
+        member_imp.refs,
+        UsedRefs::Members(vec!["readOnly".to_string()])
+    );
+    let destr: Vec<&str> = f
+        .imports
+        .iter()
+        .filter(|i| i.specifier == "./destructured")
+        .map(|i| i.imported.as_str())
+        .collect();
+    assert_eq!(destr, vec!["a", "b"]);
+    let inline_imp: Vec<&str> = f
+        .imports
+        .iter()
+        .filter(|i| i.specifier == "./inline")
+        .map(|i| i.imported.as_str())
+        .collect();
+    assert_eq!(inline_imp, vec!["picked"]);
+    let side_imp: Vec<&str> = f
+        .imports
+        .iter()
+        .filter(|i| i.specifier == "./side-effect")
+        .map(|i| i.imported.as_str())
+        .collect();
+    assert_eq!(side_imp, vec!["*"]);
+}

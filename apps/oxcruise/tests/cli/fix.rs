@@ -249,3 +249,56 @@ fn fix_dangerously_prunes_deleted_explicit_entries_on_reanalysis() {
     let json: serde_json::Value = serde_json::from_str(&multi.stdout).unwrap();
     assert_eq!(json["summary"]["error"], 0, "{json}");
 }
+
+#[test]
+fn fix_keeps_export_named_type_and_skips_when_graph_has_parse_error() {
+    // 1. Removing the specifier after an export literally named `type` preserves valid syntax.
+    let d = project(&[
+        ("package.json", r#"{ "main": "src/index.ts" }"#),
+        (
+            ".oxcruiserc.json",
+            r#"{ "categories": { "correctness": "off", "suspicious": "off" }, "rules": { "unused-exports": "error" } }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { type as t } from './lib';\nconsole.log(t);\n",
+        ),
+        (
+            "src/lib.ts",
+            "const type = 1;\nconst dead = 2;\nexport { type, dead };\n",
+        ),
+    ]);
+    let r = run_in(d.path(), &["--fix", "src"]);
+    assert_eq!(r.result.code(), 0, "{}\n{}", r.stdout, r.stderr);
+    let fixed = std::fs::read_to_string(d.path().join("src/lib.ts")).unwrap();
+    assert_eq!(
+        fixed,
+        "const type = 1;\nconst dead = 2;\nexport { type };\n"
+    );
+
+    // 2. When any local file has a fatal parse error, `--fix` refuses to edit/delete other files.
+    let broken = project(&[
+        ("package.json", r#"{ "main": "src/index.ts" }"#),
+        (
+            ".oxcruiserc.json",
+            r#"{ "categories": { "correctness": "off", "suspicious": "off" }, "rules": { "unused-exports": "error" } }"#,
+        ),
+        (
+            "src/index.ts",
+            "import { used } from './lib';\nexport const broken = (;\n",
+        ),
+        ("src/lib.ts", "export const used = 1;\n"),
+    ]);
+    let r2 = run_in(broken.path(), &["--fix", "src"]);
+    assert!(
+        r2.stderr
+            .contains("skipping --fix because 1 file(s) failed to parse"),
+        "{}",
+        r2.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(broken.path().join("src/lib.ts")).unwrap(),
+        "export const used = 1;\n",
+        "must not strip `export` from lib.ts while index.ts fails to parse"
+    );
+}

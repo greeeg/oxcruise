@@ -30,7 +30,10 @@ impl PnpmCatalogs {
     pub fn resolve<'a>(&'a self, pkg: &str, spec: &str) -> Option<&'a str> {
         let rest = spec.strip_prefix("catalog:")?;
         if rest.is_empty() || rest == "default" {
-            self.default.get(pkg).map(String::as_str)
+            self.default
+                .get(pkg)
+                .or_else(|| self.named.get("default").and_then(|m| m.get(pkg)))
+                .map(String::as_str)
         } else {
             self.named.get(rest)?.get(pkg).map(String::as_str)
         }
@@ -1828,5 +1831,26 @@ mod tests {
         }
         assert_eq!(ws.package_of(root), None);
         assert_eq!(ws.package_of(Path::new("/")), None);
+    }
+
+    #[test]
+    fn pnpm_catalogs_default_entry_resolves_for_default_and_empty_specifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\ncatalogs:\n  default:\n    lodash: ^4.17.21\n  react19:\n    react: ^19.0.0\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(root);
+        assert_eq!(ws.catalogs.resolve("lodash", "catalog:"), Some("^4.17.21"));
+        assert_eq!(
+            ws.catalogs.resolve("lodash", "catalog:default"),
+            Some("^4.17.21")
+        );
+        assert_eq!(
+            ws.catalogs.resolve("react", "catalog:react19"),
+            Some("^19.0.0")
+        );
     }
 }

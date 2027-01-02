@@ -164,9 +164,37 @@ impl Ctx<'_> {
                 self.bins.insert(cmd.to_string());
                 self.unwrap_concurrently(rest, depth);
             }
-            "nodemon" | "chokidar" | "onchange" | "wait-on" | "watch" => {
+            "nodemon" | "chokidar" | "onchange" | "wait-on" | "watch" | "percy" => {
                 self.bins.insert(cmd.to_string());
                 self.unwrap_watcher(rest, depth);
+            }
+            "bumpp" => {
+                self.bins.insert(cmd.to_string());
+                self.unwrap_bumpp(rest, depth);
+            }
+            "tsc-watch" => {
+                self.bins.insert(cmd.to_string());
+                self.unwrap_tsc_watch(rest, depth);
+            }
+            "pm2" | "pm2-runtime" => {
+                self.bins.insert(cmd.to_string());
+                self.extract_pm2_flags(rest);
+            }
+            "jest" => {
+                self.bins.insert(cmd.to_string());
+                self.extract_jest_cli_flags(rest);
+            }
+            "nuxt" | "nuxi" => {
+                self.bins.insert(cmd.to_string());
+                if rest.first().is_some_and(|s| s == "typecheck") {
+                    self.packages.insert("vue-tsc".to_string());
+                }
+            }
+            "astro" => {
+                self.bins.insert(cmd.to_string());
+                if rest.first().is_some_and(|s| s == "check") {
+                    self.packages.insert("@astrojs/check".to_string());
+                }
             }
             "c8" | "nyc" => {
                 self.bins.insert(cmd.to_string());
@@ -994,6 +1022,138 @@ impl Ctx<'_> {
         }
     }
 
+    fn unwrap_bumpp(&mut self, args: &[String], depth: u8) {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if matches!(a, "--execute" | "-x") {
+                if let Some(script) = args.get(i + 1) {
+                    self.parse_script(script, depth + 1);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(script) = a
+                .strip_prefix("--execute=")
+                .or_else(|| a.strip_prefix("-x="))
+            {
+                self.parse_script(script, depth + 1);
+            }
+            i += 1;
+        }
+    }
+
+    fn unwrap_tsc_watch(&mut self, args: &[String], depth: u8) {
+        const HOOKS: &[&str] = &[
+            "--onSuccess",
+            "--onFailure",
+            "--onFirstSuccess",
+            "--onCompilationStarted",
+            "--onCompilationComplete",
+        ];
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if HOOKS.contains(&a) {
+                if let Some(script) = args.get(i + 1) {
+                    self.parse_script(script, depth + 1);
+                }
+                i += 2;
+                continue;
+            }
+            for hook in HOOKS {
+                if let Some(rest) = a.strip_prefix(hook)
+                    && let Some(script) = rest.strip_prefix('=')
+                {
+                    self.parse_script(script, depth + 1);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn extract_pm2_flags(&mut self, args: &[String]) {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            let interp = if a == "--interpreter" {
+                i += 2;
+                args.get(i - 1).map(String::as_str)
+            } else {
+                i += 1;
+                a.strip_prefix("--interpreter=")
+            };
+            if let Some(bin) = interp {
+                let bin = strip_windows_exe_ext(bin);
+                if !bin.is_empty()
+                    && !bin.starts_with(['.', '/', '-'])
+                    && !is_builtin_or_system(bin)
+                    && bin != "node"
+                {
+                    self.bins.insert(bin.to_string());
+                }
+            }
+        }
+    }
+
+    fn extract_jest_cli_flags(&mut self, args: &[String]) {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            let (flag, val) = if let Some((f, v)) = a.split_once('=') {
+                i += 1;
+                (f, Some(v))
+            } else if matches!(
+                a,
+                "--env"
+                    | "--testEnvironment"
+                    | "--reporters"
+                    | "--setupFiles"
+                    | "--setupFilesAfterEnv"
+                    | "--testResultsProcessor"
+            ) {
+                i += 2;
+                (a, args.get(i - 1).map(String::as_str))
+            } else {
+                i += 1;
+                continue;
+            };
+            let Some(val) = val else { continue };
+            match flag {
+                "--env" | "--testEnvironment" => {
+                    if !matches!(val, "node" | "jsdom") {
+                        if let Some(pkg) = oxcruise_core::bare_package_name(val) {
+                            if !pkg.starts_with("jest-environment-") && !pkg.starts_with('@') {
+                                self.packages.insert(format!("jest-environment-{pkg}"));
+                            }
+                            self.packages.insert(pkg);
+                        }
+                    } else if val == "jsdom" {
+                        self.packages.insert("jest-environment-jsdom".to_string());
+                    }
+                }
+                "--reporters" => {
+                    for part in val.split(',') {
+                        let p = part.trim();
+                        if !matches!(p, "" | "default" | "summary" | "github-actions")
+                            && let Some(pkg) = oxcruise_core::bare_package_name(p)
+                        {
+                            self.packages.insert(pkg);
+                        }
+                    }
+                }
+                "--setupFiles" | "--setupFilesAfterEnv" | "--testResultsProcessor" => {
+                    for part in val.split(',') {
+                        if let Some(pkg) = oxcruise_core::bare_package_name(part.trim()) {
+                            self.packages.insert(pkg);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn unwrap_coverage(&mut self, args: &[String], depth: u8) {
         let mut i = 0;
         while i < args.len() {
@@ -1198,6 +1358,10 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
                             i += 2;
                             continue;
                         }
+                        if next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                            i += 3;
+                            continue;
+                        }
                     }
                     if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
                         if bytes.get(i + 2) == Some(&b'(') {
@@ -1234,6 +1398,8 @@ fn split_commands(input: &str, ctx: &mut Ctx<'_>, depth: u8) -> Vec<Vec<String>>
                     let next = bytes[i + 1];
                     if next == b'\n' {
                         i += 2;
+                    } else if next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                        i += 3;
                     } else if matches!(
                         next,
                         b' ' | b'\t'
@@ -1844,6 +2010,11 @@ fn is_builtin_or_system(cmd: &str) -> bool {
             | "xdg-open"
             | "pbcopy"
             | "pbpaste"
+            | "sips"
+            | "iconutil"
+            | "spctl"
+            | "hdiutil"
+            | "lipo"
             | "clear"
             | "tput"
             | "stty"
@@ -2244,5 +2415,52 @@ mod tests {
             ("b", "vite --port $((3000 + OFFSET))"),
         ]);
         assert_eq!(arith.bins, ["vite"]);
+
+        // CRLF line continuations, Jest CLI flags, wrapper runners, implicit tool deps, and
+        // macOS system utilities.
+        let extended = uses(&[
+            ("crlf", "vite \\\r\n  build && echo \"hello\\\r\nworld\""),
+            (
+                "jest",
+                "jest --env jsdom --reporters default,jest-junit --setupFiles fake-indexeddb/auto --setupFilesAfterEnv @testing-library/jest-dom --testResultsProcessor jest-sonar-reporter",
+            ),
+            (
+                "wrappers",
+                "percy exec -- vitest run && bumpp --execute \"tsx scripts/post.ts\" && tsc-watch --onSuccess \"esbuild src/index.ts\" && pm2 start app.js --interpreter tsx",
+            ),
+            ("implicit", "nuxt typecheck && astro check"),
+            (
+                "macos",
+                "sips -z 64 64 a.png && iconutil -c icns a.iconset && spctl -a app && hdiutil info && lipo -info bin",
+            ),
+        ]);
+        assert_eq!(
+            extended.bins,
+            [
+                "astro",
+                "bumpp",
+                "esbuild",
+                "jest",
+                "nuxt",
+                "percy",
+                "pm2",
+                "tsc-watch",
+                "tsx",
+                "vite",
+                "vitest"
+            ]
+        );
+        assert_eq!(
+            extended.packages,
+            [
+                "@astrojs/check",
+                "@testing-library/jest-dom",
+                "fake-indexeddb",
+                "jest-environment-jsdom",
+                "jest-junit",
+                "jest-sonar-reporter",
+                "vue-tsc"
+            ]
+        );
     }
 }

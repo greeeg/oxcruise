@@ -1461,7 +1461,7 @@
                     }
                   ],
                   "default": [],
-                  "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/*.config.*`)."
+                  "description": "Globs of modules that are never reported, on top of the defaults\n(`**/.*`, `**/*.d.ts`, `**/*.d.mts`, `**/*.d.cts`, `**/*.config.*`)."
                 },
                 "level": {
                   "$ref": "#/$defs/Level"

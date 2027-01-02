@@ -454,11 +454,12 @@ impl Resolver {
         };
         let allow_sass_partial = is_sass && !prefer_css && !specifier.ends_with(".css");
         let from_dir = from_file.parent().unwrap_or(from_file);
-        let has_config_alias = self
-            .config
-            .alias
-            .iter()
-            .any(|(k, _)| classify::alias_matches(k, specifier));
+        let has_config_alias = classify::has_explicit_alias_or_tsconfig_path(
+            self,
+            from_file,
+            from_tsconfig,
+            specifier,
+        );
 
         // Vite-style root-relative `/src/...` stylesheet imports resolve from the nearest
         // package/app root (falling back to the cruise root).
@@ -690,6 +691,39 @@ impl Resolver {
                         found,
                     );
                 }
+                // Leading-slash aliases (`/@/util` in `resolve.alias` or `tsconfig.paths`) are
+                // treated as filesystem-absolute paths by `oxc_resolver`, so rewrite them here
+                // before falling back to `public/`/`static/` assets.
+                if specifier.starts_with('/') {
+                    if let Some(found) =
+                        self.resolve_leading_slash_alias(from_file, specifier, mode, from_tsconfig)
+                    {
+                        return classify::resolved(
+                            self,
+                            from_file,
+                            from_manifest,
+                            from_tsconfig,
+                            specifier,
+                            found,
+                        );
+                    }
+                    // Vite/Astro `public/` and SvelteKit `static/` root-relative asset imports
+                    // (e.g. `import icon from "/icon.svg?url"`). Script files without an asset query
+                    // stay unresolved so missing code imports are still reported.
+                    if let Some(found) = self.probe_public_asset(from_file, specifier) {
+                        return classify::resolved(
+                            self,
+                            from_file,
+                            from_manifest,
+                            from_tsconfig,
+                            specifier,
+                            found,
+                        );
+                    }
+                }
+                if specifier == "pnpapi" {
+                    return classify::core("pnpapi");
+                }
                 if classify::is_custom_scheme_specifier(specifier)
                     && !classify::has_explicit_alias_or_tsconfig_path(
                         self,
@@ -706,6 +740,149 @@ impl Resolver {
                 classify::unresolved(&e)
             }
         }
+    }
+
+    fn resolve_leading_slash_alias(
+        &self,
+        from_file: &Path,
+        specifier: &str,
+        mode: ResolveMode,
+        from_tsconfig: Option<Option<&TsConfig>>,
+    ) -> Option<PathBuf> {
+        let oxc = self.oxc(mode);
+        for (key, targets) in &self.config.alias {
+            if !classify::alias_matches(key, specifier) {
+                continue;
+            }
+            let exact = key.strip_suffix('$');
+            let rest = match exact {
+                Some(_) => "",
+                None => specifier.strip_prefix(key.as_str()).unwrap_or(""),
+            };
+            for target in targets {
+                let rewritten = if rest.is_empty() {
+                    target.clone()
+                } else {
+                    format!("{}{}", target.trim_end_matches('/'), rest)
+                };
+                if let Ok(res) = oxc.resolve_file(from_file, &rewritten) {
+                    return Some(res.into_path_buf());
+                }
+            }
+        }
+        if !matches!(self.config.tsconfig, options::TsconfigMode::None) {
+            let owned_ts;
+            let ts = match from_tsconfig {
+                Some(ts) => ts,
+                None => {
+                    owned_ts = self
+                        .oxc(ResolveMode::Esm)
+                        .find_tsconfig(from_file)
+                        .ok()
+                        .flatten();
+                    owned_ts.as_deref()
+                }
+            };
+            if let Some(ts) = ts
+                && let Some(paths) = &ts.compiler_options.paths
+            {
+                let base_dir = ts
+                    .compiler_options
+                    .base_url
+                    .as_deref()
+                    .or_else(|| ts.path.parent());
+                if let Some(base_dir) = base_dir {
+                    for (pattern, targets) in paths.iter() {
+                        if !pattern.starts_with('/') {
+                            continue;
+                        }
+                        let matched_mid = match pattern.split_once('*') {
+                            None => (pattern == specifier).then_some(""),
+                            Some((pre, post)) => {
+                                if specifier.len() >= pre.len() + post.len()
+                                    && specifier.starts_with(pre)
+                                    && specifier.ends_with(post)
+                                {
+                                    Some(&specifier[pre.len()..specifier.len() - post.len()])
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        let Some(mid) = matched_mid else { continue };
+                        for target in targets {
+                            let Some(target_str) = target.to_str() else {
+                                continue;
+                            };
+                            let expanded = match target_str.split_once('*') {
+                                Some((pre, post)) => format!("{pre}{mid}{post}"),
+                                None => target_str.to_string(),
+                            };
+                            let abs = if Path::new(&expanded).is_absolute() {
+                                PathBuf::from(&expanded)
+                            } else {
+                                base_dir.join(&expanded)
+                            };
+                            if let Some(s) = abs.to_str()
+                                && let Ok(res) = oxc.resolve_file(from_file, s)
+                            {
+                                return Some(res.into_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn probe_public_asset(&self, from_file: &Path, specifier: &str) -> Option<PathBuf> {
+        let stripped = specifier.strip_prefix('/')?;
+        let (path_part, query) = match stripped.find(['?', '#']) {
+            Some(idx) => (&stripped[..idx], Some(&stripped[idx..])),
+            None => (stripped, None),
+        };
+        if path_part.is_empty() {
+            return None;
+        }
+        // Reject raw script imports from `public/`/`static/` unless explicitly queried as an asset.
+        let ext = path_part.rsplit_once('.').map(|(_, e)| e);
+        let is_script_ext = matches!(
+            ext,
+            Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
+        );
+        let has_asset_query = query.is_some_and(|q| {
+            let q = q.trim_start_matches('?');
+            q.split('&').any(|p| {
+                matches!(
+                    p.split_once('=').map_or(p, |(k, _)| k),
+                    "url" | "raw" | "inline" | "worker"
+                )
+            })
+        });
+        if is_script_ext && !has_asset_query {
+            return None;
+        }
+        let from_dir = from_file.parent().unwrap_or(from_file);
+        let mut roots: Vec<PathBuf> = vec![];
+        if let Some(m) = self.manifests.nearest(from_dir) {
+            roots.push(m.dir.clone());
+        }
+        if !roots.iter().any(|r| r == &self.plain_root) {
+            roots.push(self.plain_root.clone());
+        }
+        for root_dir in roots {
+            for dir_name in ["public", "static"] {
+                let base = root_dir.join(dir_name);
+                if let Some(cand) = normalize_joined(&base, path_part)
+                    && cand.starts_with(&base)
+                    && self.file_exists(&cand)
+                {
+                    return Some(self.canonicalize_probed(cand));
+                }
+            }
+        }
+        None
     }
 
     fn probe_literal_question_mark(&self, from_file: &Path, specifier: &str) -> Option<PathBuf> {

@@ -548,6 +548,13 @@ impl CliRunner {
         };
         if fix_opts.dry_run {
             let mut pass = self.run_prepared(&mut prep, args, true, false, false, None, err)?;
+            if let Some((count, first)) = first_parse_error(&pass.graph) {
+                let _ = writeln!(
+                    err,
+                    "oxcruise: skipping --fix-dry-run because {count} file(s) failed to parse (first: {first})"
+                );
+                return Ok(prep.into_analysis(pass));
+            }
             let ws_scope = prep
                 .workspace_matcher
                 .as_ref()
@@ -604,6 +611,13 @@ impl CliRunner {
         }
 
         let mut pass = self.run_prepared(&mut prep, args, false, true, true, None, err)?;
+        if let Some((count, first)) = first_parse_error(&pass.graph) {
+            let _ = writeln!(
+                err,
+                "oxcruise: skipping --fix because {count} file(s) failed to parse (first: {first})"
+            );
+            return Ok(prep.into_analysis(pass));
+        }
         let mut total_cruise = pass.cruise_timings;
         let mut total_run = pass.run_timings;
         let mut total_diff = pass.diff_timings;
@@ -1676,6 +1690,20 @@ impl<'a> WorkspaceScope<'a> {
             })
             .collect()
     }
+}
+
+fn first_parse_error(graph: &oxcruise_core::Graph) -> Option<(usize, &str)> {
+    let mut count = 0usize;
+    let mut first: Option<&str> = None;
+    for m in graph.modules() {
+        if m.kind == oxcruise_core::ModuleKind::Local && m.parse_error.is_some() {
+            count += 1;
+            if first.is_none() {
+                first = Some(m.path.as_str());
+            }
+        }
+    }
+    first.map(|path| (count, path))
 }
 
 fn apply_fixes_for_pass(

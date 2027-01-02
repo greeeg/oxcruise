@@ -2509,7 +2509,7 @@ fn used_names_for_deps(deps: &[RawDependency], imports: Vec<ImportFact>) -> Vec<
             .map(|(spec, list)| (spec, Some(finish(list)), 0))
             .collect();
         for d in deps {
-            if is_static_es(d)
+            if (is_static_es(d) || is_tracked_require(d))
                 && let Some((_, _, count)) = finalized
                     .iter_mut()
                     .find(|(k, _, _)| k.as_str() == d.specifier.as_str())
@@ -2519,21 +2519,29 @@ fn used_names_for_deps(deps: &[RawDependency], imports: Vec<ImportFact>) -> Vec<
         }
         deps.iter()
             .map(|d| {
-                if !is_static_es(d) {
+                let static_es = is_static_es(d);
+                if !static_es && !is_tracked_require(d) {
                     return UsedNames::All;
                 }
+                let fallback = || {
+                    if static_es {
+                        UsedNames::none()
+                    } else {
+                        UsedNames::All
+                    }
+                };
                 if let Some((_, used, rem)) = finalized
                     .iter_mut()
                     .find(|(k, _, _)| k.as_str() == d.specifier.as_str())
                 {
                     *rem -= 1;
                     if *rem == 0 {
-                        used.take().unwrap_or_else(UsedNames::none)
+                        used.take().unwrap_or_else(fallback)
                     } else {
-                        used.as_ref().cloned().unwrap_or_else(UsedNames::none)
+                        used.as_ref().cloned().unwrap_or_else(fallback)
                     }
                 } else {
-                    UsedNames::none()
+                    fallback()
                 }
             })
             .collect()
@@ -2552,7 +2560,7 @@ fn used_names_for_deps(deps: &[RawDependency], imports: Vec<ImportFact>) -> Vec<
             .map(|(spec, list)| (spec, (Some(finish(list)), 0)))
             .collect();
         for d in deps {
-            if is_static_es(d)
+            if (is_static_es(d) || is_tracked_require(d))
                 && let Some((_, count)) = finalized.get_mut(d.specifier.as_str())
             {
                 *count += 1;
@@ -2560,18 +2568,26 @@ fn used_names_for_deps(deps: &[RawDependency], imports: Vec<ImportFact>) -> Vec<
         }
         deps.iter()
             .map(|d| {
-                if !is_static_es(d) {
+                let static_es = is_static_es(d);
+                if !static_es && !is_tracked_require(d) {
                     return UsedNames::All;
                 }
+                let fallback = || {
+                    if static_es {
+                        UsedNames::none()
+                    } else {
+                        UsedNames::All
+                    }
+                };
                 if let Some((used, rem)) = finalized.get_mut(d.specifier.as_str()) {
                     *rem -= 1;
                     if *rem == 0 {
-                        used.take().unwrap_or_else(UsedNames::none)
+                        used.take().unwrap_or_else(fallback)
                     } else {
-                        used.as_ref().cloned().unwrap_or_else(UsedNames::none)
+                        used.as_ref().cloned().unwrap_or_else(fallback)
                     }
                 } else {
-                    UsedNames::none()
+                    fallback()
                 }
             })
             .collect()
@@ -2589,6 +2605,19 @@ fn is_static_es(dep: &RawDependency) -> bool {
         .union(DepKinds::JSDOC_IMPORT_TAG);
     dep.module_system == ModuleSystem::Esm
         && dep.kinds.intersects(tracked)
+        && !dep.kinds.intersects(other)
+}
+
+/// Whether a dependency is a plain CJS `require(...)` whose binding/member usage can be narrowed
+/// when `ImportFact`s were collected for its specifier.
+fn is_tracked_require(dep: &RawDependency) -> bool {
+    let other = DepKinds::SYNTAX_ANY
+        .difference(DepKinds::REQUIRE)
+        .union(DepKinds::JSDOC)
+        .union(DepKinds::JSDOC_BRACKET_IMPORT)
+        .union(DepKinds::JSDOC_IMPORT_TAG);
+    dep.module_system == ModuleSystem::Cjs
+        && dep.kinds.contains(DepKinds::REQUIRE)
         && !dep.kinds.intersects(other)
 }
 

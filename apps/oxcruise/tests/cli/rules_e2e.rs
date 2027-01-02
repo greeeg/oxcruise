@@ -1403,3 +1403,208 @@ fn remaining_builtin_package_and_dependency_rules_smoke_e2e() {
         );
     }
 }
+
+#[test]
+fn jsdoc_only_packages_are_not_undeclared_and_pnpapi_is_core() {
+    let d = project(&[
+        (
+            "node_modules/jsdoc-only/package.json",
+            r#"{ "name": "jsdoc-only", "main": "index.js" }"#,
+        ),
+        ("node_modules/jsdoc-only/index.js", "module.exports = {};\n"),
+        (
+            "package.json",
+            r#"{ "name": "app", "main": "src/index.js" }"#,
+        ),
+        (
+            "src/index.js",
+            "/** @type {import('jsdoc-only').Thing} */\nimport pnp from 'pnpapi';\nexport const x = pnp;\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "error", "suspicious": "off" },
+              "rules": {
+                "undeclared-packages": "error",
+                "unresolved-dependencies": "error"
+              }
+            }"#,
+        ),
+    ]);
+
+    let out = run_in(d.path(), &["-f", "json"]);
+    assert_eq!(out.result.code(), 0, "{}\n{}", out.stdout, out.stderr);
+}
+
+#[test]
+fn default_import_interop_sfc_default_reexported_framework_dups_and_public_assets() {
+    let d = project(&[
+        ("public/logo.svg", "<svg/>"),
+        (
+            "package.json",
+            r#"{
+              "name": "app",
+              "main": "src/index.ts",
+              "dependencies": { "next": "15.0.0" }
+            }"#,
+        ),
+        (
+            "src/lib.ts",
+            "export const usedFn = 1;\nexport const deadFn = 2;\n",
+        ),
+        (
+            "src/Comp.vue",
+            "<script setup lang=\"ts\">\nexport interface DeadProps { x: number }\n</script>\n<template><div/></template>\n",
+        ),
+        (
+            "src/handlers.ts",
+            "const handler = () => {};\nexport { handler as GET, handler as POST };\n",
+        ),
+        (
+            "src/app/api/route.ts",
+            "export { GET, POST } from '../../handlers';\n",
+        ),
+        ("src/sibling.mjs", "export const s = 1;\n"),
+        ("src/sibling.d.mts", "export declare const s: number;\n"),
+        (
+            "src/index.ts",
+            "import lib from './lib';\nimport Comp from './Comp.vue';\nimport logo from '/logo.svg?url';\nimport { s } from './sibling.mjs';\nconsole.log(lib.usedFn, Comp, logo, s);\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["src"],
+              "categories": { "correctness": "error", "suspicious": "off" },
+              "rules": {
+                "unused-exports": "error",
+                "unused-modules": { "level": "error", "ignore": ["!src/sibling.d.mts"] },
+                "unresolved-dependencies": "error"
+              }
+            }"#,
+        ),
+    ]);
+
+    let out = run_in(d.path(), &["-f", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let msgs: Vec<(&str, &str)> = v["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["rule"].as_str().unwrap(), x["message"].as_str().unwrap()))
+        .collect();
+    assert!(
+        msgs.iter()
+            .any(|&(r, m)| r == "unused-exports" && m.contains("`deadFn`")),
+        "deadFn should be reported: {msgs:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|&(r, m)| r == "unused-exports" && m.contains("`usedFn`")),
+        "usedFn must be credited via default-import interop: {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|&(r, m)| r == "unused-exports" && m.contains("`DeadProps`")),
+        "SFC implied default must not mark unrelated DeadProps used: {msgs:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|&(r, m)| r == "unused-exports" && m.contains("same binding")),
+        "re-exported Next.js GET/POST duplicate pair must be suppressed on helper: {msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|&(r, _)| r == "unused-modules"),
+        "companion .d.mts beside reached .mjs must not be reported: {msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|&(r, _)| r == "unresolved-dependencies"),
+        "public/logo.svg?url must resolve: {msgs:?}"
+    );
+}
+
+#[test]
+fn source_only_ts_workspace_sibling_and_leading_slash_alias() {
+    let d = project(&[
+        (
+            "node_modules/clsx/package.json",
+            r#"{ "name": "clsx", "main": "index.js" }"#,
+        ),
+        (
+            "node_modules/clsx/index.js",
+            "export const clsx = () => '';\n",
+        ),
+        (
+            "package.json",
+            r#"{ "name": "mono", "workspaces": ["apps/*", "packages/*"] }"#,
+        ),
+        (
+            "packages/ui/package.json",
+            r#"{ "name": "@mono/ui", "main": "./src/index.ts" }"#,
+        ),
+        (
+            "packages/ui/src/index.ts",
+            "import { clsx } from 'clsx';\nexport const btn = () => clsx();\n",
+        ),
+        (
+            "apps/web/package.json",
+            r#"{ "name": "@mono/web", "main": "src/index.ts", "dependencies": { "@mono/ui": "workspace:*", "clsx": "^2.0.0", "unused-dep": "^1.0.0" } }"#,
+        ),
+        ("apps/web/src/util.ts", "export const hi = 1;\n"),
+        (
+            "apps/web/src/index.ts",
+            "import { btn } from '@mono/ui';\nimport { hi } from '/@/util';\nconsole.log(btn(), hi);\n",
+        ),
+        (
+            ".oxcruiserc.json",
+            r#"{
+              "entries": ["apps", "packages"],
+              "resolve": { "alias": { "/@": "./apps/web/src" } },
+              "categories": { "correctness": "off", "suspicious": "off" },
+              "rules": { "unused-packages": "error" }
+            }"#,
+        ),
+    ]);
+
+    let out = run_in(d.path(), &["-f", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let pkgs: Vec<&str> = v["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        !pkgs.iter().any(|m| m.contains("`clsx`")),
+        "clsx used by source-only TS workspace @mono/ui must be credited on app: {pkgs:?}"
+    );
+    assert!(
+        pkgs.iter().any(|m| m.contains("`unused-dep`")),
+        "truly unused dep must still be reported: {pkgs:?}"
+    );
+    // Verify leading-slash alias `/@/util` is tagged with `aliased-config`.
+    let web_index = v["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["path"].as_str() == Some("apps/web/src/index.ts"))
+        .unwrap();
+    let alias_dep = web_index["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|dep| dep["specifier"].as_str() == Some("/@/util"))
+        .unwrap();
+    let kinds: Vec<&str> = alias_dep["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k.as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"aliased-config"),
+        "leading-slash alias must be tagged aliased-config: {kinds:?}"
+    );
+}
